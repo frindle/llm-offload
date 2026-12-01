@@ -1030,6 +1030,29 @@ def _e(s):
     return html.escape(str(s), quote=True)
 
 
+# "#<id>" (the app's id_path) and "/page?query" (a page on the app) in an app's line; the lookbehind keeps "1/2" and
+# "and/or" plain, and a query never takes a trailing full stop.
+_LINK_RE = re.compile(r"#(\d{1,7})\b|(?<![\w/.])(/[A-Za-z][\w/-]*(?:\?[\w=,&%-]*)?)")
+
+
+def _linked(text, e):
+    """One app line as HTML, with its ids and pages linked when the app posted a link_base (digest_lines.py)."""
+    base = (e or {}).get("link_base")
+    if not base:
+        return _e(text)
+    idp = e.get("id_path")
+    out, at = [], 0
+    for m in _LINK_RE.finditer(text):
+        if m.group(1) and not idp:
+            continue
+        href = base + (idp.replace("{id}", m.group(1)) if m.group(1) else m.group(2))
+        out += [_e(text[at:m.start()]),
+                '<a href="%s" style="color:inherit;text-decoration:underline">%s</a>' % (_e(href), _e(m.group(0)))]
+        at = m.end()
+    out.append(_e(text[at:]))
+    return "".join(out)
+
+
 def notify_html(rec):
     """The daily message as HTML (the mail Worker sends it next to the plain text; a Worker that does not know the
     field sends the text alone). Same rules as notify_text: no example line for a names rule, held items named with
@@ -1086,13 +1109,13 @@ def notify_html(rec):
         section(e["title"] + (" (needs you)" if e.get("needs_you") else ""))
         act, rest = split_actions(e["lines"])
         if act:
-            lines(['<b style="color:%s">%s</b>' % (_C["act"], _e(_short(x, 200))) for x in act])
+            lines(['<b style="color:%s">%s</b>' % (_C["act"], _linked(_short(x, 200), e)) for x in act])
         if act and rest:
             o.append('<tr><td class="s" style="padding:10px 28px 0;font-size:12px;letter-spacing:.04em;'
                      'text-transform:uppercase;color:%s">Routine</td></tr>' % _C["soft"])
         if rest:
-            lines(['<span class="s" style="color:%s">%s</span>' % (_C["soft"], _e(_short(x, 200))) if act
-                   else _e(_short(x, 200)) for x in rest],
+            lines(['<span class="s" style="color:%s">%s</span>' % (_C["soft"], _linked(_short(x, 200), e)) if act
+                   else _linked(_short(x, 200), e) for x in rest],
                   "4px 28px 0" if act else "8px 28px 0")
     if (rec.get("playback") or {}).get("spells"):
         try:
@@ -1514,7 +1537,7 @@ def cmd_backfill(argv):
 
 
 def cmd_show(argv):
-    day = _arg(argv, "--day") or _yesterday()
+    day = _arg(argv, "--day") or next((a for a in argv if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)), None) or _yesterday()
     if _use_remote():
         status, obj = fetch_remote({"day": day})
         if status != 200:

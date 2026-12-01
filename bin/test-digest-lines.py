@@ -191,8 +191,47 @@ def t_api_wiring():
         chk("in the image MANIFEST", "\ndigest_lines.py\n" in m.read_text())
 
 
+def t_links():
+    lb = "http://192.0.2.15:3000"
+    with tempfile.TemporaryDirectory() as td:
+        st, obj = post(td, body(link_base=lb, id_path="/orders/{id}"))
+        chk("links kept", st == 200 and obj.get("links") is True, obj)
+        r = L.read_day("2026-11-16", td)
+        chk("read_day carries the links", r and r[0].get("link_base") == lb and r[0].get("id_path") == "/orders/{id}", r)
+        for bad in ("javascript:alert(1)", "http://h/x", "http://u@h", "https://h?x=1", "ftp://h", 5, "http://h:3000/"):
+            st, obj = post(td, body(link_base=bad, id_path="/orders/{id}"))
+            chk("bad link_base dropped, lines kept: %r" % (bad,), st == 200 and "links" not in obj
+                and "link_base" not in L.read_day("2026-11-16", td)[0], (st, obj))
+        for bad in ("orders/{id}", "/orders/", "/o/{id}?x=1", "//h/{id}", "/o/{id}\"><b>"):
+            post(td, body(link_base=lb, id_path=bad))
+            r = L.read_day("2026-11-16", td)[0]
+            chk("bad id_path dropped: %r" % bad, r.get("link_base") == lb and "id_path" not in r, r)
+        post(td, body(id_path="/orders/{id}"))
+        chk("id_path alone is dropped", "id_path" not in L.read_day("2026-11-16", td)[0])
+    e = {"link_base": lb, "id_path": "/orders/{id}"}
+    h = ED._linked("Needs a look: 1 order (paid below expected). Biggest: #1058 (Costco CardCenter, 27d). /orders?status=partial", e)
+    chk("id linked", '<a href="http://192.0.2.15:3000/orders/1058" style="color:inherit;text-decoration:underline">#1058</a>' in h, h)
+    chk("page linked", '<a href="http://192.0.2.15:3000/orders?status=partial"' in h and ">/orders?status=partial</a>" in h, h)
+    h = ED._linked("Also: #899, #926. /orders?status=partial,overdue", e)
+    chk("two ids and a comma query", h.count("<a ") == 3 and "status=partial,overdue\"" in h, h)
+    chk("no link_base: escaped only", ED._linked("#1058 <b> /orders", {}) == "#1058 &lt;b&gt; /orders")
+    chk("no id_path: pages only", ED._linked("#1058 /orders", {"link_base": lb}).count("<a ") == 1)
+    plain = "16 paid h of 26 h, 1/2 done, and/or 00:01, 3 of 5."
+    chk("fractions and words stay plain", ED._linked(plain, e) == ED._e(plain), ED._linked(plain, e))
+    chk("a page ending a sentence keeps the stop outside", ED._linked("see /orders.", e).endswith("</a>."))
+    chk("markup in a line is escaped", "&lt;script&gt;" in ED._linked("<script> #12", e))
+    ex = [{"app": "resell", "title": "Resell", "lines": ["ALERT 2 orders in dispute. Biggest: #907. /orders?status=partial",
+                                                       "3 orders synced"], "needs_you": False, **e}]
+    hm = ED.notify_html(rec(extra=ex))
+    chk("email HTML links the action line", 'href="http://192.0.2.15:3000/orders/907"' in hm, hm[-800:])
+    _, tx = ED.notify_text(rec(extra=ex))
+    chk("plain text unchanged", "Biggest: #907. /orders?status=partial" in tx and "href" not in tx)
+    src = (BIN / "error_digest.py").read_text()
+    chk("show takes a bare day", "re.fullmatch(r\"\\d{4}-\\d{2}-\\d{2}\", a)" in src)
+
+
 os.environ["QUEUE_DIGEST_TOKEN"] = TOK
-for t in (t_auth, t_validate, t_store, t_digest, t_api_wiring):
+for t in (t_auth, t_validate, t_store, t_digest, t_links, t_api_wiring):
     try:
         t()
     except Exception as e:  # noqa: BLE001

@@ -2700,7 +2700,7 @@ def row_runnable_in_principle(j, by_id, _depth=0):
     if st == PLANNED_STATUS:
         return True                       # a promise of a dispatch (dependency_decision: 'wait')
     if st == "paused":
-        return j.get("pause_reason") in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON)
+        return j.get("pause_reason") in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON, LANE_DOWN_REASON)
     if st in ("running", "held", "queued", "scheduled"):
         return True
     if st != "pending":
@@ -2784,7 +2784,7 @@ def _bundle_commit_status_core(key, jobs, pk, plan=None, chain=None, settling=No
     running = [j for j in rows if j.get("status") == "running"]
     human_held = [j for j in rows if j.get("user_hold") or j.get("fit_hold")
                   or (j.get("status") == "paused" and j.get("pause_reason")
-                      not in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON))]
+                      not in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON, LANE_DOWN_REASON))]
     live = [j for j in rows if j.get("status") in _LIVE_ROW_STATES and j not in human_held]
     # A bundle must never hold lanes with no RUNNABLE member: a pending row whose upstream
     # is human-held / failed / parked can never launch, so it is not "live work" (observed
@@ -2979,7 +2979,7 @@ def held_only_rows(key, jobs, pk):
     by_id = {j.get("id"): j for j in (jobs or [])}
     held = [j for j in rows if j.get("user_hold") or j.get("fit_hold")
             or (j.get("status") == "paused" and j.get("pause_reason")
-                not in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON))]
+                not in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON, LANE_DOWN_REASON))]
     if not held or any(j.get("status") == "running" for j in rows):
         return []
     live = [j for j in rows if j.get("status") in _LIVE_ROW_STATES and j not in held
@@ -3267,7 +3267,7 @@ def commit_backfill_ok(commit_key, commit_launchable, running_keys, backfilled=F
 
 
 def focus_skips_job(job, job_key, active, hold, commit_key, barrier_exempt_ids,
-                    active_lane, job_lane, backfill_ok=False, gate_ok=False):
+                    active_lane, job_lane, backfill_ok=False, gate_ok=False, prompt_ok=False):
     """PURE. Must the launch loop skip `job` this tick because another bundle owns
     the lanes? Under a COMMITMENT (commit_key set) only the committed bundle launches,
     plus a gate a held job of it is barrier-waiting on -- no yield-resume or
@@ -3275,8 +3275,16 @@ def focus_skips_job(job, job_key, active, hold, commit_key, barrier_exempt_ids,
     one, the older focus rules apply unchanged.
     `backfill_ok` (see commit_backfill_ok) admits ONLY a job STAMPED with the
     committed bundle's tag (operator 2026-10-05: backfill stays, same bundle only). A
-    job of another bundle is skipped whatever backfill_ok says."""
+    job of another bundle is skipped whatever backfill_ok says.
+    PROMPT JOBS (2026-12-01, approved): an app's prompt job (_is_prompt_job: a few hundred tokens out,
+    an app waiting on the answer with its own timeout) is never held by a bundle's focus or commitment.
+    A resell prompt job waited hours behind a committed bundle; plex's decision layer gives up after
+    LLM_QUEUE_WAIT_S. `prompt_ok` is False while another prompt job already runs, so a burst of prompts
+    takes one lane at a time and never starves the bundle. Lane rules still apply after this (busy lanes
+    are not preempted, the Darkbloom lane only with its loaded model)."""
     if not hold or job_key == active or job.get("id") in (barrier_exempt_ids or ()):
+        return False
+    if prompt_ok and _is_prompt_job(job):
         return False
     if commit_key is not None:
         tag = job.get(BUNDLE_FIELD)
@@ -3627,7 +3635,8 @@ def wait_note(code, short, sentence=None, waiting_on=None):
             "waiting_on": waiting_on or {"kind": code, "detail": short}}
 
 
-INFRA_WAIT_CODES = ("darkbloom-sandbox", "infra-darkbloom", "infra-path-access", "darkbloom-crash-loop")
+INFRA_WAIT_CODES = ("darkbloom-sandbox", "infra-darkbloom", "infra-path-access", "darkbloom-crash-loop",
+                    "infra-lane-down")
 
 
 def infra_seen_update(seen, job_wait, jobs):
@@ -3659,6 +3668,9 @@ def infra_wait_recheck(job, note, now=None):
             return darkbloom_launch_wait(_darkbloom_model(job.get("model")), now)
         if code == "infra-path-access":
             return path_access_wait(job, now)
+        if code == "infra-lane-down":
+            lanes = (note.get("waiting_on") or {}).get("lanes") or []
+            return note if lanes and all(lane_down_wait(l) for l in lanes) else None
     except Exception as e:
         print(f"[queue] infra_wait_recheck {job.get('id')}: {e!r} (counted as live work)", file=sys.stderr)
     return None
@@ -4657,6 +4669,10 @@ REGATE_LANE = os.environ.get("GATE_REGATE_HOST", "studio-db")  # lane a re-gate 
 # hand-resume). See _apply_gate_preempt_override + _gate_preempt_*.
 GATE_PREEMPT_REASON = "gate_preempt"
 
+# A job SIGTERM'd because its lane went down (stalled, no model, unreachable; see LANE HEALTH below). The pause is
+# resumable: the job goes back to pending the same tick and waits as an INFRA WAIT until the lane is up again.
+LANE_DOWN_REASON = "lane_down"
+
 # Same idea for a manual `promote --preempt` (2026-09-19, the operator: bg-actions s4 sat
 # paused needing a hand `resume` after a promote bumped it -- "if we promote
 # something else the job should automatically resume ... when it gets back to
@@ -4738,7 +4754,7 @@ def _apply_gate_preempt_override(job):
     that reads pause info, so a gate- or promote-preempted job always comes back on
     its own. Returns True if it fired."""
     intent = job.get("preempt_intent")
-    if intent in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON):
+    if intent in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON, LANE_DOWN_REASON):
         job["pause_reason"] = intent
         if not job.get("pause_meta"):
             job["pause_meta"] = {}
@@ -6658,7 +6674,7 @@ def bloom_lane_work(jobs):
                 dec = "launch"
             if dec not in ("wait", "blocked"):
                 out.append((jid, "pending"))
-        elif st == "paused" and j.get("pause_reason") in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON):
+        elif st == "paused" and j.get("pause_reason") in (GATE_PREEMPT_REASON, PROMOTE_PREEMPT_REASON, LANE_DOWN_REASON):
             out.append((jid, "preempted"))
         elif st == "paused" and j.get("pause_reason") == "chat_request_failed" and \
                 str(((j.get("pause_meta") or {}).get("lane_cause")) or "").startswith(CAPACITY_WAIT_CAUSE):
@@ -8877,7 +8893,7 @@ def nsample_make_siblings(job, cfg, spent_s=0.0, seeds=None, facts=None, task_di
         sid = uuid.uuid4().hex[:12]
         for k in ("pid", "lane", "log_path", "exit_code", "terminal_reason", "failure_class",
                   "failure_detail", "error", "resume_transcript", "pause_reason", "pause_meta",
-                  "launched_at", "active_s", "continuation_allowance", "continuations",
+                  "launched_at", "launched_epoch", "active_s", "continuation_allowance", "continuations",
                   "continuation_active", "continuation_extra_iterations", "continuation_refused",
                   "continuation_shadow", "stale_base", "rerun", "continued_by", "superseded",
                   "superseded_by", "gated", "launch_baseline", "baseline_at", "nsample",
@@ -9834,7 +9850,456 @@ def _external_dispatch_running(lane_name):
         return False
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# LANE HEALTH + EXTRA DARKBLOOM LANES (queue_lanes.py has the pure parts and the full description).
+#   * A lane is DOWN when a job on it stalls (LANE_STALL_MIN, default 15 min without log progress and no request in
+#     flight), its Darkbloom has no model loaded (NOWARM grace), or an extra lane's Mac cannot be reached. A down lane
+#     gets no new work: its pending jobs wait as an INFRA WAIT ("infra-lane-down"), never fail; `status` shows
+#     "lane down: <reason>". One alert per down episode (ESCALATIONS.md, INFRA tag). The lane recovers by itself.
+#     The stuck running job is paused gracefully (SIGTERM, SIGKILL after the usual grace, resumable) and goes back to
+#     pending. Darkbloom / BloomGauge are never restarted or reloaded here: detect and route around only.
+#   * EXTRA_DARKBLOOM_LANES=peer[,peer] (off by default): that Mac's Darkbloom as lane studio-db-<peer> for prompt jobs.
+# I/O (ssh probe, port-forward) runs in background threads / the pre-lock tick; the launch loop reads caches only.
+# ---------------------------------------------------------------------------------------------------------------
+_QL_MOD = [None]
+_XL = {"obs": {}, "health": {}, "procs": {}, "probe_at": {}, "probing": set(), "served": {}, "paid_at": {},
+       "ours": {}, "host": {}, "names": (None, 0.0, [])}
+_XL_LOCK = threading.Lock()
+EXTRA_LANE_PROBE_S = float(os.environ.get("EXTRA_LANE_PROBE_S") or 30)
+LANE_OBS_MAX_AGE_S = 5 * EXTRA_LANE_PROBE_S
+
+
+def _ql():
+    if _QL_MOD[0] is None:
+        _dir = str(Path(__file__).resolve().parent)
+        if _dir not in sys.path:
+            sys.path.insert(0, _dir)
+        import queue_lanes as _m
+        _QL_MOD[0] = _m
+    return _QL_MOD[0]
+
+
+def _xl_enabled():
+    try:
+        return _ql().enabled_extra_lanes()
+    except Exception:
+        return []
+
+
+def _xl_env(kind, name):
+    return (os.environ.get("EXTRA_LANE_%s_%s" % (kind, re.sub(r"[^A-Za-z0-9]", "_", name).upper())) or "").strip()
+
+
+def _xl_base(name, idx):
+    return (_xl_env("URL", name) or _ql().base_url(_ql().forward_port(idx))).rstrip("/")
+
+
+def _xl_model(name):
+    o = _XL["obs"].get(name) or {}
+    return prompt_db_model(list(o.get("loaded") or o.get("status", {}).get("warm") or []))
+
+
+def _extra_lane_route(url):
+    """{lane, peer, base, model, api_key} when `url` is an enabled extra lane's endpoint, else None. Cache-only."""
+    u = str(url or "").rstrip("/")
+    if not u:
+        return None
+    for i, n in enumerate(_xl_enabled()):
+        base = _xl_base(n, i)
+        if u == base:
+            o = _XL["obs"].get(n) or {}
+            return {"lane": _ql().lane_for_peer(n), "peer": n, "base": base, "model": _xl_model(n),
+                    "api_key": _xl_env("KEY", n) or o.get("api_key")}
+    return None
+
+
+def _route_lane(url):
+    """The worker/runner endpoint override for a lane that is not the local Darkbloom: the cluster pair, or an extra lane."""
+    return _cluster_lane(url) or _extra_lane_route(url)
+
+
+def _xl_urls():
+    return [(n, _xl_base(n, i)) for i, n in enumerate(_xl_enabled())]
+
+
+# SIZE ROUTING (2026-12-01, queue_size.py has the pure parts and the full description). A lane's max prompt tokens is
+# learned from a mini run's refusal log and kept in state["lane_caps"] (config default: queue_config.lane_prompt_cap_default).
+#   * launch: a job's estimate (job["est_prompt_tokens"], set at enqueue) is checked against each candidate lane's cap; a
+#     lane it does not fit is skipped, an extra Darkbloom lane that serves the job's model is added when the usual lanes
+#     are all too small, and a job no lane takes fails at once as needs-split instead of launching to fail.
+#   * mini starts with its context ceiling at the lane's cap (env MINI_LANE_PROMPT_CAP) instead of finding it by refusal.
+#   * a run that ends prompt-too-long is requeued ONCE to a larger-cap lane (never the same lane), else needs-split.
+def _qs():
+    _dir = str(Path(__file__).resolve().parent)
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+    import queue_size
+    return queue_size
+
+
+def size_lane_cap(state, lane, now=None):
+    """Max prompt tokens known for `lane` (learned, else config default), 0 when unknown. Never raises."""
+    try:
+        import queue_config as _qc
+        return _qs().lane_cap(lane, (state or {}).get("lane_caps"), _qc.lane_prompt_cap_default(lane),
+                              time.time() if now is None else now)
+    except Exception:
+        return 0
+
+
+def size_learn_from_log(job, state, lane, now=None):
+    """Record the host's cap named in this mini run's log (the refusal / [context-cap] lines) for the lane it ran on.
+    True when a cap was recorded. A run that passed after cutting its context also teaches the cap."""
+    try:
+        if not _is_mini_runner_job(job) or not lane:
+            return False
+        qs = _qs()
+        cap = None
+        for lp in (job.get("live_log_path"), job.get("log_path")):
+            cap = qs.parse_cap(_log_tail(lp)) if lp else None
+            if cap:
+                break
+        if not cap:
+            return False
+        now = time.time() if now is None else now
+        if (state.get("lane_caps") or {}).get(lane, {}).get("cap") == cap:
+            return False
+        state["lane_caps"] = qs.learn(state.get("lane_caps"), lane, cap, now, job.get("id"))
+        print(f"[queue] lane cap learned: {lane} takes at most {cap} prompt tokens per request (job {job.get('id')})")
+        return True
+    except Exception:
+        return False
+
+
+def _size_extra_lanes(job):
+    """[(lane, url)] of enabled extra Darkbloom lanes whose loaded model is the job's model (exact, case-insensitive; an
+    unknown model on either side is not approved). Cache-only."""
+    want = str(job.get("model") or "").lower()
+    out = []
+    if not want:
+        return out
+    ql = _ql()
+    for i, n in enumerate(_xl_enabled()):
+        if str(_xl_model(n) or "").lower() == want:
+            out.append((ql.lane_for_peer(n), _xl_base(n, i)))
+    return out
+
+
+def size_admit_launch(job, urls, state, now=None):
+    """-> (urls, reject_reason). `urls`: the job's candidate lane urls. Drops lanes the job's estimate does not fit and
+    lanes in job["avoid_lanes"]; when none is left adds extra lanes that serve the model. reject_reason is set (urls empty)
+    only when every candidate was too small by a known cap. A job with no estimate or no known caps is untouched. Never raises."""
+    try:
+        est = int(job.get("est_prompt_tokens") or 0)
+        avoid = list(job.get("avoid_lanes") or [])
+        if not est and not avoid:
+            return urls, None
+        qs, now = _qs(), (time.time() if now is None else now)
+        names = [(_lane_name(u), u) for u in urls]
+        caps = {n: size_lane_cap(state, n, now) for n, _ in names}
+        adm = qs.admit(est, [n for n, _ in names], caps, avoid)
+        if adm["action"] == "ok" and adm["lanes"]:
+            return [u for n, u in names if n in adm["lanes"]], None
+        extra = [(n, u) for n, u in _size_extra_lanes(job) if n not in {x for x, _ in names}]
+        for n, _ in extra:
+            caps[n] = size_lane_cap(state, n, now)
+        every = [n for n, _ in names] + [n for n, _ in extra]
+        adm2 = qs.admit(est, every, caps, avoid)
+        if adm2["lanes"]:
+            allu = dict(names + extra)
+            return [allu[n] for n in adm2["lanes"]], None
+        if adm2["action"] == "reject":
+            return [], adm2["reason"]
+        return urls, None       # nothing left only because of `avoid`: leave routing as it was
+    except Exception:
+        return urls, None
+
+
+def size_reap(job, state, lane_url, w, now=None):
+    """A mini job just FAILED prompt-too-long on `lane_url`: requeue it once to a larger-cap lane, else mark it
+    needs-split. -> a log line, or None when this failure is not a size end (INFRA / MODEL are left to their own paths)."""
+    try:
+        if not _is_mini_runner_job(job) or job.get("status") != "failed":
+            return None
+        qs = _qs()
+        if not qs.is_prompt_too_long(f"{job.get('failure_detail')} {job.get('error')}"):
+            return None
+        now = time.time() if now is None else now
+        failed = _lane_name(lane_url)
+        est = int(job.get("est_prompt_tokens") or 0)
+        try:
+            base = [_lane_name(u) for u in _candidate_lanes(job, w)]
+        except Exception:
+            base = []
+        extra = [n for n, _ in _size_extra_lanes(job)]
+        serving = list(dict.fromkeys([failed] + base + extra))
+        caps = {n: size_lane_cap(state, n, now) for n in serving}
+        dec = qs.reroute_decide(est, failed, serving, caps, already_rerouted=bool(job.get("size_rerouted")))
+        if dec["action"] == "reroute":
+            job["size_rerouted"] = {"from": failed, "to": dec["lane"], "estimate": est,
+                                    "at": datetime.fromtimestamp(now, timezone.utc).isoformat()}
+            job["avoid_lanes"] = list(dict.fromkeys(list(job.get("avoid_lanes") or []) + [failed]))
+            job["status"] = "pending"
+            for k in ("terminal_reason", "failure_class", "failure_detail", "error", "exit_code"):
+                job[k] = None
+            job["pid"] = None
+            job["lane"] = None
+            return (f"[queue] SIZE REROUTE: {job['id']} ({job.get('label')}) was refused as too long on {failed}; "
+                    f"requeued once to {dec['lane']} (cap {caps.get(dec['lane'])}, estimate {est})")
+        job["needs_split"] = True
+        job["failure_detail"] = dec["reason"]
+        job["error"] = dec["reason"]
+        return f"[queue] NEEDS-SPLIT: {job['id']} ({job.get('label')}): {dec['reason']}"
+    except Exception as e:
+        print(f"[queue] size_reap {job.get('id')}: {e!r}", file=sys.stderr)
+        return None
+
+
+def _xl_forward(name, idx, cfg, host, rport):
+    """Keep one ssh port-forward (127.0.0.1 only) per extra lane alive, pointed at the Mac's own Darkbloom port."""
+    if _xl_env("URL", name):
+        return                      # a forward/relay the operator runs: not ours to manage
+    lport = _ql().forward_port(idx)
+    cur = _XL["procs"].get(name)
+    if cur and cur[0].poll() is None and cur[1] == (host, rport):
+        return
+    if cur and cur[0].poll() is None:
+        try:
+            cur[0].terminate()
+        except Exception:
+            pass
+    argv = _ql().ssh_forward_cmd(cfg, host, lport, rport)
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    _XL["procs"][name] = (p, (host, rport))
+    import atexit
+    atexit.register(lambda pp=p: pp.poll() is None and pp.terminate())
+
+
+def _xl_probe(name, idx, cfg, now, run=None):
+    """One probe of a peer's Darkbloom over ssh (script on stdin). Stores the observation; never raises."""
+    ql = _ql()
+    run = run or (lambda argv, script: subprocess.run(argv, input=script, capture_output=True, text=True, timeout=25))
+    obs = {"at": now, "ok": False}
+    try:
+        hosts = list(cfg.get("hosts") or [])
+        last = _XL["host"].get(name)
+        if last in hosts:
+            hosts.remove(last)
+            hosts.insert(0, last)
+        for host in hosts:
+            try:
+                r = run(ql.ssh_probe_cmd(cfg, host), ql.PROBE_SCRIPT)
+            except Exception:
+                continue
+            if r.returncode != 0 or not (r.stdout or "").strip():
+                continue
+            o = ql.parse_probe(r.stdout, parse_darkbloom_status)
+            if not (o.get("port") or o.get("status") or o.get("loaded")):
+                continue
+            obs.update(o, ok=True, host=host)
+            _XL["host"][name] = host
+            if o.get("port"):
+                _xl_forward(name, idx, cfg, host, o["port"])
+            break
+        if not obs["ok"]:
+            obs["why"] = "ssh probe failed"
+    except Exception as e:  # noqa: BLE001
+        obs["why"] = type(e).__name__
+    st = obs.get("status") or {}
+    why, paid_at = ql.remote_paid_wait(obs if obs["ok"] else None, _XL["served"].get(name), bool(_XL["ours"].get(name)),
+                                       now, _XL["paid_at"].get(name, 0))
+    _XL["paid_at"][name] = paid_at
+    if obs["ok"] and st.get("served") is not None:
+        _XL["served"][name] = st["served"]
+    with _XL_LOCK:
+        _XL["obs"][name] = obs
+        _XL["probing"].discard(name)
+
+
+def extra_lane_tick(now=None, peers=None, run=None, threaded=True):
+    """Pre-lock tick: kick a probe thread per enabled extra lane that is due. Never raises or blocks."""
+    try:
+        now = time.time() if now is None else now
+        names = _xl_enabled()
+        if not names:
+            return
+        peers = _ql().load_peers() if peers is None else peers
+        for i, n in enumerate(names):
+            if n in _XL["probing"] or now - _XL["probe_at"].get(n, 0) < EXTRA_LANE_PROBE_S:
+                continue
+            _XL["probe_at"][n] = now
+            cfg = peers.get(n)
+            if not cfg:
+                _XL["obs"][n] = {"at": now, "ok": False, "why": "not in the peers file"}
+                continue
+            _XL["probing"].add(n)
+            if threaded:
+                threading.Thread(target=_xl_probe, args=(n, i, cfg, now, run), daemon=True).start()
+            else:
+                _xl_probe(n, i, cfg, now, run)
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] extra-lane tick error {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def local_lane_tick(now=None):
+    """Pre-lock: the local Darkbloom's status + loaded models for the health check (the CLI may run here)."""
+    try:
+        now = time.time() if now is None else now
+        _XL["obs"]["local"] = {"at": now, "ok": True, "status": darkbloom_status(now) or {},
+                               "loaded": _darkbloom_loaded_ids()}
+    except Exception:
+        pass
+
+
+def extra_lane_launch_wait(lane_url, now=None):
+    """None when a prompt job may start on this extra lane now, else why not. Cache-only (held under the state lock).
+    The paid-first rule is queue_lanes.remote_paid_wait: with no better signal on that Mac it waits unless Darkbloom
+    there is warm and idle, and it yields for EXTRA_LANE_PAID_COOLDOWN_S after its served counter moved on its own."""
+    r = _extra_lane_route(lane_url)
+    if not r:
+        return None
+    now = time.time() if now is None else now
+    o = _XL["obs"].get(r["peer"])
+    if not o or not o.get("ok") or now - o.get("at", 0) > LANE_OBS_MAX_AGE_S:
+        return f"{r['lane']}: no fresh probe of that Mac"
+    if not r["model"]:
+        return f"{r['lane']}: no model loaded there (a prompt job never loads one)"
+    if not r["api_key"] and not _xl_env("URL", r["peer"]):
+        return f"{r['lane']}: no api key read from that Mac"
+    cd = float(os.environ.get("EXTRA_LANE_PAID_COOLDOWN_S") or _ql().PAID_COOLDOWN_S)
+    why, _ = _ql().remote_paid_wait(o, (o.get("status") or {}).get("served"), False, now,
+                                    _XL["paid_at"].get(r["peer"], 0), cd)
+    return f"{r['lane']}: {why}" if why else None
+
+
+def lane_down_wait(lane):
+    """The 'lane down: <reason>' text for a down lane, else None. Cache-only."""
+    r = _ql().down_reason((_XL["health"] or {}).get(lane))
+    return f"lane down: {lane}: {r}" if r else None
+
+
+def _lane_obs(lane, running, now):
+    """queue_lanes.health_step observation for one lane from the caches + its running jobs (log mtimes only)."""
+    ql = _ql()
+    peer = ql.peer_for_lane(lane)
+    o = _XL["obs"].get(peer if peer else "local") or {}
+    fresh = bool(o) and now - o.get("at", 0) <= LANE_OBS_MAX_AGE_S
+    st = (o.get("status") or {}) if fresh else {}
+    loaded = list(o.get("loaded") or []) if fresh else []
+    model = "unknown"
+    if st.get("warm") or loaded:
+        model = "warm"
+    elif fresh and o.get("ok") and "daemon_running" in st:
+        model = "none"
+    reachable = None
+    if peer:
+        reachable = (bool(o.get("ok")) and fresh) if o else None
+    live = [j for j in running if not j.get("preempt_sigterm_at")]     # one already being paused is not progress
+    stalled = ql.stalled_jobs(live, now, ql.stall_min())
+    busy = (st.get("unfinished") or 0) > 0       # a request is in flight: a long generation, not a stall
+    if busy:
+        stalled = []
+    reason = None
+    if stalled:
+        j, idle = stalled[0]
+        reason = f"job {j.get('id')} ({j.get('label')}) has made no progress for {int(idle // 60)} min"
+    return ({"stalled": bool(stalled), "stall_reason": reason, "model": model, "reachable": reachable,
+             "progress": bool(live) and not stalled}, [j for j, _ in stalled])
+
+
+def _lane_down_pause(job, lane):
+    """Graceful pause of a stuck job: SIGTERM with a lane_down intent; the escalation scan SIGKILLs after
+    PREEMPT_SIGKILL_GRACE_S and the reap pauses it resumable from its last checkpoint."""
+    if not job.get("pid") or job.get("preempt_sigterm_at"):
+        return False
+    job["preempt_intent"] = LANE_DOWN_REASON
+    try:
+        os.kill(job["pid"], signal.SIGTERM)
+    except OSError as e:
+        job["preempt_intent"] = None
+        print(f"[queue] lane-down: SIGTERM to {job['id']} (pid {job.get('pid')}) failed: {e}", file=sys.stderr)
+        return False
+    job["preempt_sigterm_at"] = datetime.now(timezone.utc).isoformat()
+    job["preempt_kind"] = "lane_down"
+    job["preempt_escalated"] = False
+    print(f"[queue] lane-down: pausing stuck job {job['id']} ({job.get('label')}) on {lane} -- resumable; "
+          f"it goes back to pending and waits for the lane")
+    return True
+
+
+def lane_health_eval(state, now=None, alert=None):
+    """Under the state lock, once per tick: step each lane's health, alert once per down episode, pause stalled jobs,
+    persist state["_lane_health"] and the in-memory mirror. -> True when state changed."""
+    ql = _ql()
+    now = time.time() if now is None else now
+    alert = alert or _control_alert
+    lanes = [DARKBLOOM_LANE] + [ql.lane_for_peer(n) for n in _xl_enabled()]
+    health = dict(state.get("_lane_health") or {})
+    changed = False
+    for lane in lanes:
+        running = [j for j in state["jobs"] if j.get("status") == "running" and j.get("pid")
+                   and _lane_name(j.get("lane")) == lane]
+        peer = ql.peer_for_lane(lane)
+        if peer:
+            _XL["ours"][peer] = bool(running)
+        if lane == DARKBLOOM_LANE and not running and "local" not in _XL["obs"]:
+            continue
+        obs, stuck = _lane_obs(lane, running, now)
+        h0 = health.get(lane) or {}
+        h, events = ql.health_step(h0, obs, now)
+        for ev in events:
+            if ev[0] == "down":
+                print(f"[queue] LANE DOWN {lane} ({ev[1]}): {ev[2]}")
+                try:
+                    alert(f"lane-down-{lane}",
+                          f"lane {lane} is down ({ev[1]}): {ev[2]}. New work for it waits (nothing fails) and the lane "
+                          f"returns by itself when it is healthy again; the queue never restarts Darkbloom.",
+                          now=now, tag=INFRA_ALERT_TAG)
+                except Exception:
+                    pass
+            else:
+                print(f"[queue] LANE UP {lane}: {ev[1]} cleared")
+        if h != h0:
+            health[lane] = h
+            changed = True
+        for j in stuck:
+            if _lane_down_pause(j, lane):
+                changed = True
+    if changed:
+        state["_lane_health"] = health
+    _XL["health"] = dict(health)
+    return changed
+
+
+def lane_down_header_lines(state):
+    """`status` header: one 'lane down: <lane>: <reason>' per down lane (read from the persisted state)."""
+    out = []
+    for lane, h in sorted((state.get("_lane_health") or {}).items()):
+        r = _ql().down_reason(h)
+        if r:
+            out.append(f"lane down: {lane}: {r}")
+    return out
+
+
+def lane_down_resume(state):
+    """A job paused for a lane_down returns to pending right away (its resume transcript is kept): it then waits as an
+    INFRA WAIT and goes back on the lane first (yield_resume) once the lane is up. -> ids resumed."""
+    out = []
+    for j in state["jobs"]:
+        if j.get("status") == "paused" and j.get("pause_reason") == LANE_DOWN_REASON:
+            j["status"] = "pending"
+            j["pause_reason"] = None
+            j["preempt_intent"] = None
+            j["yield_resume"] = True
+            out.append(j.get("id"))
+    return out
+
+
 def _lane_name(url):
+    _xr = _extra_lane_route(url) if url else None
+    if _xr:
+        return _xr["lane"]
     # DARKBLOOM: the endpoint is the studio lane (see _urls_for_lane).
     if _darkbloom_url() is not None and (
             url == _darkbloom_url()
@@ -12052,6 +12517,14 @@ def cmd_enqueue(args):
     # --no-ctx-gate downgrades a refusal/raise to a warning for the rare case where
     # the operator knows better than the estimate.
     _ctx_gate_note = None
+    # SIZE ROUTING: the job's STARTING prompt (task + named files), kept on the row (0 = unknown, never blocks). Not the
+    # historical peak: mini trims a growing context to the lane's cap, and 1325 of 2219 converged runs (metrics to
+    # 2026-11-05) peaked above a 16000 Darkbloom cap, so admitting on the peak would refuse jobs that pass today.
+    try:
+        _size_est = int(estimate_task_tokens(_task_text, cwd if cwd.is_dir() else None,
+                                             None)[1].get("char_est_tokens") or 0)
+    except Exception:
+        _size_est = 0
     if _computed_num_ctx is not None and getattr(args, "ctx_gate", True):
         _g_ceiling = resolve_ctx_ceiling(args.host, args.model)
         _g_metrics = getattr(worker(), "DISPATCH_METRICS_PATH", None)
@@ -12243,6 +12716,7 @@ def cmd_enqueue(args):
             # Provenance when the ctx gate had to raise a hand-passed num_ctx, so a
             # later review can tell an auto-raised window from an operator's choice.
             "ctx_gate": _ctx_gate_note,
+            "est_prompt_tokens": _size_est,   # SIZE ROUTING: compared with each lane's prompt cap at launch
             "max_iters": args.max_iters,
             "temperature": args.temperature,
             "temperature_explicit": args.temperature is not None,
@@ -12758,6 +13232,8 @@ def cmd_status(_args):
         print("(queue empty)")
         return
     _wv = wait_view()
+    for _hl in lane_down_header_lines(state):
+        print(_hl)
     for _hl in wait_header_lines(_wv):
         print(_hl)
     for j, _depth in status_display_order(state["jobs"]):
@@ -13485,7 +13961,7 @@ def _build_cmd(job, host_url):
             raise ValueError(f"job {job.get('id')} names non-allowlisted runner {runner!r} "
                              f"(allowed: {sorted(ALLOWED_RUNNERS)}) -- refusing to launch it")
         _rm = job["model"]
-        _cl = _cluster_lane(host_url)
+        _cl = _route_lane(host_url)
         if _cl:
             _rm = _cl["model"]
         elif _is_darkbloom_host(host_url):
@@ -13501,7 +13977,7 @@ def _build_cmd(job, host_url):
     cmd = [
         "python3", str(WORKER_PATH),
         # DARKBLOOM: legacy Ollama tags are rewritten to the model Darkbloom serves.
-        "--model", ((_cluster_lane(host_url) or {}).get("model") or (_darkbloom_model(job["model"])
+        "--model", ((_route_lane(host_url) or {}).get("model") or (_darkbloom_model(job["model"])
                     if _is_darkbloom_host(host_url)
                     else job["model"])),
         "--host", host_url,
@@ -13553,7 +14029,7 @@ def _build_cmd(job, host_url):
     # rather than only through a bake-off script that passed --api openai by hand.
     _bonsai = _bonsai_url()
     api = ("openai" if (_bonsai is not None and host_url == _bonsai)
-           or _is_darkbloom_host(host_url) or _cluster_lane(host_url)
+           or _is_darkbloom_host(host_url) or _route_lane(host_url)
            else job.get("api"))
     if api and api != "ollama":
         cmd += ["--api", api]
@@ -13911,9 +14387,17 @@ def prompt_db_model(loaded=None):
 def _prompt_lanes(w):
     """Ordered lanes for a prompt job (PROMPT_JOB_LANES)."""
     out = []
-    for name in PROMPT_JOB_LANES:
+    names = list(PROMPT_JOB_LANES)
+    xurls = dict((_ql().lane_for_peer(n), u) for n, u in _xl_urls())
+    extra = [l for l in xurls if l not in names]          # EXTRA_DARKBLOOM_LANES not named in PROMPT_JOB_LANES
+    if extra:
+        at = names.index(DARKBLOOM_HOST_NAME) + 1 if DARKBLOOM_HOST_NAME in names else 0
+        names[at:at] = extra
+    for name in names:
         if name == DARKBLOOM_HOST_NAME:
             u = _darkbloom_url()
+        elif name in xurls:
+            u = xurls[name]
         else:
             u = _host_url_for(w, name)
         if u and u not in out:
@@ -15413,8 +15897,8 @@ def hold_job(job_id):
         st = job.get("status")
         if st == "running":
             raise QueueActionError(
-                "cannot hold a RUNNING job -- use `pause`/`stop` (SIGTERM by pid). "
-                "hold parks a not-yet-running pending/held job.")
+                "cannot hold a RUNNING job -- use the dashboard's Pause or Stop on that row, "
+                "or CLI `stop <id>`. hold parks a not-yet-running pending/held job.")
         if st not in ("pending", HOLD_STATUS):
             raise QueueActionError(
                 f"only pending/held jobs can be held (this one is {st!r})")
@@ -16368,6 +16852,8 @@ def cmd_run(args):
             prime_darkbloom_ready()
         except Exception:
             pass
+        local_lane_tick()          # lane health inputs (local status, loaded models) and the extra lanes' probes
+        extra_lane_tick()
         _plan_tick()      # resolved-lane plan: ONE vendor snapshot per tick, outside the lock (never raises)
         with _Locked() as lock:
             state = lock.load()
@@ -16398,6 +16884,15 @@ def cmd_run(args):
                     continue
                 job["exit_code"] = ret
                 job["pid"] = None
+                try:                                     # local-work log for bloom-ledger: this run's interval, per Mac
+                    _ln = _lane_name(lane_url)
+                    if _ln == DARKBLOOM_LANE or _ql().peer_for_lane(_ln):
+                        if job.get("launched_epoch") is None:
+                            job["launched_epoch"] = _parse_iso_ts(job.get("launched_at"))
+                        _ql().append_work(job, _ln, time.time())
+                except Exception:
+                    pass
+                size_learn_from_log(job, state, _lane_name(lane_url))   # the host's prompt cap, from a refusal in this run's log
                 if _plan_rt is not None and job.get("plan"):
                     # conformance: compare the attempt's wire records with its plan (flag-only; CONFORMANCE_CHECK=0 = off)
                     try:
@@ -16538,6 +17033,9 @@ def cmd_run(args):
                           + (f" -- {_tr}" if _tr else "")
                           + (f" [class={job['failure_class']}: {job.get('failure_detail')}]"
                              if job.get("failure_class") else ""))
+                _sz_msg = size_reap(job, state, lane_url, w) if job.get("status") == "failed" else None
+                if _sz_msg:     # prompt-too-long: one reroute to a larger-cap lane, else needs-split
+                    print(_sz_msg)
                 # PROGRESS CONTINUATION: a progressing authoring nonconvergence gets ONE
                 # in-place resume round (shadow-logged until `ttc set continuation live`).
                 _cont_msg = _apply_progress_continuation(job, jobs=state["jobs"])
@@ -16686,6 +17184,15 @@ def cmd_run(args):
             # coalesces a burst of gates into a single preemption window (it returns
             # None while a preemption is already in flight), so the long job is never
             # thrashed. The freed lane is claimed by the gate on a subsequent tick.
+            try:
+                if lane_health_eval(state):
+                    changed = True
+                _ldr = lane_down_resume(state)
+                if _ldr:
+                    changed = True
+                    print(f"[queue] lane-down: {', '.join(_ldr)} back to pending (resumable); waiting for the lane")
+            except Exception as _lhe:
+                print(f"[queue] lane health error {type(_lhe).__name__}: {_lhe}", file=sys.stderr)
             for _gj in state["jobs"]:
                 if _gj.get("status") != "pending" or not _is_gate_job(_gj):
                     continue
@@ -17315,7 +17822,9 @@ def cmd_run(args):
                         changed = True
                 elif focus_skips_job(job, _pk(job), _active, _hold, _commit_key,
                                      _barrier_exempt_ids, _active_lane, _pinned_lane_of(job),
-                                     backfill_ok=_backfill_ok, gate_ok=True):
+                                     backfill_ok=_backfill_ok, gate_ok=True,
+                                     prompt_ok=not any(_is_prompt_job(r) and r.get("status") == "running"
+                                                       for r in state["jobs"])):
                     if _focus_wait_note is not None:
                         _job_wait[job["id"]] = _focus_wait_note
                     continue
@@ -17354,8 +17863,33 @@ def cmd_run(args):
                     except Exception:
                         pass
                 _plex_why = None
+                _down_why, _down_lanes = [], []
+                if not _is_prompt_job(job) and (job.get("est_prompt_tokens") or job.get("avoid_lanes")):
+                    # SIZE ROUTING: lanes whose prompt cap is below the job's estimate are skipped; none left = needs-split
+                    _lanes_try, _sz_why = size_admit_launch(job, _lanes_try, state)
+                    if _sz_why:
+                        job["status"] = "failed"
+                        job["needs_split"] = True
+                        job["terminal_reason"] = "too_big"
+                        job["failure_class"] = "context"   # an existing class: the prompt does not fit, not a model verdict
+                        job["failure_detail"] = job["error"] = "needs-split: " + _sz_why
+                        changed = True
+                        print(f"[queue] {job['id']} ({job['label']}) NOT LAUNCHED -- {_sz_why}")
+                        continue
                 for lane_url in _lanes_try:
                     name = _lane_name(lane_url)
+                    # LANE DOWN (stalled / no model / unreachable): no new work; the row stays pending (infra wait).
+                    _ldw = lane_down_wait(name)
+                    if _ldw:
+                        _lane_why.append(_ldw)
+                        _down_why.append(_ldw)
+                        _down_lanes.append(name)
+                        continue
+                    if _extra_lane_route(lane_url):
+                        _xw = extra_lane_launch_wait(lane_url)
+                        if _xw:
+                            _lane_why.append(_xw)
+                            continue
                     # PLEX GPU YIELD: nothing new starts on Plex's GPU while Plex is playing.
                     _pgw = plex_gpu_wait(name)
                     if _pgw:
@@ -17381,6 +17915,13 @@ def cmd_run(args):
                     running_here = [j for j in state["jobs"]
                                     if j.get("status") == "running" and j.get("lane")
                                     and _lane_name(j.get("lane")) == name]
+                    if _extra_lane_route(lane_url):
+                        # another Mac's Darkbloom: one job at a time, no slot probing over the network
+                        if running_here:
+                            _lane_why.append(f"{name} busy")
+                            continue
+                        chosen = lane_url
+                        break
                     # GATE/SLOT ADMISSION (operator 2026-10-06): another bundle's gate only on an
                     # idle non-conflicting lane; studio-db coding+gate second slot.
                     try:
@@ -17428,6 +17969,11 @@ def cmd_run(args):
                             "plex-gpu", "Plex is playing: waits for the Unraid GPU",
                             f"waiting for Plex to finish ({_plex_why}); launches about 5 min after playback stops",
                             {"kind": "plex", "detail": _plex_why})
+                    elif _down_why and _lane_why == _down_why:
+                        _job_wait[job["id"]] = wait_note(
+                            "infra-lane-down", _down_why[0][:160],
+                            "waiting for a down lane to recover (" + "; ".join(_down_why)[:200] + "); nothing failed",
+                            {"kind": "infra", "detail": "; ".join(_down_why)[:200], "lanes": list(_down_lanes)})
                     elif _lane_why:
                         _job_wait[job["id"]] = wait_note(
                             "lane-busy", "lane busy: " + "; ".join(_lane_why)[:160],
@@ -17620,9 +18166,14 @@ def cmd_run(args):
                     _env = {**os.environ, "OLLAMA_DISPATCH_VIA_QUEUE": job["id"],
                             "OLLAMA_DISPATCH_ATTEMPT": _att_id}     # conformance records are keyed by (job, attempt)
                     _env.update(job_env_overrides(job))
-                    _crl = _cluster_lane(chosen)
+                    _lcap = size_lane_cap(state, _lane_name(chosen)) if _is_mini_runner_job(job) else 0
+                    if _lcap:                      # mini starts with its context ceiling at this lane's cap
+                        _env["MINI_LANE_PROMPT_CAP"] = str(_lcap)
+                    _crl = _route_lane(chosen)
                     if _crl:                       # the worker reads its Darkbloom endpoint from these (queue_config)
                         _env.update({"DARKBLOOM_BASE_URL": _crl["base"], "DARKBLOOM_API_KEY": str(_crl["api_key"] or "")})
+                        if _extra_lane_route(chosen):   # that Mac's key, not the queue Mac's own agent key
+                            _env["DARKBLOOM_KEY_FROM_ENV"] = "1"
                     proc = subprocess.Popen(cmd, cwd=job["cwd"], stdout=logf,
                                             stderr=subprocess.STDOUT, env=_env, pass_fds=_pass_fds)
                     _pass_fds = _close_fds(_pass_fds)
@@ -17656,6 +18207,7 @@ def cmd_run(args):
                 job["_no_driver_since"] = None
                 job["lane"] = _lane_name(chosen)
                 job["launched_at"] = datetime.now(timezone.utc).isoformat()
+                job["launched_epoch"] = time.time()    # the local-work log (queue_lanes.append_work) and stall detection
                 job["yield_resume"] = None  # the yield is repaid once it is back on a lane
                 job["log_path"] = str(log_path)
                 changed = True
@@ -21449,6 +22001,17 @@ def _self_test():
           focus_skips_job({"id": "y", "yield_resume": True}, "B", "A", True, None, set(),
                           None, None) is False
           and "focus_skips_job(job, _pk(job), _active, _hold, _commit_key," in _crs, True)
+    _pj_row = {"id": "p", "host_pref": PROMPT_HOST_PREF, "runner": "/x/" + PROMPT_RUNNER_NAME}
+    check("prompt-job hold exemption: a prompt job is not held by a committed bundle, a coding job is",
+          (focus_skips_job(_pj_row, "B", "A", True, "A", set(), None, None, prompt_ok=True),
+           focus_skips_job({"id": "c"}, "B", "A", True, "A", set(), None, None, prompt_ok=True)),
+          (False, True))
+    check("prompt-job hold exemption: held while another prompt job runs (one at a time), and under plain focus",
+          (focus_skips_job(_pj_row, "B", "A", True, "A", set(), None, None, prompt_ok=False),
+           focus_skips_job(_pj_row, "B", "A", True, None, set(), None, None, prompt_ok=True)),
+          (True, False))
+    check("prompt-job hold exemption wiring: the launch loop passes prompt_ok from the running prompt jobs",
+          "prompt_ok=not any(_is_prompt_job(r) and r.get(\"status\") == \"running\"" in _crs, True)
     check("focus-bound wiring: cmd_run folds streaks, releases exhausted focus, and "
           "passes exhausted= to the promote-preempt resume",
           all(s in _crs for s in ("update_bundle_fail_streaks(", "release_exhausted_focus(",

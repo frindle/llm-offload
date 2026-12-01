@@ -354,7 +354,12 @@ def evaluate(obs, state, now, cfg=None):
                                       "the old host can then be removed there")
     # app attest
     if obs["log"]["app_attest"]:
-        act["app_attest"] = "App Attest failure in agent.log with no session since"
+        # 2026-12-01: after a reboot the Secure Enclave key can stop signing (devicecheckd CryptoTokenKit -3). Restarting the
+        # agent comes back on the same host and key and fails again; only the installer's re-enroll (browser approval) fixes it.
+        act["app_attest"] = ("App Attest failure in agent.log with no session since. If it says app_attest_key_unusable, a "
+                             "restart will not fix it. Recovery is automatic (sandbox_reenroll re-runs the installer with the "
+                             "slot counts kept): the only thing needed from you is the approval tap on the device-link "
+                             "notification")
     # disk
     off = obs["log"]["disk_off"] or bool(obs["disk_paths_missing"])
     disks = (st or {}).get("disks") or []
@@ -477,7 +482,7 @@ def run_recovery(cfg, obs, ops, now, wait_term=30, wait_back=60, step=0.2):
 
 
 # ---------------------------------------------------------------- the tick
-def tick(cfg, now=None, dry_run=False, notify=None, record=None, ops=None, alive=pid_alive, out=print):
+def tick(cfg, now=None, dry_run=False, notify=None, record=None, ops=None, alive=pid_alive, out=print, reenroll=None):
     now = time.time() if now is None else now
     state = _load(cfg.state, {}) or {}
     if not isinstance(state, dict):
@@ -539,6 +544,15 @@ def tick(cfg, now=None, dry_run=False, notify=None, record=None, ops=None, alive
             state.pop("autofix_failed", None)
     if "autofix_limit" in act and "autofix_failed" in act:
         act.pop("autofix_limit")
+
+    # --- re-enroll recovery (every Mac; its own state under state["reenroll"]) ------------------------------------
+    if reenroll is not None:
+        reenroll.state = state
+        reenroll.out = out
+        reenroll.marker_active = lambda: (read_marker(cfg, now) or {}).get("owner", "reenroll") != "reenroll"
+        reenroll.set_run_marker = lambda: None if dry_run else set_marker(cfg, 600, "sandbox re-enroll", "reenroll", now)
+        reenroll.clear_run_marker = lambda: None if dry_run else clear_marker(cfg, "reenroll")
+        reenroll.step(now, dry_run=dry_run)
 
     # --- paging ------------------------------------------------------------------------------------------------
     pager = notify or _notify
@@ -612,6 +626,15 @@ def _notify(title, message):
         return "none"
 
 
+def _make_reenroller(dry_run):
+    try:
+        m = _load_module("sandbox_reenroll_sw", "sandbox_reenroll.py")
+        notifier = _load_module("notify_operator_sw2", "notify-operator.py").notify
+        return m.Reenroller(m.real_targets(), {}, notifier)
+    except Exception:
+        return None
+
+
 def _record(kind, component, **fields):
     try:
         return _load_module("infra_incidents_sw", "infra_incidents.py").record(kind, component, **fields)
@@ -648,7 +671,7 @@ def main(argv=None):
         def out(s):
             if not s.startswith("all clear"):
                 print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), s, flush=True)
-    tick(cfg, dry_run=a.dry_run, out=out)
+    tick(cfg, dry_run=a.dry_run, out=out, reenroll=_make_reenroller(a.dry_run))
     return 0
 
 

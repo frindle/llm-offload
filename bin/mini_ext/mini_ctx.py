@@ -299,6 +299,52 @@ class ProviderUnavailable(Exception):
     """The model provider stayed unavailable past MINI_OUTAGE_MAX_S."""
 
 
+# POISON PROMPT (2026-12-01, job 580e9efe11d4): Darkbloom answered one ~6.5k-token prompt with HTTP 500 "generation_failure
+# (generationFailed)" about 84 times over 7 hours while short prompts on the same provider succeeded. litellm surfaces that as
+# InternalServerError, which is in OUTAGE_TYPES, so the outage loop waited it out as if Darkbloom were down. A generation failure
+# repeated for the same turn is the prompt, not the provider: after MINI_PROMPT_FAIL_MAX (default 3) in a row query() raises
+# PromptFails (exit_status "PromptFails"; the runner fails the run with FAIL prompt-fails, never PAUSED). Any other outage error
+# (capacity unavailable, connection refused, modelNotLoaded, a restart) or a success resets the count and waits as before.
+GENFAIL_RE = re.compile(r"generation[_ ]?failure|generationfailed", re.I)
+
+
+class PromptFails(Exception):
+    """The provider answered the same turn with a generation failure MINI_PROMPT_FAIL_MAX times in a row."""
+
+
+# HOST PROMPT CAP (2026-12-01, job 81c8fbf43d65): the Darkbloom relay on a Mac refuses any request over its
+# darkbloom_relay_max_prompt_tokens (16000 on that host; longer prompts crash MLX Metal) with a 400 whose text litellm does not
+# recognize as a context-window error, so it surfaced as a plain BadRequestError: mini's tenacity resent the same 16.5k-token turn
+# 10 times with backoff, the dashboard showed the job as an outage ("waiting for Darkbloom"), and the run's time went to waiting.
+# The ceiling (32000) was simply above what that host takes. Now a too-long refusal (the relay's "takes at most N per request",
+# a litellm ContextWindowExceededError, or the usual context-length texts) is never retried as is: _query() passes it straight up
+# (_TooLong), and query() lowers config.ceiling_tokens to fit the host (this turn's estimate scaled by the host's cap / the host's
+# estimate, times CAP_MARGIN; 0.75 when the error names no numbers) and resends the turn, at most TOO_LONG_TRIES times. The new
+# ceiling stays for the rest of the run. Still refused after that, or a ceiling under CAP_FLOOR (the task itself does not fit):
+# PromptTooLong, exit_status "PromptTooLong", which the runner fails as FAIL prompt-too-long class=SIZE (slice the task or route
+# it to a host with a larger cap). Each cut prints one "[context-cap]" line to the livelog.
+TOO_LONG_RE = re.compile(r"context_length_exceeded|context.window|maximum context length|takes at most \d+ (?:tokens )?per request|"
+                         r"prompt is too long|too many tokens|exceeds the maximum|input is too long", re.I)
+_CAP_NUMS_RE = re.compile(r"about (\d+) tokens.*?takes at most (\d+)", re.S)
+TOO_LONG_TRIES = 2
+CAP_MARGIN = 0.9
+CAP_FLOOR = 3000
+
+
+class PromptTooLong(Exception):
+    """The host refused this turn's prompt as too long, and cutting the context to fit its cap did not make it fit."""
+
+
+def is_too_long(exc):
+    return type(exc).__name__ == "ContextWindowExceededError" or bool(TOO_LONG_RE.search(str(exc)))
+
+
+def host_cap(exc):
+    """(host's estimate, host's cap) from a relay refusal's text, or None when the error names neither."""
+    m = _CAP_NUMS_RE.search(str(exc))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
 # MODEL NOT SERVED (review 2026-11-03): Darkbloom answers a model id it does not serve with the same "capacity is temporarily
 # unavailable" text as a real outage, so a model swapped out mid-run (provider config changed, another model picked) used to
 # keep the run waiting for MINI_OUTAGE_MAX_S (7 days). Each outage wait now also asks the endpoint's /models: once it has
@@ -432,12 +478,19 @@ class _Outage(Exception):
         self.orig = orig
 
 
+class _TooLong(Exception):
+    """A too-long refusal, wrapped like _Outage so mini's retry passes it straight up; query() unwraps it."""
+    def __init__(self, orig):
+        super().__init__(str(orig))
+        self.orig = orig
+
+
 class CtxLitellmModel(LitellmModel):
     # RETRY STORM (2026-12-01, Darkbloom): one 6523-token request went out 54 times in 7.5 min, because mini-swe-agent 2.4.6's tenacity
     # retry (10 attempts, wait 4..60s; MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT) and the openai client's own 2 retries (max_retries) multiplied
     # query()'s outage loop below. For an error is_provider_unavailable() accepts, _query() makes ONE HTTP call (max_retries=0, num_retries=0)
     # and raises _Outage, which mini's retry does not retry; the outage loop in query() is the only retry. Other errors keep mini's retry.
-    abort_exceptions = [*LitellmModel.abort_exceptions, _Outage]
+    abort_exceptions = [*LitellmModel.abort_exceptions, _Outage, _TooLong]
 
     def _query(self, messages, **kwargs):
         kwargs.setdefault("max_retries", 0)
@@ -445,6 +498,8 @@ class CtxLitellmModel(LitellmModel):
         try:
             return super()._query(messages, **kwargs)
         except Exception as e:
+            if is_too_long(e):
+                raise _TooLong(e) from e
             if is_provider_unavailable(e):
                 raise _Outage(e) from e
             raise
@@ -475,7 +530,9 @@ class CtxLitellmModel(LitellmModel):
         name = str(self.config.model_name)
         want = name[len("openai/"):] if name.startswith("openai/") else name  # the runner passes -m openai/<served id>
         episode, n, absent_since = 0.0, 0, None
+        gen_fails, gen_max = 0, int(float(os.environ.get("MINI_PROMPT_FAIL_MAX", "3")))   # 0 = never give up this way
         relay = bool(os.environ.get("CPU_RUNNER_LLM_URL"))
+        cuts = 0
         while True:
             if relay and self._relay_seen is None:
                 v = relay_wait_s()
@@ -489,11 +546,18 @@ class CtxLitellmModel(LitellmModel):
                 try:
                     try:
                         out = super().query(messages, **kwargs)
-                    except _Outage as w:
+                    except (_Outage, _TooLong) as w:
                         raise w.orig from None
                 finally:
                     stop.set()
             except Exception as e:
+                if is_too_long(e):   # HOST PROMPT CAP: never an outage, never resent as is
+                    with self._credit_lock:
+                        att["closed"] = True
+                    cuts += 1
+                    if cuts > TOO_LONG_TRIES or not self._fit_cap(messages, e):
+                        raise PromptTooLong(self._too_long_why(messages, e)) from e
+                    continue
                 if not is_provider_unavailable(e):
                     with self._credit_lock:
                         att["closed"] = True
@@ -504,6 +568,10 @@ class CtxLitellmModel(LitellmModel):
                     with self._credit_lock:
                         att["closed"], self._relay_seen = True, v
                 rest = max(0.0, spent - att["credited"])   # the poller credited the rest already
+                gen_fails = gen_fails + 1 if GENFAIL_RE.search(str(e)) else 0
+                if gen_max > 0 and gen_fails >= gen_max:
+                    self._add_outage(rest)
+                    raise PromptFails(f"the provider answered this prompt with a generation failure {gen_fails} times in a row: {str(e)[:200]}") from e
                 note = ""
                 if absent_max > 0:
                     ids = served_ids()
@@ -530,6 +598,28 @@ class CtxLitellmModel(LitellmModel):
             else:
                 self._relay_credit(att)
                 return out
+
+    def _fit_cap(self, messages, exc):
+        """HOST PROMPT CAP: lower the ceiling so this turn fits the host that refused it. -> True when it was lowered."""
+        cfg = self.config
+        sent = estimate_tokens(shrink_messages(messages, cfg))
+        nums = host_cap(exc)
+        ratio = nums[1] / max(1, nums[0]) if nums else 0.75
+        new = int(min(cfg.ceiling_tokens, sent) * ratio * CAP_MARGIN)
+        if new < CAP_FLOOR or (cfg.ceiling and new >= cfg.ceiling_tokens):
+            return False
+        old, cfg.ceiling, cfg.ceiling_tokens = cfg.ceiling_tokens, True, new
+        host = f"host cap {nums[1]}, host estimate {nums[0]}" if nums else "context-window error"
+        _say(f"[context-cap] the host refused this turn as too long ({host}; about {sent} tokens here); "
+             f"context ceiling {old} -> {new}, resending the turn")
+        return True
+
+    def _too_long_why(self, messages, exc):
+        nums = host_cap(exc)
+        sent = estimate_tokens(shrink_messages(messages, self.config))
+        cap = f"takes at most {nums[1]} tokens per request" if nums else "refused the prompt as too long"
+        return (f"the host {cap}; this turn is still about {sent} tokens with the context ceiling at {self.config.ceiling_tokens} "
+                f"(the task does not fit this host: slice it or run it on a host with a larger cap)")
 
     def _relay_poll(self, att, stop):
         """While the attempt is in flight: credit the relay's wait as it grows (see PAUSE). Never raises."""
@@ -726,7 +816,7 @@ def _self_test_one_call_per_attempt():
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             hits.append(self.path)
-            body = b'{"error": {"message": "generation_failure (generationFailed)", "type": "server_error"}}'
+            body = b'{"error": {"message": "upstream hiccup", "type": "server_error"}}'
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -739,7 +829,8 @@ def _self_test_one_call_per_attempt():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     saved = {k: os.environ.get(k) for k in ("MINI_OUTAGE_BACKOFF_S", "MINI_OUTAGE_MAX_S", "MINI_MODEL_ABSENT_MAX_S", "CPU_RUNNER_LLM_URL", "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT")}
     os.environ.pop("CPU_RUNNER_LLM_URL", None)
-    os.environ.update(MINI_OUTAGE_BACKOFF_S="0.01", MINI_OUTAGE_MAX_S="0.4", MINI_MODEL_ABSENT_MAX_S="0")
+    # 3s, not 0.4s: litellm's first call (import + client setup) alone took ~0.9s on the sandbox, so one attempt used the whole bound
+    os.environ.update(MINI_OUTAGE_BACKOFF_S="0.01", MINI_OUTAGE_MAX_S="3", MINI_MODEL_ABSENT_MAX_S="0")
     try:
         m = CtxLitellmModel(model_name="openai/x", cost_tracking="ignore_errors",
                             model_kwargs={"api_base": f"http://127.0.0.1:{srv.server_address[1]}/v1", "api_key": "k"})
@@ -759,6 +850,111 @@ def _self_test_one_call_per_attempt():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def _self_test_prompt_fails():
+    """POISON PROMPT: a generation failure repeated for one turn ends the run with PromptFails; one that is followed by an answer
+    does not; a real outage (capacity unavailable) still waits to the outage bound; a different outage error between failures
+    resets the count; MINI_PROMPT_FAIL_MAX=0 turns the check off. The error is a real litellm InternalServerError, as the 500 arrives."""
+    import contextlib
+    import io
+    import litellm
+    gen = lambda: litellm.InternalServerError("OpenAIException - generation_failure (generationFailed)", llm_provider="openai", model="x")
+    cap = lambda: litellm.BadRequestError("OpenAIException - Provider capacity is temporarily unavailable.", model="x", llm_provider="openai")
+    assert type(gen()).__name__ in OUTAGE_TYPES and is_provider_unavailable(gen()), "the incident's error must be what the outage loop sees"
+    real_q, real_phase = LitellmModel.query, globals()["_bloom_phase"]
+
+    def run(script, env):
+        """query() over scripted answers (an exception factory raises, 'ok' answers; the last entry repeats). -> (name, calls, log)"""
+        k = [0]
+
+        def fake(self, m, **kw):
+            k[0] += 1
+            a = script[min(k[0], len(script)) - 1]
+            if a == "ok":
+                return {"content": "ok"}
+            raise a()
+        globals()["_bloom_phase"] = lambda: "selftest"
+        os.environ.update(MINI_OUTAGE_BACKOFF_S="0.01", MINI_MODEL_ABSENT_MAX_S="0", **env)
+        LitellmModel.query = fake
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                CtxLitellmModel(model_name="openai/x", cost_tracking="ignore_errors").query([])
+            return "ok", k[0], err.getvalue()
+        except (PromptFails, ProviderUnavailable) as e:
+            return type(e).__name__, k[0], err.getvalue()
+        finally:
+            LitellmModel.query = real_q
+            globals()["_bloom_phase"] = real_phase
+            for key in ("MINI_OUTAGE_BACKOFF_S", "MINI_OUTAGE_MAX_S", "MINI_MODEL_ABSENT_MAX_S", "MINI_PROMPT_FAIL_MAX"):
+                os.environ.pop(key, None)
+    name, calls, _ = run([gen], {"MINI_OUTAGE_MAX_S": "30"})
+    assert (name, calls) == ("PromptFails", 3), (name, calls)   # 3 in a row (the default), not 84
+    name, calls, _ = run([gen], {"MINI_OUTAGE_MAX_S": "30", "MINI_PROMPT_FAIL_MAX": "5"})
+    assert (name, calls) == ("PromptFails", 5), (name, calls)
+    name, calls, _ = run([gen, gen, "ok"], {"MINI_OUTAGE_MAX_S": "30"})
+    assert (name, calls) == ("ok", 3), (name, calls)   # failures then an answer: the run goes on
+    name, calls, _ = run([gen, gen, cap, gen, gen, "ok"], {"MINI_OUTAGE_MAX_S": "30"})
+    assert (name, calls) == ("ok", 6), (name, calls)   # another outage error between them breaks the streak
+    name, calls, log = run([cap], {"MINI_OUTAGE_MAX_S": "0.4"})
+    assert name == "ProviderUnavailable" and calls >= 4 and "[provider-outage]" in log, (name, calls)   # a real outage still waits
+    name, calls, _ = run([gen], {"MINI_OUTAGE_MAX_S": "0.4", "MINI_PROMPT_FAIL_MAX": "0"})
+    assert name == "ProviderUnavailable" and calls >= 4, (name, calls)
+
+
+def _self_test_too_long():
+    """HOST PROMPT CAP: a relay too-long refusal is sent once, not retried; the ceiling drops to fit and the turn is resent;
+    a task that cannot fit ends with PromptTooLong after at most 1 + TOO_LONG_TRIES calls; a bare ContextWindowExceededError
+    cuts by 0.75; is_too_long never takes an outage for a too-long error and vice versa."""
+    import contextlib
+    import io
+    import litellm
+    real_q = LitellmModel.query
+    cap = 16000
+
+    def refusal(est):
+        return litellm.BadRequestError(f"OpenAIException - This request is about {est} tokens (estimated from its size); this host takes "
+                                       f"at most {cap} per request. Longer prompts crash its Darkbloom provider (MLX Metal), so the relay "
+                                       "refuses them. Shorten the context or run it on a larger host.", model="x", llm_provider="openai")
+    assert is_too_long(refusal(16488)) and not is_provider_unavailable(refusal(16488)), "a refusal is too-long, not an outage"
+    assert host_cap(refusal(16488)) == (16488, 16000)
+    assert not is_too_long(litellm.InternalServerError("OpenAIException - generation_failure (generationFailed)", llm_provider="openai", model="x"))
+    assert not is_too_long(Exception("Provider capacity is temporarily unavailable."))
+
+    def run(msgs, bare=False):
+        calls, ceilings = [0], []
+
+        def fake(self, m, **kw):
+            calls[0] += 1
+            ceilings.append(self.config.ceiling_tokens)
+            est = int(estimate_tokens(shrink_messages(m, self.config)) * 1.1)   # the host's estimate runs a little high
+            if est > cap:
+                if bare:
+                    raise litellm.ContextWindowExceededError("maximum context length exceeded", model="x", llm_provider="openai")
+                raise refusal(est)
+            return {"content": "ok"}
+        LitellmModel.query = fake
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                CtxLitellmModel(model_name="openai/x", cost_tracking="ignore_errors").query(msgs)
+            return "ok", calls[0], ceilings, err.getvalue()
+        except PromptTooLong as e:
+            return f"PromptTooLong: {e}", calls[0], ceilings, err.getvalue()
+        finally:
+            LitellmModel.query = real_q
+    turns = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}]
+    for i in range(8):
+        turns += [{"role": "assistant", "content": f"look {i}"}, {"role": "tool", "content": f"{i}" * 12000}]
+    name, calls, ceilings, log = run(turns)
+    assert (name, calls) == ("ok", 2), (name, calls, ceilings)   # refused once, cut, resent once: not 10 resends
+    assert ceilings[0] == 32000 and ceilings[1] < 16000 and "[context-cap]" in log, (ceilings, log[-300:])
+    name, calls, ceilings, _ = run(turns, bare=True)
+    assert name == "ok" and calls <= 1 + TOO_LONG_TRIES, (name, calls, ceilings)
+    huge = [{"role": "system", "content": "s"}, {"role": "user", "content": "x" * 80000}]   # the task alone is over the cap
+    name, calls, ceilings, _ = run(huge)
+    assert name.startswith("PromptTooLong") and calls <= 1 + TOO_LONG_TRIES and "slice it" in name, (name, calls, ceilings)
 
 
 def _self_test_relay_wait():
@@ -1133,12 +1329,17 @@ def self_test():
         except ProviderUnavailable:
             pass
         assert mod2.take_outage() > 0
-        LitellmModel.query = lambda self, m, **k: (_ for _ in ()).throw(ValueError("This model's maximum context length is 32768 tokens"))
-        try:
+        n2 = [0]
+
+        def too_long(self, m, **k):
+            n2[0] += 1
+            raise ValueError("This model's maximum context length is 32768 tokens")
+        LitellmModel.query = too_long
+        try:   # HOST PROMPT CAP: a context-length error is never waited out as an outage; with nothing to cut it ends at once
             mod2.query([])
-            raise AssertionError("expected ValueError")
-        except ValueError:
-            pass
+            raise AssertionError("expected PromptTooLong")
+        except PromptTooLong as e:
+            assert isinstance(e.__cause__, ValueError) and n2[0] == 1 and mod2.take_outage() == 0, (e.__cause__, n2)
     finally:
         LitellmModel.query = real
         for k in ("MINI_OUTAGE_BACKOFF_S", "MINI_OUTAGE_MAX_S"):
@@ -1146,6 +1347,8 @@ def self_test():
     try:
         _self_test_model_absent()
         _self_test_one_call_per_attempt()
+        _self_test_prompt_fails()
+        _self_test_too_long()
         _self_test_relay_wait()
         _self_test_draft_nudge()
     finally:

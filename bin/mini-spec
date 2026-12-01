@@ -61,7 +61,9 @@ HERE = Path(os.path.realpath(__file__)).parent
 RUNNER = Path(os.environ.get("MINI_RUNNER") or HERE / "mini-swe-runner.py")
 PRECHECK = HERE / "mini-precheck"
 RUNS = Path(os.environ.get("MINI_RUNS") or Path.home() / ".ollama-dispatch/mini-runs")
-QUEUE_PATH = os.path.expanduser("~/.local/bin") + ":/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# MINI_SPEC_QUEUE_PATH: where python3 (with pytest) lives on a host that is not the queue image or this Mac (the test gate sandbox)
+QUEUE_PATH = os.environ.get("MINI_SPEC_QUEUE_PATH") or (
+    os.path.expanduser("~/.local/bin") + ":/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
 MARK = "TODO(mini-spec)"
 SRC_EXT = (".py", ".js", ".ts", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx")
 DROP_KNOWN = ["verify.sh", "verify.test.ts", "verify_impl.mts", "check_literals.py", "test_fixture.py", "refimpl.py",

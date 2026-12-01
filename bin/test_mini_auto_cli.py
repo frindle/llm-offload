@@ -197,6 +197,8 @@ def t_submit_real():
                      'print(json.dumps({"id": "abc123def456"}))\n')
     (root / "livelogs").mkdir()
     e.pop("MINI_AUTO_SUBMIT")
+    # mini-spec looks for a pytest-capable python3 on a fixed queue PATH (the Mac's); name this interpreter's dir first
+    e["MINI_SPEC_QUEUE_PATH"] = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
     e.update(MINI_SUBMIT_HOME=str(h), MINI_RUNNER=str(runner), MINI_SUBMIT_QUEUE=str(stubq), STUBQ_LOG=str(root / "stubq.log"),
              FAILURE_LEDGER=str(root / "failures.jsonl"), MINI_LIVELOG_DIR=str(root / "livelogs"), MINI_GRAPH_LOOKUP="off", MINI_GRAPH_WARN="off")
     rc, out, err = auto(e, "new", "--repo", repo, "--name", "shop-real", "--file", "calc.py", "--fn", "bulk_total", DESC,

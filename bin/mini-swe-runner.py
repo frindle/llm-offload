@@ -191,6 +191,16 @@ class ModelGone(Exception):
     ModelNotServed, mini_ctx MINI_MODEL_ABSENT_MAX_S): infrastructure, failed fast instead of waiting days for it to return."""
 
 
+class PromptTooBig(Exception):
+    """A mini run ended because the host refused a turn as too long even after mini_ctx cut the context to its cap (exit_status
+    PromptTooLong, mini_ctx HOST PROMPT CAP): the task does not fit this host. FAIL prompt-too-long class=SIZE, never a pause."""
+
+
+class PromptFailed(Exception):
+    """A mini run ended because the provider failed to generate for the same prompt again and again (exit_status PromptFails,
+    mini_ctx MINI_PROMPT_FAIL_MAX): the prompt is the problem, not an outage. A normal FAIL, never a pause."""
+
+
 def _now():
     """time.time() minus the provider outage so far: budgets and deadlines measure the time Darkbloom was serving."""
     return time.time() - _OUTAGE[0]
@@ -284,15 +294,27 @@ def no_think_for(spec, phase):
     return bool(v.get(phase, False)) if isinstance(v, dict) else bool(v)
 
 
+def _lane_ceiling():
+    """The context ceiling for this run from the lane's prompt cap (queue_size.ceiling_from_env), or None. Never raises."""
+    try:
+        import queue_size
+        return queue_size.ceiling_from_env(os.environ)
+    except Exception:
+        return None
+
+
 NO_THINK_CFG = "model.model_kwargs.extra_body.chat_template_kwargs.enable_thinking=false"  # Darkbloom/vllm-mlx honours it (3 vs 126 completion tokens, probed 2026-10-16)
 
 
-def build_argv(model, task_text, traj, cwd=None, steps=None, wall=None, no_think=False, overlay=None):
-    """overlay: an extra config merged over OVERLAY (later -c wins), e.g. DIAG_OVERLAY; skipped when the file is missing."""
+def build_argv(model, task_text, traj, cwd=None, steps=None, wall=None, no_think=False, overlay=None, ceiling_tokens=None):
+    """overlay: an extra config merged over OVERLAY (later -c wins), e.g. DIAG_OVERLAY; skipped when the file is missing.
+    ceiling_tokens (2026-12-01, queue_size): the context ceiling mini starts with, the lane's prompt cap less a margin
+    (env MINI_LANE_PROMPT_CAP from the queue), so a host's cap is known up front instead of found by a refusal. None = mini's default."""
     extra = ["-c", str(overlay)] if overlay and Path(overlay).is_file() else []
     pin = ["-c", f"environment.cwd={Path(cwd).resolve()}"] if cwd else []  # upstream environment config: commands start here
     lim = ["-c", f"agent.step_limit={int(steps)}"] if steps else []
     lim += ["-c", f"agent.wall_time_limit_seconds={int(wall)}"] if wall else []  # mini stops itself at the cap: exit_status TimeExceeded (a LimitsExceeded subclass; the step cap gives plain LimitsExceeded)
+    lim += ["-c", f"model.ceiling_tokens={int(ceiling_tokens)}"] if ceiling_tokens else []
     lim += ["-c", NO_THINK_CFG] if no_think else []  # overrides the overlay's enable_thinking: true for this run only
     return [MINI, "-m", f"openai/{model}", "-c", "mini.yaml", "-c", str(OVERLAY), *extra, *pin, *lim,
             "--exit-immediately", "-o", str(traj), "-t", task_text]
@@ -1544,7 +1566,7 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
     kdir = None
     if key:
         kdir, env["MINI_KEY_FILE"] = write_key_file(key)
-    proc = _popen(launch_argv(build_argv(model, task_text, traj, cwd, steps, wall, no_think, overlay)), cwd=cwd, env=env, stdout=subprocess.PIPE,
+    proc = _popen(launch_argv(build_argv(model, task_text, traj, cwd, steps, wall, no_think, overlay, _lane_ceiling())), cwd=cwd, env=env, stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace")
     fired = threading.Event()
 
@@ -1616,6 +1638,10 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
     ex = exit_status(traj)
     if ex == "ProviderUnavailable":
         raise ProviderDown(f"{tag or 'run'}: the provider stayed unavailable")
+    if ex == "PromptTooLong":
+        raise PromptTooBig(f"{tag or 'run'}: the host refused a turn as too long even after the context was cut to its cap")
+    if ex == "PromptFails":
+        raise PromptFailed(f"{tag or 'run'}: the provider failed to generate for the same prompt several times in a row")
     if ex == "ModelNotServed":
         raise ModelGone(f"{tag or 'run'}: the endpoint stopped listing the model on /models")
     if usage.trip is None and ex in LIMIT_WHY:
@@ -4320,7 +4346,7 @@ FAIL_CLASSES = (
                         # functions): another model attempt fails the same way; the next step is a direct fix, not a retry
                         r"phase=derive (?:mini-spec:|intake=|the diagnosis names \d+ functions)")),
     ("TEST", re.compile(r"test-gate|phase=test|test_unchanged=FAIL|red_without_fix=FAIL|no_hacks=FAIL")),
-    ("SIZE", re.compile(r"LimitsExceeded|TimeExceeded|no-time-left|timeout-total|step limit|wall-time limit")),
+    ("SIZE", re.compile(r"LimitsExceeded|TimeExceeded|no-time-left|timeout-total|step limit|wall-time limit|prompt-too-long")),
 )
 
 
@@ -10583,7 +10609,7 @@ def auto(a, spec, local, check_only=False):
 # local outage does, and the re-launch ships the accepted diagnosis back, so it is not paid for twice.
 REMOTE_TOOLS = ("mini-swe-runner.py", "mini-spec", "mini-precheck", "mini_mutate.py", "diag_check.py", "mini_graph.py", "mini-graph",
                 "mini_rule_coverage.py", "model_profile.py", "model_profiles.yaml", "infra_incidents.py", "lane_remote.py",
-                "mini_ext/mini_ctx.py", "mini_ext/single_shot_call.py")
+                "mini_ext/mini_ctx.py", "mini_ext/single_shot_call.py", "queue_config.py", "mutation_recovery.py", "queue_size.py")
 REMOTE_RUN_FILE = re.compile(r"^(?:REVIEW[\w.-]*\.md|DIAGNOSIS\.md|TASK-D\.md|TASK\.fix\.md|spec\.auto\.json|auto-state\.json|[\w.-]+\.traj\.json)$",
                              re.A)
 REMOTE_KEEP = ("auto-state.json", "DIAGNOSIS.md")  # shipped back on a re-launch, byte for byte: auto() reuses an accepted diagnosis
@@ -11290,6 +11316,19 @@ def main(argv=None):
         return _main(argv)
     except ProviderDown as e:
         return provider_paused(e)
+    except PromptTooBig as e:  # the task does not fit the host's prompt cap: slice it or route it to a larger host, never a pause
+        _kill_children()
+        _drop_secrets()
+        print(f"[mini-runner] {e}. Waiting would not help: slice the task or run it on a host with a larger prompt cap.", flush=True)
+        print("RESULT " + tag_result(f"FAIL prompt-too-long {e}"), flush=True)
+        return RC_FAIL
+    except PromptFailed as e:  # one prompt the provider cannot generate for: a failure with a clear reason, never a pause
+        _kill_children()
+        _drop_secrets()
+        print(f"[mini-runner] {e}. Waiting would not help (other requests succeed): shorten or change the task, "
+              f"or retry once the provider's model is reloaded.", flush=True)
+        print("RESULT " + tag_result(f"FAIL prompt-fails {e}"), flush=True)
+        return RC_FAIL
     except ModelGone as e:  # the model was swapped out mid-run: infrastructure, never graded as the model's failure
         _incident("model-not-served", detail=str(e)[:300])
         _kill_children()
@@ -11793,6 +11832,8 @@ def _self_test_gates_v2():
     assert fail_class("FAIL mode=two-phase test_unchanged=FAIL test_green=ok TEST-SUSPECT") == "TEST-SUSPECT"
     assert fail_class("FAIL mode=two-phase phase=test test-gate: x") == "TEST" and fail_class("FAIL mode=two-phase test_green=FAIL") == "MODEL"
     assert fail_class("FAIL APIConnectionError: boom") == "INFRA" and fail_class("FAIL step-2 LimitsExceeded") == "SIZE"
+    assert fail_class("FAIL prompt-too-long run: the host refused a turn as too long even after the context was cut to its cap") == "SIZE", \
+        "a task over the host's prompt cap is a size problem (slice or reroute), not the model and not infrastructure"
     assert fail_class("FAIL model-not-served") == "INFRA", "the endpoint not serving the model is infrastructure, not the model's work"
     assert fail_class("FAIL mode=auto phase=derive mini-spec: target files must all be python or all JS/TS") == "SPEC"
     assert fail_class("FAIL mode=auto phase=derive intake=not-local: x") == "SPEC"
@@ -13074,6 +13115,8 @@ def self_test():
     argv = build_argv("m", "task", "/t.json")
     assert "environment.cwd=" in " ".join(build_argv("m", "t", "/t.json", "/tmp"))
     assert "agent.step_limit=7" in build_argv("m", "t", "/t.json", "/tmp", 7)
+    assert "model.ceiling_tokens=14400" in build_argv("m", "t", "/t.json", "/tmp", 7, ceiling_tokens=14400) \
+        and "ceiling_tokens" not in " ".join(build_argv("m", "t", "/t.json", "/tmp", 7)), "lane cap -> mini's starting ceiling (queue_size)"
     assert "agent.wall_time_limit_seconds=600" in build_argv("m", "t", "/t.json", "/tmp", 7, 600) and "wall_time" not in " ".join(argv)
     assert argv[0] == MINI and "-c" in argv and argv[-1] == "task" and "--exit-immediately" in argv
     assert str(DIAG_OVERLAY) not in argv and build_argv("m", "t", "/t.json", "/tmp", 7, overlay="/nonexistent/x.yaml") == build_argv("m", "t", "/t.json", "/tmp", 7)
@@ -15218,6 +15261,7 @@ def _self_test_outage(d, base, stub):
     cases = {"outage-paused": ({"A": {}, "B": {}, "exit_status": "ProviderUnavailable", "outage_lines": [wait, wait.replace("15s, outage so far 15s", "30s, outage so far 45s")]}, 3),
              "outage-rode-out": ({"A": {"calc.test.js": GOOD_T}, "B": {"calc.js": CALC_FIXED}, "outage_lines": [cwait, held, hold, cwait.replace("so far 15s", "so far 75s").replace("credited 15.0s", "credited 60.0s")]}, 0),
              "model-gone": ({"A": {}, "B": {}, "exit_status": "ModelNotServed"}, 1),
+             "prompt-fails": ({"A": {}, "B": {}, "exit_status": "PromptFails"}, 1),
              "genuine-failure": ({"A": {}, "B": {}, "exit_status": "RepeatedFormatError"}, 1)}
     for name, (plan, want_rc) in cases.items():
         run = Path(d) / name
@@ -15240,6 +15284,9 @@ def _self_test_outage(d, base, stub):
         elif name == "outage-rode-out":
             # 15 s, then a call whose relay wait was credited 40 s while it waited and 10 s when it was answered, then 60 s more
             assert res and res[-1].startswith("RESULT PASS") and "provider unavailable 125s" in r.stdout, (res, r.stdout[-800:])
+        elif name == "prompt-fails":  # a plain FAIL with the reason: one RESULT, no gate, no pause marker
+            assert len(res) == 1 and res[0].startswith("RESULT FAIL prompt-fails"), (res, r.stdout[-800:])
+            assert "PAUSED" not in r.stdout and "Phase A REJECTED" not in r.stdout and not (run / "work.provider-pause.json").exists(), r.stdout[-800:]
         elif name == "model-gone":  # failed fast as infrastructure: one RESULT, no gate, no pause marker
             assert len(res) == 1 and res[0].startswith("RESULT FAIL model-not-served") and "class=INFRA" in res[0], (res, r.stdout[-800:])
             assert "PAUSED" not in r.stdout and "Phase A REJECTED" not in r.stdout and not (run / "work.provider-pause.json").exists(), r.stdout[-800:]

@@ -1776,7 +1776,8 @@ FRONTEND_HTML = r"""<!doctype html>
   .chip.authoring, .chip.refining, .chip.preflight, .chip.coding, .chip.gate, .chip.regate, .chip.self-heal,
   .chip.escalation-review, .chip.second-opinion { background: var(--run-bg); color: var(--run); }
   .chip.warming { background: var(--warn-bg); color: var(--warn); }
-  .chip.outage { background: var(--warn-bg); color: var(--warn); } .chip.preparing { background: var(--run-bg); color: var(--run); }
+  .chip.outage, .chip.retrying { background: var(--warn-bg); color: var(--warn); } .chip.preparing { background: var(--run-bg); color: var(--run); }
+  table.q td.st .chip { white-space: normal; max-width: 100%; border-radius: 9px; }
   tr.cpu-queue-row.local td { background: var(--warn-bg, transparent); }
   tr.cpu-queue-row.flash, #jobs tr.flash { outline: 2px solid var(--info); }
   .cpu-where, .cpu-reason, .cpu-detail { color: var(--muted); font-size: .79rem; }
@@ -2019,6 +2020,14 @@ FRONTEND_HTML = r"""<!doctype html>
         </tbody>
       </table>
     </div>
+  </div>
+  <div id="apiCallsPanel" hidden>   <!-- Claude API runs (display only; ~/bin/claude-api reports them) -->
+    <h2>Claude API</h2>
+    <div class="now-more" id="apiCallsMonth"></div>
+    <div class="tablewrap"><table style="width:auto">
+      <thead><tr><th>Started</th><th>Run</th><th>Model</th><th>State</th><th>Cost</th><th>Tokens in / out</th><th>Took</th></tr></thead>
+      <tbody id="apiCallsBody"></tbody>
+    </table></div>
   </div>
   <div>   <!-- Loaded right now -->
     <!-- Moved INSIDE this flex row 2026-09-26 (was stacked full-width below it):
@@ -2845,10 +2854,13 @@ function iterText(j) {
 }
 // Phases the API overlays on a running job: 'warming' (worker loading its model), 'outage' (an offload job waiting
 // for Darkbloom to serve again: a sandbox hold, a model reload) and 'preparing' (the offload runner's work-dir setup).
-const PHASE_LABEL = {warming: 'warming', outage: 'waiting for Darkbloom', preparing: 'preparing'};
+// 'retrying': mini is resending a call that failed with an error that is not an outage (retry_why says which).
+const PHASE_LABEL = {warming: 'warming', outage: 'waiting for Darkbloom', preparing: 'preparing', retrying: 'retrying'};
 function outageText(j) {
+  if (j.phase === 'retrying') return 'retrying: ' + (j.retry_why || 'a failed call');
   return 'waiting for Darkbloom' + (j.outage_s ? ' (' + formatElapsed(j.outage_s) + ')' : '');
 }
+function waitPhase(j) { return j.phase === 'outage' || j.phase === 'retrying'; }
 function laneStatusLine(j) {
   if (j.job_kind === 'gpu_exclusive') {
     if (j.gpu_wait) return 'waiting for VRAM: ' + j.gpu_wait;
@@ -2857,14 +2869,14 @@ function laneStatusLine(j) {
   }
   if (j.phase === 'warming') return 'loading model';
   const bits = [];
-  if (j.phase === 'outage') bits.push(outageText(j));
+  if (waitPhase(j)) bits.push(outageText(j));
   if (j.phase === 'preparing') bits.push('preparing the work dir');
   if (iterText(j)) bits.push('iter ' + iterText(j));
-  if (j.tok_s != null && j.phase !== 'outage') bits.push(j.tok_s.toFixed(1) + ' tok/s');
+  if (j.tok_s != null && !waitPhase(j)) bits.push(j.tok_s.toFixed(1) + ' tok/s');
   return bits.length ? bits.join(' - ') : 'running';
 }
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n); }
-function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv) {
+function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv, api) {
   // cpuLocal: stages running LOCALLY on the Mac (display-only records from cpu_stage; /api/cpu-lane.local_running)
   if (cpuLocal === undefined) cpuLocal = (typeof window !== 'undefined' && window.cpuLaneLocal) || [];
   const by = {};
@@ -2902,8 +2914,23 @@ function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv) {
   const cpuPend = (typeof cpuQueueCounts === 'function' && typeof window !== 'undefined') ? cpuQueueCounts(window.cpuLaneData).pending : 0;
   const out = NOW_LANES.map(([k, name]) => ({lane: k, name, idle: !by[k].length, jobs: by[k],
     wait: (by[k].length || typeof laneWaitText !== 'function') ? '' : laneWaitText(k, wv, jobs, cpuPend)}));
+  if (api === undefined) api = (typeof window !== 'undefined' && window.apiCalls) || null;
+  if (api && api.enabled) out.push(apiLaneRow(api));
   out.auto = autoRows;
   return out;
+}
+// Claude API runs as a lane row (display only, from /api/api-calls): ~/bin/claude-api reports each run; the queue
+// does not dispatch, hold or retry them (no Claude lane yet). Idle, the row shows this month's spend against the cap.
+function apiMonthText(api) {
+  const m = (api && api.month) || {};
+  const spent = typeof m.spent_usd === 'number' ? '$' + m.spent_usd.toFixed(2) : '$?';
+  return spent + (typeof m.cap_usd === 'number' ? ' of $' + m.cap_usd.toFixed(0) : '') + ' this month';
+}
+function apiLaneRow(api) {
+  const jobs = ((api && api.running) || []).map(c => ({label: c.name || c.id, model: c.model || '?',
+    host: 'Anthropic API (credits)', elapsed_s: c.elapsed_s, bundle: null, id: 'api-' + c.id,
+    line: 'budget ' + (typeof c.budget_usd === 'number' ? '$' + c.budget_usd.toFixed(2) : '?') + ' - ' + apiMonthText(api)}));
+  return {lane: 'api', name: 'Claude API', idle: !jobs.length, jobs, wait: jobs.length ? '' : 'idle - ' + apiMonthText(api)};
 }
 function autoRunHtml(a) {
   return `<div class="lane-card auto-run" data-auto="${escapeHtml(a.label)}"><span class="lane-name">AUTO RUN (driver)</span>`
@@ -3101,8 +3128,8 @@ function renderSummary(jobs, acts, attnStats, q) {
       `<span>model <b>${escapeHtml(first.model || j.model || '?')}</b></span>`,
       `<span>host <b>${escapeHtml(first.host || j.lane || j.host_pref || '?')}</b></span>`,
       `<span>elapsed <b>${formatElapsed(first.elapsed_s != null ? first.elapsed_s : j.elapsed_s)}</b></span>`,
-      j.phase === 'outage' ? `<span><b>${escapeHtml(outageText(j))}</b></span>` : '',
-      (j.tok_s != null && j.phase !== 'outage') ? `<span><b>${j.tok_s.toFixed(1)}</b> tok/s</span>` : '',
+      waitPhase(j) ? `<span><b>${escapeHtml(outageText(j))}</b></span>` : '',
+      (j.tok_s != null && !waitPhase(j)) ? `<span><b>${j.tok_s.toFixed(1)}</b> tok/s</span>` : '',
       iterText(j) ? `<span>iter <b>${iterText(j)}</b></span>` : '',
       first.group_key ? `<span>bundle <b>${escapeHtml(first.group_key)}</b></span>` : ''].join('');
     const rest = [...gpu.slice(1), ...other];
@@ -3412,13 +3439,18 @@ async function refresh() {
       // Send to bottom: the existing move endpoint with before_id: null.
       if (pos < pendingIds.length - 1) items.push(`<button class="mi" data-bottom title="Send to bottom of queue">&darr;&darr; Send to bottom</button>`);
     }
+    const rowActs = rowActionKeys(j);
     if (j.status === 'paused') primary = `<button class="btn primary" data-resume>Resume</button>`;
+    else if (rowActs.includes('resume')) items.push(`<button class="mi" data-resume title="Put this held job back in the queue">&#9654; Resume</button>`);
+    if (rowActs.includes('hold')) items.push(`<button class="mi" data-hold title="Park this pending job until you resume it">&#10074;&#10074; Hold</button>`);
     // ONE pause control (graceful SIGTERM; state saved, resumable).
     const isGpuJob = j.job_kind === 'gpu_exclusive';
     // A GPU-EXCLUSIVE job is a plain shell command: SIGTERM STOPS it (its runner kills
     // the command and runs its on-abort cleanup). There is nothing to resume.
     if (j.status === 'running' && isGpuJob) items.push(`<button class="mi" data-kill title="Stops the exclusive GPU job (SIGTERM): the command is killed and its cleanup runs. It is not resumable.">&#9632; Stop GPU job (not resumable)</button>`);
     else if (j.status === 'running') items.push(`<button class="mi" data-kill title="Gracefully pauses the job (SIGTERM) -- it saves state and can be resumed, this does not discard work">&#10074;&#10074; Pause (keeps its work)</button>`);
+    if (j.status === 'running' && !isGpuJob) items.push(`<button class="mi danger" data-stop title="Stops the job for good (SIGTERM, then SIGKILL). Not resumable.">&#9632; Stop (not resumable)</button>`);
+    if (rowActs.includes('resolve')) items.push(`<button class="mi" data-resolve title="Mark this handled: removes it from the queue and clears its dashboard card">&#10003; Resolve and clear</button>`);
     if (j.status === 'failed' && !primary) primary = `<button class="btn primary" data-log>View log</button>`;
     else items.push(`<button class="mi" data-log>View log</button>`);
     if (isRemovable) items.push(`<hr><button class="mi danger" data-remove>Remove from queue</button>`);
@@ -3428,7 +3460,8 @@ async function refresh() {
       isGpuJob && j.gpu_wait ? 'waiting: ' + escapeHtml(j.gpu_wait) : '',
       (j.model && !isGpuJob) ? escapeHtml(j.model) : '', escapeHtml(j.lane || j.host_pref || ''),
       progress ? 'iter ' + progress : '',
-      j.phase === 'outage' ? (j.outage_s ? 'outage ' + formatElapsed(j.outage_s) : '') : toks ? toks + ' tok/s' : '',  // the chip says what it waits for
+      j.phase === 'outage' ? (j.outage_s ? 'outage ' + formatElapsed(j.outage_s) : '') :
+        j.phase === 'retrying' ? escapeHtml(outageText(j)) : toks ? toks + ' tok/s' : '',  // the chip says what it waits for
       (j.usage && j.usage.completion_tokens != null) ? ((j.usage.prompt_tokens != null ? fmtTok(j.usage.prompt_tokens) + ' in / ' : '') + fmtTok(j.usage.completion_tokens) + ' out' + (j.usage.tok_s != null ? ' @ ' + j.usage.tok_s + ' tok/s avg' : '')) : '',
       j.pid != null ? 'pid ' + j.pid : '', j.exit_code != null ? 'exit ' + j.exit_code : '']
       .filter(Boolean).map(x => `<span>${x}</span>`).join('');
@@ -3534,9 +3567,33 @@ async function refresh() {
       }
       refresh();
     });
+    const holdRowBtn = tr.querySelector('[data-hold]');
+    if (holdRowBtn) holdRowBtn.addEventListener('click', async () => {
+      if (!confirm(`Hold "${j.label}"? It stays parked until you resume it.`)) return;
+      const r = await fetch('/api/jobs/' + j.id + '/hold', {method: 'POST'});
+      if (!r.ok) alert('Could not hold "' + j.label + '":\n' + (await r.text()));
+      refresh();
+    });
     const resumeBtn = tr.querySelector('[data-resume]');
     if (resumeBtn) resumeBtn.addEventListener('click', async () => {
-      await fetch('/api/jobs/' + j.id + '/resume', {method: 'POST'});
+      const r = await fetch('/api/jobs/' + j.id + '/resume', {method: 'POST'});
+      if (!r.ok) alert('Could not resume "' + j.label + '":\n' + (await r.text()));
+      refresh();
+    });
+    const stopBtn = tr.querySelector('[data-stop]');
+    if (stopBtn) stopBtn.addEventListener('click', async () => {
+      if (!confirm(`Stop "${j.label}" (pid ${j.pid}) for good? It is killed and NOT resumable -- its unsaved work is not kept. (Use Pause to keep its work.)`)) return;
+      const r = await fetch('/api/jobs/' + j.id + '/stop', {method: 'POST'});
+      if (!r.ok) alert('Could not stop "' + j.label + '":\n' + (await r.text()));
+      refresh();
+    });
+    const resolveBtn = tr.querySelector('[data-resolve]');
+    if (resolveBtn) resolveBtn.addEventListener('click', async () => {
+      const ask = askClear(j.label, !!j.awaiting_signoff);
+      if (!ask.ok) return;
+      const r = await fetch('/api/jobs/' + j.id + '/resolve', {method: 'POST'});
+      if (!r.ok && r.status !== 404) { alert('Could not resolve "' + j.label + '":\n' + (await r.text())); refresh(); return; }
+      await postClear(j.id, ask.override);
       refresh();
     });
     const killBtns = tr.querySelectorAll('[data-kill]');
@@ -4687,18 +4744,32 @@ function verdictClass(tag) {
   if (t.startsWith('BLOCKED')) return 'verdict-blocked';
   return 'verdict-unknown';
 }
-async function clearRun(id, label, awaitingSignoff) {
+// Which per-row actions a queue row offers, by status. Pure so the test can drive it; the
+// click handlers in buildQueueRow carry the routes: hold -> POST /hold, resume -> POST /resume,
+// pause -> POST /kill, stop -> POST /stop, resolve -> POST /resolve then POST /api/runs/<id>/clear.
+const ROW_RESOLVABLE = ['failed', 'blocked', 'gate_nonpass', 'needs_opus'];
+function rowActionKeys(j) {
+  const k = [];
+  if (j.status === 'pending') k.push('hold');
+  if (j.status === 'held' || j.status === 'paused') k.push('resume');
+  if (j.status === 'running') { if (j.job_kind !== 'gpu_exclusive') k.push('pause'); k.push('stop'); }
+  if (ROW_RESOLVABLE.includes(j.status)) k.push('resolve');
+  return k;
+}
+// Ask before clearing a card; resolves {ok:false} on cancel, else {ok:true, override|null}.
+function askClear(label, awaitingSignoff) {
   let override = null;
   if (awaitingSignoff) {
-    // A required sign-off is still unapproved. Clearing here must be a deliberate,
-    // recorded override -- never a silent erase of the one thing the gate holds back.
     override = prompt(`"${label}" still REQUIRES sign-off and none is approved.\n\n` +
       `Clearing it now OVERRIDES that gate. Type a reason to record the override, ` +
       `or Cancel to leave it in place.`);
-    if (!override) return;   // cancelled or empty reason -> do nothing
+    if (!override) return {ok: false};
   } else {
-    if (!confirm(`Clear "${label}"? It is archived (recoverable) and drops off this list. This only dismisses it -- it does NOT accept the work.`)) return;
+    if (!confirm(`Clear "${label}"? It is archived (recoverable) and drops off this list. This only dismisses it -- it does NOT accept the work.`)) return {ok: false};
   }
+  return {ok: true, override};
+}
+async function postClear(id, override) {
   const res = await fetch('/api/runs/' + id + '/clear', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(override ? {override} : {})});
@@ -4707,6 +4778,12 @@ async function clearRun(id, label, awaitingSignoff) {
     try { msg = JSON.parse(msg).error || msg; } catch (e) {}
     alert('Could not clear: ' + msg);
   }
+  return res;
+}
+async function clearRun(id, label, awaitingSignoff) {
+  const ask = askClear(label, awaitingSignoff);
+  if (!ask.ok) return;
+  await postClear(id, ask.override);
 }
 
 // Persist the collapsed/expanded state of the auto-handled group across polls so a
@@ -4904,6 +4981,39 @@ async function refreshWebSearchUsage() {
 refreshWebSearchUsage();
 setInterval(refreshWebSearchUsage, 5000);
 
+// Claude API runs (display only): the panel lists running and recent runs; the lane row reads window.apiCalls.
+function apiCallRowsHtml(d) {
+  const money = v => typeof v === 'number' ? '$' + v.toFixed(v < 0.1 ? 3 : 2) : '';
+  const tok = v => typeof v === 'number' ? (typeof fmtTok === 'function' ? fmtTok(v) : String(v)) : '?';
+  const when = t => typeof t === 'number' ? new Date(t * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+  return [...((d && d.running) || []), ...((d && d.recent) || [])].map(c => `<tr data-api-call="${escapeHtml(c.id)}">`
+    + `<td>${escapeHtml(when(c.started))}</td><td><b>${escapeHtml(c.name || c.id)}</b></td><td>${escapeHtml(c.model || '')}</td>`
+    + `<td title="${escapeHtml(c.error || '')}">${escapeHtml(c.state)}</td>`
+    + `<td>${c.state === 'running' ? 'budget ' + money(c.budget_usd) : money(c.cost_usd)}</td>`
+    + `<td>${c.input_tokens != null || c.output_tokens != null ? tok(c.input_tokens) + ' / ' + tok(c.output_tokens) : ''}</td>`
+    + `<td>${c.elapsed_s != null ? formatElapsed(c.elapsed_s) : ''}</td></tr>`).join('');
+}
+function renderApiCalls(d) {
+  const panel = document.getElementById('apiCallsPanel');
+  if (!panel) return;
+  panel.hidden = !(d && d.enabled);
+  if (panel.hidden) return;
+  const t = d.today || {};
+  document.getElementById('apiCallsMonth').textContent = apiMonthText(d) + ' (' + ((d.month || {}).calls || 0) + ' runs)'
+    + ' - today ' + (t.calls || 0) + ' runs, $' + (t.cost_usd || 0).toFixed(2) + ' - shown here, not dispatched by the queue';
+  document.getElementById('apiCallsBody').innerHTML = apiCallRowsHtml(d);
+}
+async function refreshApiCalls() {
+  try {
+    const r = await fetch('/api/api-calls');
+    if (!r.ok) return;
+    window.apiCalls = await r.json();
+    renderApiCalls(window.apiCalls);
+  } catch (e) { /* the lane row keeps the last answer */ }
+}
+refreshApiCalls();
+setInterval(refreshApiCalls, 15000);
+
 // The old refreshHandoff()/markJobAsActed() pair drove the removed handoff panel
 // (Complete -- awaiting action + Pending) against /api/handoff and /api/handoff/acted.
 // The unified run ledger (clearRun, above, and the inline bundle verdicts) replaced both, so
@@ -4995,7 +5105,17 @@ def _tail_progress(log_path):
 _MINI_RUN_START = b"Building agent config from specs:"
 _MINI_LIMIT_RE = re.compile(rb"'agent\.step_limit=(\d+)'")
 _MINI_STEP_RE = re.compile(rb"mini-swe-agent \(step (\d+),")
-_MINI_RETRY_RE = re.compile(rb"Retrying \S+ in [\d.]+ seconds as it raised ")
+_MINI_RETRY_RE = re.compile(rb"Retrying \S+ in [\d.]+ seconds as it raised (\w+)")
+# RETRY IS NOT ALWAYS AN OUTAGE (2026-12-01, jobs 81c8fbf43d65 / ed1732c89d1d): since mini_ctx's one-call-per-attempt change an
+# outage-class error never reaches mini's tenacity retry, so a "Retrying ..." line is usually some other error. A relay
+# refusing a prompt over its host's cap was retried 10 times and showed as "waiting for Darkbloom" while the model was loaded
+# and serving. A retry now counts as an outage only when its error reads like one; a too-long refusal shows as "retrying:
+# prompt over the host's cap", anything else as "retrying: <error type>".
+_MINI_RETRY_LONG_RE = re.compile(rb"takes at most \d+|context_length_exceeded|maximum context length|prompt is too long|"
+                                 rb"ContextWindowExceeded", re.I)
+_MINI_RETRY_OUTAGE_RE = re.compile(rb"capacity|temporarily unavailable|service ?unavailable|no (?:available )?(?:provider|worker)|"
+                                   rb"APIConnectionError|Timeout|InternalServerError|BadGateway|ConnectError|"
+                                   rb"Connection (?:refused|reset)|modelNotLoaded|model is loading", re.I)
 _MINI_OUTAGE_RE = re.compile(rb"\[provider-outage\].*?outage so far (\d+)s")
 _MINI_RUNNER = b"[mini-runner] "
 _MINI_POLL_STEP_RE = re.compile(rb"\[mini-runner\] step \d+: ")
@@ -5005,14 +5125,14 @@ _MINI_SCAN_CHUNK = 4 << 20        # read at most this much new log per poll; the
 _MINI_SCAN_MAX = 64               # logs tracked (least recently polled dropped first)
 _MINI_SCAN = {}
 _MINI_SCAN_LOCK = threading.Lock()
-_MINI_FRESH = {"off": 0, "mini": False, "step": None, "limit": None, "outage": False, "outage_s": None,
+_MINI_FRESH = {"off": 0, "mini": False, "step": None, "limit": None, "outage": False, "outage_s": None, "retry": None,
                "prep": False, "spec_left": 0}
 
 
 def _mini_scan_line(st, line):
     """Fold one complete log line into the scan state (see the comment above)."""
     if line.startswith(_MINI_RUN_START):          # a new agent run: its own step counter and limit
-        st.update(mini=True, step=0, limit=None, outage=False, outage_s=None, prep=False, spec_left=_MINI_SPEC_LINES)
+        st.update(mini=True, step=0, limit=None, outage=False, outage_s=None, retry=None, prep=False, spec_left=_MINI_SPEC_LINES)
     if st["spec_left"]:                           # inside the wrapped specs list: only the limit is of interest
         st["spec_left"] -= 1
         m = _MINI_LIMIT_RE.search(line)
@@ -5023,19 +5143,25 @@ def _mini_scan_line(st, line):
         return
     m = _MINI_STEP_RE.match(line)
     if m:                                         # a reply arrived: any outage is over
-        st.update(mini=True, step=int(m.group(1)), outage=False, outage_s=None)
+        st.update(mini=True, step=int(m.group(1)), outage=False, outage_s=None, retry=None)
         return
     m = _MINI_OUTAGE_RE.match(line)
     if m:
         st.update(outage=True, outage_s=int(m.group(1)))
         return
-    if _MINI_RETRY_RE.match(line):
-        st["outage"] = True
+    m = _MINI_RETRY_RE.match(line)
+    if m:
+        if _MINI_RETRY_LONG_RE.search(line):
+            st.update(outage=False, outage_s=None, retry="prompt over the host's cap")
+        elif _MINI_RETRY_OUTAGE_RE.search(line):
+            st.update(outage=True, retry=None)
+        else:
+            st.update(outage=False, outage_s=None, retry=m.group(1).decode("ascii", "replace")[:40])
         return
     if line.startswith(_MINI_RUNNER) and not _MINI_POLL_STEP_RE.match(line):
         # the runner moved on (setup, a run ended, grading...). Its "step N:" usage lines are printed by a poller up to a
         # few seconds late, so they can follow the first retry of the next call and must not end an outage.
-        st.update(mini=True, outage=False, outage_s=None, prep=bool(_MINI_PREP_RE.match(line)))
+        st.update(mini=True, outage=False, outage_s=None, retry=None, prep=bool(_MINI_PREP_RE.match(line)))
 
 
 def _mini_progress(log_path):
@@ -5068,8 +5194,9 @@ def _mini_progress(log_path):
             if not st["mini"]:
                 return None
             return {"step": st["step"], "limit": st["limit"],
-                    "phase": "outage" if st["outage"] else ("preparing" if st["prep"] else None),
-                    "outage_s": st["outage_s"] if st["outage"] else None}
+                    "phase": "outage" if st["outage"] else "retrying" if st["retry"] else ("preparing" if st["prep"] else None),
+                    "outage_s": st["outage_s"] if st["outage"] else None,
+                    "retry_why": None if st["outage"] else st["retry"]}
     except (OSError, ValueError):
         return None
 
@@ -5419,6 +5546,7 @@ def _job_summary(j, jobs=None):
     # at that point precisely because it hasn't started iterating yet.
     d["phase"] = "warming" if (j.get("status") == "running" and warming and iteration is None) else (mini or {}).get("phase")
     d["outage_s"] = (mini or {}).get("outage_s")
+    d["retry_why"] = (mini or {}).get("retry_why")
     # Elapsed wall-time from the job's log file: ctime = daemon launch. Running ->
     # now - ctime (live); terminal -> mtime - ctime (frozen). None (=> 0:00) when
     # no log yet (pending). Best-effort: any stat error just means no elapsed.
@@ -7309,6 +7437,143 @@ def _web_search_usage():
     return {"total": total_counts, "today": today_counts, "last7d": last7d_counts}
 
 
+# --------------------------------------------------------------------------------------- Claude API calls
+# Claude API runs show on the queue (2026-12-01: "i want api jobs to reflect on the queue", and no Claude lane yet).
+# DISPLAY ONLY: the queue does not dispatch, hold or retry these calls. ~/bin/claude-api reports each run here
+# (POST /api/api-calls, the queue's write token): a "running" event when it starts, then "done" or "failed" with
+# its cost and tokens. Events are appended to api-calls.jsonl in the state dir and folded by id when read; a done
+# or failed call never goes back to running (a late or replayed start event only fills fields it lacks), and a
+# call still "running" after _API_CALL_STALE_S with no end is shown as "lost". Never a prompt or a reply: names,
+# models, numbers and a short error only.
+_API_CALLS_FILE = "api-calls.jsonl"
+_API_CALL_STATES = ("running", "done", "failed")
+_API_CALL_STALE_S = 3 * 3600
+_API_CALL_MAX_BYTES = 2_000_000          # past this the file keeps its newest half (whole lines)
+_API_CALL_RECENT = 25
+_API_CALL_TEXT = (("name", 80), ("model", 64), ("source", 40), ("error", 200))
+_API_CALL_NUMS = ("budget_usd", "cost_usd", "cap_usd", "month_spent_usd", "input_tokens", "output_tokens",
+                  "cache_read_tokens", "cache_write_tokens", "duration_ms", "turns")
+_API_CALLS_LOCK = threading.Lock()
+
+
+def _api_calls_path():
+    return queue_config.state_dir() / _API_CALLS_FILE
+
+
+def _api_call_event(body, now=None):
+    """(event, None) for a valid POST body, else (None, why). Only known fields, bounded text, finite numbers >= 0."""
+    if not isinstance(body, dict):
+        return None, "the body must be a JSON object"
+    cid = body.get("id")
+    if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9._-]{6,64}", cid):
+        return None, "id: 6 to 64 of A-Z a-z 0-9 . _ -"
+    if body.get("state") not in _API_CALL_STATES:
+        return None, "state: running, done or failed"
+    ev = {"id": cid, "state": body["state"], "t": time.time() if now is None else now}
+    for k, n in _API_CALL_TEXT:
+        v = body.get(k)
+        if isinstance(v, str) and v.strip():
+            ev[k] = " ".join(v.split())[:n]
+    for k in _API_CALL_NUMS:
+        v = body.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v < 1e12:
+            ev[k] = v
+    return ev, None
+
+
+def _api_calls_append(ev, path=None):
+    """Append one event; past _API_CALL_MAX_BYTES keep the newest half of the lines first."""
+    path = Path(path or _api_calls_path())
+    line = json.dumps(ev, separators=(",", ":")) + "\n"
+    with _API_CALLS_LOCK:
+        try:
+            if path.stat().st_size > _API_CALL_MAX_BYTES:
+                lines = path.read_text(errors="replace").splitlines(True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text("".join(lines[len(lines) // 2:]))
+                os.replace(tmp, path)
+        except OSError:
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(line)
+
+
+def _api_calls_fold(lines, now=None):
+    """{id: call} from event lines, in file order. Bad lines are skipped."""
+    now = time.time() if now is None else now
+    calls = {}
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or not isinstance(ev.get("id"), str) or ev.get("state") not in _API_CALL_STATES \
+                or not isinstance(ev.get("t"), (int, float)) or isinstance(ev.get("t"), bool):
+            continue
+        c = calls.get(ev["id"])
+        if c is None:
+            c = calls[ev["id"]] = {"id": ev["id"], "state": "running", "first_t": ev["t"], "last_t": ev["t"]}
+        c["first_t"] = min(c["first_t"], ev["t"])
+        c["last_t"] = max(c["last_t"], ev["t"])
+        ended = c["state"] != "running"
+        for k, v in ev.items():
+            if k in ("id", "t", "state"):
+                continue
+            if not ended or k not in c:
+                c[k] = v
+        if ev["state"] != "running" and not ended:
+            c["state"] = ev["state"]
+            c["ended_t"] = ev["t"]
+    for c in calls.values():
+        if c["state"] == "running" and now - c["first_t"] > _API_CALL_STALE_S:
+            c["state"] = "lost"
+    return calls
+
+
+def _api_calls_summary(lines, now=None):
+    """What the dashboard shows: running calls, the newest finished ones, this month's and today's spend.
+    month.spent_usd is the newest month_spent_usd claude-api reported this month (its own ledger, which also counts
+    runs from before this tracking); with none, the sum of this month's reported costs."""
+    now = time.time() if now is None else now
+    calls = _api_calls_fold(lines, now)
+    lt = time.localtime(now)
+    month_key, day_key = time.strftime("%Y-%m", lt), time.strftime("%Y-%m-%d", lt)
+
+    def view(c):
+        out = {k: c.get(k) for k in ("id", "state", "name", "model", "source", "error", "budget_usd", "cost_usd",
+                                     "input_tokens", "output_tokens", "cache_read_tokens", "turns", "duration_ms")
+               if c.get(k) is not None}
+        out["started"] = c["first_t"]
+        out["elapsed_s"] = round((c.get("ended_t") or now) - c["first_t"]) if c["state"] != "lost" else None
+        return out
+
+    running = sorted((c for c in calls.values() if c["state"] == "running"), key=lambda c: c["first_t"])
+    finished = sorted((c for c in calls.values() if c["state"] != "running"), key=lambda c: c["last_t"], reverse=True)
+    month = [c for c in calls.values() if time.strftime("%Y-%m", time.localtime(c["first_t"])) == month_key]
+    today = [c for c in month if time.strftime("%Y-%m-%d", time.localtime(c["first_t"])) == day_key]
+    summed = round(sum(c.get("cost_usd") or 0 for c in month), 4)
+    reported = [c for c in month if isinstance(c.get("month_spent_usd"), (int, float))]
+    newest = max(reported, key=lambda c: c["last_t"]) if reported else None
+    caps = [c for c in calls.values() if isinstance(c.get("cap_usd"), (int, float))]
+    return {"enabled": bool(calls),
+            "running": [view(c) for c in running],
+            "recent": [view(c) for c in finished[:_API_CALL_RECENT]],
+            "month": {"key": month_key, "calls": len(month),
+                      "spent_usd": newest["month_spent_usd"] if newest else summed,
+                      "spent_basis": "claude-api ledger" if newest else "reported calls",
+                      "cap_usd": max(caps, key=lambda c: c["last_t"])["cap_usd"] if caps else None},
+            "today": {"calls": len(today), "cost_usd": round(sum(c.get("cost_usd") or 0 for c in today), 4)}}
+
+
+def _api_calls_view():
+    try:
+        lines = _api_calls_path().read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    return _api_calls_summary(lines)
+
+
 def _reorder_job(jobs, job_id, before_id):
     """Move job_id to just before before_id within jobs (in place, pure list
     mutation -- no I/O, no lock), or to the END of the list when before_id is
@@ -8249,7 +8514,7 @@ def _lr_handle(method, path, headers, body):
 # token (cpu_lane.handle) and is never touched here.
 # Routes that need the token (Handler method: routes):
 #   do_POST   every POST except /api/cpu/*: /api/jobs (enqueue), /api/jobs/move, /api/jobs/move-group,
-#             /api/jobs/<id>/kill|promote|promote-group|run-now|hold|resume, /api/runs/retention/apply,
+#             /api/jobs/<id>/kill|stop|promote|promote-group|run-now|hold|resume, /api/runs/retention/apply,
 #             /api/runs/<id>/clear|accept, /api/handoff/acted, /api/settings/hosts, /api/log-retention*,
 #             /api/chat/*, /api/bypass/*, /docsum*
 #   do_DELETE every DELETE except /api/cpu/*: /api/jobs/<id> (cancel, force=1), /api/log-retention*
@@ -8781,6 +9046,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw or b"{}")
+
+    def _api_call_post(self):
+        """POST /api/api-calls: one Claude API run event from ~/bin/claude-api (display only, see _api_call_event)."""
+        try:
+            if int(self.headers.get("Content-Length") or 0) > 8192:
+                return self._json({"ok": False, "error": "body too large"}, 413)
+            ev, why = _api_call_event(self._read_json_body())
+        except (ValueError, TypeError):
+            return self._json({"ok": False, "error": "the body is not JSON"}, 400)
+        if ev is None:
+            return self._json({"ok": False, "error": why}, 400)
+        try:
+            _api_calls_append(ev)
+        except OSError as e:
+            return self._json({"ok": False, "error": "could not record: " + type(e).__name__}, 500)
+        return self._json({"ok": True, "id": ev["id"], "state": ev["state"]})
 
     def _chat(self, method):
         """Delegate /chat and /api/chat/* to dashboard_chat.handle (server-independent
@@ -9503,6 +9784,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._log_retention("GET")
         elif self.path == "/api/web-search-usage":
             self._json(_cached_response("web-search-usage", _web_search_usage, ttl=15, stale=120))
+        elif self.path == "/api/api-calls":
+            self._json(_cached_response("api-calls", _api_calls_view, ttl=5, stale=60))
         elif self.path == "/api/handoff":
             # Read the handoff data from handoff-emit.py --json. Bounded: an
             # untimed child here held a request thread (and its socket) for as long
@@ -9609,6 +9892,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._chat("POST")
         if self.path == "/api/cluster":
             return self._cluster_post()
+        if self.path == "/api/api-calls":
+            return self._api_call_post()
         if self.path == "/api/jobs":
             self._enqueue()
         elif self.path == "/api/jobs/upload":
@@ -9636,6 +9921,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             m = re.match(r"^/api/jobs/([^/]+)/hold$", self.path)
             if m:
                 return self._hold(m.group(1))
+            m = re.match(r"^/api/jobs/([^/]+)/stop$", self.path)
+            if m:
+                return self._stop(m.group(1))
             m = re.match(r"^/api/jobs/([^/]+)/resume$", self.path)
             if m:
                 return self._resume(m.group(1))
@@ -10005,6 +10293,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self._text(f"error: {e}", 500)
 
+    def _stop(self, job_id):
+        # CLI `ollama-queue.py stop <id>` for the dashboard row menu: stop_job() only (graceful SIGTERM,
+        # bounded SIGKILL, recorded terminal/non-resumable). Unlike DELETE ?force=1 it does NOT also mark
+        # the job's plan cancelled. /api/cli cannot carry this: it refuses proxied requests.
+        try:
+            _res = q.stop_job(job_id)
+            self._json(_res if isinstance(_res, dict) else {"stopped": job_id})
+        except q.QueueActionError as e:
+            self._text(str(e), 400)
+        except Exception as e:
+            self._text(f"error: {e}", 500)
+
     def _resume(self, job_id):
         try:
             self._json(q.resume_job(job_id))
@@ -10233,6 +10533,18 @@ def _self_test():
         _app(", $0.00):\n")
         _r = _row()
         check("offload: the next reply ends the outage", (_r["iteration"], _r["phase"], _r["outage_s"]), (10, None, None))
+        _app("Retrying <unknown> in 4 seconds as it raised BadRequestError: litellm.BadRequestError: OpenAIException - This request "
+             "is about 16240 tokens (estimated from its size); this host takes at most 16000 per request. Longer prompts crash its "
+             "Darkbloom provider (MLX Metal), so the relay refuses them.\n")
+        _r = _row()
+        check("offload: a too-long refusal being retried is not an outage", (_r["phase"], _r["retry_why"], _r["outage_s"]),
+              ("retrying", "prompt over the host's cap", None))
+        _app("Retrying <unknown> in 8 seconds as it raised UnsupportedParamsError: litellm.UnsupportedParamsError: x\n")
+        _r = _row()
+        check("offload: another retried error names its type", (_r["phase"], _r["retry_why"]), ("retrying", "UnsupportedParamsError"))
+        _app("mini-swe-agent (step 11, $0.00):\n")
+        _r = _row()
+        check("offload: the next reply ends the retry", (_r["iteration"], _r["phase"], _r["retry_why"]), (11, None, None))
         check("offload: only running rows are scanned", (_row("done")["phase"], _row("done")["iteration"]), (None, None))
         _wl = Path(_otd) / "w.log"
         _wl.write_text("--- iteration 3/24 ---\nstep (41.2 tok/s)\n")
