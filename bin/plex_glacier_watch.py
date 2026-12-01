@@ -363,6 +363,10 @@ def render_section(sm):
     """Markdown lines for the digest; [] when there is nothing to say."""
     if not sm:
         return []
+    nums = ("play_min", "buf", "buf_moving", "moving_min", "yield_min", "ignored", "notices", "contention", "unloads",
+            "job_min", "loki_errors")
+    if sm.get("status_seen") and not any(sm.get(k) for k in nums):
+        return []                      # nothing played, nothing moved, nothing to say
     out = ["## Plex and Glacier", ""]
     out.append("- Plex playing: about %s; buffering reports: %d (%d while Glacier was moving files)"
                % (_hm(sm["play_min"]), sm["buf"], sm["buf_moving"]))

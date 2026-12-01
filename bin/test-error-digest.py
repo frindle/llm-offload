@@ -48,6 +48,7 @@ class FakeLoki(http.server.BaseHTTPRequestHandler):
     logs = {}          # container -> [(ns, line)]
     seen_auth = []
     calls = []
+    images = {}        # container -> image label, served for the "sum by (container, image)" query
 
     def log_message(self, *a):
         pass
@@ -61,7 +62,11 @@ class FakeLoki(http.server.BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             return
-        if u.path == "/loki/api/v1/query":
+        if u.path == "/loki/api/v1/query" and "by (container, image)" in q["query"]:
+            body = {"status": "success", "data": {"resultType": "vector", "result": [
+                {"metric": {"container": c, "image": i}, "value": [int(q["time"]) / 1e9, "1"]}
+                for c, i in FakeLoki.images.items()]}}
+        elif u.path == "/loki/api/v1/query":
             t = int(q["time"])
             res = []
             for c, rows in FakeLoki.logs.items():
@@ -443,8 +448,124 @@ def test_alerts():
     md = "".join(ED.render_alerts(al))
     chk("render: owner, held and claude sections",
         "## For you" in md and "**Fatal**" in md and "## Held back" in md and "## For Claude" in md
-        and "brand new error" in md, md)
+        and "new kind no rule covers yet (see New today)" in md and "brand new error" not in md.split("## For Claude")[1], md)
     chk("render: an empty owner list says so", "Nothing needs you today." in "\n".join(ED.render_alerts(al2 | {"owner": []})))
+
+
+# 11-29's real "Probably" lines, with the log line and container each was written for
+P1129 = [
+    ("CloudflaredTunnel", 'ERR Failed to dial a quic connection error="failed to dial to edge with quic: timeout: no recent network activity" connIndex=N event=N ip=<ip>', "CloudflaredTunnel failed to connect to edge with QUIC timeout."),
+    ("CloudflaredTunnel", 'ERR Connection terminated error="failed to dial to edge with quic: timeout: no recent network activity" connIndex=N', "CloudflaredTunnel connection ended with QUIC timeout."),
+    ("CloudflaredTunnel", 'ERR Connection terminated error="datagram manager error: timeout: no recent network activity" connIndex=N', "CloudflaredTunnel connection ended with datagram timeout."),
+    ("CloudflaredTunnel", 'ERR Serve tunnel error error="accept stream listener error: failed to accept QUIC stream: timeout: no recent network activity" connIndex=N event=N ip…', "CloudflaredTunnel failed to accept QUIC stream with timeout."),
+    ("scrypted", "[Backyard Camera] Snapshot failed, but recovered from cache r [Error]: Operation Timed Out", "Snapshot failed but recovered from cache due to timeout."),
+    ("scrypted", "[Backyard Pool] RTSP hNPreview_N_main prebuffer session <redacted> with error Error: connect ECONNREFUSED <ip>", "RTSP connection refused to the specified IP address."),
+    ("scrypted", "[Loft Camera] RTMP main.bcs prebuffer session <redacted> with error RPCResultError: Operation Timed Out", "RTMP connection timed out during prebuffer session."),
+    ("scrypted", "[Backyard Pool] Socket error: Error: connect ECONNREFUSED <ip>", "Connection refused to the specified IP address."),
+    ("scrypted", "[Garage] RTMP main.bcs prebuffer session <redacted> with error Error: connect ECONNREFUSED <ip>", "RTMP connection refused to the specified IP address."),
+    ("scrypted", "[Garage] Socket error: Error: connect ECONNREFUSED <ip>", "Connection refused to the specified IP address."),
+    ("scrypted", "[Garage] Socket closed, hadError=true", "Socket closed unexpectedly with an error."),
+    ("(one-off containers)", "N <time> CRITICAL: Source doesn't exist or is a directory and destination is a file", "Source is missing or is a folder but destination is a file"),
+]
+
+
+def test_cleanup_1129():
+    # 4: restating lines are dropped, a cause plus a check is kept
+    chk("every 11-29 'Probably' line that only restates the log line is dropped",
+        not any(ED.useful_meaning(m, line, c) for c, line, m in P1129), [m for c, line, m in P1129 if ED.useful_meaning(m, line, c)])
+    chk("a cause and a thing to check is kept",
+        ED.useful_meaning("Likely the internet link dropped briefly. Check whether the router was down then.",
+                          P1129[0][1], "CloudflaredTunnel")
+        and ED.useful_meaning("Likely the disk is full. Check free space on the cache pool.", "No space left on device", "sonarr"))
+    chk("an empty meaning is not useful", not ED.useful_meaning("", "x failed", "c"))
+    sig = lambda i, text: {"id": i, "level": "error", "count": 3, "text": text, "first_ns": 0, "last_ns": 0, "new": True}
+    rec = {"day": "2026-11-29", "containers": {"CloudflaredTunnel": {"sigs": [sig("a", P1129[0][1]), sig("b", P1129[1][1])]}},
+           "model": {"status": "done", "lines": {"a": P1129[0][2], "b": "Likely the router dropped the link. Check the WAN light."}}}
+    md = ED.render(rec)
+    chk("render: the restating line is dropped, the useful one shown",
+        "Probably: CloudflaredTunnel failed" not in md and "Probably: Likely the router dropped the link." in md, md)
+    # 3: For Claude counts, never lists, the new kinds
+    al = {"owner": [], "held": [], "claude": [{"what": "Camera hiccup", "containers": ["scrypted"], "count": 2, "first_ns": 0,
+                                                "last_ns": 0}],
+          "new_for_claude": [{"container": "c", "id": "x", "count": 9, "text": "SECRET-KIND"}] * 3, "new_for_claude_more": 2}
+    out = "\n".join(ED.render_alerts(al))
+    chk("render: new kinds are one line, not a second list", "- 5 new kinds no rule covers yet (see New today)" in out
+        and "SECRET-KIND" not in out and "new kinds no rule covers yet:" not in out, out)
+    one = "\n".join(ED.render_alerts(dict(al, new_for_claude=al["new_for_claude"][:1], new_for_claude_more=0)))
+    chk("render: singular", "- 1 new kind no rule covers yet (see New today)" in one, one)
+    # 5: heading counts runs
+    chk("heading: a count, no random names", ED._heading(ED.ONE_OFF, {"names": ["a_b", "c_d", "e_f"], "runs": 3})
+        == "(one-off containers, 3 runs)")
+    chk("heading: one run, with its image", ED._heading(ED.ONE_OFF, {"names": ["a_b"], "runs": 1, "images": ["rclone/rclone"]})
+        == "(one-off containers, 1 run, image rclone/rclone)")
+    chk("heading: a normal container is its name", ED._heading("scrypted", {"names": None}) == "scrypted")
+    # 6: zero-only Plex sections are omitted
+    import plex_glacier_watch as PG
+    import plex_playback as PB
+    zero = {"play_min": 0, "buf": 0, "buf_moving": 0, "moving_min": 0, "yield_min": 0, "status_seen": True, "ignored": 0,
+            "notices": 0, "contention": 0, "unloads": 0, "job_min": 0, "loki_errors": 0, "samples": 4}
+    chk("Plex and Glacier: all zeros -> no section", PG.render_section(zero) == [])
+    chk("Plex and Glacier: any activity -> section", "Plex playing" in "\n".join(PG.render_section(dict(zero, play_min=12))))
+    chk("Plex and Glacier: no status file is still said", PG.render_section(dict(zero, status_seen=False)) != [])
+    dev = {"plays": 0, "play_min": 0, "stalls": 0, "stall_s": 0, "seeks": 0, "slow_seeks": 0, "slow_starts": 0}
+    chk("Playback: only 0-play clients -> no section", PB.render_section({"devices": {"198.51.100.107": dev}, "spells": []}) == [])
+    pb = "\n".join(PB.render_section({"devices": {"198.51.100.107": dev, "203.0.113.96": dict(dev, plays=2, play_min=80)}, "spells": []}))
+    chk("Playback: the 0-play client line is dropped, the other kept", "198.51.100.107" not in pb and "203.0.113.96: 2 plays" in pb, pb)
+    md = ED.render({"day": "2026-11-29", "containers": {}, "model": {}, "plex_glacier": zero,
+                    "playback": {"devices": {"198.51.100.107": dev}, "spells": []}})
+    chk("render: no Plex or Playback heading on a zero day", "## Plex and Glacier" not in md and "## Playback" not in md, md)
+    chk("the model prompt asks for a cause and one thing to check, never a paraphrase",
+        "ONE thing to check" in RUN.SYSTEM and "Never restate" in RUN.SYSTEM and "answer exactly: unclear" in RUN.SYSTEM)
+
+
+def test_headline_and_sections():
+    day = "2026-11-29"
+    extra = [{"app": "resell", "title": "Resell", "needs_you": True, "lines": [
+        "Dispute with the group: 6 orders", "ALERT BG payout: 1 request voided.", "2 new orders",
+        "ALERT BG payout: 2 requests still REQUESTED after 5 days."]}]
+    base = {"day": day, "containers": {}, "alerts": {"owner": [], "held": [], "claude": [], "new_for_claude": []}}
+    rec = dict(base, extra=extra)
+    subj, t = ED.notify_text(rec)
+    h = ED.notify_html(rec)
+    plain = re.sub(r"<[^>]+>", "|", h)
+    chk("app needs you: subject and headline name it", subj == "Unraid Sun Nov 29: Resell needs you"
+        and ">Resell needs you<" in h, (subj, h[:900]))
+    chk("app needs you: no container lead line, a muted status line instead",
+        "No errors need you" not in t and "No container errors need you" not in h
+        and t.startswith("Containers: nothing needs you.\n") and "Containers: nothing needs you." in h, t)
+    chk("action lines first, prefix stripped, then Routine (text)",
+        "\nResell (needs you):\n- BG payout: 1 request voided.\n- BG payout: 2 requests still REQUESTED after 5 days.\n\n"
+        "Routine:\n- Dispute with the group: 6 orders\n- 2 new orders\n" in t and "ALERT" not in t, t)
+    ia, ib, ic = h.index("1 request voided"), h.index("Routine<"), h.index("Dispute with the group")
+    chk("action lines first, bold in the action colour, then a Routine sub-heading (HTML)",
+        ia < ib < ic and '<b style="color:%s">BG payout: 1 request voided.' % ED._C["act"] in h and "ALERT" not in h, h)
+    chk("text and HTML list the same facts in the same order",
+        [h.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders")]
+        == sorted(h.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders"))
+        and [t.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders")]
+        == sorted(t.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders")))
+    mine = [{"what": "Fatal thing", "route": "owner", "containers": ["c"], "count": 1, "first_ns": 1, "last_ns": 1, "sample": "boom"}]
+    rec2 = dict(rec, alerts=dict(base["alerts"], owner=mine))
+    s2, t2 = ED.notify_text(rec2)
+    h2 = ED.notify_html(rec2)
+    chk("app and container error: headline counts and names both", ">2 things need you: Resell, 1 container error<" in h2
+        and s2 == "Unraid Sun Nov 29: Resell needs you; 1 thing for you" and "Containers: nothing" not in t2
+        and "Containers: nothing" not in h2, (s2, h2[:900]))
+    two = dict(rec, extra=extra + [dict(extra[0], title="Plex box")])
+    chk("two apps", ">Resell and Plex box need you<" in ED.notify_html(two) and ED.notify_text(two)[0].endswith("Resell and Plex box need you"))
+    quiet = dict(rec, extra=[dict(extra[0], needs_you=False, lines=["3 orders synced"])])
+    sq, tq = ED.notify_text(quiet)
+    chk("no ALERT lines: the section renders as before, no Routine heading",
+        "\nResell:\n- 3 orders synced\n" in tq and "Routine" not in tq and "Routine" not in ED.notify_html(quiet)
+        and "No errors need you today." in tq and sq.endswith("nothing needs you"), (sq, tq))
+    allact = dict(rec, extra=[dict(extra[0], lines=["ALERT one", "ALERT two"])])
+    chk("only ALERT lines: no Routine heading", "Routine" not in ED.notify_text(allact)[1]
+        and "Routine" not in ED.notify_html(allact))
+    md = "\n".join(ED.render_extra(extra))
+    chk("markdown: bold action lines, then Routine", md.index("**BG payout: 1 request voided.**") < md.index("_Routine_")
+        < md.index("- Dispute with the group: 6 orders") and "ALERT" not in md, md)
+    chk("markdown: no ALERT lines -> plain list", "\n".join(ED.render_extra([dict(extra[0], lines=["a", "b"])]))
+        == "## Resell (needs you)\n\n- a\n- b\n")
 
 
 class FakeNotify:
@@ -999,6 +1120,7 @@ def test_midnight(base):
 def test_build_and_new(base, tmp):
     os.environ.update(LOKI_URL=base, LOKI_TOKEN="tok-test", ERROR_DIGEST_DIR=str(tmp))
     d1, d2, d3 = "2026-11-01", "2026-11-02", "2026-11-03"
+    FakeLoki.images = {"priceless_brattain": "rclone/rclone", "sharp_visvesvaraya": "rclone/rclone"}
     FakeLoki.logs = {
         "app": [(ns_at(d1, 1), "db connect failed after 3 tries"), (ns_at(d1, 2), "db connect failed after 9 tries"),
                 (ns_at(d1, 3), "INFO all good, 0 errors"),
@@ -1039,8 +1161,10 @@ def test_build_and_new(base, tmp):
     chk("docker-named one-off containers share one heading and one kind",
         oo.get("names") == ["priceless_brattain", "sharp_visvesvaraya"] and len(oo.get("sigs") or []) == 1
         and oo["sigs"][0]["count"] == 2 and "priceless_brattain" not in r3["containers"], r3["containers"].keys())
-    chk("the one-off heading names its containers", "### (one-off containers) (priceless_brattain, sharp_visvesvaraya)"
-        in (tmp / "digests" / (d3 + ".md")).read_text())
+    md3 = (tmp / "digests" / (d3 + ".md")).read_text()
+    chk("the one-off heading counts its runs and names the image, not the random names",
+        "### (one-off containers, 2 runs, image rclone/rclone)" in md3 and "priceless_brattain" not in md3
+        and oo.get("runs") == 2 and oo.get("images") == ["rclone/rclone"], md3)
     chk("only docker's own adjective_name pattern is one-off",
         [ED.group_of(x) for x in ("home_assistant", "ollama-queue", "sharp_visvesvaraya", "zen_lovelace2")]
         == ["home_assistant", "ollama-queue", ED.ONE_OFF, ED.ONE_OFF])
@@ -1087,7 +1211,7 @@ def test_model_step(tmp, r2, obase):
         asked.append(body)
         user = body["messages"][1]["content"]
         ids = [l.split("id ", 1)[1].split(" ", 1)[0] for l in user.splitlines() if l.startswith("- id ")]
-        lines = [{"id": i, "meaning": "The data disk is full, so the app could not save." if "disk" in user else "unclear"}
+        lines = [{"id": i, "meaning": "Likely the cache pool filled up. Check free space on it." if "disk" in user else "unclear"}
                  for i in ids]
         lines.append({"id": "deadbeef00", "meaning": "invented"})
         return 200, {"message": {"role": "assistant", "content": json.dumps({"lines": lines})}}
@@ -1101,14 +1225,14 @@ def test_model_step(tmp, r2, obase):
     disk = [s for s in rec["containers"]["app"]["sigs"] if "disk" in s["text"]][0]
     chk("runner: one call per container with new kinds", rc == 0 and len(asked) == 2, (rc, len(asked), out, err))
     chk("runner: the meaning lands on the right kind; 'unclear' and unknown ids are dropped",
-        m.get("status") == "done" and m.get("lines") == {disk["id"]: "The data disk is full, so the app could not save."},
+        m.get("status") == "done" and m.get("lines") == {disk["id"]: "Likely the cache pool filled up. Check free space on it."},
         m)
     chk("runner: asks for JSON with thinking off and a low temperature",
         asked[0].get("format", {}).get("type") == "object" and asked[0].get("think") is False
         and asked[0]["options"]["temperature"] <= 0.2)
     chk("runner: prints counts only, never log text", "disk" not in out and "kinds asked" in out, out)
     md = (tmp / "digests" / (day + ".md")).read_text()
-    chk("the digest shows the model line under the new kind", "Probably: The data disk is full" in md, md)
+    chk("the digest shows the model line under the new kind", "Probably: Likely the cache pool filled up" in md, md)
     chk("the model prompt has no secrets or raw times (only signatures)",
         all("2026" not in b["messages"][1]["content"] for b in asked))
 
@@ -1309,6 +1433,8 @@ def main():
         test_noise_local_adds()
         test_alerts()
         test_notify(lbase)
+        test_cleanup_1129()
+        test_headline_and_sections()
         test_tick(lbase)
         test_send_past_midnight(lbase)
         test_model_order(lbase)

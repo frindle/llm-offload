@@ -127,6 +127,11 @@ def t_store():
         r = L.read_day("2026-11-15", td)
         chk("one app's bad file never drops the next app's lines", [x["app"] for x in r] == ["bloom-ledger"], r)
         os.environ.pop("DIGEST_LINES_APPS")
+        post(td, body(app="bloom", lines=["All Macs: 16 paid h of 26 h logged, earnings 150% of 7-day avg"]))
+        r = L.read_day("2026-11-16", td)
+        chk("bloom is allowed by default, titled Darkbloom",
+            [(x["app"], x["title"]) for x in r] == [("bloom", "Darkbloom")], r)
+        post(td, body(app="bloom", lines=[]))
         (Path(td) / "extra" / "plex-2026-11-16.json").write_text(json.dumps({"lines": ["x"]}))
         chk("an app not allowed is not read", L.read_day("2026-11-16", td) == [])
         old = Path(td) / "extra" / "resell-2026-10-01.json"

@@ -386,7 +386,9 @@ def _hm(t):
 
 def render_section(sm):
     """Markdown lines for the digest; [] when no client played anything."""
-    if not sm or not sm.get("devices"):
+    rows = sorted(((k, d) for k, d in ((sm or {}).get("devices") or {}).items() if d["plays"]),
+                  key=lambda kv: -kv[1]["play_min"])           # a client with 0 plays only sent idle reports
+    if not rows and not (sm or {}).get("spells"):
         return []
     out = ["## Playback", ""]
     sp = sm.get("spells") or []
@@ -411,7 +413,6 @@ def render_section(sm):
             out.append("    points to: %s" % s.get("verdict", "not checked"))
     else:
         out.append("- No buffering spells.")
-    rows = sorted(sm["devices"].items(), key=lambda kv: -kv[1]["play_min"])
     for label, d in rows:
         bits = ["%d play%s, ~%d min" % (d["plays"], "" if d["plays"] == 1 else "s", d["play_min"])]
         bits.append("%d stall%s (%ss)" % (d["stalls"], "" if d["stalls"] == 1 else "s", d["stall_s"]))

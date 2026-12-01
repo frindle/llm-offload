@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""exo-cluster: run exo (github.com/exo-explore/exo) across the Macs to serve models too big for one of them.
+
+Config: ~/.config/model-pool/exo.json (override with --config or EXO_CLUSTER_CONFIG). Lists the nodes; a node with
+host null is a placeholder (nublar until it is set up) and is skipped, so everything works with 2 nodes now, 3 later.
+
+Subcommands (install / up / down only change anything with --apply; the rest are read-only):
+  config                     print the effective config
+  install [--apply]          pinned exo release into <root> on every node (build once on build_node, rsync to the rest)
+  status [--json]            per node: installed / running / version / macOS / rdma, plus the cluster view from exo's API
+  up [--apply] [--wait S]    write + load a transient launchd agent per node (exo --offline --no-downloads), wait for
+                             discovery, print the API URL the queue should use
+  down [--apply]             unload + delete the agents on every node
+  doctor                     precondition checks (same macOS build, rdma, links, Thunderbolt Bridge, memory, Darkbloom)
+  place MODEL --dry-run      exo's placement preview for MODEL. GET only: never creates an instance, never downloads
+
+Exit codes: 0 ok / cluster up; 1 error; 2 usage or config problem; 3 not ready (status: down or partial; up: discovery
+timed out; doctor: a check failed; down/install: a node failed). With --json every command prints one JSON object.
+
+This tool never downloads model weights and never creates an exo instance: exo always runs with --offline and
+--no-downloads, and the only HTTP calls it makes are GETs. It never touches Darkbloom, BloomGauge, sudo, networksetup,
+ifconfig changes, pmset, sysctl -w or rdma_ctl enable/disable.
+
+Test overrides (env): EXO_CLUSTER_CONFIG, EXO_CLUSTER_SSH (ssh binary), EXO_CLUSTER_RSYNC (rsync binary)."""
+import argparse
+import json
+import os
+import plistlib
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CONFIG_PATH = os.environ.get("EXO_CLUSTER_CONFIG", str(Path.home() / ".config/model-pool/exo.json"))
+LABEL = "local.exo-cluster.node"
+OK, ERR, USAGE, NOTREADY = 0, 1, 2, 3
+
+DEFAULT_CONFIG = {
+    "version": "v1.0.71",
+    "api_port": 52415,
+    "libp2p_port": 52416,
+    "namespace": "homelab-exo",
+    "root": "~/.local/share/exo-cluster",
+    "build_node": "ingen",
+    "mlx_pypi_version": "0.31.2",
+    "sdkroot": "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk",
+    "nodes": [
+        {"name": "ingen", "local": True, "host": "localhost", "tb_ip": "192.0.2.16",
+         "models_dir": "/Volumes/NVMe-Models/hf-cache/exo-models", "darkbloom_ports": [8000]},
+        {"name": "sorna", "host": "192.0.2.24", "user": "owner", "tb_ip": "192.0.2.24", "lan_ip": "203.0.113.189",
+         "key": "~/.ssh/id_ed25519_studios", "host_key_alias": "203.0.113.189", "darkbloom_ports": [8001]},
+        {"name": "nublar", "host": None, "user": "owner", "tb_ip": None, "lan_ip": None,
+         "key": "~/.ssh/id_ed25519_studios", "host_key_alias": None, "darkbloom_ports": [8001]},
+    ],
+}
+
+
+class Fail(Exception):
+    pass
+
+
+def expand(p):
+    return str(p).replace("~", os.environ.get("HOME", str(Path.home())), 1) if str(p).startswith("~") else str(p)
+
+
+def sh_path(p):
+    """Path for a remote script: ~ becomes $HOME so quoting stays simple."""
+    p = str(p)
+    return '"$HOME"' + shlex.quote(p[1:]) if p.startswith("~") else shlex.quote(p)
+
+
+def load_config(path=None):
+    path = path or CONFIG_PATH
+    try:
+        cfg = json.loads(Path(expand(path)).read_text())
+    except FileNotFoundError:
+        raise Fail("no config at %s (run `exo-cluster config` to see the defaults and copy them there)" % path)
+    except ValueError as e:
+        raise Fail("bad JSON in %s: %s" % (path, e))
+    out = dict(DEFAULT_CONFIG)
+    out.update(cfg)
+    if not isinstance(out.get("nodes"), list) or not out["nodes"]:
+        raise Fail("config needs a non-empty nodes list")
+    names = [n.get("name") for n in out["nodes"]]
+    if len(set(names)) != len(names) or not all(names):
+        raise Fail("node names must be unique and non-empty")
+    return out
+
+
+def active_nodes(cfg, only=None):
+    nodes = [n for n in cfg["nodes"] if n.get("host") and not n.get("disabled")]
+    if only:
+        nodes = [n for n in nodes if n["name"] in only]
+    return nodes
+
+
+def addr(n, kind="tb"):
+    """Address other nodes (and the queue host) use for this node."""
+    if n.get("local"):
+        return "127.0.0.1" if kind == "api" else (n.get("tb_ip") or n.get("lan_ip") or "127.0.0.1")
+    if kind == "lan":
+        return n.get("lan_ip") or n.get("host")
+    return n.get("tb_ip") or n.get("lan_ip") or n.get("host")
+
+
+def node_home(n):
+    if n.get("home"):
+        return n["home"]
+    return os.environ.get("HOME", str(Path.home())) if n.get("local") else "/Users/" + n.get("user", "owner")
+
+
+def abs_path(n, p):
+    return p.replace("~", node_home(n), 1) if str(p).startswith("~") else str(p)
+
+
+def api_port(cfg, n):
+    return n.get("api_port") or cfg["api_port"]
+
+
+def lp_port(cfg, n):
+    return n.get("libp2p_port") or cfg["libp2p_port"]
+
+
+def models_dir(cfg, n):
+    return n.get("models_dir") or (cfg["root"] + "/models")
+
+
+# ----------------------------------------------------------------------------------------- running things on nodes
+
+def run_on(n, script, timeout=60):
+    """Run a bash script on a node, script on stdin (never as an ssh argument). Returns (rc, stdout, stderr)."""
+    if n.get("local"):
+        cmd = ["bash", "-s"]
+    else:
+        cmd = [os.environ.get("EXO_CLUSTER_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+        if n.get("key"):
+            cmd += ["-i", expand(n["key"]), "-o", "IdentitiesOnly=yes"]
+        if n.get("host_key_alias"):
+            cmd += ["-o", "HostKeyAlias=" + n["host_key_alias"]]
+        cmd += ["%s@%s" % (n.get("user", "owner"), n["host"]), "bash -s"]
+    try:
+        p = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %ss" % timeout
+    except OSError as e:
+        return 127, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def kv(out):
+    d = {}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def probe_script(cfg, n):
+    root = sh_path(cfg["root"])
+    ports = " ".join(str(p) for p in [api_port(cfg, n), lp_port(cfg, n)])
+    dports = " ".join(str(p) for p in n.get("darkbloom_ports", []))
+    tb = shlex.quote(n.get("tb_ip") or "")
+    return r'''
+ROOT=%s
+echo "uid=$(id -u)"
+echo "macos=$(sw_vers -productVersion 2>/dev/null)"
+echo "build=$(sw_vers -buildVersion 2>/dev/null)"
+echo "arch=$(uname -m)"
+if [ -x "$ROOT/src/.venv/bin/exo" ] && "$ROOT/src/.venv/bin/exo" --help >/dev/null 2>&1; then echo "exo_bin=yes"; else echo "exo_bin=no"; fi
+if [ -f "$ROOT/INSTALLED" ]; then echo "installed_info=$(tr ' ' ',' < "$ROOT/INSTALLED")"; fi
+L=$(launchctl print "gui/$(id -u)/%s" 2>/dev/null)
+if [ -n "$L" ]; then echo "agent=loaded"; echo "$L" | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/pid=\1/p' | head -1; else echo "agent=none"; fi
+echo "rdma=$(rdma_ctl status 2>/dev/null | head -1)"
+if ifconfig bridge0 >/dev/null 2>&1; then
+  echo "bridge0=present"
+  echo "bridge0_members=$(ifconfig bridge0 2>/dev/null | awk '/member:/ {printf "%%s ", $2}')"
+else echo "bridge0=absent"; fi
+echo "tb_service=$(networksetup -getnetworkserviceenabled 'Thunderbolt Bridge' 2>/dev/null | head -1)"
+echo "mem_total=$(sysctl -n hw.memsize 2>/dev/null)"
+echo "mem_free_pages=$(vm_stat 2>/dev/null | awk '/page size of/ {ps=$8} /Pages free/ {f=$3} /Pages inactive/ {i=$3} /Pages speculative/ {s=$3} END {gsub(/\./,"",f); gsub(/\./,"",i); gsub(/\./,"",s); print (f+i+s)*ps}')"
+if [ -n %s ]; then if ifconfig 2>/dev/null | grep -q "inet %s "; then echo "tb_ip_up=yes"; else echo "tb_ip_up=no"; fi; fi
+for p in %s; do if lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1; then echo "port_$p=busy"; else echo "port_$p=free"; fi; done
+for p in %s; do if lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1; then echo "darkbloom_$p=listening"; else echo "darkbloom_$p=down"; fi; done
+if pgrep -x darkbloom >/dev/null 2>&1; then echo "darkbloom_proc=running"; else echo "darkbloom_proc=stopped"; fi
+if [ -d %s ]; then echo "models_dir=exists"; else echo "models_dir=missing"; fi
+''' % (root, LABEL, tb, (n.get("tb_ip") or "").replace(".", r"\."), ports, dports, sh_path(models_dir(cfg, n)))
+
+
+def probe(cfg, n):
+    rc, out, err = run_on(n, probe_script(cfg, n), timeout=40)
+    if rc != 0 and not out:
+        return {"reachable": False, "error": (err.strip() or "rc=%s" % rc)[:200]}
+    d = kv(out)
+    d["reachable"] = True
+    return d
+
+
+# ------------------------------------------------------------------------------------------------------ HTTP (GET only)
+
+def http_get(url, timeout=5):
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "null")
+
+
+def api_url(cfg, n):
+    return "http://%s:%d" % (addr(n, "api") if n.get("local") else addr(n, "tb"), api_port(cfg, n))
+
+
+def try_get(url, timeout=5):
+    try:
+        return http_get(url, timeout), None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, str(getattr(e, "reason", e))[:120]
+
+
+def cluster_view(cfg, nodes):
+    """Ask running nodes' APIs (queue host first). Returns the first good view plus per-node node_id/reachability."""
+    ids, reach, view = {}, {}, None
+    for n in nodes:
+        nid, err = try_get(api_url(cfg, n) + "/node_id", 4)
+        reach[n["name"]] = nid is not None
+        if nid is not None:
+            ids[n["name"]] = nid
+            if view is None:
+                st, _ = try_get(api_url(cfg, n) + "/state", 8)
+                if isinstance(st, dict):
+                    view = st
+    summary = None
+    if view is not None:
+        topo = view.get("topology") or {}
+        nid_to_name = {v: k for k, v in ids.items()}
+        conns = []
+        for src, dsts in (topo.get("connections") or {}).items():
+            for dst, edges in (dsts or {}).items():
+                for e in edges or []:
+                    kind = "rdma" if ("sourceRdmaIface" in e or "source_rdma_iface" in e) else "socket"
+                    conns.append({"src": nid_to_name.get(src, src[:8]), "dst": nid_to_name.get(dst, dst[:8]), "kind": kind})
+        peers = list(topo.get("nodes") or [])
+        rdma_pairs = {frozenset((c["src"], c["dst"])) for c in conns if c["kind"] == "rdma"}
+        n_peers = len(peers)
+        need = n_peers * (n_peers - 1) // 2
+        summary = {
+            "peers": n_peers,
+            "connections": conns,
+            "rdma_pairs": len(rdma_pairs),
+            "rdma_full_mesh": n_peers >= 2 and len(rdma_pairs) >= need,
+            "instances": len(view.get("instances") or {}),
+            "node_rdma_ctl": {nid_to_name.get(k, k[:8]): (v or {}).get("enabled") for k, v in (view.get("nodeRdmaCtl") or view.get("node_rdma_ctl") or {}).items()},
+            "thunderbolt_bridge": {nid_to_name.get(k, k[:8]): (v or {}).get("enabled") for k, v in (view.get("nodeThunderboltBridge") or view.get("node_thunderbolt_bridge") or {}).items()},
+        }
+    return reach, ids, summary
+
+
+# ------------------------------------------------------------------------------------------------------------ status
+
+def cmd_status(cfg, args):
+    nodes_cfg = cfg["nodes"]
+    act = active_nodes(cfg, args.node)
+    rows = []
+    for n in nodes_cfg:
+        if not n.get("host") or n.get("disabled") or (args.node and n["name"] not in args.node):
+            rows.append({"name": n["name"], "configured": bool(n.get("host")), "active": False})
+            continue
+        p = probe(cfg, n)
+        row = {"name": n["name"], "configured": True, "active": True, "reachable": p.get("reachable", False),
+               "models_dir": models_dir(cfg, n)}
+        if not row["reachable"]:
+            row["error"] = p.get("error")
+        else:
+            info = dict(x.split("=", 1) for x in p.get("installed_info", "").split(",") if "=" in x)
+            row.update({
+                "installed": p.get("exo_bin") == "yes" and bool(info),
+                "version": info.get("tag"),
+                "version_ok": info.get("tag") == cfg["version"],
+                "running": p.get("agent") == "loaded" and bool(p.get("pid")),
+                "pid": int(p["pid"]) if p.get("pid", "").isdigit() else None,
+                "macos": p.get("macos"), "macos_build": p.get("build"),
+                "rdma_ctl": p.get("rdma") or None,
+                "darkbloom": p.get("darkbloom_proc"),
+            })
+        rows.append(row)
+    reach, ids, summary = cluster_view(cfg, [n for n in act if next((r for r in rows if r["name"] == n["name"]), {}).get("running")])
+    for r in rows:
+        if r.get("active"):
+            r["api_reachable"] = reach.get(r["name"], False)
+            r["node_id"] = ids.get(r["name"])
+    running = [r for r in rows if r.get("active") and r.get("running")]
+    n_act = len([r for r in rows if r.get("active")])
+    peers = (summary or {}).get("peers", 0)
+    if not running:
+        state = "down"
+    elif len(running) == n_act and all(r.get("api_reachable") for r in running) and peers >= n_act:
+        state = "up"
+    else:
+        state = "partial"
+    api = None
+    for n in act:
+        if reach.get(n["name"]):
+            api = api_url(cfg, n)
+            break
+    out = {"ok": True, "state": state, "exo_version": cfg["version"], "api_url": api, "downloads": "disabled",
+           "nodes": rows, "cluster": summary}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print("exo-cluster %s  state=%s  api=%s  downloads=disabled" % (cfg["version"], state, api or "-"))
+        for r in rows:
+            if not r.get("active"):
+                print("  %-8s %s" % (r["name"], "not configured (host null)" if not r["configured"] else "skipped"))
+            elif not r["reachable"]:
+                print("  %-8s UNREACHABLE %s" % (r["name"], r.get("error", "")))
+            else:
+                print("  %-8s installed=%s version=%s running=%s api=%s macOS=%s (%s) rdma_ctl=%s darkbloom=%s" % (
+                    r["name"], r["installed"], r["version"], r["running"], r.get("api_reachable"), r["macos"],
+                    r["macos_build"], r["rdma_ctl"], r["darkbloom"]))
+        if summary:
+            kinds = ", ".join("%s>%s:%s" % (c["src"], c["dst"], c["kind"]) for c in summary["connections"]) or "none"
+            print("  cluster: peers=%d links=[%s] rdma_full_mesh=%s instances=%d" % (
+                summary["peers"], kinds, summary["rdma_full_mesh"], summary["instances"]))
+    return OK if state == "up" else NOTREADY
+
+
+# --------------------------------------------------------------------------------------------------------- install
+
+def install_build_script(cfg):
+    root = sh_path(cfg["root"])
+    return r'''set -e
+ROOT=%s
+mkdir -p "$ROOT"
+cd "$ROOT"
+[ -d src ] || git clone --depth 1 --branch %s https://github.com/exo-explore/exo src
+cd src
+[ -d dashboard/build ] || (cd dashboard && npm install --no-audit --no-fund && npm run build)
+export UV_PYTHON_INSTALL_DIR="$ROOT/python"
+export SDKROOT=%s
+# mlx comes from PyPI (prebuilt Metal kernels). exo's pinned mlx fork needs Apple's Metal Toolchain to build, which is
+# not installed; see the owner steps in the report. The macOS 27 SDK breaks the exo bindings' dyld load, hence SDKROOT.
+uv sync --python 3.13 --no-install-package mlx
+uv pip install --python .venv/bin/python "mlx==%s" "mlx-metal==%s"
+.venv/bin/python -c "import exo_pyo3_bindings, mlx.core as mx; print('import ok mlx', mx.__version__)"
+.venv/bin/exo --help >/dev/null
+mkdir -p "$ROOT/bin" "$ROOT/logs" "$ROOT/launchd"
+cp "$(command -v uv)" "$ROOT/bin/uv"
+echo "tag=%s version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1) mlx=pypi-%s sdkroot=%s" > "$ROOT/INSTALLED"
+echo build-done
+''' % (root, shlex.quote(cfg["version"]), shlex.quote(cfg["sdkroot"]), cfg["mlx_pypi_version"], cfg["mlx_pypi_version"],
+       cfg["version"], cfg["mlx_pypi_version"], cfg["sdkroot"])
+
+
+def node_by_name(cfg, name):
+    for n in cfg["nodes"]:
+        if n["name"] == name:
+            return n
+    raise Fail("unknown node %s" % name)
+
+
+def cmd_install(cfg, args):
+    act = active_nodes(cfg, args.node)
+    build = node_by_name(cfg, cfg["build_node"])
+    results, rc = [], OK
+    rsync_bin = os.environ.get("EXO_CLUSTER_RSYNC", "rsync")
+    for n in act:
+        p = probe(cfg, n)
+        if not p.get("reachable"):
+            results.append({"node": n["name"], "action": "unreachable", "error": p.get("error")})
+            rc = NOTREADY
+            continue
+        have = "tag=%s " % cfg["version"] in (p.get("installed_info", "").replace(",", " ") + " ") and p.get("exo_bin") == "yes"
+        if have:
+            results.append({"node": n["name"], "action": "already installed", "version": cfg["version"]})
+            continue
+        if n["name"] == build["name"]:
+            plan = "build from source on %s (clone %s, dashboard, uv sync, mlx from PyPI)" % (n["name"], cfg["version"])
+            if not args.apply:
+                results.append({"node": n["name"], "action": "would " + plan})
+                continue
+            r, out, err = run_on(n, install_build_script(cfg), timeout=3000)
+            ok = r == 0 and "build-done" in out
+            results.append({"node": n["name"], "action": "built" if ok else "build failed", "detail": (err or out)[-400:] if not ok else ""})
+            rc = rc if ok else NOTREADY
+        else:
+            plan = "rsync %s (src, python, bin) from %s, then verify" % (cfg["root"], build["name"])
+            if not args.apply:
+                results.append({"node": n["name"], "action": "would " + plan})
+                continue
+            bp = probe(cfg, build)
+            if bp.get("exo_bin") != "yes":
+                results.append({"node": n["name"], "action": "skipped: build node %s has no exo yet (install it first)" % build["name"]})
+                rc = NOTREADY
+                continue
+            ok, detail = push_tree(cfg, build, n, rsync_bin)
+            results.append({"node": n["name"], "action": "copied" if ok else "copy failed", "detail": detail})
+            rc = rc if ok else NOTREADY
+    if args.json:
+        print(json.dumps({"ok": rc == OK, "apply": args.apply, "results": results}, indent=2))
+    else:
+        print("exo-cluster install (%s)" % ("APPLY" if args.apply else "dry run, pass --apply to do it"))
+        for r in results:
+            print("  %-8s %s %s" % (r["node"], r["action"], r.get("detail", "") or r.get("error", "")))
+    return rc
+
+
+def push_tree(cfg, build, n, rsync_bin):
+    """Copy the built tree to node n. Both Macs share the same $HOME path, so the venv (absolute paths) keeps working."""
+    if not build.get("local"):
+        return False, "build node must be the machine running exo-cluster"
+    root = abs_path(build, cfg["root"])
+    ssh = [os.environ.get("EXO_CLUSTER_SSH", "ssh"), "-o", "BatchMode=yes"]
+    if n.get("key"):
+        ssh += ["-i", expand(n["key"]), "-o", "IdentitiesOnly=yes"]
+    if n.get("host_key_alias"):
+        ssh += ["-o", "HostKeyAlias=" + n["host_key_alias"]]
+    dest = "%s@%s:%s/" % (n.get("user", "owner"), n["host"], abs_path(n, cfg["root"]))
+    mk = "mkdir -p %s\n" % sh_path(cfg["root"])
+    r, _, err = run_on(n, mk)
+    if r != 0:
+        return False, "mkdir failed: " + err.strip()[:200]
+    cmd = [rsync_bin, "-a", "--delete", "--exclude", "node_modules", "--exclude", "/src/.git", "--exclude", "/src/rust/target",
+           "--exclude", "/models", "--exclude", "/logs", "--exclude", "/launchd", "-e", " ".join(shlex.quote(x) for x in ssh),
+           root + "/", dest]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        return False, "rsync rc=%d %s" % (p.returncode, p.stderr.strip()[-200:])
+    ver = r'''set -e
+ROOT=%s
+mkdir -p "$ROOT/logs" "$ROOT/launchd"
+"$ROOT/src/.venv/bin/exo" --help >/dev/null
+"$ROOT/src/.venv/bin/python" -c "import exo_pyo3_bindings, mlx.core as mx; print('import ok mlx', mx.__version__)"
+''' % sh_path(cfg["root"])
+    r, out, err = run_on(n, ver, timeout=120)
+    if r != 0:
+        return False, "verify failed: " + (err or out).strip()[-200:]
+    return True, out.strip()
+
+
+# ---------------------------------------------------------------------------------------------------------- up/down
+
+def agent_plist(cfg, n, act):
+    root = abs_path(n, cfg["root"])
+    mdir = abs_path(n, models_dir(cfg, n))
+    peers = ["/ip4/%s/tcp/%d" % (addr(o), lp_port(cfg, o)) for o in act if o["name"] != n["name"]]
+    argv = [root + "/src/.venv/bin/exo", "--offline", "--no-downloads", "--api-port", str(api_port(cfg, n)),
+            "--libp2p-port", str(lp_port(cfg, n))]
+    if peers:
+        argv += ["--bootstrap-peers", ",".join(peers)]
+    env = {
+        "HOME": node_home(n),
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "EXO_OFFLINE": "true", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
+        "EXO_LIBP2P_NAMESPACE": cfg["namespace"], "EXO_DEFAULT_MODELS_DIR": mdir,
+    }
+    ro = n.get("read_only_models_dirs")
+    if ro:
+        env["EXO_MODELS_READ_ONLY_DIRS"] = ":".join(ro)
+    pl = {"Label": LABEL, "ProgramArguments": argv, "EnvironmentVariables": env, "RunAtLoad": True, "KeepAlive": False,
+          "WorkingDirectory": root + "/src", "ProcessType": "Interactive",
+          "StandardOutPath": root + "/logs/exo.out.log", "StandardErrorPath": root + "/logs/exo.err.log"}
+    return plistlib.dumps(pl).decode(), root + "/launchd/" + LABEL + ".plist"
+
+
+def cmd_up(cfg, args):
+    act = active_nodes(cfg, args.node)
+    if not act:
+        raise Fail("no configured nodes")
+    results, rc = [], OK
+    started = []
+    for n in act:
+        p = probe(cfg, n)
+        if not p.get("reachable"):
+            results.append({"node": n["name"], "action": "unreachable", "error": p.get("error")})
+            rc = NOTREADY
+            continue
+        if p.get("exo_bin") != "yes":
+            results.append({"node": n["name"], "action": "not installed (run install --apply)"})
+            rc = NOTREADY
+            continue
+        if p.get("agent") == "loaded":
+            results.append({"node": n["name"], "action": "already running"})
+            started.append(n)
+            continue
+        if p.get("port_%d" % api_port(cfg, n)) == "busy" or p.get("port_%d" % lp_port(cfg, n)) == "busy":
+            results.append({"node": n["name"], "action": "port busy (api %d / libp2p %d), not starting" % (api_port(cfg, n), lp_port(cfg, n))})
+            rc = NOTREADY
+            continue
+        text, path = agent_plist(cfg, n, act)
+        if not args.apply:
+            results.append({"node": n["name"], "action": "would write %s and launchctl bootstrap" % path,
+                            "argv": plistlib.loads(text.encode())["ProgramArguments"][1:]})
+            continue
+        script = r'''set -e
+P=%s
+mkdir -p "$(dirname "$P")" "$(dirname "$P")/../logs"
+cat > "$P" <<'PLIST_EOF'
+%s
+PLIST_EOF
+U=$(id -u)
+launchctl bootout "gui/$U/%s" 2>/dev/null || true
+launchctl bootstrap "gui/$U" "$P"
+echo started
+''' % (shlex.quote(path), text.rstrip("\n"), LABEL)
+        r, out, err = run_on(n, script, timeout=60)
+        if r == 0 and "started" in out:
+            results.append({"node": n["name"], "action": "started"})
+            started.append(n)
+        else:
+            results.append({"node": n["name"], "action": "start failed", "detail": (err or out).strip()[-300:]})
+            rc = NOTREADY
+    url, peers = None, 0
+    if args.apply and started:
+        deadline = time.time() + args.wait
+        want = len(started)
+        while True:
+            reach, ids, summary = cluster_view(cfg, started)
+            peers = (summary or {}).get("peers", 0)
+            if peers >= want and all(reach.get(n["name"]) for n in started):
+                break
+            if time.time() >= deadline:
+                rc = NOTREADY
+                break
+            time.sleep(min(3, args.poll))
+        for n in started:
+            if reach.get(n["name"]):
+                url = api_url(cfg, n)
+                break
+    out = {"ok": rc == OK, "apply": args.apply, "results": results, "api_url": url, "peers": peers,
+           "downloads": "disabled"}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print("exo-cluster up (%s)" % ("APPLY" if args.apply else "dry run, pass --apply to start"))
+        for r in results:
+            print("  %-8s %s %s" % (r["node"], r["action"], r.get("detail", "") or r.get("error", "")))
+        if args.apply:
+            print("  discovery: %d peer(s) seen%s" % (peers, "" if rc == OK else " (TIMED OUT)"))
+            print("  api_url: %s" % (url or "-"))
+    return rc
+
+
+def cmd_down(cfg, args):
+    results, rc = [], OK
+    for n in active_nodes(cfg, args.node):
+        root = cfg["root"]
+        p = probe(cfg, n)
+        if not p.get("reachable"):
+            results.append({"node": n["name"], "action": "unreachable", "error": p.get("error")})
+            rc = NOTREADY
+            continue
+        if not args.apply:
+            results.append({"node": n["name"], "action": "would bootout %s and delete its plist (agent loaded: %s)" % (LABEL, p.get("agent") == "loaded")})
+            continue
+        script = r'''U=$(id -u)
+launchctl bootout "gui/$U/%s" 2>/dev/null || true
+rm -f %s/launchd/%s.plist
+for i in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$U/%s" >/dev/null 2>&1 || break; sleep 1; done
+if launchctl print "gui/$U/%s" >/dev/null 2>&1; then echo still-loaded; else echo stopped; fi
+''' % (LABEL, sh_path(root), LABEL, LABEL, LABEL)
+        r, out, err = run_on(n, script, timeout=60)
+        if "stopped" in out:
+            results.append({"node": n["name"], "action": "stopped"})
+        else:
+            results.append({"node": n["name"], "action": "stop failed", "detail": (err or out).strip()[-200:]})
+            rc = NOTREADY
+    if args.json:
+        print(json.dumps({"ok": rc == OK, "apply": args.apply, "results": results}, indent=2))
+    else:
+        print("exo-cluster down (%s)" % ("APPLY" if args.apply else "dry run, pass --apply to stop"))
+        for r in results:
+            print("  %-8s %s %s" % (r["node"], r["action"], r.get("detail", "") or r.get("error", "")))
+    return rc
+
+
+# ------------------------------------------------------------------------------------------------------------ doctor
+
+def cmd_doctor(cfg, args):
+    act = active_nodes(cfg, args.node)
+    checks = []
+
+    def add(level, name, msg):
+        checks.append({"level": level, "check": name, "detail": msg})
+
+    probes = {}
+    for n in act:
+        probes[n["name"]] = probe(cfg, n)
+        if not probes[n["name"]].get("reachable"):
+            add("fail", "reachable:" + n["name"], probes[n["name"]].get("error", "unreachable"))
+    ok_nodes = [n for n in act if probes[n["name"]].get("reachable")]
+    if len(act) < 2:
+        add("fail", "nodes", "need at least 2 configured nodes, have %d" % len(act))
+    for n in cfg["nodes"]:
+        if not n.get("host"):
+            add("info", "node:" + n["name"], "not configured (host null); fill it in once the Mac is set up")
+    builds = {n["name"]: (probes[n["name"]].get("macos"), probes[n["name"]].get("build")) for n in ok_nodes}
+    if len(set(builds.values())) > 1:
+        add("fail", "macos-build", "builds differ: " + ", ".join("%s=%s(%s)" % (k, v[0], v[1]) for k, v in builds.items()) + " (exo wants the exact same build, beta numbers included)")
+    elif builds:
+        v = next(iter(builds.values()))
+        add("ok", "macos-build", "all nodes on macOS %s (%s)" % v)
+    for n in ok_nodes:
+        p, nm = probes[n["name"]], n["name"]
+        r = (p.get("rdma") or "").lower()
+        if "enabled" in r and "disabled" not in r:
+            add("ok", "rdma:" + nm, "rdma_ctl status: enabled")
+        else:
+            add("warn", "rdma:" + nm, "rdma_ctl status: %r. RDMA/jaccl needs it enabled from Recovery (owner step); exo falls back to the ring backend over TCP" % (p.get("rdma") or "unavailable"))
+        if p.get("bridge0") == "present":
+            add("warn", "tb-bridge:" + nm, "bridge0 exists (members: %s) and Thunderbolt Bridge service is %r; exo wants it off for RDMA discovery (owner step, this tool will not change it)" % (p.get("bridge0_members", "").strip() or "none", p.get("tb_service") or "unknown"))
+        else:
+            add("ok", "tb-bridge:" + nm, "no Thunderbolt Bridge interface")
+        if n.get("tb_ip"):
+            add("ok" if p.get("tb_ip_up") == "yes" else "fail", "tb-ip:" + nm, "%s %s on this node" % (n["tb_ip"], "is configured" if p.get("tb_ip_up") == "yes" else "NOT configured (cable missing or link down)"))
+        try:
+            tot, free = int(p.get("mem_total", 0)), int(float(p.get("mem_free_pages") or 0))
+            cap = tot * 0.75
+            add("ok" if free > 0.25 * tot else "warn", "memory:" + nm, "%.0f GB total, ~%.0f GB free/inactive now, exo's default GPU cap ~%.0f GB (75%%)" % (tot / 2**30, free / 2**30, cap / 2**30))
+        except ValueError:
+            add("warn", "memory:" + nm, "could not read memory")
+        add("info", "darkbloom:" + nm, "process %s; this tool never stops it. Stop it (bloom-mode) before loading a big model, its models hold GPU memory" % p.get("darkbloom_proc"))
+        for pt in (api_port(cfg, n), lp_port(cfg, n)):
+            if p.get("port_%d" % pt) == "busy" and p.get("agent") != "loaded":
+                add("fail", "port:%s:%d" % (nm, pt), "port %d in use by something other than exo" % pt)
+        if p.get("exo_bin") != "yes":
+            add("warn", "install:" + nm, "exo not installed (exo-cluster install --apply)")
+        if p.get("models_dir") != "exists":
+            add("info", "models-dir:" + nm, "%s does not exist yet (created when weights are staged)" % models_dir(cfg, n))
+    # reachability over Thunderbolt between pairs, from the queue host
+    local = next((n for n in ok_nodes if n.get("local")), None)
+    if local:
+        for o in ok_nodes:
+            if o is local or not o.get("tb_ip"):
+                continue
+            pr = subprocess.run(["ping", "-c", "1", "-t", "2", o["tb_ip"]], capture_output=True, text=True)
+            add("ok" if pr.returncode == 0 else "fail", "ping-tb:%s>%s" % (local["name"], o["name"]), "%s %s" % (o["tb_ip"], "answers" if pr.returncode == 0 else "does not answer"))
+    n_act = len(ok_nodes)
+    if n_act >= 3:
+        add("info", "cabling", "%d nodes need %d Thunderbolt links (full mesh) for RDMA; verify with `status` once up (rdma_full_mesh)" % (n_act, n_act * (n_act - 1) // 2))
+    elif n_act == 2:
+        add("info", "cabling", "2 nodes: one direct Thunderbolt 5 cable. On a Mac Studio do not use the port next to the Ethernet jack")
+    rc = NOTREADY if any(c["level"] == "fail" for c in checks) else OK
+    if args.json:
+        print(json.dumps({"ok": rc == OK, "checks": checks}, indent=2))
+    else:
+        print("exo-cluster doctor")
+        for c in checks:
+            print("  [%-4s] %-22s %s" % (c["level"], c["check"], c["detail"]))
+    return rc
+
+
+# ------------------------------------------------------------------------------------------------------------- place
+
+def cmd_place(cfg, args):
+    if not args.dry_run:
+        raise Fail("place only supports --dry-run for now (no instances may be created)")
+    reach_node = None
+    for n in active_nodes(cfg, args.node):
+        nid, _ = try_get(api_url(cfg, n) + "/node_id", 4)
+        if nid is not None:
+            reach_node = n
+            break
+    if reach_node is None:
+        raise Fail("no exo API reachable; run `exo-cluster up --apply` first")
+    base = api_url(cfg, reach_node)
+    models, err = try_get(base + "/models", 10)
+    known = {m.get("id") for m in (models or {}).get("data", [])} if isinstance(models, dict) else set()
+    if args.model not in known and not args.allow_metadata_fetch:
+        msg = ("%s has no model card in exo, so a preview would make exo fetch config/size metadata from the Hub (no weights, "
+               "but it is network traffic and it saves a custom card). Re-run with --allow-metadata-fetch to permit that, or "
+               "drop a card toml into exo's custom_model_cards dir." % args.model)
+        if args.json:
+            print(json.dumps({"ok": False, "error": "no-model-card", "detail": msg}))
+        else:
+            print(msg)
+        return ERR
+    q = urllib.request.quote(args.model, safe="")
+    data, err = try_get(base + "/instance/previews?model_id=" + q, 60)
+    if data is None:
+        raise Fail("preview failed: %s" % err)
+    rows = []
+    for pv in data.get("previews", []):
+        inst = pv.get("instance") or {}
+        meta = next(iter(inst.values()), {}) if isinstance(inst, dict) and len(inst) == 1 else inst
+        rows.append({"sharding": pv.get("sharding"), "backend": pv.get("instance_meta") or pv.get("instanceMeta"),
+                     "error": pv.get("error"), "memory_delta_by_node": pv.get("memory_delta_by_node"),
+                     "nodes": sorted((meta.get("shardAssignments") or meta.get("shard_assignments") or {}).get("nodeToRunner", {}).keys()) if isinstance(meta, dict) else None})
+    good = [r for r in rows if not r["error"]]
+    out = {"ok": True, "model": args.model, "api_url": base, "dry_run": True, "valid_placements": len(good), "previews": rows}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print("placement preview for %s via %s (nothing created, nothing downloaded)" % (args.model, base))
+        for r in rows:
+            print("  %-9s %-9s %s" % (r["sharding"], r["backend"], ("ERROR " + r["error"][:90]) if r["error"] else "ok mem_delta=%s" % r["memory_delta_by_node"]))
+        print("  %d valid placement(s)" % len(good))
+    return OK
+
+
+def cmd_config(cfg, args):
+    print(json.dumps(cfg, indent=2))
+    return OK
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="exo-cluster", description=__doc__.split("\n\n")[0],
+                                 epilog=__doc__.split("\n\n", 1)[1], formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, apply=False, json_=True):
+        p.add_argument("--node", action="append", help="limit to this node (repeatable)")
+        if json_:
+            p.add_argument("--json", action="store_true")
+        if apply:
+            p.add_argument("--apply", action="store_true", help="actually do it (default is a dry run)")
+        return p
+
+    common(sub.add_parser("config"), json_=False).set_defaults(fn=cmd_config)
+    common(sub.add_parser("install"), apply=True).set_defaults(fn=cmd_install)
+    common(sub.add_parser("status")).set_defaults(fn=cmd_status)
+    u = common(sub.add_parser("up"), apply=True)
+    u.add_argument("--wait", type=int, default=90, help="seconds to wait for discovery")
+    u.add_argument("--poll", type=int, default=3)
+    u.set_defaults(fn=cmd_up)
+    common(sub.add_parser("down"), apply=True).set_defaults(fn=cmd_down)
+    common(sub.add_parser("doctor")).set_defaults(fn=cmd_doctor)
+    pl = common(sub.add_parser("place"))
+    pl.add_argument("model")
+    pl.add_argument("--dry-run", action="store_true")
+    pl.add_argument("--allow-metadata-fetch", action="store_true")
+    pl.set_defaults(fn=cmd_place)
+    args = ap.parse_args(argv)
+    try:
+        cfg = DEFAULT_CONFIG if (args.cmd == "config" and not Path(expand(args.config or CONFIG_PATH)).exists()) else load_config(args.config)
+        return args.fn(cfg, args)
+    except Fail as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(e)}))
+        else:
+            print("exo-cluster: %s" % e, file=sys.stderr)
+        return USAGE if "config" in str(e) else ERR
+    except KeyboardInterrupt:
+        return ERR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

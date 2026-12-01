@@ -6750,6 +6750,58 @@ def _bloomgauge_hook_remote(state, pk, now, post=None):
     return work
 
 
+def _cluster_lease_mod():
+    """cluster_lease imported lazily; None on any import problem (the queue then runs as if the lease were off)."""
+    try:
+        _dir = str(Path(__file__).resolve().parent)
+        if _dir not in sys.path:
+            sys.path.insert(0, _dir)
+        import cluster_lease
+        return cluster_lease
+    except Exception:
+        return None
+
+
+def cluster_lease_hook(state, now=None):
+    """Queue cluster lease (cluster_lease.py), once per tick. Mode off (the default): returns at once, nothing read
+    or written. Shadow: decides and logs. On: pairs/unpairs the Studios in the background. Never raises."""
+    try:
+        cl = _cluster_lease_mod()
+        if cl is None or cl.bp.control_mode() == "off":
+            return None
+        if queue_config.agent_url():
+            return None        # a queue away from the Mac cannot ssh to the Studios with its keys
+        return cl.hook(state.get("jobs", []), now, locked=_STATE_LOCK_DEPTH > 0)
+    except Exception as e:
+        print(f"[queue] cluster-lease: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
+def _cluster_route(model):
+    """The cluster API route for a pair-only model while the pair serves it (mode on), else None."""
+    cl = _cluster_lease_mod()
+    try:
+        return cl.route(model) if cl is not None else None
+    except Exception:
+        return None
+
+
+def _cluster_held(model):
+    cl = _cluster_lease_mod()
+    try:
+        return bool(cl is not None and cl.held(model))
+    except Exception:
+        return False
+
+
+def _cluster_lane(url):
+    cl = _cluster_lease_mod()
+    try:
+        return cl.route_for_url(url) if cl is not None else None
+    except Exception:
+        return None
+
+
 def bloomgauge_hook(state, pk, now=None, bgt=None):
     """Queue-driven BloomGauge control hook, called once per daemon tick right after the plan-key
     map (design: queue_bloomgauge_control_design.md, 2026-10-31). bgt is the bloomgauge_tick module
@@ -13338,7 +13390,10 @@ def _build_cmd(job, host_url):
             raise ValueError(f"job {job.get('id')} names non-allowlisted runner {runner!r} "
                              f"(allowed: {sorted(ALLOWED_RUNNERS)}) -- refusing to launch it")
         _rm = job["model"]
-        if _is_darkbloom_host(host_url):
+        _cl = _cluster_lane(host_url)
+        if _cl:
+            _rm = _cl["model"]
+        elif _is_darkbloom_host(host_url):
             _rm = (prompt_db_model() or _darkbloom_model(job["model"])) if _is_prompt_job(job) \
                 else _darkbloom_model(job["model"])
         return ["python3", runner,
@@ -13351,9 +13406,9 @@ def _build_cmd(job, host_url):
     cmd = [
         "python3", str(WORKER_PATH),
         # DARKBLOOM: legacy Ollama tags are rewritten to the model Darkbloom serves.
-        "--model", (_darkbloom_model(job["model"])
+        "--model", ((_cluster_lane(host_url) or {}).get("model") or (_darkbloom_model(job["model"])
                     if _is_darkbloom_host(host_url)
-                    else job["model"]),
+                    else job["model"])),
         "--host", host_url,
         "--cwd", job["cwd"],
         # --task stays even for resume relaunches: the worker's argparse still REQUIRES it
@@ -13403,7 +13458,7 @@ def _build_cmd(job, host_url):
     # rather than only through a bake-off script that passed --api openai by hand.
     _bonsai = _bonsai_url()
     api = ("openai" if (_bonsai is not None and host_url == _bonsai)
-           or _is_darkbloom_host(host_url)
+           or _is_darkbloom_host(host_url) or _cluster_lane(host_url)
            else job.get("api"))
     if api and api != "ollama":
         cmd += ["--api", api]
@@ -13801,6 +13856,11 @@ def _candidate_lanes(job, w):
         return [_u] if _u else []
     if _is_prompt_job(job):
         return _prompt_lanes(w)
+    # CLUSTER LEASE (cluster-control.mode on only): a model that needs both Studios holds until the pair serves
+    # it, then runs on the pair's API. Mode off/shadow: this branch never fires.
+    if job.get("model") and (_cluster_held(job.get("model")) or _cluster_route(job.get("model"))):
+        _cr = _cluster_route(job.get("model"))
+        return [_cr["base"]] if _cr else []
     # DARKBLOOM: auto/studio/darkbloom all resolve to the one local lane, ahead of
     # every Ollama-shaped decision below (the llama-server bypass and Studio's
     # native Ollama are retired from routing). Unraid and explicit URLs fall through.
@@ -16745,6 +16805,7 @@ def cmd_run(args):
             _pk = _plan_key_map(state["jobs"])
             _now = time.time()
             bloomgauge_hook(state, _pk, _now)
+            cluster_lease_hook(state, _now)
             # STICKY focus state: {"key": <bundle>, "empty_since": <ts|None>}. Persisted
             # so the active bundle survives the author/gate gap where it has NO job in the
             # queue (its next slice is still being authored). Migrate the old {key: ts}.
@@ -17304,6 +17365,16 @@ def cmd_run(args):
                     if _dbw is not None:
                         _job_wait[job["id"]] = _dbw
                         continue
+                # CLUSTER LEASE: the pair's API must answer before a launch; a miss is a wait, never a failure.
+                elif _cluster_lane(chosen):
+                    _cr = _cluster_lane(chosen)
+                    try:
+                        _cl_ok = _cluster_lease_mod().bp.api_probe(_cr["base"], _cr["api_key"], timeout=3)
+                    except Exception:
+                        _cl_ok = False
+                    if not _cl_ok:
+                        _job_wait[job["id"]] = wait_note("cluster-api", "cluster API not answering")
+                        continue
                 # BONSAI: health-check ONLY. This server lives on another box and
                 # is not ours to start, stop or evict -- deliberately unlike both
                 # branches above. If it is down we fail the job with a message
@@ -17454,6 +17525,9 @@ def cmd_run(args):
                     _env = {**os.environ, "OLLAMA_DISPATCH_VIA_QUEUE": job["id"],
                             "OLLAMA_DISPATCH_ATTEMPT": _att_id}     # conformance records are keyed by (job, attempt)
                     _env.update(job_env_overrides(job))
+                    _crl = _cluster_lane(chosen)
+                    if _crl:                       # the worker reads its Darkbloom endpoint from these (queue_config)
+                        _env.update({"DARKBLOOM_BASE_URL": _crl["base"], "DARKBLOOM_API_KEY": str(_crl["api_key"] or "")})
                     proc = subprocess.Popen(cmd, cwd=job["cwd"], stdout=logf,
                                             stderr=subprocess.STDOUT, env=_env, pass_fds=_pass_fds)
                     _pass_fds = _close_fds(_pass_fds)

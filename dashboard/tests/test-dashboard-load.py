@@ -97,7 +97,7 @@ HEAVY += [("/api/jobs", "jobs"), ("/api/runs/tree", "tree"), ("/api/bundle-histo
 # cheap/other routes: timed warm but not single-flight-asserted
 CHEAP = ["/", "/api/queue-wait", "/api/bundle-verdicts", "/api/cpu-lane", "/api/jobs/abcdef123456/gate", "/api/jobs/abcdef123456/livelog"]
 # routes that shell out to a child / external system: timed by their own tests, deliberately not here
-EXEMPT = {"/api/handoff"}
+EXEMPT = {"/api/handoff", "/api/cluster"}   # /api/cluster asks the Mac agent (or the lease file)
 
 api.Handler.log_message = lambda self, *a, **k: None
 api.Handler._cpu_lane = lambda self, method: self._text("lane-ok", 200)
