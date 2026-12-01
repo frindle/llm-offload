@@ -148,6 +148,37 @@ class Conditions(Base):
         self.assertNotIn(HOST_A, blob)
         self.assertNotIn(HOST_B, blob)
 
+    def test_host_id_change_ends_once_paged_and_the_new_host_is_connected(self):
+        self.warm()
+        (self.sb / "agent/enroll.json").write_text(json.dumps({"host_id": HOST_B}))
+        self.tick()
+        self.tick(NOW + 60)
+        self.assertEqual(self.titles(), ["Sandbox: Sandbox host ID changed"])   # no repeat, no "cleared" page
+        st = self.state()
+        self.assertNotIn("host_changed_at", st)
+        self.assertNotIn("host_id_changed", st["conds"])
+        self.assertIn(("sandbox-alert-cleared", {"condition": "host_id_changed"}), self.recs)
+        self.tick(NOW + 120)
+        self.assertEqual(len(self.pages), 1)                                     # same new host: stays quiet
+
+    def test_host_id_change_stays_while_the_new_host_has_no_session(self):
+        self.warm()
+        self.write_status(session="enrolling")
+        (self.sb / "agent/enroll.json").write_text(json.dumps({"host_id": HOST_B}))
+        self.tick()
+        self.tick(NOW + 60)
+        self.assertEqual(self.titles(), ["Sandbox: Sandbox host ID changed"])
+        self.assertIn("host_changed_at", self.state())
+        self.assertTrue(self.state()["conds"]["host_id_changed"]["active"])
+
+    def test_helper_modules_it_loads_exist(self):
+        """notify-owner.py was renamed to notify-operator.py and every page was silently dropped ("none")."""
+        import re
+        names = re.findall(r'_load_module\("\w+", "([\w.-]+)"\)', (HERE / "sandbox-watch.py").read_text())
+        self.assertIn("notify-operator.py", names)
+        for n in names:
+            self.assertTrue((HERE / n).exists(), n)
+
     def test_host_id_first_run_is_baseline_only(self):
         self.tick()
         self.assertEqual(self.pages, [])

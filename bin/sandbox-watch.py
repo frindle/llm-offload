@@ -85,6 +85,8 @@ TITLES = {
 }
 # conditions that the owner must see even though our own fix owns the marker (they are about the fix itself)
 FIX_CONDS = ("autofix_failed", "autofix_limit")
+# one-off notices: paged once (repeated only while unresolved), no "cleared" page when they end
+NOTICE_CONDS = ("host_id_changed",)
 
 
 # ---------------------------------------------------------------- small helpers
@@ -343,7 +345,13 @@ def evaluate(obs, state, now, cfg=None):
         state["host_hash"] = h
     hc = state.get("host_changed_at")
     if hc and now - hc < HOST_CHANGE_WINDOW_S:
-        act["host_id_changed"] = "enroll.json host ID differs from the one seen before (hash only)"
+        paged = (state.get("conds", {}).get("host_id_changed") or {}).get("paged_at")
+        if paged and fresh and st.get("session") == "connected":
+            state.pop("host_changed_at", None)    # the owner was told once and the new host has a session: nothing to do
+        else:
+            act["host_id_changed"] = ("enroll.json host ID differs from the one seen before (hash only): the agent "
+                                      "enrolled this Mac again as a new host. Approve it in the console if it asks; "
+                                      "the old host can then be removed there")
     # app attest
     if obs["log"]["app_attest"]:
         act["app_attest"] = "App Attest failure in agent.log with no session since"
@@ -570,9 +578,11 @@ def tick(cfg, now=None, dry_run=False, notify=None, record=None, ops=None, alive
                 if read_marker(cfg, now):
                     D("%s: cleared, cleared-note held (maintenance marker)" % c)
                     continue
-                D("%s: CLEARED, send cleared note" % c)
+                notice = c in NOTICE_CONDS
+                D("%s: CLEARED, %s" % (c, "notice done, no cleared note" if notice else "send cleared note"))
                 if not dry_run:
-                    pager("Sandbox: cleared", TITLES.get(c, c) + " is clear again.")
+                    if not notice:
+                        pager("Sandbox: cleared", TITLES.get(c, c) + " is clear again.")
                     rec("sandbox-alert-cleared", "sandbox-watch", condition=c)
             else:
                 D("%s: inactive" % c) if c in conds else None
@@ -597,7 +607,7 @@ def _save(cfg, state):
 
 def _notify(title, message):
     try:
-        return _load_module("notify_owner_sw", "notify-owner.py").notify(title, message)
+        return _load_module("notify_operator_sw", "notify-operator.py").notify(title, message)
     except Exception:
         return "none"
 
