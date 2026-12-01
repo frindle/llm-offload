@@ -191,6 +191,11 @@ class ModelGone(Exception):
     ModelNotServed, mini_ctx MINI_MODEL_ABSENT_MAX_S): infrastructure, failed fast instead of waiting days for it to return."""
 
 
+class PromptTooBig(Exception):
+    """A mini run ended because the host refused a turn as too long even after mini_ctx cut the context to its cap (exit_status
+    PromptTooLong, mini_ctx HOST PROMPT CAP): the task does not fit this host. FAIL prompt-too-long class=SIZE, never a pause."""
+
+
 class PromptFailed(Exception):
     """A mini run ended because the provider failed to generate for the same prompt again and again (exit_status PromptFails,
     mini_ctx MINI_PROMPT_FAIL_MAX): the prompt is the problem, not an outage. A normal FAIL, never a pause."""
@@ -1621,6 +1626,8 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
     ex = exit_status(traj)
     if ex == "ProviderUnavailable":
         raise ProviderDown(f"{tag or 'run'}: the provider stayed unavailable")
+    if ex == "PromptTooLong":
+        raise PromptTooBig(f"{tag or 'run'}: the host refused a turn as too long even after the context was cut to its cap")
     if ex == "PromptFails":
         raise PromptFailed(f"{tag or 'run'}: the provider failed to generate for the same prompt several times in a row")
     if ex == "ModelNotServed":
@@ -4327,7 +4334,7 @@ FAIL_CLASSES = (
                         # functions): another model attempt fails the same way; the next step is a direct fix, not a retry
                         r"phase=derive (?:mini-spec:|intake=|the diagnosis names \d+ functions)")),
     ("TEST", re.compile(r"test-gate|phase=test|test_unchanged=FAIL|red_without_fix=FAIL|no_hacks=FAIL")),
-    ("SIZE", re.compile(r"LimitsExceeded|TimeExceeded|no-time-left|timeout-total|step limit|wall-time limit")),
+    ("SIZE", re.compile(r"LimitsExceeded|TimeExceeded|no-time-left|timeout-total|step limit|wall-time limit|prompt-too-long")),
 )
 
 
@@ -11297,6 +11304,12 @@ def main(argv=None):
         return _main(argv)
     except ProviderDown as e:
         return provider_paused(e)
+    except PromptTooBig as e:  # the task does not fit the host's prompt cap: slice it or route it to a larger host, never a pause
+        _kill_children()
+        _drop_secrets()
+        print(f"[mini-runner] {e}. Waiting would not help: slice the task or run it on a host with a larger prompt cap.", flush=True)
+        print("RESULT " + tag_result(f"FAIL prompt-too-long {e}"), flush=True)
+        return RC_FAIL
     except PromptFailed as e:  # one prompt the provider cannot generate for: a failure with a clear reason, never a pause
         _kill_children()
         _drop_secrets()
@@ -11807,6 +11820,8 @@ def _self_test_gates_v2():
     assert fail_class("FAIL mode=two-phase test_unchanged=FAIL test_green=ok TEST-SUSPECT") == "TEST-SUSPECT"
     assert fail_class("FAIL mode=two-phase phase=test test-gate: x") == "TEST" and fail_class("FAIL mode=two-phase test_green=FAIL") == "MODEL"
     assert fail_class("FAIL APIConnectionError: boom") == "INFRA" and fail_class("FAIL step-2 LimitsExceeded") == "SIZE"
+    assert fail_class("FAIL prompt-too-long run: the host refused a turn as too long even after the context was cut to its cap") == "SIZE", \
+        "a task over the host's prompt cap is a size problem (slice or reroute), not the model and not infrastructure"
     assert fail_class("FAIL model-not-served") == "INFRA", "the endpoint not serving the model is infrastructure, not the model's work"
     assert fail_class("FAIL mode=auto phase=derive mini-spec: target files must all be python or all JS/TS") == "SPEC"
     assert fail_class("FAIL mode=auto phase=derive intake=not-local: x") == "SPEC"
