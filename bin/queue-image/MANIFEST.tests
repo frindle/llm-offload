@@ -289,6 +289,8 @@ test_watcher_needsinfo.py
 test_queue_config.py
 test_queue_lanes.py
 test_queue_lanes_wiring.py
+test_queue_size.py
+test_queue_size_wiring.py
 test-queue-standby.py
 test_queue_agent.py
 test-darkbloom-model-configs-remote.py

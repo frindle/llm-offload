@@ -9922,6 +9922,139 @@ def _xl_urls():
     return [(n, _xl_base(n, i)) for i, n in enumerate(_xl_enabled())]
 
 
+# SIZE ROUTING (2026-12-01, queue_size.py has the pure parts and the full description). A lane's max prompt tokens is
+# learned from a mini run's refusal log and kept in state["lane_caps"] (config default: queue_config.lane_prompt_cap_default).
+#   * launch: a job's estimate (job["est_prompt_tokens"], set at enqueue) is checked against each candidate lane's cap; a
+#     lane it does not fit is skipped, an extra Darkbloom lane that serves the job's model is added when the usual lanes
+#     are all too small, and a job no lane takes fails at once as needs-split instead of launching to fail.
+#   * mini starts with its context ceiling at the lane's cap (env MINI_LANE_PROMPT_CAP) instead of finding it by refusal.
+#   * a run that ends prompt-too-long is requeued ONCE to a larger-cap lane (never the same lane), else needs-split.
+def _qs():
+    _dir = str(Path(__file__).resolve().parent)
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+    import queue_size
+    return queue_size
+
+
+def size_lane_cap(state, lane, now=None):
+    """Max prompt tokens known for `lane` (learned, else config default), 0 when unknown. Never raises."""
+    try:
+        import queue_config as _qc
+        return _qs().lane_cap(lane, (state or {}).get("lane_caps"), _qc.lane_prompt_cap_default(lane),
+                              time.time() if now is None else now)
+    except Exception:
+        return 0
+
+
+def size_learn_from_log(job, state, lane, now=None):
+    """Record the host's cap named in this mini run's log (the refusal / [context-cap] lines) for the lane it ran on.
+    True when a cap was recorded. A run that passed after cutting its context also teaches the cap."""
+    try:
+        if not _is_mini_runner_job(job) or not lane:
+            return False
+        qs = _qs()
+        cap = None
+        for lp in (job.get("live_log_path"), job.get("log_path")):
+            cap = qs.parse_cap(_log_tail(lp)) if lp else None
+            if cap:
+                break
+        if not cap:
+            return False
+        now = time.time() if now is None else now
+        if (state.get("lane_caps") or {}).get(lane, {}).get("cap") == cap:
+            return False
+        state["lane_caps"] = qs.learn(state.get("lane_caps"), lane, cap, now, job.get("id"))
+        print(f"[queue] lane cap learned: {lane} takes at most {cap} prompt tokens per request (job {job.get('id')})")
+        return True
+    except Exception:
+        return False
+
+
+def _size_extra_lanes(job):
+    """[(lane, url)] of enabled extra Darkbloom lanes whose loaded model is the job's model (exact, case-insensitive; an
+    unknown model on either side is not approved). Cache-only."""
+    want = str(job.get("model") or "").lower()
+    out = []
+    if not want:
+        return out
+    ql = _ql()
+    for i, n in enumerate(_xl_enabled()):
+        if str(_xl_model(n) or "").lower() == want:
+            out.append((ql.lane_for_peer(n), _xl_base(n, i)))
+    return out
+
+
+def size_admit_launch(job, urls, state, now=None):
+    """-> (urls, reject_reason). `urls`: the job's candidate lane urls. Drops lanes the job's estimate does not fit and
+    lanes in job["avoid_lanes"]; when none is left adds extra lanes that serve the model. reject_reason is set (urls empty)
+    only when every candidate was too small by a known cap. A job with no estimate or no known caps is untouched. Never raises."""
+    try:
+        est = int(job.get("est_prompt_tokens") or 0)
+        avoid = list(job.get("avoid_lanes") or [])
+        if not est and not avoid:
+            return urls, None
+        qs, now = _qs(), (time.time() if now is None else now)
+        names = [(_lane_name(u), u) for u in urls]
+        caps = {n: size_lane_cap(state, n, now) for n, _ in names}
+        adm = qs.admit(est, [n for n, _ in names], caps, avoid)
+        if adm["action"] == "ok" and adm["lanes"]:
+            return [u for n, u in names if n in adm["lanes"]], None
+        extra = [(n, u) for n, u in _size_extra_lanes(job) if n not in {x for x, _ in names}]
+        for n, _ in extra:
+            caps[n] = size_lane_cap(state, n, now)
+        every = [n for n, _ in names] + [n for n, _ in extra]
+        adm2 = qs.admit(est, every, caps, avoid)
+        if adm2["lanes"]:
+            allu = dict(names + extra)
+            return [allu[n] for n in adm2["lanes"]], None
+        if adm2["action"] == "reject":
+            return [], adm2["reason"]
+        return urls, None       # nothing left only because of `avoid`: leave routing as it was
+    except Exception:
+        return urls, None
+
+
+def size_reap(job, state, lane_url, w, now=None):
+    """A mini job just FAILED prompt-too-long on `lane_url`: requeue it once to a larger-cap lane, else mark it
+    needs-split. -> a log line, or None when this failure is not a size end (INFRA / MODEL are left to their own paths)."""
+    try:
+        if not _is_mini_runner_job(job) or job.get("status") != "failed":
+            return None
+        qs = _qs()
+        if not qs.is_prompt_too_long(f"{job.get('failure_detail')} {job.get('error')}"):
+            return None
+        now = time.time() if now is None else now
+        failed = _lane_name(lane_url)
+        est = int(job.get("est_prompt_tokens") or 0)
+        try:
+            base = [_lane_name(u) for u in _candidate_lanes(job, w)]
+        except Exception:
+            base = []
+        extra = [n for n, _ in _size_extra_lanes(job)]
+        serving = list(dict.fromkeys([failed] + base + extra))
+        caps = {n: size_lane_cap(state, n, now) for n in serving}
+        dec = qs.reroute_decide(est, failed, serving, caps, already_rerouted=bool(job.get("size_rerouted")))
+        if dec["action"] == "reroute":
+            job["size_rerouted"] = {"from": failed, "to": dec["lane"], "estimate": est,
+                                    "at": datetime.fromtimestamp(now, timezone.utc).isoformat()}
+            job["avoid_lanes"] = list(dict.fromkeys(list(job.get("avoid_lanes") or []) + [failed]))
+            job["status"] = "pending"
+            for k in ("terminal_reason", "failure_class", "failure_detail", "error", "exit_code"):
+                job[k] = None
+            job["pid"] = None
+            job["lane"] = None
+            return (f"[queue] SIZE REROUTE: {job['id']} ({job.get('label')}) was refused as too long on {failed}; "
+                    f"requeued once to {dec['lane']} (cap {caps.get(dec['lane'])}, estimate {est})")
+        job["needs_split"] = True
+        job["failure_detail"] = dec["reason"]
+        job["error"] = dec["reason"]
+        return f"[queue] NEEDS-SPLIT: {job['id']} ({job.get('label')}): {dec['reason']}"
+    except Exception as e:
+        print(f"[queue] size_reap {job.get('id')}: {e!r}", file=sys.stderr)
+        return None
+
+
 def _xl_forward(name, idx, cfg, host, rport):
     """Keep one ssh port-forward (127.0.0.1 only) per extra lane alive, pointed at the Mac's own Darkbloom port."""
     if _xl_env("URL", name):
@@ -12384,6 +12517,14 @@ def cmd_enqueue(args):
     # --no-ctx-gate downgrades a refusal/raise to a warning for the rare case where
     # the operator knows better than the estimate.
     _ctx_gate_note = None
+    # SIZE ROUTING: the job's STARTING prompt (task + named files), kept on the row (0 = unknown, never blocks). Not the
+    # historical peak: mini trims a growing context to the lane's cap, and 1325 of 2219 converged runs (metrics to
+    # 2026-11-05) peaked above a 16000 Darkbloom cap, so admitting on the peak would refuse jobs that pass today.
+    try:
+        _size_est = int(estimate_task_tokens(_task_text, cwd if cwd.is_dir() else None,
+                                             None)[1].get("char_est_tokens") or 0)
+    except Exception:
+        _size_est = 0
     if _computed_num_ctx is not None and getattr(args, "ctx_gate", True):
         _g_ceiling = resolve_ctx_ceiling(args.host, args.model)
         _g_metrics = getattr(worker(), "DISPATCH_METRICS_PATH", None)
@@ -12575,6 +12716,7 @@ def cmd_enqueue(args):
             # Provenance when the ctx gate had to raise a hand-passed num_ctx, so a
             # later review can tell an auto-raised window from an operator's choice.
             "ctx_gate": _ctx_gate_note,
+            "est_prompt_tokens": _size_est,   # SIZE ROUTING: compared with each lane's prompt cap at launch
             "max_iters": args.max_iters,
             "temperature": args.temperature,
             "temperature_explicit": args.temperature is not None,
@@ -16750,6 +16892,7 @@ def cmd_run(args):
                         _ql().append_work(job, _ln, time.time())
                 except Exception:
                     pass
+                size_learn_from_log(job, state, _lane_name(lane_url))   # the host's prompt cap, from a refusal in this run's log
                 if _plan_rt is not None and job.get("plan"):
                     # conformance: compare the attempt's wire records with its plan (flag-only; CONFORMANCE_CHECK=0 = off)
                     try:
@@ -16890,6 +17033,9 @@ def cmd_run(args):
                           + (f" -- {_tr}" if _tr else "")
                           + (f" [class={job['failure_class']}: {job.get('failure_detail')}]"
                              if job.get("failure_class") else ""))
+                _sz_msg = size_reap(job, state, lane_url, w) if job.get("status") == "failed" else None
+                if _sz_msg:     # prompt-too-long: one reroute to a larger-cap lane, else needs-split
+                    print(_sz_msg)
                 # PROGRESS CONTINUATION: a progressing authoring nonconvergence gets ONE
                 # in-place resume round (shadow-logged until `ttc set continuation live`).
                 _cont_msg = _apply_progress_continuation(job, jobs=state["jobs"])
@@ -17718,6 +17864,18 @@ def cmd_run(args):
                         pass
                 _plex_why = None
                 _down_why, _down_lanes = [], []
+                if not _is_prompt_job(job) and (job.get("est_prompt_tokens") or job.get("avoid_lanes")):
+                    # SIZE ROUTING: lanes whose prompt cap is below the job's estimate are skipped; none left = needs-split
+                    _lanes_try, _sz_why = size_admit_launch(job, _lanes_try, state)
+                    if _sz_why:
+                        job["status"] = "failed"
+                        job["needs_split"] = True
+                        job["terminal_reason"] = "too_big"
+                        job["failure_class"] = "context"   # an existing class: the prompt does not fit, not a model verdict
+                        job["failure_detail"] = job["error"] = "needs-split: " + _sz_why
+                        changed = True
+                        print(f"[queue] {job['id']} ({job['label']}) NOT LAUNCHED -- {_sz_why}")
+                        continue
                 for lane_url in _lanes_try:
                     name = _lane_name(lane_url)
                     # LANE DOWN (stalled / no model / unreachable): no new work; the row stays pending (infra wait).
@@ -18008,6 +18166,9 @@ def cmd_run(args):
                     _env = {**os.environ, "OLLAMA_DISPATCH_VIA_QUEUE": job["id"],
                             "OLLAMA_DISPATCH_ATTEMPT": _att_id}     # conformance records are keyed by (job, attempt)
                     _env.update(job_env_overrides(job))
+                    _lcap = size_lane_cap(state, _lane_name(chosen)) if _is_mini_runner_job(job) else 0
+                    if _lcap:                      # mini starts with its context ceiling at this lane's cap
+                        _env["MINI_LANE_PROMPT_CAP"] = str(_lcap)
                     _crl = _route_lane(chosen)
                     if _crl:                       # the worker reads its Darkbloom endpoint from these (queue_config)
                         _env.update({"DARKBLOOM_BASE_URL": _crl["base"], "DARKBLOOM_API_KEY": str(_crl["api_key"] or "")})

@@ -416,6 +416,14 @@ class StudioGuardTests(unittest.TestCase):
         os.environ["QUEUE_IN_CONTAINER"] = "1"
         self.assertTrue(qc.in_container())
 
+    def test_lane_prompt_cap_default(self):
+        self.assertEqual(qc.lane_prompt_cap_default("studio-db"), 0)
+        self.cfg.write_text('[lanes.prompt_cap]\ndefault = 20000\nstudio_db = 16000\n')
+        self.assertEqual(qc.lane_prompt_cap_default("studio-db"), 16000)
+        self.assertEqual(qc.lane_prompt_cap_default("studio-db-alpha"), 20000)
+        os.environ["QUEUE_LANES_PROMPT_CAP_STUDIO_DB_ALPHA"] = "9000"
+        self.assertEqual(qc.lane_prompt_cap_default("studio-db-alpha"), 9000)
+
 
 if __name__ == "__main__":
     unittest.main()

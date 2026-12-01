@@ -22,6 +22,7 @@ board.py          # ollama-queue-api.py's /board and /api/board* routes import i
 # config layer (new)
 queue_config.py
 queue_lanes.py
+queue_size.py
 queue_remote.py
 queue_remote_cli.py
 queue_standby.py

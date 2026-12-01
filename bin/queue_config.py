@@ -381,6 +381,16 @@ def queue_is_remote():
     return not _is_loopback_hostname(host)
 
 
+# LANE PROMPT CAP (2026-12-01): the most prompt tokens one request may carry on a lane (a Darkbloom relay refuses more).
+# 0 = not known (the lane is treated as taking any size). Config key lanes.prompt_cap.<lane> (dashes as underscores, so
+# the env name is QUEUE_LANES_PROMPT_CAP_<LANE>), else lanes.prompt_cap.default. A value the queue LEARNED from a
+# refusal (queue_size, kept in queue state) beats this default; the default only covers a lane not refused yet.
+def lane_prompt_cap_default(lane):
+    key = "lanes.prompt_cap." + str(lane or "").replace("-", "_")
+    v = get_int(key, 0)
+    return v if v > 0 else max(0, get_int("lanes.prompt_cap.default", 0))
+
+
 def queue_state_path():
     """The state file the queue on THIS machine writes: state_dir()/ollama-queue-state.json."""
     return state_dir() / QUEUE_STATE_NAME

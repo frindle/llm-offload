@@ -294,15 +294,27 @@ def no_think_for(spec, phase):
     return bool(v.get(phase, False)) if isinstance(v, dict) else bool(v)
 
 
+def _lane_ceiling():
+    """The context ceiling for this run from the lane's prompt cap (queue_size.ceiling_from_env), or None. Never raises."""
+    try:
+        import queue_size
+        return queue_size.ceiling_from_env(os.environ)
+    except Exception:
+        return None
+
+
 NO_THINK_CFG = "model.model_kwargs.extra_body.chat_template_kwargs.enable_thinking=false"  # Darkbloom/vllm-mlx honours it (3 vs 126 completion tokens, probed 2026-10-16)
 
 
-def build_argv(model, task_text, traj, cwd=None, steps=None, wall=None, no_think=False, overlay=None):
-    """overlay: an extra config merged over OVERLAY (later -c wins), e.g. DIAG_OVERLAY; skipped when the file is missing."""
+def build_argv(model, task_text, traj, cwd=None, steps=None, wall=None, no_think=False, overlay=None, ceiling_tokens=None):
+    """overlay: an extra config merged over OVERLAY (later -c wins), e.g. DIAG_OVERLAY; skipped when the file is missing.
+    ceiling_tokens (2026-12-01, queue_size): the context ceiling mini starts with, the lane's prompt cap less a margin
+    (env MINI_LANE_PROMPT_CAP from the queue), so a host's cap is known up front instead of found by a refusal. None = mini's default."""
     extra = ["-c", str(overlay)] if overlay and Path(overlay).is_file() else []
     pin = ["-c", f"environment.cwd={Path(cwd).resolve()}"] if cwd else []  # upstream environment config: commands start here
     lim = ["-c", f"agent.step_limit={int(steps)}"] if steps else []
     lim += ["-c", f"agent.wall_time_limit_seconds={int(wall)}"] if wall else []  # mini stops itself at the cap: exit_status TimeExceeded (a LimitsExceeded subclass; the step cap gives plain LimitsExceeded)
+    lim += ["-c", f"model.ceiling_tokens={int(ceiling_tokens)}"] if ceiling_tokens else []
     lim += ["-c", NO_THINK_CFG] if no_think else []  # overrides the overlay's enable_thinking: true for this run only
     return [MINI, "-m", f"openai/{model}", "-c", "mini.yaml", "-c", str(OVERLAY), *extra, *pin, *lim,
             "--exit-immediately", "-o", str(traj), "-t", task_text]
@@ -1554,7 +1566,7 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
     kdir = None
     if key:
         kdir, env["MINI_KEY_FILE"] = write_key_file(key)
-    proc = _popen(launch_argv(build_argv(model, task_text, traj, cwd, steps, wall, no_think, overlay)), cwd=cwd, env=env, stdout=subprocess.PIPE,
+    proc = _popen(launch_argv(build_argv(model, task_text, traj, cwd, steps, wall, no_think, overlay, _lane_ceiling())), cwd=cwd, env=env, stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace")
     fired = threading.Event()
 
@@ -13103,6 +13115,8 @@ def self_test():
     argv = build_argv("m", "task", "/t.json")
     assert "environment.cwd=" in " ".join(build_argv("m", "t", "/t.json", "/tmp"))
     assert "agent.step_limit=7" in build_argv("m", "t", "/t.json", "/tmp", 7)
+    assert "model.ceiling_tokens=14400" in build_argv("m", "t", "/t.json", "/tmp", 7, ceiling_tokens=14400) \
+        and "ceiling_tokens" not in " ".join(build_argv("m", "t", "/t.json", "/tmp", 7)), "lane cap -> mini's starting ceiling (queue_size)"
     assert "agent.wall_time_limit_seconds=600" in build_argv("m", "t", "/t.json", "/tmp", 7, 600) and "wall_time" not in " ".join(argv)
     assert argv[0] == MINI and "-c" in argv and argv[-1] == "task" and "--exit-immediately" in argv
     assert str(DIAG_OVERLAY) not in argv and build_argv("m", "t", "/t.json", "/tmp", 7, overlay="/nonexistent/x.yaml") == build_argv("m", "t", "/t.json", "/tmp", 7)
