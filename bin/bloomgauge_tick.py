@@ -17,6 +17,7 @@ _STATE['alert'] for the hook to pop); one per streak, kept in the ledger (phase 
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -48,6 +49,8 @@ _PROVIDER_START_MARK = "Checking for provider update..."   # ollama-queue.py _DB
 METAL_FATAL = "Failed to create Metal shared event"
 CRASH_WINDOW_S = 6 * 3600.0
 CRASH_LOOP_MIN = 2
+CRASH_STABLE_S = 20 * 60.0   # a provider run up this long after its last crash is stable (crash_loop_state)
+_SERVER_UP = "Server started and listening"
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})\s")
 
 
@@ -80,12 +83,10 @@ def addon_hold_live(path=None, tail=HOLD_TAIL_BYTES):
     return live
 
 
-def metal_crashes(path=None, now=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_BYTES):
-    """How many times the provider died on METAL_FATAL in the last window_s, from the tail of the provider log. The
-    fatal line has no time of its own: it counts at the newest timestamped line before it (one with none before it in
-    the tail does not count). Unreadable log -> 0 (the alerts then keep their plain wording)."""
+def _metal_scan(path, now, window_s, tail):
+    """One pass over the tail of the provider log -> (crash times, newest "Server started" time after the newest crash)
+    or None when the log is unreadable. A crash time is the newest timestamped line before the fatal line."""
     path = path or PROVIDER_LOG
-    now = time.time() if now is None else now
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -93,18 +94,61 @@ def metal_crashes(path=None, now=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_B
             f.seek(max(0, size - tail))
             text = f.read().decode("utf-8", "replace")
     except OSError:
-        return 0
-    last, n = None, 0
+        return None
+    last, crashes, started = None, [], None
     for ln in text.splitlines():
         m = _LOG_TS.match(ln)
         if m:
             try:
                 last = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp()
             except ValueError:
-                pass
+                continue
+            if crashes and _SERVER_UP in ln:
+                started = last
         elif METAL_FATAL in ln and last is not None and now - window_s <= last <= now + 60:
-            n += 1
-    return n
+            crashes.append(last)
+            started = None
+    return crashes, started
+
+
+def metal_crashes(path=None, now=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_BYTES):
+    """How many times the provider died on METAL_FATAL in the last window_s, from the tail of the provider log. The
+    fatal line has no time of its own: it counts at the newest timestamped line before it (one with none before it in
+    the tail does not count). Unreadable log -> 0 (the alerts then keep their plain wording)."""
+    r = _metal_scan(path, time.time() if now is None else now, window_s, tail)
+    return len(r[0]) if r else 0
+
+
+def boot_time():
+    """This Mac's last boot (epoch s) from `sysctl -n kern.boottime`, or None when unreadable."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5).stdout
+        return float(re.search(r"sec\s*=\s*(\d+)", out).group(1))
+    except Exception:
+        return None
+
+
+def crash_loop_state(path=None, now=None, boot=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_BYTES):
+    """2026-12-01: is Darkbloom on this Mac crash-looping (queue hold DB_CRASH_HOLD, ollama-queue.py)? True when
+    >= CRASH_LOOP_MIN Metal fatals in window_s AND the newest one is after the last boot (a reboot releases at once)
+    AND the provider run since it has been up < CRASH_STABLE_S (or there is no start since). boot: epoch s (None =
+    read it; unreadable = not looping). Fail-open: unreadable log or any error -> not looping.
+    -> {"crash_loop": bool, "crashes": int, "last_crash": epoch s | None, "up_s": float | None}"""
+    out = {"crash_loop": False, "crashes": 0, "last_crash": None, "up_s": None}
+    try:
+        now = time.time() if now is None else now
+        r = _metal_scan(path, now, window_s, tail)
+        if not r or not r[0]:
+            return out
+        crashes, started = r
+        out["crashes"], out["last_crash"] = len(crashes), crashes[-1]
+        out["up_s"] = None if started is None else max(0.0, now - started)
+        boot = boot_time() if boot is None else boot
+        out["crash_loop"] = bool(len(crashes) >= CRASH_LOOP_MIN and boot is not None and crashes[-1] > boot
+                                 and (out["up_s"] is None or out["up_s"] < CRASH_STABLE_S))
+    except Exception:
+        out["crash_loop"] = False
+    return out
 
 
 def reload_alert(kind, model, crashes, err=None, per_day=4):
