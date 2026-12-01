@@ -30,6 +30,8 @@ NOT_SHIPPED = {
                         "Darkbloom on the Mac, so it cannot run in the container",
     "dispatch-worktree-reap": "reaps the Mac's dispatch worktrees under ~/Desktop/GitHub Projects; the container has "
                               "none, and dispatch-escalation-watcher skips the daily reap when the tool is absent",
+    "exo-cluster": "bloom_pair.py runs it only for `bloom-mode huge` (exo across the Macs over ssh), which cannot run in "
+                   "the container; it also names the Macs' private hosts, so the sync's runtime check refuses it",
     "board": "board.py's X-Requested-With value, not a path; ~/bin/board is the Mac client that posts to the board",
 }
 

@@ -16,9 +16,11 @@ _STATE['alert'] for the hook to pop); one per streak, kept in the ledger (phase 
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 _HERE = str(Path(__file__).resolve().parent)
@@ -38,6 +40,86 @@ LOG_ALERT_S = 1800.0
 LOG_ALERT_READS = 3
 LOG_ALERT_KEY = "bloomgauge-control-log"
 LOG_BACK_REASON = "log: activity log readable again"   # ledger row that closes the alert (janitor)
+PROVIDER_LOG = os.path.expanduser("~/.darkbloom/provider.log")
+HOLD_TAIL_BYTES = 1 << 20
+_PROVIDER_START_MARK = "Checking for provider update..."   # ollama-queue.py _DB_START_MARK
+# 2026-12-01: ingen's provider died 10 times in 2 h on this MLX fatal error with 43 GB free. A reload cannot help and
+# memory is not the cause (each relaunch lasted less long; only a reboot resets it), so the reload alerts say so.
+METAL_FATAL = "Failed to create Metal shared event"
+CRASH_WINDOW_S = 6 * 3600.0
+CRASH_LOOP_MIN = 2
+_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})\s")
+
+
+def addon_hold_live(path=None, tail=HOLD_TAIL_BYTES):
+    """Is a Darkbloom add-on hold (a Sandbox job borrowing the Mac) live, from the tail of the provider
+    log? The newest addon_hold line decides: begin/held/renewed with no provider start banner after it ->
+    True; released, or no addon_hold line in the tail -> False (a live hold renews every lease, 60 s, so
+    it is always in the tail). Unreadable log -> None (unknown: the reload step needs False)."""
+    path = path or PROVIDER_LOG
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    live = False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith(_PROVIDER_START_MARK):
+            live = False
+        elif s.startswith("{") and '"addon_hold"' in s:
+            try:
+                d = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("operation") == "addon_hold":
+                live = str(d.get("transition") or "") in ("begin", "held", "renewed")
+    return live
+
+
+def metal_crashes(path=None, now=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_BYTES):
+    """How many times the provider died on METAL_FATAL in the last window_s, from the tail of the provider log. The
+    fatal line has no time of its own: it counts at the newest timestamped line before it (one with none before it in
+    the tail does not count). Unreadable log -> 0 (the alerts then keep their plain wording)."""
+    path = path or PROVIDER_LOG
+    now = time.time() if now is None else now
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return 0
+    last, n = None, 0
+    for ln in text.splitlines():
+        m = _LOG_TS.match(ln)
+        if m:
+            try:
+                last = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            except ValueError:
+                pass
+        elif METAL_FATAL in ln and last is not None and now - window_s <= last <= now + 60:
+            n += 1
+    return n
+
+
+def reload_alert(kind, model, crashes, err=None, per_day=4):
+    """The text of a reload alert. kind 'failed': one reload was refused or failed; 'cap': the day's reloads are used
+    up and the model is still not loaded. crashes: metal_crashes() for this Mac."""
+    if crashes >= CRASH_LOOP_MIN:
+        loop = (f"Darkbloom on this Mac crashed {crashes} times in the last {int(CRASH_WINDOW_S // 3600)} h with "
+                f"'{METAL_FATAL}'. Memory is not the cause and reloads cannot fix it: reboot this Mac")
+        if kind == "cap":
+            return f"{model} is still not loaded on this Mac after the daily reloads. {loop}"
+        return f"the queue could not reload {model} on this Mac ({err}). {loop}"
+    if kind == "cap":
+        return (f"{model} is still not loaded on this Mac after the daily reloads. "
+                f"Close memory-hungry apps on it, then check `darkbloom status`")
+    return f"the queue could not reload {model} on this Mac ({err}). It retries after 15 min, at most {per_day} times a day"
 
 
 def note_log(view, events, now, cfg=None, ctl=None, eff="on"):
@@ -324,6 +406,9 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
     bud = policy.budget(ledger, events, now, cfg)
     note_manual(bud, now, cfg, ctl, eff)
     bud, _st = settle(view, events, bud, now, cfg, policy, ctl, eff)
+    if "hold" not in work and (view or {}).get("unloaded"):
+        # read only when a reload could follow; this step runs on the Mac (here or via queue-agent.py)
+        work = dict(work, hold=addon_hold_live(cfg.get("provider_log")))
     dec, new = policy.decide(lease, view, work, now, cfg, bud)
 
     # Step 7: Apply decision; a failed write leaves the lease as it was (a pick: minus the pick)
@@ -332,7 +417,16 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
         # nothing to settle (shadow sends nothing; an answer without an operation id cannot be
         # followed): release as soon as the write is answered, as before 2026-11-03
         new = None
-    if not result["ok"]:
+    if dec.get("action") == "reload" and not result["ok"]:
+        # keep reloaded_at: a refused or failed reload waits out reload_repeat_s, then alerts at the daily cap
+        _raise({"key": "bloomgauge-control-reload",
+                "msg": reload_alert("failed", dec.get("model"), metal_crashes(cfg.get("provider_log"), now),
+                                    err=result.get("err"), per_day=getattr(policy, "RELOADS_PER_DAY", 4))})
+    elif (dec.get("action") == "wait" and str(dec.get("reason", "")).startswith("reload: ")
+          and "reloads in 24 h" in str(dec.get("reason"))):
+        _raise({"key": "bloomgauge-control-reload",
+                "msg": reload_alert("cap", dec.get("model"), metal_crashes(cfg.get("provider_log"), now))})
+    elif not result["ok"]:
         if dec.get("action") == "pick" and isinstance(new, dict):
             new = dict(new)
             for k in ("picked", "picked_at"):

@@ -3,7 +3,8 @@ import bloomgauge_policy as P
 NOW = 100000.0
 CFG = {"picks_per_h": 2, "mgr_per_h": 4, "yield_s": 7200, "idle_s": 900, "quiet_s": 900, "handback": "always", "allow_picks": False}
 NOFAIL = {"pick_fails": 0, "mgr_fails": 0, "pick_retry_at": 0.0, "mgr_retry_at": 0.0,   # no failed writes in the ledger,
-          "pick_alerted": False, "mgr_alerted": False}                                 # so no failure alert raised
+          "pick_alerted": False, "mgr_alerted": False,                                 # so no failure alert raised
+          "reloads_day": 0}                                                            # and no own reloads
 NOLEAK = {"manual_kept_at": None, "own_off_at": None, "leak": False, "turn_on": None}   # no kept manual row, no own Manager-off
 
 

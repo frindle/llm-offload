@@ -10,8 +10,8 @@ def test_read_view_flattens_manager_off_and_blocked():
     v = P.read_view(MC, OC, ACC)
     assert v == {"agent_on": True, "manager_on": False, "can_enable": False, "blocker": "wider-list",
                  "current": "m1", "serving": ["m1", "m2"], "switching": False,
-                 "op_id": None, "op_status": "active", "op_detail": ""}
-    on = P.read_view(MC, {"automatic": {"mode": "auto", "canEnable": True}, "operation": {"status": "active"}}, ACC)
+                 "op_id": None, "op_status": "active", "op_detail": "", "unloaded": {}}
+    on =P.read_view(MC, {"automatic": {"mode": "auto", "canEnable": True}, "operation": {"status": "active"}}, ACC)
     assert on["manager_on"] is True and on["can_enable"] is True and on["blocker"] is None
 
 

@@ -325,6 +325,24 @@ def main():
     check("auto_clone off: no clone made", not (e.t / "repos2").exists())
     shutil.rmtree(e.t, ignore_errors=True)
 
+    # self-escalated issue: the description carries the code pointer; the pointer's files are what mini-auto gets
+    import importlib.machinery
+    pm_home = tempfile.mkdtemp(prefix="poller-esc-")
+    os.environ["POLLER_HOME"] = pm_home
+    ld = importlib.machinery.SourceFileLoader("poller_esc_desc", str(POLLER))
+    sp = importlib.util.spec_from_loader("poller_esc_desc", ld)
+    pm = importlib.util.module_from_spec(sp)
+    ld.exec_module(pm)
+    d = pm.escalation_desc({"component": "ext-x", "error_class": "selector", "count": 4, "signal": "command-failed", "fields": {},
+                            "pointer": {"files": ["src/a.ts", "src/b.ts"], "fn": "runX", "test": "test/a.test.ts",
+                                        "test_cmd": "node --test test/a.test.ts", "expected": "The page is read."}})
+    check("escalation desc: files, function, test and command, expected behaviour",
+          "Start in: src/a.ts, src/b.ts." in d and "The function is runX." in d and "Run it with: node --test test/a.test.ts" in d
+          and "Expected behaviour once fixed: The page is read." in d, d)
+    d0 = pm.escalation_desc({"component": "old", "error_class": "parse", "count": 3, "signal": "s", "fields": {}})
+    check("escalation desc without a pointer is unchanged in shape", "Start in" not in d0 and "does not recognise" in d0)
+    shutil.rmtree(pm_home, ignore_errors=True)
+
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     return 1 if FAILS else 0
 

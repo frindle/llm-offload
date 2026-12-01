@@ -160,6 +160,7 @@ error_digest_alerts.json
 prompt_jobs.py
 digest_lines.py
 docker_update_watch.py
+escalation_intake.py
 issue_poke.py
 prompt-json-runner.py
 plex_glacier_watch.py
@@ -190,6 +191,11 @@ usage_report_sched.py
 worktree_cleanup.py
 
 # other files reached by import or exec
+# Studio pair/cluster (dashboard Pair/Unpair, queue cluster lease): the lease, its pair helpers and the scripts they exec
+cluster_lease.py
+bloom_pair.py
+exo_stage.py
+bloom-mode
 vault_conf.py
 
 # the two test files parity-ci.sh runs inside the image (auth + standby)

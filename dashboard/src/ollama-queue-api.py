@@ -8309,6 +8309,11 @@ def _is_issue_poke_path(path):
     return str(path or "").split("?", 1)[0].rstrip("/") == "/api/issue-poke"
 
 
+def _is_escalations_path(path):
+    """/api/escalations (escalation_intake.py; its own scoped token)."""
+    return str(path or "").split("?", 1)[0].rstrip("/") == "/api/escalations"
+
+
 def _is_digest_lines_path(path):
     """/api/digest-lines (digest_lines.py; its own scoped token)."""
     return str(path or "").split("?", 1)[0].rstrip("/") == "/api/digest-lines"
@@ -8733,6 +8738,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, obj = issue_poke.handle("POST", self.path, self.headers, body)
         except Exception as e:  # noqa: BLE001
             print(f"[api] issue-poke: {type(e).__name__}", file=sys.stderr)
+            return self._json({"error": "E_INTERNAL"}, 500)
+        return self._json(obj, status)
+
+    def _escalations(self):
+        """POST /api/escalations: thin socket wrapper over escalation_intake.handle (it only validates and stores a
+        report; the issue poller's loop decides what happens to it). Logs nothing from the request."""
+        try:
+            import escalation_intake
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > escalation_intake.MAX_BODY:
+                return self._json({"error": "E_SIZE"}, 413 if length > 0 else 400)
+            body = self.rfile.read(length) if length else b""
+            status, obj = escalation_intake.handle("POST", self.path, self.headers, body)
+        except Exception as e:  # noqa: BLE001
+            print(f"[api] escalations: {type(e).__name__}", file=sys.stderr)
             return self._json({"error": "E_INTERNAL"}, 500)
         return self._json(obj, status)
 
@@ -9562,6 +9585,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if _is_prompt_jobs_path(self.path):          # its own scoped token (prompt_jobs.auth), never the queue's
             return self._prompt_jobs("POST")
+        if _is_escalations_path(self.path):          # its own scoped token (escalation_intake.auth), never the queue's
+            return self._escalations()
         if _is_digest_lines_path(self.path):         # its own scoped token (digest_lines.auth), never the queue's
             return self._digest_lines()
         if _is_issue_poke_path(self.path):           # its own scoped token (issue_poke.auth), never the queue's

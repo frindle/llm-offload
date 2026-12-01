@@ -18,6 +18,7 @@ Config: ~/.config/model-pool/cluster.json (env BPAIR_CONFIG). State/log/lock/api
 ~/.ollama-dispatch (env BPAIR_HOME). Fakes for tests: BPAIR_SSH (a program called `<prog> <mac name> bash -s`
 with the script on stdin), BPAIR_DARKBLOOM (local darkbloom for the catalog), BPAIR_NOW (clock)."""
 import fcntl
+import getpass
 import json
 import os
 import subprocess
@@ -213,7 +214,7 @@ def run_on(m, script, timeout=120):
             opts += ["-i", os.path.expanduser(m["key"])]
         if m.get("host_key_alias"):
             opts += ["-o", "HostKeyAlias=" + m["host_key_alias"]]
-        argv = ["ssh"] + opts + ["%s@%s" % (m.get("user", "owner"), hosts[0]), "bash -s"]
+        argv = ["ssh"] + opts + ["%s@%s" % (m.get("user") or getpass.getuser(), hosts[0]), "bash -s"]
     try:
         p = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
@@ -588,7 +589,7 @@ def do_big(cfg, model, apply):
         base = "http://%s:%s" % (host, loc["port"])
         if cfg["api_access"] == "tunnel":
             base = "http://127.0.0.1:%s" % loc["port"]
-            log("tunnel mode: run `ssh -N -L %s:127.0.0.1:%s %s@%s` from the queue Mac" % (loc["port"], loc["port"], L.get("user", "owner"), (L.get("hosts") or ["?"])[0]))
+            log("tunnel mode: run `ssh -N -L %s:127.0.0.1:%s %s@%s` from the queue Mac" % (loc["port"], loc["port"], L.get("user") or getpass.getuser(), (L.get("hosts") or ["?"])[0]))
         if not api_probe(base, loc["api_key"]):
             return fail("probe leader API", "no answer from %s/v1/models" % base)
         api_save({"kind": "darkbloom-cluster", "base_url": base + "/v1", "api_key": loc["api_key"], "model": model,
