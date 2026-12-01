@@ -259,8 +259,110 @@ def test_poller():
             chk("bad sample path refused: " + bad, True)
 
 
+PCFG = {"mode": "live", "sources": {REPO: {"components": {
+    "ext-thing": {"file": "src/a.ts", "files": ["src/a.ts", "src/b.ts"], "fn": "runThing", "test": "test/a.test.ts",
+                  "test_cmd": "node --test {test}", "expected": "The page is read and saved.",
+                  "pointer_roots": ["src/", "test/"], "fixture_dir": "test/fixtures/escalations", "lane": "local"},
+    "no-roots": {"files": ["src/a.ts"], "lane": "local"}}}}}
+
+
+def preport(**over):
+    d = report(component="ext-thing", signal="command-failed")
+    d.update(over)
+    return d
+
+
+def test_pointer():
+    base = new_base(PCFG)
+    os.environ["ESCALATION_INTAKE_TOKEN"] = TOK
+    ok = {"files": ["src/c.ts", "src/b.ts"], "fn": "runOther", "step": "openDelivery", "test": "test/c.test.ts"}
+    st, _ = post(base, preport(pointer=ok))
+    chk("a valid pointer is accepted", st == 200)
+    rec = json.loads(next((base / "spool").glob("*.json")).read_text())
+    chk("the pointer is stored", rec["pointer"] == ok, str(rec.get("pointer")))
+    bad = {"files": ["../../etc/passwd"]}, {"files": ["/abs/path.ts"]}, {"files": ["src/a b.ts"]}, {"files": ["src/%s.ts" % ("x" * 70)]}, \
+        {"files": ["src/a.ts"] * 7}, {"fn": "a;rm -rf"}, {"step": "x y"}, {"test": "../x"}, {"files": "src/a.ts"}, "src/a.ts"
+    for b in bad:
+        st, _ = post(base, preport(pointer=b))
+        chk("malformed pointer refused: %s" % json.dumps(b)[:40], st == 400)
+    st, _ = post(base, preport(pointer={"files": ["secrets/key.pem", "src/ok.ts"], "test": "other/x.test.ts"}))
+    chk("a path outside the roots is dropped, not trusted", st == 200)
+    rec = json.loads(next((base / "spool").glob("*.json")).read_text())
+    chk("only the allowed path is kept", rec["pointer"] == {"files": ["src/ok.ts"]}, str(rec["pointer"]))
+    st, _ = post(base, preport(pointer={"files": ["src/z.ts"], "fn": "mail-1234567890123"}))
+    chk("a private-looking part is refused", st in (400, 422))
+    st, body = post(new_base(PCFG), report(component="no-roots", pointer={"files": ["src/x.ts"]}))
+    chk("a component with no roots ignores report paths", st == 200)
+
+    calls = []
+    E.tick(gh=lambda *a: calls.append(a) or "https://github.com/%s/issues/51\n" % REPO, log=lambda m: None,
+           base=base, today=TODAY, notify=lambda *a: None)
+    chk("issue filed", len(calls) == 1)
+    body = calls[0][calls[0].index("--body") + 1]
+    chk("issue body: count and days", "seen: 3 times, first 2026-11-28, last 2026-11-30" in body)
+    chk("issue body: files, function, step, test with its command, expected",
+        "`src/ok.ts`" in body and "`src/a.ts`" in body and "`runThing`" in body and "node --test test/a.test.ts" in body
+        and "The page is read and saved." in body, body)
+    chk("issue body: sample path", "committed at `test/fixtures/escalations/%s-notice.txt`" % FP[:12] in body, body)
+    meta = E.meta_for(REPO, 51, base)
+    ptr = meta["pointer"]
+    chk("record has the effective pointer", ptr["files"] == ["src/ok.ts", "src/a.ts", "src/b.ts"] and ptr["fn"] == "runThing"
+        and ptr["test_cmd"] == "node --test test/a.test.ts" and meta["file"] == "src/ok.ts", str(ptr))
+
+    # a human class stays human whatever the pointer says
+    notes = []
+    post(base, preport(fingerprint="ee" * 8, error_class="auth", fixture=None, pointer=ok))
+    out = E.tick(gh=lambda *a: calls.append(a) or "x", log=lambda m: None, base=base, today=TODAY,
+                 notify=lambda t, m, k: notes.append(k))
+    chk("human class with a pointer is still only an alert", len(calls) == 1 and out["notified"] == 1)
+
+    # the old shape (no pointer) still works and points at the config
+    base3 = new_base(PCFG)
+    post(base3, preport())
+    c3 = []
+    E.tick(gh=lambda *a: c3.append(a) or "https://github.com/%s/issues/52" % REPO, log=lambda m: None, base=base3, today=TODAY)
+    chk("no report pointer: the config's files are used", E.meta_for(REPO, 52, base3)["pointer"]["files"] == ["src/a.ts", "src/b.ts"])
+
+    # the poller: description and --file repeated, --fn once
+    home = Path(tempfile.mkdtemp(prefix="esc-poller2-"))
+    P = load_poller(home)
+    (home / "escalations").mkdir()
+    (home / "escalations" / "config.json").write_text(json.dumps(PCFG))
+    post(home / "escalations", preport(pointer=ok))
+    E.tick(gh=lambda *a: "https://github.com/%s/issues/61" % REPO, log=lambda m: None, base=home / "escalations", today=TODAY)
+    meta = P.escalation_meta(REPO, 61)
+    desc = P.escalation_desc(meta)
+    chk("description: where to look, test, command, expected, plan step",
+        "Start in: src/c.ts, src/b.ts, src/a.ts." in desc and "The function is runOther." in desc
+        and "Run it with: node --test test/c.test.ts" in desc and "Expected behaviour once fixed: The page is read" in desc
+        and "plan step 'openDelivery'" in desc, desc)
+    co = home / "co"
+    co.mkdir()
+    subprocess.run(["git", "-C", str(co), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(co), "commit", "-q", "--allow-empty", "-m", "x"], check=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+    seen = []
+    real_run = P.subprocess.run
+
+    def fake_run(cmd, *a, **k):
+        if "new" in cmd:
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "job_id: j-1\n", "")
+        return real_run(cmd, *a, **k)
+    P.subprocess.run = fake_run
+    P.stamp_bundle = lambda *a: None
+    try:
+        jid, ok_ = P.submit_issue(REPO, {"checkout": str(co), "base": "main"}, {"number": 61, "title": "t", "body": "b"}, "m")
+    finally:
+        P.subprocess.run = real_run
+    cmd = seen[0] if seen else []
+    chk("submit: one --file per path, one --fn", ok_ and [cmd[i + 1] for i, x in enumerate(cmd) if x == "--file"] == ["src/c.ts", "src/b.ts", "src/a.ts"]
+        and [cmd[i + 1] for i, x in enumerate(cmd) if x == "--fn"] == ["runOther"], str(cmd))
+
+
 def main():
-    for t in (test_route, test_private, test_decide, test_tick, test_poller):
+    for t in (test_route, test_private, test_decide, test_tick, test_poller, test_pointer):
         t()
     print("%d checks, %d failed" % (N[0], len(FAILS)))
     return 1 if FAILS else 0

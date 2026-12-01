@@ -924,6 +924,177 @@ class RelayTests(unittest.TestCase):
         self.assertNotIn("127.0.0.1", json.dumps(rel))
 
 
+class HttpStub:
+    """Loopback stand-in for Darkbloom's HTTP API: reads one request (head + Content-Length body), records it,
+    answers 200 with the body length, and closes only when the request asked for Connection: close."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.requests = []
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(c,), daemon=True).start()
+
+    def _one(self, c):
+        with c:
+            c.settimeout(5)
+            buf = b""
+            try:
+                while b"\r\n\r\n" not in buf:
+                    b = c.recv(4096)
+                    if not b:
+                        return
+                    buf += b
+                head, _, body = buf.partition(b"\r\n\r\n")
+                n = int(next(ln.split(b":")[1] for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")))
+                while len(body) < n:
+                    b = c.recv(65536)
+                    if not b:
+                        break
+                    body += b
+            except (OSError, StopIteration, ValueError):
+                return
+            self.requests.append((head, body))
+            out = json.dumps({"got": len(body)}).encode()
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                      + str(len(out)).encode() + b"\r\n\r\n" + out)
+            if b"connection: close" in head.lower():
+                return
+            try:
+                c.recv(1)       # keep-alive: hold the socket open until the client goes
+            except OSError:
+                pass
+
+    def close(self):
+        self.sock.close()
+
+
+def _post(port, body, extra=b""):
+    req = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+           b"Connection: keep-alive\r\n" + extra + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall(req)
+    out = _read_all(c, timeout=5)
+    c.close()
+    return out
+
+
+class RelayPromptGuardTests(unittest.TestCase):
+    """2026-12-01: Ingen's Darkbloom died three times in one night on an agent run whose prompt grew 21k -> 31k tokens
+    (MLX "Failed to create Metal shared event"). The relay refuses requests over darkbloom_relay_max_prompt_tokens."""
+
+    def setUp(self):
+        self.db = HttpStub()
+        self.relays = []
+
+    def tearDown(self):
+        for r in self.relays:
+            r.stop()
+        self.db.close()
+
+    def start(self, cap):
+        port = _free_port()
+        r = qa.DarkbloomRelay({"listen": ("127.0.0.1", port), "target": ("127.0.0.1", self.db.port),
+                               "allow": frozenset({"127.0.0.1"}), "max_conns": 4, "max_prompt_tokens": cap},
+                              retry_s=0.05, log=lambda m: None)
+        threading.Thread(target=r.run, daemon=True).start()
+        self.relays.append(r)
+        self.assertTrue(r.ready.wait(5))
+        return r, port
+
+    def test_config_reads_the_cap(self):
+        base = {"darkbloom_relay": True, "bind": "192.0.2.15", "darkbloom_relay_allow": ["192.0.2.243"]}
+        self.assertEqual(qa.relay_config(base)[0]["max_prompt_tokens"], 0)
+        self.assertEqual(qa.relay_config({**base, "darkbloom_relay_max_prompt_tokens": 16000})[0]["max_prompt_tokens"],
+                         16000)
+        s, err = qa.relay_config({**base, "darkbloom_relay_max_prompt_tokens": "lots"})
+        self.assertIsNone(s)
+        self.assertIn("whole number", err)
+
+    def test_over_the_cap_gets_a_400_and_never_reaches_darkbloom(self):
+        r, port = self.start(cap=1000)
+        body = json.dumps({"messages": [{"role": "user", "content": "x" * 200_000}]}).encode()
+        out = _post(port, body)
+        head, _, payload = out.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 400"), head)
+        err = json.loads(payload)["error"]
+        self.assertEqual(err["code"], "context_length_exceeded")
+        self.assertIn("at most 1000", err["message"])
+        time.sleep(0.1)
+        self.assertEqual(self.db.requests, [])
+        st = r.status
+        self.assertEqual((st["refused_too_long"], st["relayed"], st["max_prompt_tokens"]), (1, 0, 1000))
+        self.assertEqual(st["last_refused"]["request"], "POST /v1/chat/completions")
+        self.assertGreater(st["last_refused"]["est_tokens"], 1000)
+        self.assertNotIn("xxxx", json.dumps(st))
+
+    def test_under_the_cap_is_relayed_whole_with_connection_close(self):
+        r, port = self.start(cap=100_000)
+        body = json.dumps({"messages": [{"role": "user", "content": "y" * 150_000}]}).encode()
+        out = _post(port, body)       # _read_all returns only because the relay closes after the answer
+        self.assertTrue(out.startswith(b"HTTP/1.1 200"), out[:60])
+        self.assertEqual(json.loads(out.partition(b"\r\n\r\n")[2])["got"], len(body))
+        (head, got), = self.db.requests
+        self.assertEqual(got, body)
+        hl = head.lower()
+        self.assertIn(b"connection: close", hl)
+        self.assertNotIn(b"keep-alive", hl)
+        self.assertEqual(r.status["relayed"], 1)
+
+    def test_each_request_is_checked(self):
+        r, port = self.start(cap=500)
+        small = b'{"messages":[{"role":"user","content":"hi"}]}'
+        big = json.dumps({"messages": [{"role": "user", "content": "z" * 5000}]}).encode()
+        self.assertTrue(_post(port, small).startswith(b"HTTP/1.1 200"))
+        self.assertTrue(_post(port, big).startswith(b"HTTP/1.1 400"))
+        self.assertTrue(_post(port, small).startswith(b"HTTP/1.1 200"))
+        self.assertEqual(len(self.db.requests), 2)
+        self.assertEqual((r.status["relayed"], r.status["refused_too_long"]), (2, 1))
+
+    def test_not_http_or_no_length_is_relayed_as_before(self):
+        echo = EchoServer()
+        try:
+            port = _free_port()
+            r = qa.DarkbloomRelay({"listen": ("127.0.0.1", port), "target": ("127.0.0.1", echo.port),
+                                   "allow": frozenset({"127.0.0.1"}), "max_conns": 4, "max_prompt_tokens": 10},
+                                  retry_s=0.05, log=lambda m: None)
+            threading.Thread(target=r.run, daemon=True).start()
+            self.relays.append(r)
+            self.assertTrue(r.ready.wait(5))
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            c.sendall(b"hello darkbloom, not http")
+            c.shutdown(socket.SHUT_WR)
+            self.assertEqual(_read_all(c), b"HELLO DARKBLOOM, NOT HTTP")
+            c.close()
+            chunked = (b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       + b"5\r\nhello\r\n0\r\n\r\n")
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            c.sendall(chunked)
+            c.shutdown(socket.SHUT_WR)
+            self.assertEqual(_read_all(c), chunked.upper())
+            c.close()
+            self.assertEqual(r.status["refused_too_long"], 0)
+        finally:
+            echo.close()
+
+    def test_head_helpers(self):
+        h = b"POST /x HTTP/1.1\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 3\r\n\r\n"
+        out = qa._with_connection_close(h)
+        self.assertTrue(out.endswith(b"Connection: close\r\n\r\n"))
+        self.assertNotIn(b"keep-alive", out.lower())
+        self.assertIn(b"Content-Length: 3", out)
+
+
 class EndpointRouteTests(unittest.TestCase):
     """GET /v1/darkbloom-endpoint: the container reads Darkbloom's current key (and the relay address) from here."""
     KEY = "db-key-not-real-0001"

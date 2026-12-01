@@ -20,7 +20,13 @@ token works on this route only. No token configured = 503 (never open). Nothing 
 State: ~/.ollama-dispatch/issue-poller/escalations/ {config.json, state.json, spool/, fixtures/}, 0600 files in 0700 dirs.
 config.json: {"mode": "off" | "dry" | "live" (default off), "min_count": 3, "daily": 2, "repo_daily": 1,
   "cooldown_days": 7, "sources": {"owner/name": {"components": {"<name>": {"file": "lib/x.ts",
-  "fixture_dir": "lib/fixtures/escalations", "lane": "local" | "claude" | "notify", "min_count": 3}}}}}
+  "fixture_dir": "lib/fixtures/escalations", "lane": "local" | "claude" | "notify", "min_count": 3,
+  "files": ["lib/x.ts", "lib/y.ts"], "fn": "parseX", "test": "lib/x.test.ts", "test_cmd": "node --test {test}",
+  "expected": "one sentence: what works once fixed", "pointer_roots": ["lib/", "app/api/"]}}}}}
+Code pointers: the config's files / fn / test / test_cmd / expected are TRUSTED (the operator wrote them). A report may
+also carry "pointer": {"files": [...], "fn": "name", "step": "planStep", "test": "path"}: that is DATA. Each part has a fixed
+shape, every path must sit under one of the component's "pointer_roots" (a component with none ignores report pointers),
+and it is scanned like the rest. test_cmd comes only from the config, with {test} filled from a validated path.
 A file named OFF in that directory stops tick() at once (kill switch).
 """
 import datetime as dt
@@ -49,6 +55,11 @@ REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z")
 NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,47}\Z")
 FP_RE = re.compile(r"\A[0-9a-f]{12,64}\Z")
 KEY_RE = re.compile(r"\A[a-z][a-z_]{0,23}\Z")
+PATH_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._\[\]-]{0,59}(?:/[A-Za-z0-9_\[\]][A-Za-z0-9._\[\]-]{0,59}){0,8}\Z")
+FN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.]{0,59}\Z")
+STEP_RE = re.compile(r"\A[A-Za-z][A-Za-z-]{0,23}\Z")
+MAX_POINTER_FILES = 6
+EXPECTED_DEFAULT = "The sample is handled correctly, and every input that already worked behaves the same."
 FIXTURE_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\.(?:txt|html|json|xml)\Z")
 DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -122,6 +133,79 @@ def component_of(cfg, repo, component):
     src = (cfg.get("sources") or {}).get(repo)
     comp = ((src or {}).get("components") or {}).get(component) if isinstance(src, dict) else None
     return comp if isinstance(comp, dict) else None
+
+
+def _path_ok(p, roots):
+    if not isinstance(p, str) or not PATH_RE.match(p) or ".." in p.split("/"):
+        return False
+    return any(p == r or (r.endswith("/") and p.startswith(r)) for r in roots)
+
+
+def _roots(comp):
+    r = comp.get("pointer_roots")
+    return [x for x in r if isinstance(x, str) and x] if isinstance(r, list) else []
+
+
+def _pointer(d, comp):
+    """Validate a report's pointer. -> (clean dict or None, error detail or None). Paths outside the component's
+    pointer_roots are dropped, not trusted; a malformed part is refused."""
+    if d is None:
+        return None, None
+    if not isinstance(d, dict):
+        return None, "pointer: an object"
+    roots = _roots(comp)
+    out = {}
+    files = d.get("files", [])
+    if not isinstance(files, list) or len(files) > MAX_POINTER_FILES or not all(isinstance(f, str) for f in files):
+        return None, "pointer.files: a list of at most %d paths" % MAX_POINTER_FILES
+    if any(not PATH_RE.match(f) or ".." in f.split("/") for f in files):
+        return None, "pointer.files: relative paths of plain characters"
+    keep = [f for f in files if _path_ok(f, roots)]
+    if keep:
+        out["files"] = keep
+    for key, rx, what in (("fn", FN_RE, "a function name"), ("step", STEP_RE, "a plan step name")):
+        v = d.get(key)
+        if v is None:
+            continue
+        if not isinstance(v, str) or not rx.match(v):
+            return None, "pointer.%s: %s" % (key, what)
+        out[key] = v
+    t = d.get("test")
+    if t is not None:
+        if not isinstance(t, str) or not PATH_RE.match(t) or ".." in t.split("/"):
+            return None, "pointer.test: a relative path"
+        if _path_ok(t, roots):
+            out["test"] = t
+    return (out or None), None
+
+
+def effective_pointer(comp, rec):
+    """What the fix job is told: the config's trusted pointer, refined by the report's validated one."""
+    rp = rec.get("pointer") or {}
+    cf = [f for f in (comp.get("files") or []) if isinstance(f, str)] if isinstance(comp.get("files"), list) else []
+    if not cf and comp.get("file"):
+        cf = [comp["file"]]
+    files = list(dict.fromkeys((rp.get("files") or []) + cf))[:MAX_POINTER_FILES + 4]
+    out = {"files": files, "expected": str(comp.get("expected") or EXPECTED_DEFAULT)[:300]}
+    fn = rp.get("fn") or comp.get("fn")
+    if isinstance(fn, str) and FN_RE.match(fn):
+        out["fn"] = fn
+    if rp.get("step"):
+        out["step"] = rp["step"]
+    test = rp.get("test") or comp.get("test")
+    if isinstance(test, str) and PATH_RE.match(test):
+        out["test"] = test
+        cmd = comp.get("test_cmd")
+        if isinstance(cmd, str) and cmd.strip() and len(cmd) <= 200:
+            out["test_cmd"] = cmd.replace("{test}", test)
+    return out
+
+
+def fixture_dest(comp, rec):
+    if not rec.get("fixture"):
+        return ""
+    rel = (comp.get("fixture_dir") or "tests/fixtures/escalations").strip("/")
+    return "%s/%s-%s" % (rel, rec["fingerprint"][:12], rec["fixture"]["name"])
 
 
 # ------------------------------------------------------------------------------------------------ private-info check
@@ -218,6 +302,9 @@ def _body(raw, cfg, today):
         if len(v) > MAX_FIELD:
             return _bad("field %s is over %d characters" % (k, MAX_FIELD))
         clean[k] = v
+    pointer, perr = _pointer(d.get("pointer"), component_of(cfg, repo, comp))
+    if perr:
+        return _bad(perr)
     fx = d.get("fixture")
     fixture = None
     if fx is not None:
@@ -228,12 +315,14 @@ def _body(raw, cfg, today):
         if not text.strip() or len(text.encode()) > MAX_FIXTURE:
             return _bad("fixture text: 1 to %d bytes" % MAX_FIXTURE)
         fixture = {"name": fx["name"], "text": text}
-    for where, text in [("field " + k, v) for k, v in clean.items()] + ([("fixture", fixture["text"])] if fixture else []):
+    ptext = " ".join(str(x) for x in ((pointer or {}).get("files") or []) + [(pointer or {}).get("fn", ""), (pointer or {}).get("step", ""), (pointer or {}).get("test", "")])
+    for where, text in ([("field " + k, v) for k, v in clean.items()] + ([("fixture", fixture["text"])] if fixture else [])
+                        + ([("pointer", ptext)] if pointer else [])):
         kind = looks_private(text)
         if kind:
             return None, (422, {"error": "E_PRIVATE", "detail": "%s looks private (%s); nothing was stored" % (where, kind)})
     return {"repo": repo, "component": comp, "error_class": cls, "signal": sig, "fingerprint": fp, "count": count,
-            "first_day": first.isoformat(), "last_day": last.isoformat(), "fields": clean, "fixture": fixture}, None
+            "first_day": first.isoformat(), "last_day": last.isoformat(), "fields": clean, "fixture": fixture, "pointer": pointer}, None
 
 
 def spool_path(base, repo, fp):
@@ -252,6 +341,7 @@ def save(base, req):
         rec["count"] = max(int(old.get("count") or 0), req["count"])
         rec["first_day"] = min(str(old.get("first_day") or req["first_day"]), req["first_day"])
         rec["fixture"] = req["fixture"] or old.get("fixture")
+        rec["pointer"] = req.get("pointer") or old.get("pointer")
     _write(path, json.dumps(rec))
     return rec
 
@@ -276,11 +366,27 @@ def handle(method, path, headers, body=b"", base=None, today=None):
 
 
 # ------------------------------------------------------------------------------------------------ the decision loop
-def issue_text(rec):
-    """(title, body) from the fixed templates. Only validated, scanned values go in."""
+def issue_text(rec, comp=None):
+    """(title, body) from the fixed templates. Only validated, scanned values and the operator's config go in."""
     fields = "".join("- %s: `%s`\n" % (k, v.replace("`", "'")) for k, v in sorted((rec.get("fields") or {}).items()))
-    fixture = "- sample: a sanitized one is attached to the fix job (synthetic values only)\n" if rec.get("fixture") else ""
-    return TITLE.format(**rec), BODY.format(**{**rec, "fields": fields, "fixture": fixture})
+    fixture = ""
+    if rec.get("fixture"):
+        dest = fixture_dest(comp or {}, rec)
+        fixture = "- sample: a sanitized one is attached to the fix job (synthetic values only)%s\n" % (
+            ", committed at `%s`" % dest if dest else "")
+    where = ""
+    if comp is not None:
+        p = effective_pointer(comp, rec)
+        if p["files"]:
+            where += "- code: %s\n" % ", ".join("`%s`" % f for f in p["files"])
+        if p.get("fn"):
+            where += "- function: `%s`\n" % p["fn"]
+        if p.get("step"):
+            where += "- plan step: `%s` (fix the step's data in the plan file, not code)\n" % p["step"]
+        if p.get("test"):
+            where += "- test to add or extend: `%s`%s\n" % (p["test"], (", run with `%s`" % p["test_cmd"]) if p.get("test_cmd") else "")
+        where += "- expected after the fix: %s\n" % p["expected"]
+    return TITLE.format(**rec), BODY.format(**{**rec, "fields": fields, "fixture": fixture + where})
 
 
 def _notify(title, message, key):
@@ -349,7 +455,7 @@ def tick(gh=None, log=print, notify=_notify, base=None, today=None):
             out["notified"] += 1
         elif action == "file":
             comp = component_of(cfg, rec["repo"], rec["component"])
-            title, body = issue_text(rec)
+            title, body = issue_text(rec, comp)
             try:
                 url = gh("issue", "create", "-R", rec["repo"], "--title", title, "--body", body,
                          "--label", LANES[why], "--label", AUTO_LABEL)
@@ -358,12 +464,12 @@ def tick(gh=None, log=print, notify=_notify, base=None, today=None):
                 log("escalation: issue create failed for %s (%s)" % (rec["repo"], type(e).__name__))
                 continue
             meta = {k: rec[k] for k in ("fingerprint", "component", "error_class", "signal", "fields", "count")}
-            meta.update({"lane": why, "file": comp.get("file") or ""})
+            ptr = effective_pointer(comp, rec)
+            meta.update({"lane": why, "file": (ptr["files"][0] if ptr["files"] else comp.get("file") or ""), "pointer": ptr})
             if rec.get("fixture"):
                 store = base / "fixtures" / ("%s--%s" % (rec["fingerprint"], rec["fixture"]["name"]))
                 _write(store, rec["fixture"]["text"])
-                rel = (comp.get("fixture_dir") or "tests/fixtures/escalations").strip("/")
-                meta["fixture"] = {"store": str(store), "path": "%s/%s-%s" % (rel, rec["fingerprint"][:12], rec["fixture"]["name"])}
+                meta["fixture"] = {"store": str(store), "path": fixture_dest(comp, rec)}
             st["issues"]["%s#%d" % (rec["repo"], n)] = meta
             was = st["fp"].get(key) or {}
             st["fp"][key] = {"status": "filed", "issue": n, "day": today.isoformat(), "refiled": was.get("status") == "filed"}

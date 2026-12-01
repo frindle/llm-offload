@@ -29,6 +29,13 @@ Darkbloom's [local] bind is loopback, so Darkbloom stays on 127.0.0.1 and this s
 darkbloom_relay_allow (exact IPs, required) get through; Darkbloom still checks its own token. /health shows whether
 it listens and its counts.
 
+Prompt guard (darkbloom_relay_max_prompt_tokens, 0 = off): when set, the relay reads each HTTP request's head
+and refuses a body over that many tokens (estimated at RELAY_BYTES_PER_TOKEN bytes each) with an OpenAI-style 400
+context_length_exceeded, before Darkbloom sees it. 2026-12-01: an agent run's context grew 21k -> 31k tokens and
+Darkbloom died three times in one night with "Failed to create Metal shared event" (MLX); after each relaunch the
+run resumed at the same size and crashed it again. Requests it lets through go with Connection: close, so each
+request is checked. A request without Content-Length, or bytes that are not HTTP, are relayed as before.
+
 Never run as a test server on the Mac. Tests: test_queue_agent.py (claude-sandbox).
 """
 import hashlib
@@ -68,6 +75,10 @@ RELAY_MAX_CONNS = 32
 RELAY_CONNECT_TIMEOUT_S = 5.0
 RELAY_RETRY_S = 10.0
 RELAY_BUF = 65536
+RELAY_BYTES_PER_TOKEN = 3.5      # chat JSON: ~3-4 bytes/token for English and code; low end, so the estimate is high
+RELAY_HEAD_MAX = 65536           # an HTTP request head longer than this is not guarded (relayed as plain TCP)
+RELAY_DRAIN_MAX = 64 * 1024 * 1024
+RELAY_HEAD_TIMEOUT_S = 30.0
 
 
 def _now():
@@ -802,8 +813,13 @@ def relay_config(cfg):
     allow = [str(a).strip() for a in (allow or []) if str(a).strip()]
     if not allow:
         return None, "darkbloom_relay_allow is empty: list the IPs that may reach Darkbloom"
+    try:
+        cap = max(0, int(cfg.get("darkbloom_relay_max_prompt_tokens") or 0))
+    except (TypeError, ValueError):
+        return None, "darkbloom_relay_max_prompt_tokens is not a whole number"
     return {"listen": (bind, port), "target": (thost, tport), "allow": frozenset(allow),
-            "max_conns": int(cfg.get("darkbloom_relay_max_conns") or RELAY_MAX_CONNS)}, None
+            "max_conns": int(cfg.get("darkbloom_relay_max_conns") or RELAY_MAX_CONNS),
+            "max_prompt_tokens": cap}, None
 
 
 class DarkbloomRelay:
@@ -815,19 +831,23 @@ class DarkbloomRelay:
         self.target = settings["target"]
         self.allow = settings["allow"]
         self.slots = threading.BoundedSemaphore(settings["max_conns"])
+        self.max_prompt_tokens = int(settings.get("max_prompt_tokens") or 0)
         self.retry_s = retry_s
         self.log = log or (lambda m: print(f"[queue-agent] relay: {m}", file=sys.stderr, flush=True))
         self.sock = None
         self.stopping = threading.Event()
         self.ready = threading.Event()
         self.lock = threading.Lock()
-        self.counts = {"active": 0, "relayed": 0, "refused_peer": 0, "busy": 0, "target_down": 0}
+        self.counts = {"active": 0, "relayed": 0, "refused_peer": 0, "busy": 0, "target_down": 0,
+                       "refused_too_long": 0}
         self.last_error = None
+        self.last_refused = None
 
     @property
     def status(self):
         with self.lock:
             return {"listening": self.ready.is_set(), "port": self.listen[1], **self.counts,
+                    "max_prompt_tokens": self.max_prompt_tokens, "last_refused": self.last_refused,
                     "last_error": self.last_error}
 
     def _count(self, key, n=1):
@@ -890,6 +910,14 @@ class DarkbloomRelay:
         self._count("active")
         upstream = None
         try:
+            first, head, clen = b"", None, None
+            if self.max_prompt_tokens:
+                first, head, clen = _read_request_head(client)
+                if head is not None and clen is not None:
+                    est = int(clen / RELAY_BYTES_PER_TOKEN)
+                    if est > self.max_prompt_tokens:
+                        self._refuse_too_long(client, first, head, clen, est)
+                        return
             try:
                 upstream = socket.create_connection(self.target, timeout=RELAY_CONNECT_TIMEOUT_S)
             except OSError:
@@ -898,6 +926,16 @@ class DarkbloomRelay:
             upstream.settimeout(None)
             client.settimeout(None)
             self._count("relayed")
+            if head is not None and clen is not None:
+                # one request per connection: Darkbloom closes after the answer, the client reconnects for the
+                # next one, and every request passes the size check.
+                body = first[len(head):]
+                upstream.sendall(_with_connection_close(head) + body[:clen])
+                _copy_n(client, upstream, clen - min(len(body), clen))
+                _pump(upstream, client)
+                return
+            if first:
+                upstream.sendall(first)
             back = threading.Thread(target=_pump, args=(upstream, client), name="relay-back", daemon=True)
             back.start()
             _pump(client, upstream)
@@ -909,10 +947,96 @@ class DarkbloomRelay:
             self._count("active", -1)
             self.slots.release()
 
+    def _refuse_too_long(self, client, first, head, clen, est):
+        """Read and drop the body (so the client is not cut off mid-send and does read the answer), then answer
+        400 context_length_exceeded and close. Logs the method, path and sizes only, never the body."""
+        try:
+            client.settimeout(RELAY_HEAD_TIMEOUT_S)
+            left = clen - (len(first) - len(head))
+            if 0 < left <= RELAY_DRAIN_MAX:
+                _copy_n(client, None, left)
+            msg = (f"This request is about {est} tokens (estimated from its size); this host takes at most "
+                   f"{self.max_prompt_tokens} per request. Longer prompts crash its Darkbloom provider "
+                   f"(MLX Metal), so the relay refuses them. Shorten the context or run it on a larger host.")
+            body = json.dumps({"error": {"message": msg, "type": "invalid_request_error", "param": "messages",
+                                         "code": "context_length_exceeded"}}).encode()
+            client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: "
+                           + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        except OSError:
+            pass
+        line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace").rsplit(" ", 1)[0][:80]
+        with self.lock:
+            self.counts["refused_too_long"] += 1
+            self.last_refused = {"ts": round(_now()), "request": line, "est_tokens": est,
+                                 "cap": self.max_prompt_tokens}
+        self.log(f"refused {line}: about {est} tokens, cap {self.max_prompt_tokens}")
+
     def stop(self):
         self.stopping.set()
         if self.sock is not None:
             _close(self.sock)
+
+
+_HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"PATCH ", b"DELETE ", b"HEAD ", b"OPTIONS ")
+
+
+def _read_request_head(sock):
+    """Read up to the end of an HTTP request head. -> (bytes read, head incl. the blank line or None, Content-Length
+    or None). head is None when the bytes are not an HTTP request, the head is over RELAY_HEAD_MAX, or the peer
+    stops first; the bytes read are still returned so the caller can relay them. Content-Length is None when the
+    head has none (or has chunked transfer encoding)."""
+    buf = b""
+    sock.settimeout(RELAY_HEAD_TIMEOUT_S)
+    try:
+        while b"\r\n\r\n" not in buf and len(buf) <= RELAY_HEAD_MAX:
+            if len(buf) >= 8 and not buf.startswith(_HTTP_METHODS):
+                return buf, None, None
+            b = sock.recv(RELAY_BUF)
+            if not b:
+                return buf, None, None
+            buf += b
+    except OSError:
+        return buf, None, None
+    finally:
+        try:
+            sock.settimeout(None)
+        except OSError:
+            pass
+    end = buf.find(b"\r\n\r\n")
+    if end < 0 or end > RELAY_HEAD_MAX or not buf.startswith(_HTTP_METHODS):
+        return buf, None, None
+    head = buf[:end + 4]
+    clen = None
+    for ln in head.split(b"\r\n")[1:]:
+        k, _, v = ln.partition(b":")
+        k = k.strip().lower()
+        if k == b"transfer-encoding" and v.strip().lower() != b"identity":
+            return buf, head, None
+        if k == b"content-length":
+            try:
+                clen = int(v.strip())
+            except ValueError:
+                return buf, head, None
+    return buf, head, (clen if clen is not None and clen >= 0 else None)
+
+
+def _with_connection_close(head):
+    """The same request head with any Connection / Keep-Alive header replaced by Connection: close."""
+    lines = head[:-4].split(b"\r\n")
+    keep = [lines[0]] + [ln for ln in lines[1:]
+                         if ln.partition(b":")[0].strip().lower() not in (b"connection", b"keep-alive")]
+    return b"\r\n".join(keep + [b"Connection: close"]) + b"\r\n\r\n"
+
+
+def _copy_n(src, dst, n):
+    """Copy exactly n bytes src -> dst (dst None: read and drop). Stops early if src ends."""
+    while n > 0:
+        b = src.recv(min(RELAY_BUF, n))
+        if not b:
+            return
+        if dst is not None:
+            dst.sendall(b)
+        n -= len(b)
 
 
 def _pump(src, dst):
