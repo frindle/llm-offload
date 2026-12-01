@@ -425,7 +425,30 @@ def _patch_agent():
 _patch_agent()
 
 
+class _Outage(Exception):
+    """An outage-class provider error, wrapped so mini's tenacity retry (abort_exceptions) passes it straight up; query() unwraps it."""
+    def __init__(self, orig):
+        super().__init__(str(orig))
+        self.orig = orig
+
+
 class CtxLitellmModel(LitellmModel):
+    # RETRY STORM (2026-12-01, Darkbloom): one 6523-token request went out 54 times in 7.5 min, because mini-swe-agent 2.4.6's tenacity
+    # retry (10 attempts, wait 4..60s; MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT) and the openai client's own 2 retries (max_retries) multiplied
+    # query()'s outage loop below. For an error is_provider_unavailable() accepts, _query() makes ONE HTTP call (max_retries=0, num_retries=0)
+    # and raises _Outage, which mini's retry does not retry; the outage loop in query() is the only retry. Other errors keep mini's retry.
+    abort_exceptions = [*LitellmModel.abort_exceptions, _Outage]
+
+    def _query(self, messages, **kwargs):
+        kwargs.setdefault("max_retries", 0)
+        kwargs.setdefault("num_retries", 0)
+        try:
+            return super()._query(messages, **kwargs)
+        except Exception as e:
+            if is_provider_unavailable(e):
+                raise _Outage(e) from e
+            raise
+
     def __init__(self, *, config_class=CtxConfig, **kwargs):
         super().__init__(config_class=config_class, **kwargs)
         self._pending_outage = 0.0
@@ -464,7 +487,10 @@ class CtxLitellmModel(LitellmModel):
                 threading.Thread(target=self._relay_poll, args=(att, stop), daemon=True, name="relay-wait").start()
             try:
                 try:
-                    out = super().query(messages, **kwargs)
+                    try:
+                        out = super().query(messages, **kwargs)
+                    except _Outage as w:
+                        raise w.orig from None
                 finally:
                     stop.set()
             except Exception as e:
@@ -686,6 +712,53 @@ def _self_test_model_absent():
         assert name == "ProviderUnavailable" and calls >= 4, (script, name, msg, calls)
     name, _, _, calls = outcome([absent], {"MINI_OUTAGE_MAX_S": "0.3", "MINI_MODEL_ABSENT_MAX_S": "0"})
     assert name == "ProviderUnavailable" and calls == 0, "MINI_MODEL_ABSENT_MAX_S=0 must not even ask /models"
+
+
+def _self_test_one_call_per_attempt():
+    """A provider that always answers HTTP 500 gets exactly one HTTP call per query() attempt: neither mini's tenacity retry nor the
+    openai/litellm client retries multiply the outage loop. A non-outage error (a real 400) keeps mini's retry."""
+    import contextlib
+    import http.server
+    import io
+    hits = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            hits.append(self.path)
+            body = b'{"error": {"message": "generation_failure (generationFailed)", "type": "server_error"}}'
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    saved = {k: os.environ.get(k) for k in ("MINI_OUTAGE_BACKOFF_S", "MINI_OUTAGE_MAX_S", "MINI_MODEL_ABSENT_MAX_S", "CPU_RUNNER_LLM_URL", "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT")}
+    os.environ.pop("CPU_RUNNER_LLM_URL", None)
+    os.environ.update(MINI_OUTAGE_BACKOFF_S="0.01", MINI_OUTAGE_MAX_S="0.4", MINI_MODEL_ABSENT_MAX_S="0")
+    try:
+        m = CtxLitellmModel(model_name="openai/x", cost_tracking="ignore_errors",
+                            model_kwargs={"api_base": f"http://127.0.0.1:{srv.server_address[1]}/v1", "api_key": "k"})
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                m.query([{"role": "user", "content": "hi"}])
+            raise AssertionError("query() returned against a provider that always fails")
+        except ProviderUnavailable:
+            pass
+        attempts = err.getvalue().count("[provider-outage]") + 1   # every attempt but the last napped and said so
+        assert attempts >= 3 and len(hits) == attempts, f"{len(hits)} HTTP calls for {attempts} attempts"
+    finally:
+        srv.shutdown()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def _self_test_relay_wait():
@@ -1072,6 +1145,7 @@ def self_test():
             os.environ.pop(k, None)
     try:
         _self_test_model_absent()
+        _self_test_one_call_per_attempt()
         _self_test_relay_wait()
         _self_test_draft_nudge()
     finally:
