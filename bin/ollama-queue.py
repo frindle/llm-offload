@@ -3627,7 +3627,7 @@ def wait_note(code, short, sentence=None, waiting_on=None):
             "waiting_on": waiting_on or {"kind": code, "detail": short}}
 
 
-INFRA_WAIT_CODES = ("darkbloom-sandbox", "infra-darkbloom", "infra-path-access")
+INFRA_WAIT_CODES = ("darkbloom-sandbox", "infra-darkbloom", "infra-path-access", "darkbloom-crash-loop")
 
 
 def infra_seen_update(seen, job_wait, jobs):
@@ -3653,7 +3653,7 @@ def infra_wait_recheck(job, note, now=None):
     code = (note or {}).get("code")
     now = time.time() if now is None else now
     try:
-        if code in ("darkbloom-sandbox", "infra-darkbloom"):
+        if code in ("darkbloom-sandbox", "infra-darkbloom", "darkbloom-crash-loop"):
             if _darkbloom_url() is None:
                 return None
             return darkbloom_launch_wait(_darkbloom_model(job.get("model")), now)
@@ -6315,6 +6315,12 @@ DB_SERVED_EVERY_S = 30.0         # the pre-lock /v1/models fetch the drift check
 DB_SERVED_FRESH_S = 90.0
 DB_SLOTS_FRESH_S = 300.0
 SANDBOX_HOLD_WAIT = os.environ.get("SANDBOX_HOLD_WAIT", "1").strip() != "0"   # kill switch
+# 2026-12-01: crash-loop hold, OFF unless DB_CRASH_HOLD=1. A Mac whose provider dies on "Failed to create Metal shared
+# event" is relaunched every ~7 min, serves briefly, and a dispatched batch then fails whole (51 jobs in one relaunch);
+# only a reboot fixes it. With it on, jobs for a Darkbloom model wait while bloomgauge_tick.crash_loop_state() says:
+# >= 2 Metal fatals in 6 h, the newest after this Mac's last boot, and no provider run up 20 min since it. The view
+# carries the verdict (computed where the log is: the Mac's queue-agent); this flag only decides whether it holds.
+DB_CRASH_HOLD = os.environ.get("DB_CRASH_HOLD", "0").strip() == "1"
 DB_SERVED_UNKNOWN = object()     # darkbloom_served_ids_locked(): no fresh pre-lock answer
 _DB_VIEW = {}
 _DB_SERVED = {"at": None, "ids": None}
@@ -6448,7 +6454,21 @@ def darkbloom_view(now=None, log_path=None, slots_path=None):
         v = {"cause": None, "hold": False, "unreadable": True}
     v["at"] = now
     v["sandbox_jobs"] = _sandbox_slots_jobs(now, slots_path)
+    try:   # informational: the launch decision reads it only with DB_CRASH_HOLD (darkbloom_crash_wait)
+        st = _bgt().crash_loop_state(str(p), now)
+        if st.get("crashes"):      # no crashes: the view is what it always was
+            v.update(st)
+    except Exception:
+        pass
     return v
+
+
+def _bgt():
+    d = str(Path(__file__).resolve().parent)
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import bloomgauge_tick
+    return bloomgauge_tick
 
 
 def darkbloom_cause_phrase(view=None, now=None, locked=None):
@@ -6488,6 +6508,24 @@ def darkbloom_hold_wait(dbm, now=None, view=None):
         f"INFRA WAIT: {DB_CAUSE_TEXT['sandbox-hold']}{when}{busy} -- {dbm} launches when the hold is "
         f"released; nothing to run (never run darkbloom or sandbox commands by hand)",
         {"kind": "infra", "detail": "darkbloom sandbox hold", "since": since})
+
+
+def darkbloom_crash_wait(dbm, now=None, view=None):
+    """The INFRA WAIT note (code darkbloom-crash-loop) while DB_CRASH_HOLD is on and a fresh view says this Mac's
+    Darkbloom is crash-looping (bloomgauge_tick.crash_loop_state, carried in the view), else None. Cache-only."""
+    if not DB_CRASH_HOLD:
+        return None
+    v = _DB_VIEW if view is None else view
+    now = time.time() if now is None else now
+    if v.get("crash_loop") is not True or not (0 <= now - float(v.get("at") or 0) <= DB_VIEW_FRESH_S):
+        return None
+    n, last = v.get("crashes"), v.get("last_crash")
+    at = f", last {time.strftime('%H:%M', time.localtime(last))}" if last else ""
+    return wait_note(
+        "darkbloom-crash-loop", f"darkbloom crash-looping ({n} Metal crashes in 6 h): {dbm} waits for a reboot",
+        f"INFRA WAIT: Darkbloom on this Mac is crash-looping ({n} Metal crashes in 6 h{at}) -- jobs for {dbm} wait "
+        f"until it stays up 20 min or the Mac is rebooted; reboot this Mac",
+        {"kind": "infra", "detail": "darkbloom crash loop"})
 
 
 def darkbloom_served_ids_locked(now=None):
@@ -7234,6 +7272,9 @@ def darkbloom_launch_wait(dbm, now, ready=None, url=None):
     _hw = darkbloom_hold_wait(dbm, now)
     if _hw is not None:
         return _hw
+    _cw = darkbloom_crash_wait(dbm, now)
+    if _cw is not None:
+        return _cw
     if not ready:
         _dbfix = darkbloom_fix_hint({dbm})
         _bih = darkbloom_warm_hold(dbm)
@@ -15372,8 +15413,8 @@ def hold_job(job_id):
         st = job.get("status")
         if st == "running":
             raise QueueActionError(
-                "cannot hold a RUNNING job -- use `pause`/`stop` (SIGTERM by pid). "
-                "hold parks a not-yet-running pending/held job.")
+                "cannot hold a RUNNING job -- use the dashboard's Pause or Stop on that row, "
+                "or CLI `stop <id>`. hold parks a not-yet-running pending/held job.")
         if st not in ("pending", HOLD_STATUS):
             raise QueueActionError(
                 f"only pending/held jobs can be held (this one is {st!r})")

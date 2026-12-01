@@ -299,6 +299,19 @@ class ProviderUnavailable(Exception):
     """The model provider stayed unavailable past MINI_OUTAGE_MAX_S."""
 
 
+# POISON PROMPT (2026-12-01, job 580e9efe11d4): Darkbloom answered one ~6.5k-token prompt with HTTP 500 "generation_failure
+# (generationFailed)" about 84 times over 7 hours while short prompts on the same provider succeeded. litellm surfaces that as
+# InternalServerError, which is in OUTAGE_TYPES, so the outage loop waited it out as if Darkbloom were down. A generation failure
+# repeated for the same turn is the prompt, not the provider: after MINI_PROMPT_FAIL_MAX (default 3) in a row query() raises
+# PromptFails (exit_status "PromptFails"; the runner fails the run with FAIL prompt-fails, never PAUSED). Any other outage error
+# (capacity unavailable, connection refused, modelNotLoaded, a restart) or a success resets the count and waits as before.
+GENFAIL_RE = re.compile(r"generation[_ ]?failure|generationfailed", re.I)
+
+
+class PromptFails(Exception):
+    """The provider answered the same turn with a generation failure MINI_PROMPT_FAIL_MAX times in a row."""
+
+
 # MODEL NOT SERVED (review 2026-11-03): Darkbloom answers a model id it does not serve with the same "capacity is temporarily
 # unavailable" text as a real outage, so a model swapped out mid-run (provider config changed, another model picked) used to
 # keep the run waiting for MINI_OUTAGE_MAX_S (7 days). Each outage wait now also asks the endpoint's /models: once it has
@@ -475,6 +488,7 @@ class CtxLitellmModel(LitellmModel):
         name = str(self.config.model_name)
         want = name[len("openai/"):] if name.startswith("openai/") else name  # the runner passes -m openai/<served id>
         episode, n, absent_since = 0.0, 0, None
+        gen_fails, gen_max = 0, int(float(os.environ.get("MINI_PROMPT_FAIL_MAX", "3")))   # 0 = never give up this way
         relay = bool(os.environ.get("CPU_RUNNER_LLM_URL"))
         while True:
             if relay and self._relay_seen is None:
@@ -504,6 +518,10 @@ class CtxLitellmModel(LitellmModel):
                     with self._credit_lock:
                         att["closed"], self._relay_seen = True, v
                 rest = max(0.0, spent - att["credited"])   # the poller credited the rest already
+                gen_fails = gen_fails + 1 if GENFAIL_RE.search(str(e)) else 0
+                if gen_max > 0 and gen_fails >= gen_max:
+                    self._add_outage(rest)
+                    raise PromptFails(f"the provider answered this prompt with a generation failure {gen_fails} times in a row: {str(e)[:200]}") from e
                 note = ""
                 if absent_max > 0:
                     ids = served_ids()
@@ -726,7 +744,7 @@ def _self_test_one_call_per_attempt():
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             hits.append(self.path)
-            body = b'{"error": {"message": "generation_failure (generationFailed)", "type": "server_error"}}'
+            body = b'{"error": {"message": "upstream hiccup", "type": "server_error"}}'
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -759,6 +777,57 @@ def _self_test_one_call_per_attempt():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def _self_test_prompt_fails():
+    """POISON PROMPT: a generation failure repeated for one turn ends the run with PromptFails; one that is followed by an answer
+    does not; a real outage (capacity unavailable) still waits to the outage bound; a different outage error between failures
+    resets the count; MINI_PROMPT_FAIL_MAX=0 turns the check off. The error is a real litellm InternalServerError, as the 500 arrives."""
+    import contextlib
+    import io
+    import litellm
+    gen = lambda: litellm.InternalServerError("OpenAIException - generation_failure (generationFailed)", llm_provider="openai", model="x")
+    cap = lambda: litellm.BadRequestError("OpenAIException - Provider capacity is temporarily unavailable.", model="x", llm_provider="openai")
+    assert type(gen()).__name__ in OUTAGE_TYPES and is_provider_unavailable(gen()), "the incident's error must be what the outage loop sees"
+    real_q, real_phase = LitellmModel.query, globals()["_bloom_phase"]
+
+    def run(script, env):
+        """query() over scripted answers (an exception factory raises, 'ok' answers; the last entry repeats). -> (name, calls, log)"""
+        k = [0]
+
+        def fake(self, m, **kw):
+            k[0] += 1
+            a = script[min(k[0], len(script)) - 1]
+            if a == "ok":
+                return {"content": "ok"}
+            raise a()
+        globals()["_bloom_phase"] = lambda: "selftest"
+        os.environ.update(MINI_OUTAGE_BACKOFF_S="0.01", MINI_MODEL_ABSENT_MAX_S="0", **env)
+        LitellmModel.query = fake
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                CtxLitellmModel(model_name="openai/x", cost_tracking="ignore_errors").query([])
+            return "ok", k[0], err.getvalue()
+        except (PromptFails, ProviderUnavailable) as e:
+            return type(e).__name__, k[0], err.getvalue()
+        finally:
+            LitellmModel.query = real_q
+            globals()["_bloom_phase"] = real_phase
+            for key in ("MINI_OUTAGE_BACKOFF_S", "MINI_OUTAGE_MAX_S", "MINI_MODEL_ABSENT_MAX_S", "MINI_PROMPT_FAIL_MAX"):
+                os.environ.pop(key, None)
+    name, calls, _ = run([gen], {"MINI_OUTAGE_MAX_S": "30"})
+    assert (name, calls) == ("PromptFails", 3), (name, calls)   # 3 in a row (the default), not 84
+    name, calls, _ = run([gen], {"MINI_OUTAGE_MAX_S": "30", "MINI_PROMPT_FAIL_MAX": "5"})
+    assert (name, calls) == ("PromptFails", 5), (name, calls)
+    name, calls, _ = run([gen, gen, "ok"], {"MINI_OUTAGE_MAX_S": "30"})
+    assert (name, calls) == ("ok", 3), (name, calls)   # failures then an answer: the run goes on
+    name, calls, _ = run([gen, gen, cap, gen, gen, "ok"], {"MINI_OUTAGE_MAX_S": "30"})
+    assert (name, calls) == ("ok", 6), (name, calls)   # another outage error between them breaks the streak
+    name, calls, log = run([cap], {"MINI_OUTAGE_MAX_S": "0.4"})
+    assert name == "ProviderUnavailable" and calls >= 4 and "[provider-outage]" in log, (name, calls)   # a real outage still waits
+    name, calls, _ = run([gen], {"MINI_OUTAGE_MAX_S": "0.4", "MINI_PROMPT_FAIL_MAX": "0"})
+    assert name == "ProviderUnavailable" and calls >= 4, (name, calls)
 
 
 def _self_test_relay_wait():
@@ -1146,6 +1215,7 @@ def self_test():
     try:
         _self_test_model_absent()
         _self_test_one_call_per_attempt()
+        _self_test_prompt_fails()
         _self_test_relay_wait()
         _self_test_draft_nudge()
     finally:

@@ -16,9 +16,12 @@ _STATE['alert'] for the hook to pop); one per streak, kept in the ledger (phase 
 """
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 _HERE = str(Path(__file__).resolve().parent)
@@ -41,6 +44,14 @@ LOG_BACK_REASON = "log: activity log readable again"   # ledger row that closes 
 PROVIDER_LOG = os.path.expanduser("~/.darkbloom/provider.log")
 HOLD_TAIL_BYTES = 1 << 20
 _PROVIDER_START_MARK = "Checking for provider update..."   # ollama-queue.py _DB_START_MARK
+# 2026-12-01: ingen's provider died 10 times in 2 h on this MLX fatal error with 43 GB free. A reload cannot help and
+# memory is not the cause (each relaunch lasted less long; only a reboot resets it), so the reload alerts say so.
+METAL_FATAL = "Failed to create Metal shared event"
+CRASH_WINDOW_S = 6 * 3600.0
+CRASH_LOOP_MIN = 2
+CRASH_STABLE_S = 20 * 60.0   # a provider run up this long after its last crash is stable (crash_loop_state)
+_SERVER_UP = "Server started and listening"
+_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})\s")
 
 
 def addon_hold_live(path=None, tail=HOLD_TAIL_BYTES):
@@ -70,6 +81,89 @@ def addon_hold_live(path=None, tail=HOLD_TAIL_BYTES):
             if isinstance(d, dict) and d.get("operation") == "addon_hold":
                 live = str(d.get("transition") or "") in ("begin", "held", "renewed")
     return live
+
+
+def _metal_scan(path, now, window_s, tail):
+    """One pass over the tail of the provider log -> (crash times, newest "Server started" time after the newest crash)
+    or None when the log is unreadable. A crash time is the newest timestamped line before the fatal line."""
+    path = path or PROVIDER_LOG
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    last, crashes, started = None, [], None
+    for ln in text.splitlines():
+        m = _LOG_TS.match(ln)
+        if m:
+            try:
+                last = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            except ValueError:
+                continue
+            if crashes and _SERVER_UP in ln:
+                started = last
+        elif METAL_FATAL in ln and last is not None and now - window_s <= last <= now + 60:
+            crashes.append(last)
+            started = None
+    return crashes, started
+
+
+def metal_crashes(path=None, now=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_BYTES):
+    """How many times the provider died on METAL_FATAL in the last window_s, from the tail of the provider log. The
+    fatal line has no time of its own: it counts at the newest timestamped line before it (one with none before it in
+    the tail does not count). Unreadable log -> 0 (the alerts then keep their plain wording)."""
+    r = _metal_scan(path, time.time() if now is None else now, window_s, tail)
+    return len(r[0]) if r else 0
+
+
+def boot_time():
+    """This Mac's last boot (epoch s) from `sysctl -n kern.boottime`, or None when unreadable."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5).stdout
+        return float(re.search(r"sec\s*=\s*(\d+)", out).group(1))
+    except Exception:
+        return None
+
+
+def crash_loop_state(path=None, now=None, boot=None, window_s=CRASH_WINDOW_S, tail=HOLD_TAIL_BYTES):
+    """2026-12-01: is Darkbloom on this Mac crash-looping (queue hold DB_CRASH_HOLD, ollama-queue.py)? True when
+    >= CRASH_LOOP_MIN Metal fatals in window_s AND the newest one is after the last boot (a reboot releases at once)
+    AND the provider run since it has been up < CRASH_STABLE_S (or there is no start since). boot: epoch s (None =
+    read it; unreadable = not looping). Fail-open: unreadable log or any error -> not looping.
+    -> {"crash_loop": bool, "crashes": int, "last_crash": epoch s | None, "up_s": float | None}"""
+    out = {"crash_loop": False, "crashes": 0, "last_crash": None, "up_s": None}
+    try:
+        now = time.time() if now is None else now
+        r = _metal_scan(path, now, window_s, tail)
+        if not r or not r[0]:
+            return out
+        crashes, started = r
+        out["crashes"], out["last_crash"] = len(crashes), crashes[-1]
+        out["up_s"] = None if started is None else max(0.0, now - started)
+        boot = boot_time() if boot is None else boot
+        out["crash_loop"] = bool(len(crashes) >= CRASH_LOOP_MIN and boot is not None and crashes[-1] > boot
+                                 and (out["up_s"] is None or out["up_s"] < CRASH_STABLE_S))
+    except Exception:
+        out["crash_loop"] = False
+    return out
+
+
+def reload_alert(kind, model, crashes, err=None, per_day=4):
+    """The text of a reload alert. kind 'failed': one reload was refused or failed; 'cap': the day's reloads are used
+    up and the model is still not loaded. crashes: metal_crashes() for this Mac."""
+    if crashes >= CRASH_LOOP_MIN:
+        loop = (f"Darkbloom on this Mac crashed {crashes} times in the last {int(CRASH_WINDOW_S // 3600)} h with "
+                f"'{METAL_FATAL}'. Memory is not the cause and reloads cannot fix it: reboot this Mac")
+        if kind == "cap":
+            return f"{model} is still not loaded on this Mac after the daily reloads. {loop}"
+        return f"the queue could not reload {model} on this Mac ({err}). {loop}"
+    if kind == "cap":
+        return (f"{model} is still not loaded on this Mac after the daily reloads. "
+                f"Close memory-hungry apps on it, then check `darkbloom status`")
+    return f"the queue could not reload {model} on this Mac ({err}). It retries after 15 min, at most {per_day} times a day"
 
 
 def note_log(view, events, now, cfg=None, ctl=None, eff="on"):
@@ -370,13 +464,12 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
     if dec.get("action") == "reload" and not result["ok"]:
         # keep reloaded_at: a refused or failed reload waits out reload_repeat_s, then alerts at the daily cap
         _raise({"key": "bloomgauge-control-reload",
-                "msg": f"the queue could not reload {dec.get('model')} on this Mac ({result.get('err')}). "
-                       f"It retries after 15 min, at most {getattr(policy, 'RELOADS_PER_DAY', 4)} times a day"})
+                "msg": reload_alert("failed", dec.get("model"), metal_crashes(cfg.get("provider_log"), now),
+                                    err=result.get("err"), per_day=getattr(policy, "RELOADS_PER_DAY", 4))})
     elif (dec.get("action") == "wait" and str(dec.get("reason", "")).startswith("reload: ")
           and "reloads in 24 h" in str(dec.get("reason"))):
         _raise({"key": "bloomgauge-control-reload",
-                "msg": f"{dec.get('model')} is still not loaded on this Mac after the daily reloads. "
-                       f"Close memory-hungry apps on it, then check `darkbloom status`"})
+                "msg": reload_alert("cap", dec.get("model"), metal_crashes(cfg.get("provider_log"), now))})
     elif not result["ok"]:
         if dec.get("action") == "pick" and isinstance(new, dict):
             new = dict(new)

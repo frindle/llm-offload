@@ -3412,13 +3412,18 @@ async function refresh() {
       // Send to bottom: the existing move endpoint with before_id: null.
       if (pos < pendingIds.length - 1) items.push(`<button class="mi" data-bottom title="Send to bottom of queue">&darr;&darr; Send to bottom</button>`);
     }
+    const rowActs = rowActionKeys(j);
     if (j.status === 'paused') primary = `<button class="btn primary" data-resume>Resume</button>`;
+    else if (rowActs.includes('resume')) items.push(`<button class="mi" data-resume title="Put this held job back in the queue">&#9654; Resume</button>`);
+    if (rowActs.includes('hold')) items.push(`<button class="mi" data-hold title="Park this pending job until you resume it">&#10074;&#10074; Hold</button>`);
     // ONE pause control (graceful SIGTERM; state saved, resumable).
     const isGpuJob = j.job_kind === 'gpu_exclusive';
     // A GPU-EXCLUSIVE job is a plain shell command: SIGTERM STOPS it (its runner kills
     // the command and runs its on-abort cleanup). There is nothing to resume.
     if (j.status === 'running' && isGpuJob) items.push(`<button class="mi" data-kill title="Stops the exclusive GPU job (SIGTERM): the command is killed and its cleanup runs. It is not resumable.">&#9632; Stop GPU job (not resumable)</button>`);
     else if (j.status === 'running') items.push(`<button class="mi" data-kill title="Gracefully pauses the job (SIGTERM) -- it saves state and can be resumed, this does not discard work">&#10074;&#10074; Pause (keeps its work)</button>`);
+    if (j.status === 'running' && !isGpuJob) items.push(`<button class="mi danger" data-stop title="Stops the job for good (SIGTERM, then SIGKILL). Not resumable.">&#9632; Stop (not resumable)</button>`);
+    if (rowActs.includes('resolve')) items.push(`<button class="mi" data-resolve title="Mark this handled: removes it from the queue and clears its dashboard card">&#10003; Resolve and clear</button>`);
     if (j.status === 'failed' && !primary) primary = `<button class="btn primary" data-log>View log</button>`;
     else items.push(`<button class="mi" data-log>View log</button>`);
     if (isRemovable) items.push(`<hr><button class="mi danger" data-remove>Remove from queue</button>`);
@@ -3534,9 +3539,33 @@ async function refresh() {
       }
       refresh();
     });
+    const holdRowBtn = tr.querySelector('[data-hold]');
+    if (holdRowBtn) holdRowBtn.addEventListener('click', async () => {
+      if (!confirm(`Hold "${j.label}"? It stays parked until you resume it.`)) return;
+      const r = await fetch('/api/jobs/' + j.id + '/hold', {method: 'POST'});
+      if (!r.ok) alert('Could not hold "' + j.label + '":\n' + (await r.text()));
+      refresh();
+    });
     const resumeBtn = tr.querySelector('[data-resume]');
     if (resumeBtn) resumeBtn.addEventListener('click', async () => {
-      await fetch('/api/jobs/' + j.id + '/resume', {method: 'POST'});
+      const r = await fetch('/api/jobs/' + j.id + '/resume', {method: 'POST'});
+      if (!r.ok) alert('Could not resume "' + j.label + '":\n' + (await r.text()));
+      refresh();
+    });
+    const stopBtn = tr.querySelector('[data-stop]');
+    if (stopBtn) stopBtn.addEventListener('click', async () => {
+      if (!confirm(`Stop "${j.label}" (pid ${j.pid}) for good? It is killed and NOT resumable -- its unsaved work is not kept. (Use Pause to keep its work.)`)) return;
+      const r = await fetch('/api/jobs/' + j.id + '/stop', {method: 'POST'});
+      if (!r.ok) alert('Could not stop "' + j.label + '":\n' + (await r.text()));
+      refresh();
+    });
+    const resolveBtn = tr.querySelector('[data-resolve]');
+    if (resolveBtn) resolveBtn.addEventListener('click', async () => {
+      const ask = askClear(j.label, !!j.awaiting_signoff);
+      if (!ask.ok) return;
+      const r = await fetch('/api/jobs/' + j.id + '/resolve', {method: 'POST'});
+      if (!r.ok && r.status !== 404) { alert('Could not resolve "' + j.label + '":\n' + (await r.text())); refresh(); return; }
+      await postClear(j.id, ask.override);
       refresh();
     });
     const killBtns = tr.querySelectorAll('[data-kill]');
@@ -4687,18 +4716,32 @@ function verdictClass(tag) {
   if (t.startsWith('BLOCKED')) return 'verdict-blocked';
   return 'verdict-unknown';
 }
-async function clearRun(id, label, awaitingSignoff) {
+// Which per-row actions a queue row offers, by status. Pure so the test can drive it; the
+// click handlers in buildQueueRow carry the routes: hold -> POST /hold, resume -> POST /resume,
+// pause -> POST /kill, stop -> POST /stop, resolve -> POST /resolve then POST /api/runs/<id>/clear.
+const ROW_RESOLVABLE = ['failed', 'blocked', 'gate_nonpass', 'needs_opus'];
+function rowActionKeys(j) {
+  const k = [];
+  if (j.status === 'pending') k.push('hold');
+  if (j.status === 'held' || j.status === 'paused') k.push('resume');
+  if (j.status === 'running') { if (j.job_kind !== 'gpu_exclusive') k.push('pause'); k.push('stop'); }
+  if (ROW_RESOLVABLE.includes(j.status)) k.push('resolve');
+  return k;
+}
+// Ask before clearing a card; resolves {ok:false} on cancel, else {ok:true, override|null}.
+function askClear(label, awaitingSignoff) {
   let override = null;
   if (awaitingSignoff) {
-    // A required sign-off is still unapproved. Clearing here must be a deliberate,
-    // recorded override -- never a silent erase of the one thing the gate holds back.
     override = prompt(`"${label}" still REQUIRES sign-off and none is approved.\n\n` +
       `Clearing it now OVERRIDES that gate. Type a reason to record the override, ` +
       `or Cancel to leave it in place.`);
-    if (!override) return;   // cancelled or empty reason -> do nothing
+    if (!override) return {ok: false};
   } else {
-    if (!confirm(`Clear "${label}"? It is archived (recoverable) and drops off this list. This only dismisses it -- it does NOT accept the work.`)) return;
+    if (!confirm(`Clear "${label}"? It is archived (recoverable) and drops off this list. This only dismisses it -- it does NOT accept the work.`)) return {ok: false};
   }
+  return {ok: true, override};
+}
+async function postClear(id, override) {
   const res = await fetch('/api/runs/' + id + '/clear', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(override ? {override} : {})});
@@ -4707,6 +4750,12 @@ async function clearRun(id, label, awaitingSignoff) {
     try { msg = JSON.parse(msg).error || msg; } catch (e) {}
     alert('Could not clear: ' + msg);
   }
+  return res;
+}
+async function clearRun(id, label, awaitingSignoff) {
+  const ask = askClear(label, awaitingSignoff);
+  if (!ask.ok) return;
+  await postClear(id, ask.override);
 }
 
 // Persist the collapsed/expanded state of the auto-handled group across polls so a
@@ -8249,7 +8298,7 @@ def _lr_handle(method, path, headers, body):
 # token (cpu_lane.handle) and is never touched here.
 # Routes that need the token (Handler method: routes):
 #   do_POST   every POST except /api/cpu/*: /api/jobs (enqueue), /api/jobs/move, /api/jobs/move-group,
-#             /api/jobs/<id>/kill|promote|promote-group|run-now|hold|resume, /api/runs/retention/apply,
+#             /api/jobs/<id>/kill|stop|promote|promote-group|run-now|hold|resume, /api/runs/retention/apply,
 #             /api/runs/<id>/clear|accept, /api/handoff/acted, /api/settings/hosts, /api/log-retention*,
 #             /api/chat/*, /api/bypass/*, /docsum*
 #   do_DELETE every DELETE except /api/cpu/*: /api/jobs/<id> (cancel, force=1), /api/log-retention*
@@ -9636,6 +9685,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             m = re.match(r"^/api/jobs/([^/]+)/hold$", self.path)
             if m:
                 return self._hold(m.group(1))
+            m = re.match(r"^/api/jobs/([^/]+)/stop$", self.path)
+            if m:
+                return self._stop(m.group(1))
             m = re.match(r"^/api/jobs/([^/]+)/resume$", self.path)
             if m:
                 return self._resume(m.group(1))
@@ -10000,6 +10052,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # itself refuses a running/terminal job, so this adds no new policy.
         try:
             self._json(q.hold_job(job_id))
+        except q.QueueActionError as e:
+            self._text(str(e), 400)
+        except Exception as e:
+            self._text(f"error: {e}", 500)
+
+    def _stop(self, job_id):
+        # CLI `ollama-queue.py stop <id>` for the dashboard row menu: stop_job() only (graceful SIGTERM,
+        # bounded SIGKILL, recorded terminal/non-resumable). Unlike DELETE ?force=1 it does NOT also mark
+        # the job's plan cancelled. /api/cli cannot carry this: it refuses proxied requests.
+        try:
+            _res = q.stop_job(job_id)
+            self._json(_res if isinstance(_res, dict) else {"stopped": job_id})
         except q.QueueActionError as e:
             self._text(str(e), 400)
         except Exception as e:

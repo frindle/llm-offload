@@ -191,6 +191,11 @@ class ModelGone(Exception):
     ModelNotServed, mini_ctx MINI_MODEL_ABSENT_MAX_S): infrastructure, failed fast instead of waiting days for it to return."""
 
 
+class PromptFailed(Exception):
+    """A mini run ended because the provider failed to generate for the same prompt again and again (exit_status PromptFails,
+    mini_ctx MINI_PROMPT_FAIL_MAX): the prompt is the problem, not an outage. A normal FAIL, never a pause."""
+
+
 def _now():
     """time.time() minus the provider outage so far: budgets and deadlines measure the time Darkbloom was serving."""
     return time.time() - _OUTAGE[0]
@@ -1616,6 +1621,8 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
     ex = exit_status(traj)
     if ex == "ProviderUnavailable":
         raise ProviderDown(f"{tag or 'run'}: the provider stayed unavailable")
+    if ex == "PromptFails":
+        raise PromptFailed(f"{tag or 'run'}: the provider failed to generate for the same prompt several times in a row")
     if ex == "ModelNotServed":
         raise ModelGone(f"{tag or 'run'}: the endpoint stopped listing the model on /models")
     if usage.trip is None and ex in LIMIT_WHY:
@@ -11290,6 +11297,13 @@ def main(argv=None):
         return _main(argv)
     except ProviderDown as e:
         return provider_paused(e)
+    except PromptFailed as e:  # one prompt the provider cannot generate for: a failure with a clear reason, never a pause
+        _kill_children()
+        _drop_secrets()
+        print(f"[mini-runner] {e}. Waiting would not help (other requests succeed): shorten or change the task, "
+              f"or retry once the provider's model is reloaded.", flush=True)
+        print("RESULT " + tag_result(f"FAIL prompt-fails {e}"), flush=True)
+        return RC_FAIL
     except ModelGone as e:  # the model was swapped out mid-run: infrastructure, never graded as the model's failure
         _incident("model-not-served", detail=str(e)[:300])
         _kill_children()
@@ -15218,6 +15232,7 @@ def _self_test_outage(d, base, stub):
     cases = {"outage-paused": ({"A": {}, "B": {}, "exit_status": "ProviderUnavailable", "outage_lines": [wait, wait.replace("15s, outage so far 15s", "30s, outage so far 45s")]}, 3),
              "outage-rode-out": ({"A": {"calc.test.js": GOOD_T}, "B": {"calc.js": CALC_FIXED}, "outage_lines": [cwait, held, hold, cwait.replace("so far 15s", "so far 75s").replace("credited 15.0s", "credited 60.0s")]}, 0),
              "model-gone": ({"A": {}, "B": {}, "exit_status": "ModelNotServed"}, 1),
+             "prompt-fails": ({"A": {}, "B": {}, "exit_status": "PromptFails"}, 1),
              "genuine-failure": ({"A": {}, "B": {}, "exit_status": "RepeatedFormatError"}, 1)}
     for name, (plan, want_rc) in cases.items():
         run = Path(d) / name
@@ -15240,6 +15255,9 @@ def _self_test_outage(d, base, stub):
         elif name == "outage-rode-out":
             # 15 s, then a call whose relay wait was credited 40 s while it waited and 10 s when it was answered, then 60 s more
             assert res and res[-1].startswith("RESULT PASS") and "provider unavailable 125s" in r.stdout, (res, r.stdout[-800:])
+        elif name == "prompt-fails":  # a plain FAIL with the reason: one RESULT, no gate, no pause marker
+            assert len(res) == 1 and res[0].startswith("RESULT FAIL prompt-fails"), (res, r.stdout[-800:])
+            assert "PAUSED" not in r.stdout and "Phase A REJECTED" not in r.stdout and not (run / "work.provider-pause.json").exists(), r.stdout[-800:]
         elif name == "model-gone":  # failed fast as infrastructure: one RESULT, no gate, no pause marker
             assert len(res) == 1 and res[0].startswith("RESULT FAIL model-not-served") and "class=INFRA" in res[0], (res, r.stdout[-800:])
             assert "PAUSED" not in r.stdout and "Phase A REJECTED" not in r.stdout and not (run / "work.provider-pause.json").exists(), r.stdout[-800:]

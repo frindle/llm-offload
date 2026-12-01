@@ -89,6 +89,17 @@ class AuthTests(unittest.TestCase):
 
 
 class HoldTests(Fixture):
+    def test_crash_loop_fields_pass_through(self):   # 2026-12-01: DB_CRASH_HOLD verdict computed here, travels in the view
+        sys.path.insert(0, str(HERE))
+        import bloomgauge_tick
+        bloomgauge_tick.boot_time = lambda: 0.0
+        now = time.time()
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+0000")  # noqa: E731
+        fatal = "MLX/ErrorHandler.swift:345: Fatal error: Failed to create Metal shared event. at x"
+        PROV.write_text(f"{iso(now - 600)} info darkbloom-provider: x\n{fatal}\n{iso(now - 300)} info darkbloom-provider: y\n{fatal}\n")
+        v = qa.hold_payload(now=now)["view"]
+        self.assertEqual((v["crash_loop"], v["crashes"]), (True, 2))
+        self.assertFalse(v["hold"])
     def test_held_with_fresh_log(self):
         PROV.write_text(hold_lines("renewed"))
         SLOTS.write_text(f"{iso(time.time())} slots total=2 jobs=1\n")
