@@ -237,6 +237,15 @@ def darkbloom_remote_record(refresh=True, now=None):
     return dict(c["rec"])
 
 
+def _darkbloom_key(remote):
+    """The Darkbloom key: the Mac status service's, then DARKBLOOM_API_KEY. With DARKBLOOM_KEY_FROM_ENV=1 (set by the
+    queue for a job on another Mac's lane) the variable wins: the agent's key belongs to the queue Mac's own Darkbloom."""
+    env_key = _env_nonempty("DARKBLOOM_API_KEY")
+    if env_key and _env_nonempty("DARKBLOOM_KEY_FROM_ENV") == "1":
+        return env_key
+    return (remote or {}).get("api_key") or env_key
+
+
 def darkbloom_apply_env(rec, v1=False, refresh=True):
     """A local.json-shaped record with the endpoint layers laid over it. Base: DARKBLOOM_BASE_URL, then the Mac
     status service's relay address. Key: the Mac status service's current key (it follows the provider), then
@@ -246,7 +255,7 @@ def darkbloom_apply_env(rec, v1=False, refresh=True):
     added to a base that lacks it. refresh=False: use the cached agent answer only (no network)."""
     remote = darkbloom_remote_record(refresh)
     base = _env_nonempty("DARKBLOOM_BASE_URL") or remote.get("base_url")
-    key = remote.get("api_key") or _env_nonempty("DARKBLOOM_API_KEY")
+    key = _darkbloom_key(remote)
     if not base and not key:
         return rec
     out = dict(rec) if isinstance(rec, dict) else {}
@@ -273,7 +282,7 @@ def darkbloom_endpoint():
     rec = darkbloom_local_record()
     remote = darkbloom_remote_record()
     base = _env_nonempty("DARKBLOOM_BASE_URL") or remote.get("base_url") or (str(rec.get("base_url") or "").strip() or None)
-    key = remote.get("api_key") or _env_nonempty("DARKBLOOM_API_KEY")
+    key = _darkbloom_key(remote)
     if not key and isinstance(rec.get("api_key"), str) and rec["api_key"]:
         key = rec["api_key"]
     if not base:

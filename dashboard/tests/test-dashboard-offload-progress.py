@@ -16,11 +16,11 @@ FAILS = []
 
 MUTANTS = [
     ("a reply does not end an outage",
-     "st.update(mini=True, step=int(m.group(1)), outage=False, outage_s=None)", "st.update(mini=True, step=int(m.group(1)))"),
+     "st.update(mini=True, step=int(m.group(1)), outage=False, outage_s=None, retry=None)", "st.update(mini=True, step=int(m.group(1)))"),
     ("a late usage line ends the outage",
      "if line.startswith(_MINI_RUNNER) and not _MINI_POLL_STEP_RE.match(line):", "if line.startswith(_MINI_RUNNER):"),
     ("retried calls are not an outage",
-     "    if _MINI_RETRY_RE.match(line):\n        st[\"outage\"] = True\n        return\n", ""),
+     "            st.update(outage=True, retry=None)\n", "            st.update(retry=None)\n"),
     ("the step limit is only looked for on the specs' first line",
      "_MINI_SPEC_LINES = 16 ", "_MINI_SPEC_LINES = 1 "),
     ("the specs window does not close at the list's end",
@@ -33,9 +33,9 @@ MUTANTS = [
      "    if mini:\n        iteration, max_iters = mini[\"step\"], mini[\"limit\"]",
      "    if False:\n        iteration, max_iters = mini[\"step\"], mini[\"limit\"]"),
     ("the lane line hides the outage",
-     "  if (j.phase === 'outage') bits.push(outageText(j));\n", ""),
+     "  if (waitPhase(j)) bits.push(outageText(j));\n", ""),
     ("the status chip ignores the new phases",
-     "const PHASE_LABEL = {warming: 'warming', outage: 'waiting for Darkbloom', preparing: 'preparing'};",
+     "const PHASE_LABEL = {warming: 'warming', outage: 'waiting for Darkbloom', preparing: 'preparing', retrying: 'retrying'};",
      "const PHASE_LABEL = {warming: 'warming'};"),
     ("a run without a step limit shows no progress",
      ": j.max_iters != null ? j.iteration + '/' + j.max_iters : String(j.iteration);",
@@ -87,12 +87,12 @@ def api_checks(m):
     app("[mini-runner] still preparing the work dir from /w (30s)\n")
     check("setup heartbeat: still preparing", (prog() or {}).get("phase"), "preparing")
     app("[mini-runner] work dir ready (31s)\n[mini-runner] phase B attempt 1 (2158s)\n" + SPECS.format(n=66))
-    check("run start: step 0 of the wrapped specs' limit", prog(), {"step": 0, "limit": 66, "phase": None, "outage_s": None})
+    check("run start: step 0 of the wrapped specs' limit", prog(), {"step": 0, "limit": 66, "phase": None, "outage_s": None, "retry_why": None})
     app("mini-swe-agent (step 1, $0.00):\nTHOUGHT: grep for 'agent.step_limit=5' in the runner\n```\ngrep -n x y\n```\n"
         "'agent.step_limit=5'\n")
     check("a quoted limit far outside the specs block is not the limit", (prog() or {}).get("limit"), 66)
     app("mini-swe-agent (step 2, $0.00):\nok\n" + RETRY + RETRY)
-    check("retried call: outage, length not yet known", prog(), {"step": 2, "limit": 66, "phase": "outage", "outage_s": None})
+    check("retried call: outage, length not yet known", prog(), {"step": 2, "limit": 66, "phase": "outage", "outage_s": None, "retry_why": None})
     app("[mini-runner] step 2: 13139 in / 2584 out (69.8 tok/s wall incl. prefill+tools, 37s since prev reply)\n")
     check("a late usage line keeps the outage", (prog() or {}).get("phase"), "outage")
     app("[provider-outage] unavailable (BadRequestError); waiting 15s, outage so far 280s of 604800s "
@@ -101,13 +101,13 @@ def api_checks(m):
     app("mini-swe-agent (step 3")
     check("a half-written reply line is not read yet", ((prog() or {}).get("step"), (prog() or {}).get("phase")), (2, "outage"))
     app(", $0.00):\n")
-    check("the next reply ends the outage", prog(), {"step": 3, "limit": 66, "phase": None, "outage_s": None})
+    check("the next reply ends the outage", prog(), {"step": 3, "limit": 66, "phase": None, "outage_s": None, "retry_why": None})
     app(RETRY)
     check("a new failed call: outage again", (prog() or {}).get("phase"), "outage")
     app("[mini-runner] fix: provider unavailable 600s (excluded from the wall/total budgets)\n")
-    check("a runner line ends the outage", prog(), {"step": 3, "limit": 66, "phase": None, "outage_s": None})
+    check("a runner line ends the outage", prog(), {"step": 3, "limit": 66, "phase": None, "outage_s": None, "retry_why": None})
     app("[mini-runner] phase B attempt 2 (1500s)\nBuilding agent config from specs: ['mini.yaml', \n'/c.yaml', \n'environment.cwd=/w']\n\n")
-    check("a run started without a limit: step 0, limit unknown", prog(), {"step": 0, "limit": None, "phase": None, "outage_s": None})
+    check("a run started without a limit: step 0, limit unknown", prog(), {"step": 0, "limit": None, "phase": None, "outage_s": None, "retry_why": None})
     app("mini-swe-agent (step 3, $0.00):\n")
     check("the new run counts its own steps", ((prog() or {}).get("step"), (prog() or {}).get("limit")), (3, None))
 
@@ -190,8 +190,8 @@ def js_checks(m):
           ("waiting for Darkbloom", "preparing", "warming", "running"))
     check("row chip uses the phase label", "let statusLabel = PHASE_LABEL[j.phase] || j.status;" in html, True)
     check("row chip class follows the phase", "const stCls = PHASE_LABEL[j.phase] ? j.phase : j.status;" in html, True)
-    check("outage and preparing chips are styled", ".chip.outage {" in html and ".chip.preparing {" in html, True)
-    check("running-now tile shows the outage", "j.phase === 'outage' ? `<span><b>${escapeHtml(outageText(j))}</b></span>`" in html, True)
+    check("outage and preparing chips are styled", ".chip.outage, .chip.retrying {" in html and ".chip.preparing {" in html, True)
+    check("running-now tile shows the outage", "waitPhase(j) ? `<span><b>${escapeHtml(outageText(j))}</b></span>`" in html, True)
 
 
 def main():

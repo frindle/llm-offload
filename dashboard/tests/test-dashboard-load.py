@@ -87,6 +87,7 @@ HEAVY = [
     ("/api/hosts", "_hosts_summary"),
     ("/api/settings/hosts", "_hosts_settings"),
     ("/api/web-search-usage", "_web_search_usage"),
+    ("/api/api-calls", "_api_calls_view"),
 ]
 for _p, _a in HEAVY:
     setattr(api, _a, slow(_a, {"views": {}, "ok": 1} if _a == "_bundle_views" else []))
