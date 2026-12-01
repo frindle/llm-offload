@@ -520,6 +520,19 @@ class Loki:
                 out[c] = int(float(r["value"][1]))
         return out
 
+    def images(self, start, end):
+        """{container: image} for docker-named one-off containers with lines in [start, end) (the Loki "image" label);
+        {} when Loki has no such label."""
+        q = ('sum by (container, image) (count_over_time({job="docker", container=~"[a-z]+_[a-z]+[0-9]*", image!=""} '
+             '[%ds]))' % int(end - start))
+        d = self.get("/loki/api/v1/query", query=q, time=str(int(end * 1e9) - 1))
+        out = {}
+        for r in (d.get("data") or {}).get("result") or []:
+            m = r.get("metric") or {}
+            if m.get("container") and m.get("image"):
+                out[m["container"]] = m["image"]
+        return out
+
     def lines(self, container, start, end, cap=None):
         """The container's error-ish lines in [start, end), oldest first: ([(ns, line)], capped)."""
         cap = cap or LINE_CAP
@@ -662,6 +675,12 @@ def build_day(loki, day, ddir, rules, say=print, arules=()):
     rec = {"day": day, "window": [_iso(start), _iso(end)], "generated": _iso(time.time()),
            "history_days": hist_days, "baseline": not hist_days, "containers": {}, "model": None}
     groups, acc = {}, {}
+    images = {}
+    if any(group_of(c) == ONE_OFF for c in counts):
+        try:
+            images = loki.images(start, end)
+        except LokiError:
+            images = {}                       # the heading then has no image; the digest does not depend on it
     for c in sorted(counts, key=lambda k: -counts[k]):
         if counts[c] > 0:
             groups.setdefault(group_of(c), []).append(c)
@@ -679,6 +698,10 @@ def build_day(loki, day, ddir, rules, say=print, arules=()):
         info["loki_count"] = sum(counts[n] for n in names)
         if c == ONE_OFF:
             info["names"] = sorted(names)
+            info["runs"] = len(names)
+            imgs = sorted({images[n] for n in names if n in images})
+            if imgs:
+                info["images"] = imgs
         prior = seen.get(c, set())
         for s in info["sigs"]:
             s["new"] = bool(hist_days) and s["id"] not in prior
@@ -730,6 +753,52 @@ def _hm(ns):
 SHOW_NEW_ERRORS, SHOW_NEW_WARNINGS = 10, 5       # per container in "New today"; the rest are counted, kept in the JSON
 
 
+def _heading(c, info):
+    """The "New today" heading: the container, or for docker-named one-offs a run count (and the image when Loki
+    knew it) instead of a list of random names."""
+    if c != ONE_OFF or not info.get("names"):
+        return c
+    n = info.get("runs") or len(info["names"])
+    bits = ["%d run%s" % (n, "" if n == 1 else "s")]
+    if info.get("images"):
+        bits.append("image " + ", ".join(info["images"]))
+    return "(one-off containers, %s)" % ", ".join(bits)
+
+
+_FLUFF = set("""a an the to of with for and or in on at is was be been by it its this that as from into during after
+before when while not no unable error errors failed failure fails fail ip address addresses specified unexpectedly
+log line lines probably likely again but could cannot can app application service container server request""".split())
+
+
+def _stem(w):
+    for suf in ("ing", "ed", "es", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[:-len(suf)]
+    return w
+
+
+def _words(text, drop=()):
+    return [_stem(w) for w in re.findall(r"[a-z]+", (text or "").lower()) if len(w) > 2 and w not in drop]
+
+
+def useful_meaning(meaning, line, container=""):
+    """False for a "Probably:" line that only restates the log line: most of its content words already appear in the
+    line or the container name. Words match by stem, as substrings (>=4 letters: "refused" in ECONNREFUSED) or by a
+    5-letter shared start."""
+    mw = _words(meaning, _FLUFF)
+    if not mw:
+        return False
+    src = set(_words(line)) | set(_words(container))
+
+    def seen(w):
+        return any(w == x or (len(w) >= 4 and len(x) >= 4 and (w in x or x in w)) or
+                   (len(w) >= 5 and len(x) >= 5 and w[:5] == x[:5]) for x in src)
+    return sum(1 for w in mw if seen(w)) / len(mw) < OVERLAP_DROP
+
+
+OVERLAP_DROP = 0.6        # a Probably line is dropped when this share of its content words is already in the log line
+
+
 def render(rec, top=5):
     day = rec["day"]
     cs = rec.get("containers") or {}
@@ -764,14 +833,14 @@ def render(rec, top=5):
             by_c.setdefault(c, []).append(s)
         for c, ss in sorted(by_c.items(), key=lambda kv: (all(s["level"] != "error" for s in kv[1]),
                                                          -max(s["count"] for s in kv[1]))):
-            out += ["### %s" % c + (" (%s)" % ", ".join(cs[c]["names"]) if cs[c].get("names") else ""), ""]
+            out += ["### %s" % _heading(c, cs[c]), ""]
             errs = [s for s in ss if s["level"] == "error"]
             warns = [s for s in ss if s["level"] != "error"]
             shown = errs[:SHOW_NEW_ERRORS] + warns[:SHOW_NEW_WARNINGS]
             for s in shown:
                 when = _hm(s["first_ns"]) if s["count"] == 1 else "%s to %s" % (_hm(s["first_ns"]), _hm(s["last_ns"]))
                 out.append("- %s, %s×, %s: `%s`" % (s["level"], f"{s['count']:,}", when, _short(s["text"])))
-                if meaning.get(s["id"]):
+                if meaning.get(s["id"]) and useful_meaning(meaning[s["id"]], s["text"], c):
                     out.append("  Probably: " + meaning[s["id"]])
             more_e, more_w = len(errs) - len([s for s in shown if s["level"] == "error"]), len(ss) - len(shown)
             more_w -= more_e
@@ -846,24 +915,55 @@ def render_alerts(al):
         out += ["## For Claude", ""]
         for it in al["claude"]:
             out.append("- %s (%s; %s)" % (it["what"], ", ".join(it["containers"]), _when(it)))
-        if al["new_for_claude"]:
-            out.append("- new kinds no rule covers yet:")
-            for n in al["new_for_claude"]:
-                out.append("  - %s, %s×: `%s`" % (n["container"], f"{n['count']:,}", _short(n["text"])))
-            if al.get("new_for_claude_more"):
-                out.append("  - plus %d more (in the JSON)" % al["new_for_claude_more"])
+        nk = len(al["new_for_claude"]) + (al.get("new_for_claude_more") or 0)
+        if nk:                                  # the kinds themselves are listed once, under "New today"
+            out.append("- %d new kind%s no rule covers yet (see New today)" % (nk, "" if nk == 1 else "s"))
         out.append("")
     return out
+
+
+ACTION_PREFIX = "ALERT "
+
+
+def split_actions(lines):
+    """(actions, routine) of an app section's lines: a line that starts with "ALERT " is an action line (prefix
+    stripped); the others are routine. Order is kept inside each group."""
+    act, rest = [], []
+    for x in lines or []:
+        if str(x).startswith(ACTION_PREFIX):
+            act.append(str(x)[len(ACTION_PREFIX):].lstrip())
+        else:
+            rest.append(x)
+    return act, rest
 
 
 def render_extra(extra):
-    """One section per app that posted count lines for the day (digest_lines.py); [] when none did."""
+    """One section per app that posted count lines for the day (digest_lines.py); [] when none did. Action lines
+    ("ALERT ..." from the app) come first in bold, the rest follow under "Routine"; a section with no action lines
+    is one plain list."""
     out = []
     for e in extra or []:
         out += ["## %s%s" % (e["title"], " (needs you)" if e.get("needs_you") else ""), ""]
-        out += ["- %s" % _short(x, 200) for x in e["lines"]]
+        act, rest = split_actions(e["lines"])
+        if not act:
+            out += ["- %s" % _short(x, 200) for x in rest]
+        else:
+            out += ["- **%s**" % _short(x, 200) for x in act]
+            if rest:
+                out += ["", "_Routine_", ""] + ["- %s" % _short(x, 200) for x in rest]
         out.append("")
     return out
+
+
+def _verdict(asks, mine):
+    """One line naming what needs the operator: the apps that say so, then the container errors."""
+    if not asks:
+        n = len(mine)
+        return "Nothing needs you" if not n else "%d thing%s need%s you" % (n, "" if n == 1 else "s", "s" if n == 1 else "")
+    n = len(asks) + len(mine)
+    if not mine:
+        return "%s need%s you" % (" and ".join(asks), "s" if len(asks) == 1 else "")
+    return "%d things need you: %s, %d container error%s" % (n, ", ".join(asks), len(mine), "" if len(mine) == 1 else "s")
 
 
 def notify_text(rec):
@@ -880,8 +980,8 @@ def notify_text(rec):
         len(mine), "" if len(mine) == 1 else "s",
         "" if fresh == len(mine) else ", %s new" % (fresh or "none")))
     if asks:
-        subj = "Unraid %s: %s needs you%s" % (wd, " and ".join(asks), "" if not mine else "; %d thing%s for you" % (
-            len(mine), "" if len(mine) == 1 else "s"))
+        subj = "Unraid %s: %s need%s you%s" % (wd, " and ".join(asks), "s" if len(asks) == 1 else "",
+                                                "" if not mine else "; %d thing%s for you" % (len(mine), "" if len(mine) == 1 else "s"))
     mine = sorted(mine, key=lambda i: bool(i.get("seen_days")))      # new first
     t = []
     for it in mine:
@@ -891,10 +991,15 @@ def notify_text(rec):
         if it.get("do"):
             t.append("    Do: %s" % it["do"])
     if not mine:
-        t.append("No errors need you today." if extra else "Nothing needs you today.")
+        t.append("Containers: nothing needs you." if asks else
+                 "No errors need you today." if extra else "Nothing needs you today.")
     for e in extra:
         t += ["", "%s%s:" % (e["title"], " (needs you)" if e.get("needs_you") else "")]
-        t += ["- %s" % _short(x, 200) for x in e["lines"]]
+        act, rest = split_actions(e["lines"])
+        t += ["- %s" % _short(x, 200) for x in act]
+        if act and rest:
+            t += ["", "Routine:"]
+        t += ["- %s" % _short(x, 200) for x in rest]
     if (rec.get("playback") or {}).get("spells"):
         try:
             import plex_playback
@@ -935,7 +1040,7 @@ def notify_html(rec):
     held, extra = al.get("held") or [], rec.get("extra") or []
     asks = [e["title"] for e in extra if e.get("needs_you")]
     n = len(mine) + len(asks)
-    verdict = "Nothing needs you" if not n else "%d thing%s need%s you" % (n, "" if n == 1 else "s", "s" if n == 1 else "")
+    verdict = _verdict(asks, mine)
     bar = _C["act"] if n else _C["calm"]
     o = ['<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">'
          '<meta name="viewport" content="width=device-width,initial-scale=1"><style>'
@@ -974,10 +1079,21 @@ def notify_html(rec):
                  'cellspacing="0"><tr><td class="a" style="background:%s;border-left:4px solid %s;padding:14px 16px">'
                  '%s</td></tr></table></td></tr>' % (_C["act_bg"], _C["act"], "".join(body)))
     if not mine:
-        lines(['<span class="s" style="color:%s">No container errors need you today.</span>' % _C["soft"]], "10px 28px 0")
+        quiet = "Containers: nothing needs you." if asks else "No container errors need you today."
+        o.append('<tr><td class="s" style="padding:10px 28px 0;font-size:%s;color:%s">%s</td></tr>' % (
+            "12px" if asks else "15px", _C["soft"], quiet))
     for e in extra:
         section(e["title"] + (" (needs you)" if e.get("needs_you") else ""))
-        lines([_e(_short(x, 200)) for x in e["lines"]])
+        act, rest = split_actions(e["lines"])
+        if act:
+            lines(['<b style="color:%s">%s</b>' % (_C["act"], _e(_short(x, 200))) for x in act])
+        if act and rest:
+            o.append('<tr><td class="s" style="padding:10px 28px 0;font-size:12px;letter-spacing:.04em;'
+                     'text-transform:uppercase;color:%s">Routine</td></tr>' % _C["soft"])
+        if rest:
+            lines(['<span class="s" style="color:%s">%s</span>' % (_C["soft"], _e(_short(x, 200))) if act
+                   else _e(_short(x, 200)) for x in rest],
+                  "4px 28px 0" if act else "8px 28px 0")
     if (rec.get("playback") or {}).get("spells"):
         try:
             import plex_playback

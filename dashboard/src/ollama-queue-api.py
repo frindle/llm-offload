@@ -1934,6 +1934,8 @@ FRONTEND_HTML = r"""<!doctype html>
 </div>
 
 <div id="laneChips" class="lanechips" hidden></div>
+<div id="clusterBar" class="lanechips" hidden><span class="lane"><b>Studio pair</b> <span id="clusterTxt"></span>
+  <button id="clusterBtn" type="button"></button></span></div>
 <div id="waitBanner" class="waitbanner" hidden></div>
 
 <section class="panel" id="activePanel">
@@ -2631,6 +2633,29 @@ function unsatBannerLines(w) {
 }
 // One compact chip per lane in the summary strip: "studio-db: idle 16m, waiting on memory/model load (25 pending)";
 // the full daemon sentence is the hover title.
+async function refreshCluster() {
+  const bar = document.getElementById('clusterBar');
+  if (!bar) return;
+  try {
+    const c = await (await fetch('/api/cluster')).json();
+    if (!c || c.mode === 'off') { bar.hidden = true; return; }
+    bar.hidden = false;
+    const paired = c.phase === 'big' || c.phase === 'huge';
+    const busy = c.phase === 'switching' || !!c.request;
+    document.getElementById('clusterTxt').textContent = c.phase + (c.model ? ' ' + c.model : '') + (c.api_url ? ' @ ' + c.api_url : '')
+      + ' (control ' + c.mode + ')' + (c.error ? ' last error: ' + c.error.step : '');
+    const b = document.getElementById('clusterBtn');
+    b.textContent = paired ? 'Unpair' : 'Pair';
+    b.disabled = busy || c.mode !== 'on';
+    b.onclick = async () => {
+      b.disabled = true;
+      await fetch('/api/cluster', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                   body: JSON.stringify({action: paired ? 'unpair' : 'pair'})});
+      setTimeout(refreshCluster, 1500);
+    };
+  } catch (e) { bar.hidden = true; }
+}
+refreshCluster(); setInterval(refreshCluster, 15000);
 function laneChipReason(sentence) {
   const t = String(sentence || '');
   if (/cannot load|load_usable|needs [\d.]+ GB|out of memory|\bOOM\b|memory/i.test(t)) return 'waiting on memory/model load';
@@ -8284,6 +8309,11 @@ def _is_issue_poke_path(path):
     return str(path or "").split("?", 1)[0].rstrip("/") == "/api/issue-poke"
 
 
+def _is_escalations_path(path):
+    """/api/escalations (escalation_intake.py; its own scoped token)."""
+    return str(path or "").split("?", 1)[0].rstrip("/") == "/api/escalations"
+
+
 def _is_digest_lines_path(path):
     """/api/digest-lines (digest_lines.py; its own scoped token)."""
     return str(path or "").split("?", 1)[0].rstrip("/") == "/api/digest-lines"
@@ -8711,6 +8741,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"error": "E_INTERNAL"}, 500)
         return self._json(obj, status)
 
+    def _escalations(self):
+        """POST /api/escalations: thin socket wrapper over escalation_intake.handle (it only validates and stores a
+        report; the issue poller's loop decides what happens to it). Logs nothing from the request."""
+        try:
+            import escalation_intake
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > escalation_intake.MAX_BODY:
+                return self._json({"error": "E_SIZE"}, 413 if length > 0 else 400)
+            body = self.rfile.read(length) if length else b""
+            status, obj = escalation_intake.handle("POST", self.path, self.headers, body)
+        except Exception as e:  # noqa: BLE001
+            print(f"[api] escalations: {type(e).__name__}", file=sys.stderr)
+            return self._json({"error": "E_INTERNAL"}, 500)
+        return self._json(obj, status)
+
     def _digest_lines(self):
         """POST /api/digest-lines: thin socket wrapper over digest_lines.handle (all rules live there). The body is read
         only after its declared length passes the cap. Never logs the lines."""
@@ -8837,6 +8885,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         which is what turned the ~6s payload builds into the 2026-10-10 thread pile-up."""
         if not self.path.startswith("/api/cpu/"):
             _invalidate_response_cache()
+
+    def _cluster_post(self):
+        """Pair / Unpair button: drops a request file the queue daemon acts on (only when cluster-control is on)."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(n) or b"{}") if 0 < n < 4096 else {}
+        except ValueError:
+            return self._json({"ok": False, "error": "body must be JSON"}, 400)
+        action = req.get("action") if isinstance(req, dict) else None
+        model = req.get("model") if isinstance(req, dict) else None
+        if action not in ("pair", "unpair") or (model is not None and not isinstance(model, str)):
+            return self._json({"ok": False, "error": "action must be pair or unpair"}, 400)
+        if queue_config.agent_url():
+            ans = queue_config.agent_post("/v1/cluster", {"action": action, "model": model}, timeout=8.0)
+            if ans is None:
+                return self._json({"ok": False, "error": "the Mac agent refused or did not answer (cluster-control off?)"}, 409)
+            return self._json(ans)
+        import cluster_lease
+        mode = cluster_lease.bp.control_mode()
+        if mode != "on":
+            return self._json({"ok": False, "error": "cluster-control is %s; set it to on first" % mode}, 409)
+        return self._json({"ok": True, "request": cluster_lease.request_write(action, model)})
 
     def _require_write_auth(self):
         """False after a 401 has been sent. See the block above the class for what needs the token."""
@@ -9416,6 +9486,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # THIS; /api/runs stays exactly as it was for any other consumer.
             self._json(_cached_response("runs/tree",
                                         lambda: _build_run_tree(_run_status_jobs()), ttl=10, stale=120))
+        elif self.path == "/api/cluster":
+            if queue_config.agent_url():       # queue in the container: the Mac's agent knows the pair
+                self._json(queue_config.agent_get("/v1/cluster", timeout=4.0) or {"mode": "off", "phase": "solo"})
+            else:
+                import cluster_lease
+                self._json(cluster_lease.status())
         elif self.path == "/api/hosts":
             self._json(_cached_response("hosts", _hosts_summary, ttl=10, stale=60))
         elif self.path == "/api/settings/hosts":
@@ -9509,6 +9585,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if _is_prompt_jobs_path(self.path):          # its own scoped token (prompt_jobs.auth), never the queue's
             return self._prompt_jobs("POST")
+        if _is_escalations_path(self.path):          # its own scoped token (escalation_intake.auth), never the queue's
+            return self._escalations()
         if _is_digest_lines_path(self.path):         # its own scoped token (digest_lines.auth), never the queue's
             return self._digest_lines()
         if _is_issue_poke_path(self.path):           # its own scoped token (issue_poke.auth), never the queue's
@@ -9529,6 +9607,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._cpu_lane("POST")
         if self.path.startswith("/api/chat/"):
             return self._chat("POST")
+        if self.path == "/api/cluster":
+            return self._cluster_post()
         if self.path == "/api/jobs":
             self._enqueue()
         elif self.path == "/api/jobs/upload":

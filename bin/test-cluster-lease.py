@@ -1,0 +1,81 @@
+"""Tests for cluster_lease.py: the pure policy, the hook (off / shadow / on), hold and route. Run in claude-sandbox."""
+import json, os, sys, tempfile, time
+from datetime import datetime, timezone
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+home = tempfile.mkdtemp(prefix="cl-")
+os.environ["BPAIR_HOME"] = home
+os.environ["BPAIR_CONFIG"] = home + "/none.json"
+os.environ.pop("QUEUE_CLUSTER_CONTROL", None)
+import bloom_pair as bp
+import cluster_lease as cl
+fails = []
+def check(n, c, x=""):
+    print(("ok   " if c else "FAIL ") + n + ("" if c else " " + str(x)))
+    if not c: fails.append(n)
+
+L = bp.load_config()["lease"]
+T = 1_000_000.0
+iso = lambda age: datetime.fromtimestamp(T - age, timezone.utc).isoformat()
+# pure policy
+d = lambda **k: cl.decide(L, **{"phase": "solo", "since": T, "waiting": 0, "oldest_wait": 0, "running": 0, "idle_since": None, "last_solo_at": 0, "now": T, **k})
+check("nothing waiting: nothing", d()[0] is None)
+check("one job, young: wait", d(waiting=1, oldest_wait=60)[0] is None)
+check("min_jobs jobs: pair", d(waiting=2, oldest_wait=1)[0] == "pair")
+check("oldest past threshold: pair", d(waiting=1, oldest_wait=2000)[0] == "pair")
+check("cooldown after solo", d(waiting=5, last_solo_at=T - 100)[0] is None)
+check("in progress: wait", d(waiting=5, child_alive=True)[0] is None and d(waiting=5, phase="switching")[0] is None)
+check("broken: leave to the guard", d(waiting=5, phase="broken")[0] is None)
+check("big in use: keep", d(phase="big", since=T - 10, running=1)[0] is None)
+a = d(phase="big", since=T - 10)
+check("big idle starts the clock", a[0] is None and a[2] == T)
+check("idle gap passed: solo", d(phase="big", since=T - 10, idle_since=T - 700)[0] == "solo")
+check("max window: solo when idle-less", d(phase="big", since=T - 8000, waiting=1)[0] == "solo")
+check("max window with a running job gets grace", d(phase="big", since=T - 7300, running=1)[0] is None and d(phase="big", since=T - 7600, running=1)[0] == "solo")
+
+ids = {"nvidia/nvidia-nemotron-3.5-super"}
+check("is_pair_only by id and last segment", cl.is_pair_only("nvidia/nvidia-nemotron-3.5-super", ids) and cl.is_pair_only("nvidia-nemotron-3.5-super", ids) and not cl.is_pair_only("qwen", ids))
+job = lambda i, m, st="pending", age=10: {"id": i, "model": m, "status": st, "enqueued_at": iso(age)}
+jobs = [job("a", "nvidia-nemotron-3.5-super"), job("b", "nvidia-nemotron-3.5-super"), job("c", "qwen3.5-9b")]
+spawned = []
+sp = lambda argv: spawned.append(argv)
+
+# mode off: no effect at all
+before = sorted(os.listdir(home))
+check("off: hook returns None", cl.hook(jobs, T, mode="off", spawn=sp, ids=ids) is None and not spawned)
+check("off: hold/route do nothing", not cl.held("nvidia-nemotron-3.5-super", "off") and cl.route("nvidia-nemotron-3.5-super", "off") is None)
+check("off: nothing written", sorted(os.listdir(home)) == before)
+check("default mode is off", bp.control_mode() == "off")
+
+# shadow: logs, spawns nothing, holds nothing
+r = cl.hook(jobs, T, mode="shadow", spawn=sp, ids=ids)
+check("shadow: decides pair, spawns nothing", r["action"] == "pair" and not spawned)
+check("shadow: logged", "SHADOW cluster lease: would pair" in Path(home, "bloom-pair.log").read_text())
+check("shadow: no lease written, nothing held", bp.lease_load() is None and not cl.held("nvidia-nemotron-3.5-super", "shadow"))
+
+# on: spawns bloom-mode big for the waiting model, normal job untouched
+r = cl.hook(jobs, T, mode="on", spawn=sp, ids=ids, pid=4242)
+check("on: spawns big --apply with the model", spawned and spawned[0][-4:] == ["big", "--apply", "--model", "nvidia/nvidia-nemotron-3.5-super"], spawned)
+check("on: lease written with daemon pid", bp.lease_load()["daemon_pid"] == 4242)
+cl._CACHE["ids"] = ids
+check("on: pair-only job held while not big", cl.held("nvidia-nemotron-3.5-super", "on") and cl.route("nvidia-nemotron-3.5-super", "on") is None)
+check("on: normal job not held", not cl.held("qwen3.5-9b", "on"))
+# pair comes up
+bp.state_save({"phase": "big", "since": T})
+bp.api_save({"base_url": "http://192.0.2.134:8001/v1", "api_key": "K", "model": "nvidia/nvidia-nemotron-3.5-super"})
+rt = cl.route("nvidia-nemotron-3.5-super", "on")
+check("on: routed to the leader API", rt and rt["base"] == "http://192.0.2.134:8001" and rt["api_key"] == "K", rt)
+check("route_for_url recognises the lane (with or without /v1)", cl.route_for_url("http://192.0.2.134:8001", "on") and cl.route_for_url("http://192.0.2.134:8001/v1", "on") and not cl.route_for_url("http://127.0.0.1:8000", "on"))
+check("route off outside on", cl.route("nvidia-nemotron-3.5-super", "shadow") is None and cl.route_for_url("http://192.0.2.134:8001", "shadow") is None)
+check("held false once routed", not cl.held("nvidia-nemotron-3.5-super", "on"))
+# heartbeat refreshed while big; idle then solo
+spawned.clear()
+cl.hook([job("c", "qwen3.5-9b")], T + 10, mode="on", spawn=sp, ids=ids, pid=4242)
+check("big: heartbeat refreshed, idle clock set", bp.lease_load()["heartbeat"] == T + 10 and bp.lease_load()["idle_since"] == T + 10 and not spawned)
+cl.hook([], T + 10 + 700, mode="on", spawn=sp, ids=ids, pid=4242)
+check("idle gap: spawns solo", spawned and spawned[0][-2:] == ["solo", "--apply"], spawned)
+bp.state_save({"phase": "solo", "since": T + 800, "last_solo_at": T + 800})
+cl.hook([], T + 900, mode="on", spawn=sp, ids=ids)
+check("solo again: lease cleared", bp.lease_load() is None)
+print("FAILED: %s" % fails if fails else "all passed"); sys.exit(1 if fails else 0)

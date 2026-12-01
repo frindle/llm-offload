@@ -14,6 +14,8 @@ routes the mirror needs: queue-agent.md.
                          on, only the relay's allow-listed peers get it. The queue container reads it so it needs no
                          DARKBLOOM_API_KEY of its own.
   POST /v1/notify        notify-operator.py with validated, rate-limited input
+  GET  /v1/cluster       Studio pair status (cluster_lease.status(), never the key)
+  POST /v1/cluster       {"action": "pair"|"unpair", "model"?}: start bloom-mode big/solo here (only when cluster-control is on)
   POST /v1/bloomgauge-tick  run the queue's BloomGauge control step here (the app is on this Mac's loopback)
   GET  /v1/bloomgauge-tick  that step's mode, last run and alerts not yet taken
 
@@ -994,6 +996,14 @@ class Ctx:
         self.bgtick = bgtick or BloomTick(notify=notify)
 
 
+def _cluster():
+    """The Studio-pair module, loaded from this file's directory on first use (it needs bloom_pair.py beside it)."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import cluster_lease
+    return cluster_lease
+
+
 def make_handler(ctx):
     class H(BaseHTTPRequestHandler):
         server_version = "queue-agent"
@@ -1050,6 +1060,8 @@ def make_handler(ctx):
                     return self._send(200, ctx.ledger())
                 if u.path == "/v1/bloomgauge-tick":
                     return self._send(200, ctx.bgtick.status())
+                if u.path == "/v1/cluster":
+                    return self._send(200, _cluster().status())
                 return self._err(404, "not found")
             except Exception as e:  # noqa: BLE001
                 print(f"[queue-agent] GET {u.path} failed: {e!r}", file=sys.stderr)
@@ -1060,7 +1072,7 @@ def make_handler(ctx):
             try:
                 if not self._authed():
                     return
-                if u.path not in ("/v1/notify", "/v1/bloomgauge-tick"):
+                if u.path not in ("/v1/notify", "/v1/bloomgauge-tick", "/v1/cluster"):
                     return self._err(404, "not found")
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
@@ -1072,6 +1084,12 @@ def make_handler(ctx):
                     body = json.loads(self.rfile.read(n))
                 except ValueError:
                     return self._err(400, "body is not JSON")
+                if u.path == "/v1/cluster":
+                    if not isinstance(body, dict) or body.get("action") not in ("pair", "unpair") \
+                            or not isinstance(body.get("model", ""), (str, type(None))):
+                        return self._err(400, "action must be pair or unpair")
+                    ans = _cluster().apply_request(body["action"], body.get("model") or None)
+                    return self._send(200 if ans.get("ok") else 409, ans)
                 if u.path == "/v1/bloomgauge-tick":
                     ans, bad = ctx.bgtick.handle(body)
                     return self._err(400, bad) if bad else self._send(200, ans)

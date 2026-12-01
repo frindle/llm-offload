@@ -86,3 +86,6 @@ cashback-unwrap/
 !error_digest_noise.json
 !error_digest_alerts.json
 !digest-mail-worker/worker.js
+!bloom-mode
+!exo-cluster
+!test-exo-cluster.py
