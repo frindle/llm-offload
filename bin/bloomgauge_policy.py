@@ -127,11 +127,22 @@ def read_view(mc, oc, access):
     if pc.get("status") not in ("running", "stopped", None):
         switching = True
     op_id = op.get("id") if isinstance(op.get("id"), str) and op.get("id") else None
+    # unloaded: selected models BloomGauge reads as not loaded (readings.perModel {loaded: false}) ->
+    # {model: BloomGauge's reason}. 'memory' = Darkbloom logged a memory refusal (2026-11-30, ingen:
+    # free == need, the shortfall macOS file cache); 'not-loaded' = no error logged at all (2026-11-30
+    # 20:15 on: every load on ingen died ~6 s in with an empty HTTP 500, about 2 GB short with apps
+    # open, and BloomGauge never said 'memory'); 'error' = another load error. A missing reason reads
+    # as 'not-loaded'.
+    rd = mc.get("readings") if isinstance(mc.get("readings"), dict) else {}
+    per = rd.get("perModel") if isinstance(rd.get("perModel"), list) else []
+    unloaded = {p["model"]: (p.get("reason") if isinstance(p.get("reason"), str) and p.get("reason") else "not-loaded")
+                for p in per if isinstance(p, dict) and isinstance(p.get("model"), str) and p.get("loaded") is False}
     return {
         "agent_on": agent_on, "manager_on": manager_on,
         "can_enable": can_enable, "blocker": blocker_code,
         "current": current, "serving": serving, "switching": switching,
         "op_id": op_id, "op_status": op_status, "op_detail": " ".join(str(op.get("detail") or "").split())[:200],
+        "unloaded": unloaded,
     }
 
 
@@ -570,7 +581,8 @@ def budget(ledger, events, now, cfg):
             "pick_fails": pick_fails, "mgr_fails": mgr_fails,
             "pick_alerted": _alerted(ledger, ("pick",), "pick"), "mgr_alerted": _alerted(ledger, MGR_ACTIONS, "manager"),
             "pick_retry_at": pick_retry_at, "mgr_retry_at": mgr_retry_at, "log_ok": events is not None,
-            "own_off_at": own_off_at, "leak": leak, "turn_on": _turn_on(ledger)}
+            "own_off_at": own_off_at, "leak": leak, "turn_on": _turn_on(ledger),
+            "reloads_day": sum(1 for r in own if r.get("action") == "reload" and (_num(r.get("ts")) or 0.0) > now - 24 * HOUR)}
 
 
 def _pick_step(lease, view, target, now, bud):
@@ -713,8 +725,56 @@ def busy_step(lease, view, work, now, cfg, bud):
         return _reassert_step(lease, view, target, now, bud)
     if cfg.get("allow_picks") and target:
         if not (view["current"] == target and view["serving"] == [target]):
+            lease.pop("blocked_since", None)
             return _pick_step(lease, view, target, now, bud)
+        if target in (view.get("unloaded") or {}) and work.get("hold") is False:
+            return _reload_step(lease, view, target, now, cfg, bud)
+    lease.pop("blocked_since", None)
     return {"action": "none", "model": target, "reason": reason}, lease
+
+
+RELOAD_AFTER_S = 60      # owner 2026-11-30: reload, not only alert. Was 10 min; cut to one confirming
+                         # minute the same night ("why would we handicap ourselves"): reason=memory with
+                         # no add-on hold is not a transient switch.
+RELOAD_REPEAT_S = 900    # a reload that did not take retries after 15 min
+RELOADS_PER_DAY = 4      # own reload attempts (mode on) in 24 h; past this the target stays unloaded and alerts
+
+
+def _reload_step(lease, view, target, now, cfg, bud):
+    """PURE. The target is selected and served but not loaded (view unloaded, any reason) and no add-on
+    hold is live (the caller checked work 'hold' is False). The Manager is off while the queue holds the
+    lease, so BloomGauge's own prewarm with file-cache cleanup does not run. A pick of the selected model
+    is a no-op in BloomGauge ("This model is already selected", 2026-11-30 23:38), so the reload is its
+    own action: bloomgauge_control.reload_provider clears the file cache and sends one 1-token request to
+    the local API, which is what makes Darkbloom load a model (never a restart, switch or --force).
+    The first sight stamps lease 'blocked_since' and waits; after cfg reload_after_s (default RELOAD_AFTER_S)
+    it reloads, unless cfg allow_reload is false, BloomGauge is mid-change, a reload was sent within cfg
+    reload_repeat_s (lease 'reloaded_at'), or bud 'reloads_day' reached cfg reloads_per_day.
+    lease is the caller's copy. -> (decision, lease)."""
+    since = _num(lease.get("blocked_since"))
+    after = cfg.get("reload_after_s", RELOAD_AFTER_S)
+    why = (view.get("unloaded") or {}).get(target) or "not-loaded"
+    waiting = {"action": "none", "model": target,
+               "reason": f"held: target not loaded ({why}); reload after {after:.0f} s"}
+    if since is None or since > now:
+        lease["blocked_since"] = now
+        return waiting, lease
+    if now - since < after:
+        return waiting, lease
+    if not cfg.get("allow_reload", True):
+        return {"action": "none", "model": target, "reason": f"held: target not loaded ({why}); reload is off"}, lease
+    if view.get("switching"):
+        return {"action": "wait", "model": target, "reason": "reload: BloomGauge is mid-change"}, lease
+    repeat = cfg.get("reload_repeat_s", RELOAD_REPEAT_S)
+    last = _num(lease.get("reloaded_at"))
+    if last is not None and 0 <= now - last < repeat:
+        return {"action": "wait", "model": target,
+                "reason": f"reload: already sent in the last {repeat / 60:.0f} min"}, lease
+    cap = cfg.get("reloads_per_day", RELOADS_PER_DAY)
+    if (bud.get("reloads_day") or 0) >= cap:
+        return {"action": "wait", "model": target, "reason": f"reload: {cap} reloads in 24 h; alerting instead"}, lease
+    lease["reloaded_at"] = now
+    return {"action": "reload", "model": target, "reason": f"reload: target not loaded ({why})"}, lease
 
 
 def idle_step(lease, view, now, cfg, bud):

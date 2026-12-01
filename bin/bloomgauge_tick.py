@@ -38,6 +38,38 @@ LOG_ALERT_S = 1800.0
 LOG_ALERT_READS = 3
 LOG_ALERT_KEY = "bloomgauge-control-log"
 LOG_BACK_REASON = "log: activity log readable again"   # ledger row that closes the alert (janitor)
+PROVIDER_LOG = os.path.expanduser("~/.darkbloom/provider.log")
+HOLD_TAIL_BYTES = 1 << 20
+_PROVIDER_START_MARK = "Checking for provider update..."   # ollama-queue.py _DB_START_MARK
+
+
+def addon_hold_live(path=None, tail=HOLD_TAIL_BYTES):
+    """Is a Darkbloom add-on hold (a Sandbox job borrowing the Mac) live, from the tail of the provider
+    log? The newest addon_hold line decides: begin/held/renewed with no provider start banner after it ->
+    True; released, or no addon_hold line in the tail -> False (a live hold renews every lease, 60 s, so
+    it is always in the tail). Unreadable log -> None (unknown: the reload step needs False)."""
+    path = path or PROVIDER_LOG
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    live = False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith(_PROVIDER_START_MARK):
+            live = False
+        elif s.startswith("{") and '"addon_hold"' in s:
+            try:
+                d = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("operation") == "addon_hold":
+                live = str(d.get("transition") or "") in ("begin", "held", "renewed")
+    return live
 
 
 def note_log(view, events, now, cfg=None, ctl=None, eff="on"):
@@ -324,6 +356,9 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
     bud = policy.budget(ledger, events, now, cfg)
     note_manual(bud, now, cfg, ctl, eff)
     bud, _st = settle(view, events, bud, now, cfg, policy, ctl, eff)
+    if "hold" not in work and (view or {}).get("unloaded"):
+        # read only when a reload could follow; this step runs on the Mac (here or via queue-agent.py)
+        work = dict(work, hold=addon_hold_live(cfg.get("provider_log")))
     dec, new = policy.decide(lease, view, work, now, cfg, bud)
 
     # Step 7: Apply decision; a failed write leaves the lease as it was (a pick: minus the pick)
@@ -332,7 +367,17 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
         # nothing to settle (shadow sends nothing; an answer without an operation id cannot be
         # followed): release as soon as the write is answered, as before 2026-11-03
         new = None
-    if not result["ok"]:
+    if dec.get("action") == "reload" and not result["ok"]:
+        # keep reloaded_at: a refused or failed reload waits out reload_repeat_s, then alerts at the daily cap
+        _raise({"key": "bloomgauge-control-reload",
+                "msg": f"the queue could not reload {dec.get('model')} on this Mac ({result.get('err')}). "
+                       f"It retries after 15 min, at most {getattr(policy, 'RELOADS_PER_DAY', 4)} times a day"})
+    elif (dec.get("action") == "wait" and str(dec.get("reason", "")).startswith("reload: ")
+          and "reloads in 24 h" in str(dec.get("reason"))):
+        _raise({"key": "bloomgauge-control-reload",
+                "msg": f"{dec.get('model')} is still not loaded on this Mac after the daily reloads. "
+                       f"Close memory-hungry apps on it, then check `darkbloom status`"})
+    elif not result["ok"]:
         if dec.get("action") == "pick" and isinstance(new, dict):
             new = dict(new)
             for k in ("picked", "picked_at"):

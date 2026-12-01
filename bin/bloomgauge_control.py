@@ -6,7 +6,9 @@ Transport: the app's own agent_mcp.py (inside the BloomGauge app bundle) is load
 its functions are called in-process (get / set_manager / pick_model), so request shapes always
 match the installed app. It talks to BloomGauge on 127.0.0.1 (BLOOMGAUGE_PORT, default 8765) with
 the key the app keeps while More > Settings > Let your agent make changes is on. This module never
-reads, stores or logs that key, never runs darkbloom and never touches provider.toml.
+reads, stores or logs that key and never touches provider.toml. It runs darkbloom only in
+reload_provider (the 'reload' action, owner 2026-11-30): `darkbloom status`, `sudo -n /usr/sbin/purge`
+and one 1-token request to the local API; never restart, switch or --force.
 
 Mode: QUEUE_BLOOMGAUGE_CONTROL=off|shadow|on (env wins when set), else the first word of
 ~/.ollama-dispatch/bloomgauge-control.mode, default off. The file ~/.ollama-dispatch/bloomgauge-control.off
@@ -15,13 +17,98 @@ forces off. shadow never POSTs: it only logs the calls it would make.
 import importlib.util
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 
 MCP_CANDIDATES = (
     "/Applications/BloomGauge Beta.app/Contents/Resources/agent_mcp.py",
     "/Applications/BloomGauge.app/Contents/Resources/agent_mcp.py",
 )
-WRITE_ACTIONS = ("mgr_off", "mgr_on", "pick")
+WRITE_ACTIONS = ("mgr_off", "mgr_on", "pick", "reload")
+DARKBLOOM = str(Path.home() / ".darkbloom" / "bin" / "darkbloom")
+
+
+class ReloadRefused(Exception):
+    """reload_provider found Darkbloom in a state a reload must not touch; nothing was run."""
+
+
+LOAD_TIMEOUT_S = 300   # a cold load of the 35B on ingen takes ~20 s; a refused one answers HTTP 500 in ~6 s
+
+
+def post_load(model, timeout=LOAD_TIMEOUT_S):
+    """One 1-token chat request for `model` to Darkbloom's local API: a request is what loads a model that
+    'loads on request'. Endpoint and key come from darkbloom_chat (local.json, re-read per call); the key
+    is never logged. -> (HTTP status or None, short detail)."""
+    import urllib.error
+    import urllib.request
+    import darkbloom_chat as dc
+    base, key = dc.base_url(), dc.api_key()
+    if not base or not key:
+        return None, "local API not configured"
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1,
+                       "chat_template_kwargs": {"enable_thinking": False}}).encode()
+    req = urllib.request.Request(base + "/v1/chat/completions", data=body, method="POST",
+                                 headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        return e.code, " ".join(e.read(200).decode("utf-8", "replace").split())[:80]
+    except (urllib.error.URLError, OSError) as e:
+        return None, type(e).__name__
+
+
+def _usable_gb(status):
+    m = re.search(r"^Live load memory: ([\d.]+) GB usable", status or "", re.M)
+    return float(m.group(1)) if m else None
+
+
+def reload_provider(model, run=None, darkbloom=None, post=None):
+    """The 'reload' action: `model` is selected but not loaded and Darkbloom is not loading it. Seen
+    2026-11-30 on ingen: first a logged memory refusal (free == need, the shortfall macOS file cache),
+    then from 20:15 every load dying ~6 s in with an empty HTTP 500 and no error logged, about 2 GB
+    short with apps open (it loaded at 00:06 once apps were closed). Reads `darkbloom status` and
+    refuses (ReloadRefused, nothing run) unless it shows 0 unfinished requests, no drain in progress
+    ('Not serving'), no warm model, and `model` among the models that load on request. Then clears the
+    file cache with `sudo -n /usr/sbin/purge` (the Mac allows only that, unattended) and sends one
+    1-token request (post_load), which makes Darkbloom load it. Never restart, switch or --force: a
+    `switch` only sets the selection ("loads on request"), and `switch --timeout 0` left admission
+    closed on 2026-11-30 23:43. Raises RuntimeError when a command fails or the load still fails (with
+    the GB usable, so the alert says what to free). -> short detail string."""
+    run = run or subprocess.run
+    db = darkbloom or DARKBLOOM
+    post = post or post_load
+
+    def _run(cmd, timeout):
+        p = run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = " ".join(((p.stdout or "") + " " + (p.stderr or "")).split())
+        if p.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd[:3])} exited {p.returncode}: {out[-160:]}")
+        return p.stdout or ""
+
+    status = _run([db, "status"], 60)
+    if re.search(r"^Not serving", status, re.M):
+        raise ReloadRefused("Darkbloom is draining or not serving; not reloading")
+    m = re.search(r"Model switch: [^;\n]*; (\d+) unfinished request", status)
+    if not m or int(m.group(1)) != 0:
+        raise ReloadRefused("Darkbloom has unfinished requests (or none reported); not reloading")
+    warm = re.search(r"^Warm models: (.*)$", status, re.M)
+    if not warm or "none loaded" not in warm.group(1):
+        raise ReloadRefused("a model is warm; not reloading")
+    on_request = re.search(r"^Not loaded \(loads on request\): (.*)$", status, re.M)
+    if not on_request or model not in on_request.group(1).split(", "):
+        raise ReloadRefused(f"{model} is not waiting to load; not reloading")
+    _run(["sudo", "-n", "/usr/sbin/purge"], 180)
+    code, detail = post(model)
+    if code is not None and 200 <= code < 300:
+        return f"file cache cleared; {model} loaded"
+    try:
+        usable = _usable_gb(_run([db, "status"], 60))
+    except RuntimeError:
+        usable = None
+    room = f"; {usable:.1f} GB usable" if usable is not None else ""
+    raise RuntimeError(f"load failed after cache clear ({code or detail}){room}; close apps on this Mac")
 _LAST_LOGGED = {}   # ledger path -> (action, reason) of the last none/wait row written
 
 
@@ -29,7 +116,8 @@ def config(env=None, home=None):
     """-> dict of settings, read fresh on every call (no daemon restart needed). Keys: mode
     (off|shadow|on), home, lease_path, shadow_lease_path, ledger_path, mcp_path, picks_per_h (<= 2),
     mgr_per_h (<= 6), idle_s, quiet_s, yield_s, lease_ttl_s, tick_s, heartbeat_at, allow_picks
-    (default on), handback (always|prior). heartbeat_at is the mtime of <home>/session-heartbeat
+    (default on), allow_reload (default on; QUEUE_BG_ALLOW_RELOAD=0 or <home>/bloomgauge-reload.off
+    turns it off), handback (always|prior). heartbeat_at is the mtime of <home>/session-heartbeat
     (touched by a Claude session hook), None when missing. Unknown or unreadable values fall back
     to the defaults; an unknown mode is off."""
     if env is None:
@@ -97,6 +185,9 @@ def config(env=None, home=None):
 
     # allow_picks: default True (env != "0")
     allow_picks = env.get("QUEUE_BG_ALLOW_PICKS", "1").strip() != "0"
+    # allow_reload (2026-11-30): default True; env "0" or the file <home>/bloomgauge-reload.off turns it off
+    allow_reload = (env.get("QUEUE_BG_ALLOW_RELOAD", "1").strip() != "0"
+                    and not (Path(home) / "bloomgauge-reload.off").exists())
 
     # handback: "prior" when env == "prior", else "always"
     handback = "prior" if env.get("QUEUE_BG_HANDBACK", "").strip() == "prior" else "always"
@@ -124,6 +215,7 @@ def config(env=None, home=None):
         "tick_s": tick_s,
         "heartbeat_at": heartbeat_at,
         "allow_picks": allow_picks,
+        "allow_reload": allow_reload,
         "handback": handback,
     }
 
@@ -246,11 +338,12 @@ def record_outcome(ledger_path, attempt_ts, op_id, status, detail, now, mode):
     return row
 
 
-def apply(decision, client, mode, ledger_path, now):
+def apply(decision, client, mode, ledger_path, now, reloader=None):
     """Carry out one decision and log it to the JSONL ledger. Write actions (mgr_off, mgr_on,
-    pick): mode 'shadow' appends one row {phase: 'shadow'} and sends nothing; mode 'on' appends
-    {phase: 'attempt'} BEFORE calling client.set_manager / client.pick_model (so a crash still
-    counts it), then {phase: 'result', result: ok|failed, err}; an answered Manager-on's result row
+    pick, reload): mode 'shadow' appends one row {phase: 'shadow'} and sends nothing; mode 'on' appends
+    {phase: 'attempt'} BEFORE calling client.set_manager / client.pick_model / reloader(model) (default
+    reload_provider; so a crash still counts it), then {phase: 'result', result: ok|failed, err}; a
+    reload's result row also carries detail. An answered Manager-on's result row
     also carries op_id (op_id_of its answer, None when it names none), which the tick follows until
     BloomGauge settles it. Other actions append a
     {phase: 'decision'} row only when (action, reason) differs from the last one logged to that
@@ -266,7 +359,7 @@ def apply(decision, client, mode, ledger_path, now):
     if cause:
         row["cause"] = cause
 
-    if act in ("mgr_off", "mgr_on", "pick"):
+    if act in WRITE_ACTIONS:
         _LAST_LOGGED.pop(lp, None)
         if mode != "on":
             row["phase"] = "shadow"
@@ -276,8 +369,12 @@ def apply(decision, client, mode, ledger_path, now):
             row["phase"] = "attempt"
             _ledger_append(ledger_path, row)
             try:
+                detail = None
                 if act == "pick":
                     client.pick_model({"model": decision.get("model")})
+                    oid = None
+                elif act == "reload":
+                    detail = (reloader or reload_provider)(decision.get("model"))
                     oid = None
                 else:
                     resp = client.set_manager({"on": act == "mgr_on"})
@@ -288,6 +385,8 @@ def apply(decision, client, mode, ledger_path, now):
                 result_row["err"] = None
                 if act == "mgr_on":
                     result_row["op_id"] = oid
+                if act == "reload":
+                    result_row["detail"] = str(detail or "")[:200]
                 _ledger_append(ledger_path, result_row)
                 return {"ok": True, "posted": True, "err": None, "op_id": oid}
             except Exception as e:

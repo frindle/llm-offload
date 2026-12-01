@@ -2729,7 +2729,7 @@ def heal_continuation_live(j, by_id):
 
 def _bundle_commit_status_core(key, jobs, pk, plan=None, chain=None, settling=None,
                          final_verdict=None, esc_state=None, cpu_wait=None, next_step=None, now=None,
-                         kick_stalled=None, driverless_since=None, exhausted_yield=None, infra_wait=None):
+                         kick_stalled=None, driverless_since=None, exhausted_yield=None, infra_wait=None, lane_infra=None):
     """PURE given `plan` (slice_plan_runnability) / `chain` (chain_run_progress).
     ("working" | "blocked" | "complete", why, moving: bool). `moving` = something is
     running/launchable or a driver is live right now (the idle clock's reset).
@@ -2816,6 +2816,19 @@ def _bundle_commit_status_core(key, jobs, pk, plan=None, chain=None, settling=No
                 _short = str((_notes[0] or {}).get("short") or "infra wait")[:120]
                 return "waiting", (f"{len(live)} row(s) in an INFRA WAIT ({_short}) -- nothing can launch, "
                                    f"holds no GPU lane"), False
+        if lane_infra is not None and not moving and all(j.get("status") == "pending" for j in live):
+            _lw = []
+            for j in live:
+                try:
+                    _n = lane_infra(j)
+                except Exception:
+                    _n = None
+                if not _n:
+                    break
+                _lw.append(_n)
+            if len(_lw) == len(live):
+                return "waiting", (f"{len(live)} row(s) can only run behind {_lw[0]} (infra wait) -- "
+                                   f"nothing can launch, holds no GPU lane"), False
         return "working", f"{len(live)} live row(s)", \
             any(j.get("status") == "pending" for j in live) or moving
     # CPU-ONLY CHAIN STAGE (2026-10-09): nothing running, nothing live, and the only activity is the
@@ -4021,6 +4034,44 @@ _LAST_COMMIT_STATUS = {}    # {bundle: (status, why, moving)} of the last tick (
 _INFRA_SEEN = {}            # {job id: wait_note} latest INFRA WAIT the launch loop recorded (infra_seen_update)
 
 
+RUNNING_INFRA_FRESH_S = 600     # a running job's log must have moved this recently to count as still in its wait
+
+
+def running_infra_wait(job, now=None, tail=None, mtime=None):
+    """A RUNNING job's current infra / provider-outage wait text (the last log line, e.g.
+    '[provider-outage] unavailable (InternalServerError); waiting 120s'), or None: the log's last
+    non-empty line is a [provider-outage]/[provider-hold] line and the log moved within
+    RUNNING_INFRA_FRESH_S. `tail`/`mtime` are test seams (default: read the job's log)."""
+    now = time.time() if now is None else now
+    lp = job.get("live_log_path") or job.get("log_path")
+    try:
+        if tail is None:
+            tail = _log_tail(lp, 4096)
+            mtime = os.stat(lp).st_mtime
+        lines = [l for l in str(tail).splitlines() if l.strip()]
+        last = lines[-1] if lines else ""
+        if ("[provider-outage]" in last or "[provider-hold]" in last) \
+                and now - float(mtime) <= RUNNING_INFRA_FRESH_S:
+            return last.strip()[:160]
+    except Exception:
+        pass
+    return None
+
+
+def lane_infra_occupied(row, jobs, key, pk, db_only=False, occupant_wait=None):
+    """PURE given `occupant_wait(job)` (running_infra_wait). "lane / occupant" text when EVERY lane `row`
+    can run on (wait_job_lanes) is held by a running job of another bundle that is in an infra wait; else None
+    (a free lane, a non-waiting occupant, or the bundle's own job means the row may launch)."""
+    occupant_wait = occupant_wait or running_infra_wait
+    names = []
+    for lane in wait_job_lanes(row, db_only):
+        occ = [j for j in (jobs or ()) if j.get("status") == "running" and str(j.get("lane")) == lane]
+        if not occ or any(pk(j) == key or not occupant_wait(j) for j in occ):
+            return None
+        names.append(f"{lane} / {occ[0].get('id')} ({occ[0].get('label')})")
+    return "; ".join(names) or None
+
+
 def _infra_wait_live(j, now=None):
     """The row's current infra wait (recorded by the launch loop, re-checked now), or None."""
     n = _INFRA_SEEN.get(j.get("id"))
@@ -4153,7 +4204,10 @@ def _apply_bundle_commit(state, pk, running_key, cand_keys, now, kick=None, aler
                                                    kick_stalled=_kst, driverless_since=_dl_since,
                                                    exhausted_yield=_exy,
                                                    infra_wait=(infra_wait if infra_wait is not None else
-                                                               (lambda j_: _infra_wait_live(j_, now))))
+                                                               (lambda j_: _infra_wait_live(j_, now))),
+                                                   lane_infra=(lambda j_, k_=k: lane_infra_occupied(
+                                                       j_, jobs, k_, pk, db_only=_darkbloom_url() is not None,
+                                                       occupant_wait=lambda o_: running_infra_wait(o_, now))))
             cache[k] = (st, why, moving, plan)
             _LAST_COMMIT_STATUS[k] = (st, why, moving)
         return cache[k][:3]
