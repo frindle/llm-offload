@@ -12,6 +12,9 @@ Rules: app in DIGEST_LINES_APPS (comma list, default "resell,claude,docker,bloom
 at most 10 lines of at most 200 characters; a line with "@", a currency sign or word (USD, EUR, GBP, dollars), an
 amount with cents (12.99, 12,99) or a run of 6+ digits -> 400 "line N looks private".
 needs_you (optional, default false) makes the email's subject say the app needs the operator.
+link_base (optional, "http(s)://host[:port]", nothing after) and id_path (optional, "/path/{id}") turn the email's
+"/page?query" paths and "#<id>" into links to the app (HTML part only). A value of the wrong shape is dropped, not
+refused (the lines still count); the reply carries "links": true only when link_base was kept.
 Auth: "Authorization: Bearer <QUEUE_DIGEST_TOKEN>" (env, or the file named by QUEUE_DIGEST_TOKEN_FILE); this token
 works on this route only, and the route accepts nothing else. No token configured = 503 (never open).
 Storage: <error digest dir>/extra/<app>-<day>.json, 0600 in a 0700 dir, deleted after KEEP_DAYS. Nothing is logged.
@@ -35,6 +38,8 @@ APP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 PRIVATE_RE = re.compile(r"[@$\u00a2-\u00a5\u20ac]|\d{6,}|\b\d+[.,]\d{2}\b|\b(?:usd|eur|gbp|dollars?)\b", re.I)
 DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")      # fromisoformat alone also takes 20261116 and 2026-W47-1
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+LINK_BASE_RE = re.compile(r"\Ahttps?://[A-Za-z0-9.-]{1,80}(?::\d{1,5})?\Z")
+ID_PATH_RE = re.compile(r"\A(?:/[A-Za-z0-9_-]+){0,4}/\{id\}(?:/[A-Za-z0-9_-]+){0,2}\Z")
 TITLES = {"resell": "Resell", "claude": "Handled by Claude", "docker": "Docker updates", "bloom": "Darkbloom"}
 
 
@@ -104,7 +109,20 @@ def _body(raw, today):
     needs = d.get("needs_you", False)
     if not isinstance(needs, bool):
         return None, (400, {"error": "E_BODY", "detail": "needs_you: true or false"})
-    return {"app": app, "day": dd.isoformat(), "lines": clean, "needs_you": needs}, None
+    out = {"app": app, "day": dd.isoformat(), "lines": clean, "needs_you": needs}
+    out.update(links_of(d))
+    return out, None
+
+
+def links_of(d):
+    """{link_base[, id_path]} when d carries them in the right shape, else {} (id_path alone is no use)."""
+    lb, ip = d.get("link_base"), d.get("id_path")
+    if not (isinstance(lb, str) and LINK_BASE_RE.match(lb)):
+        return {}
+    out = {"link_base": lb}
+    if isinstance(ip, str) and ID_PATH_RE.match(ip):
+        out["id_path"] = ip
+    return out
 
 
 def sweep(base, now=None, keep_days=KEEP_DAYS):
@@ -149,8 +167,8 @@ def read_day(day, ddir=None):
             d = json.loads((base / ("%s-%s.json" % (app, day))).read_text())
             lines = [str(x)[:MAX_LINE] for x in (d.get("lines") or [])[:MAX_LINES] if isinstance(x, str) and x.strip()]
             if lines:
-                out.append({"app": app, "title": TITLES.get(app, app), "lines": lines,
-                            "needs_you": d.get("needs_you") is True})
+                out.append(dict({"app": app, "title": TITLES.get(app, app), "lines": lines,
+                                 "needs_you": d.get("needs_you") is True}, **links_of(d)))
         except Exception:  # noqa: BLE001 - a missing or bad file: that app has no section
             continue
     return out
@@ -173,4 +191,7 @@ def handle(method, path, headers, body=b"", ddir=None, today=None):
     base = store_dir(ddir)
     sweep(base)
     save(base, req)
-    return 200, {"ok": True, "day": req["day"], "lines": len(req["lines"])}
+    ok = {"ok": True, "day": req["day"], "lines": len(req["lines"])}
+    if "link_base" in req:
+        ok["links"] = True
+    return 200, ok
