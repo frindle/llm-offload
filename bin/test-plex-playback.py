@@ -332,7 +332,7 @@ def test_render():
     chk("digest: the .md carries the Playback section", "## Playback" in md, md[-600:])
     subj, text = ED.notify_text(rec)
     chk("digest: the daily message lists the spell under its own heading",
-        "Plex buffering (stalls, not skips):" in text and LAN2 in text, text)
+        "Since the day before\n\n* Plex buffering: " + LAN2 in text, text)
     rec2 = dict(rec, playback=clean)
     _, text2 = ED.notify_text(rec2)
     chk("digest: a clean day adds nothing to the message", "Plex buffering" not in text2, text2)

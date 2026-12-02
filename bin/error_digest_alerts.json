@@ -9,7 +9,7 @@
    "what": "autobrr's IRC announce feed is down or banned", "do": "Open autobrr, IRC page: reconnect the network, or check the tracker for a ban.",
    "why": "operator graded 2026-11-16"},
   {"route": "owner", "container": ["sonarr", "radarr", "lidarr"], "match": "Unable to connect to Deluge|Unable to retrieve queue and history items from Deluge",
-   "what": "Sonarr/Radarr/Lidarr could not reach Deluge", "do": "Check Deluge and its VPN container are up; restart Deluge if it is stuck.",
+   "what": "Sonarr/Radarr/Lidarr could not reach Deluge", "do": "Check Deluge and its VPN container are up; restart Deluge if it is stuck.", "cmd": "docker restart binhex-deluge   (on Unraid)",
    "sustain_min": 30, "gap_min": 10,
    "why": "only a gap of 30+ minutes counts; short busy gaps flood the operator. Hold lifted 2026-11-16: 16 of the 21 short gaps in 7 days were during the old all-day Glacier run (11-15), none since it moved to 22:00; longest 15 min, so none would have been sent"},
   {"route": "owner", "container": ["sonarr", "radarr", "lidarr"], "match": "Failed to authenticate with Deluge",
@@ -25,7 +25,8 @@
   {"route": "owner", "container": "reselling-app-1", "match": "(walmart|amazon) sync FAILED",
    "what": "A resell order sync failed (a login or a bot check may need you)", "do": "Open the resell tracker's sidecar browser, click through the check or log in, then press Sync now."},
   {"route": "owner", "container": "vaultwarden", "match": "Invalid password|Username or password .* incorrect",
-   "what": "Failed Vaultwarden logins", "do": "If this was not you, check the Vaultwarden admin page for the source and change the master password.", "min_count": 3},
+   "what": "Failed Vaultwarden logins", "do": "If this was not you, check the Vaultwarden admin page for the source and change the master password.", "min_count": 3,
+   "class": "security"},
   {"route": "owner", "container": "homebridge", "match": "\\[Lutron\\] Failed to re-subscribe",
    "what": "Lutron Pico buttons went silent (re-subscribe failed)", "do": "Restart the lutron bridge container; the buttons do nothing until it re-subscribes."},
   {"route": "owner", "container": "ev-dashboard-ev-dashboard-1", "match": "\\[rivian-charge\\].*BAD_REQUEST",
@@ -56,6 +57,9 @@
    "why": "added 2026-11-20: recurring kind no rule covered"},
   {"route": "claude", "container": "scrypted", "match": "Socket error: |Socket closed|Snapshot failed, but recovered", "what": "A Scrypted camera socket dropped or a snapshot needed its cache (ECONNREFUSED, Socket closed)", "counted_only": true,
    "why": "added 2026-11-30: lines on 12 of 15 days 11-16..11-30 (1 to 173 a day, 125 on 11-29, 60-76 of them at 02:xx on 11-22 and 11-29), cameras reconnect by themselves; counted only, nothing hidden; not a clean nightly reboot (02:00 cluster on 5 of 15 days), so no noise rule"},
-  {"route": "owner", "container": "CloudflaredTunnel", "match": "no recent network activity", "what": "The Cloudflare tunnel lost its edge connection for 30+ minutes (QUIC timeouts)", "do": "Check the internet link and the router; restart the CloudflaredTunnel container if the link is fine.", "sustain_min": 30, "gap_min": 10,
-   "why": "added 2026-11-30: 13 bursts 11-19..11-29, 11 of them 2 lines or fewer, 11-29 00:17 was 20 min (145 lines), 11-26 13:29 was 95 min; short ones appeared on 6 of the 7 days 11-23..11-29. Under 30 min is held (shown under Below the bar); 30+ min would have alerted on 11-26 only"}
+  {"route": "owner", "container": "CloudflaredTunnel", "match": "no recent network activity", "what": "The Cloudflare tunnel lost its edge connection for 30+ minutes (QUIC timeouts)", "do": "Check the internet link and the router; restart the CloudflaredTunnel container if the link is fine.", "cmd": "docker restart CloudflaredTunnel   (on Unraid)", "sustain_min": 30, "gap_min": 10,
+   "why": "added 2026-11-30: 13 bursts 11-19..11-29, 11 of them 2 lines or fewer, 11-29 00:17 was 20 min (145 lines), 11-26 13:29 was 95 min; short ones appeared on 6 of the 7 days 11-23..11-29. Under 30 min is held (shown under Below the bar); 30+ min would have alerted on 11-26 only"},
+  {"route": "owner", "container": "bloom-ledger", "match": "alert push (?:failed|error)|alert push cap reached",
+   "what": "Darkbloom could not send a Pushover alert", "do": "Open Darkbloom's alerts to see what you missed, then check its Pushover settings.",
+   "why": "added 2026-12-02 for bloom-ledger #39: these lines mean a real-time alert (machine silent, runaway process, settings drift) never reached the phone, so the mail is the only place it shows"}
 ]

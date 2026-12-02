@@ -22,7 +22,8 @@ numbers, ids, addresses, URLs and secrets taken out), counts, and which kinds ar
 Known noise (error_digest_noise.json, plus noise.json in the digest dir) is folded into "routine" counts or left out.
 Alert rules (error_digest_alerts.json, plus alerts.json in the digest dir) route kinds "for you" (the daily message)
 or "for Claude" (logged for the operator's Claude sessions), or hold them back; see "alert routing" below. The daily
-message is <day>.notify.txt; when $ERROR_DIGEST_NOTIFY_URL and its token are set, `run` (yesterday only, once per
+message (see "the daily mail" below: what needs you first, then what is still open and what changed, then one
+count line) is <day>.notify.txt; when $ERROR_DIGEST_NOTIFY_URL and its token are set, `run` (yesterday only, once per
 day, never backfill) also POSTs it there; `tick` sends it again when a stop or an outage cut that off. Unset: shadow, the file only. The local model only adds one
 "what it probably means" line per new kind: `run` enqueues one queue job (error-digest-runner.py, Unraid lane) that
 fills them in later; when that job fails the digest stays as plain counts.
@@ -341,8 +342,10 @@ def noise_action(rules, container, line):
 #   mentions "error", such as supervisord naming the error-digest program, does not match), after_noise true (lines
 #   the noise rules fold as routine or leave out do not match: for a catch-all rule, so a line already known to be
 #   harmless is not counted again under "for Claude").
-# do "<one line>" (owner rules: what the operator should do, shown under the item in the daily message).
-# Held-back items are listed in the digest and named with their reason in the message, without an example line. New kinds
+# do "<one line>" (owner rules: what the operator should do, shown under the item in the daily message), cmd "<command>"
+# (shown under it, when one command is the next step), class security|disk|data|backup|deploy (a held item of the
+# class is still named in the mail, under "Since the day before"; see NEVER_HIDE).
+# Held-back items are listed in the digest and counted in the message (named only for a never-hide class). New kinds
 # of error that no rule covers go to Claude, never straight to the operator ("for Claude": the operator's Claude
 # sessions read the digest and handle or ask; nothing here restarts or fixes anything).
 NEW_FOR_CLAUDE = 15        # new unrouted kinds listed for Claude per day; the rest are counted
@@ -370,7 +373,8 @@ def load_alerts(*paths):
                      "gap_min": float(r.get("gap_min", 10)), "hold": str(r.get("hold") or ""),
                      "names": r.get("names") is True, "counted_only": r.get("counted_only") is True,
                      "after_noise": r.get("after_noise") is True,
-                     "do": str(r.get("do") or "")[:200]}
+                     "do": str(r.get("do") or "")[:200], "cmd": str(r.get("cmd") or "")[:200],
+                     "class": str(r.get("class") or "")}
                 seen.add(key)
                 out.append(a)
             except (re.error, AttributeError, TypeError, ValueError):
@@ -425,18 +429,21 @@ def decide_alerts(acc, arules, containers, before=None):
     before {rule index: [ns]}: the rule's lines just before midnight, so a run that began the day before is measured
     whole (only runs that reach into this day count)."""
     out = {"owner": [], "claude": [], "held": [], "new_for_claude": [], "new_for_claude_more": 0}
-    covered = set()
+    covered, owned = set(), set()
     for i in sorted(acc):
         a, per = arules[i], acc[i]
         ts = sorted(t for _, h in per for t in h["ts"])
         for _, h in per:
             covered |= h["sigs"]
+            if a["route"] == "owner":
+                owned |= h["sigs"]
         item = {"what": a["what"], "route": a["route"], "containers": sorted(c for c, _ in per), "count": len(ts),
                 "first_ns": ts[0], "last_ns": ts[-1], "sample": _short(per[0][1]["sample"], 200)}
         if a.get("names"):
             item["names"] = True
-        if a.get("do"):
-            item["do"] = a["do"]
+        for k in ("do", "cmd", "class"):
+            if a.get(k):
+                item[k] = a[k]
         held = []
         if len(ts) < a["min_count"]:
             held.append("%d× today, %d needed" % (len(ts), a["min_count"]))
@@ -461,6 +468,7 @@ def decide_alerts(acc, arules, containers, before=None):
     out["new_for_claude"] = [{"container": c, "id": s["id"], "count": s["count"], "text": _short(s["text"], 200)}
                              for c, s in new[:NEW_FOR_CLAUDE]]
     out["new_for_claude_more"] = max(0, len(new) - NEW_FOR_CLAUDE)
+    out["owner_sigs"] = sorted(owned)[:500]       # kinds an owner rule took (shown or held): the mail never repeats them
     return out
 
 
@@ -965,75 +973,287 @@ def render_extra(extra):
     return out
 
 
-def _verdict(asks, mine):
-    """One line naming what needs the operator: the apps that say so, then the container errors."""
-    if not asks:
-        n = len(mine)
-        return "Nothing needs you" if not n else "%d thing%s need%s you" % (n, "" if n == 1 else "s", "s" if n == 1 else "")
-    n = len(asks) + len(mine)
-    if not mine:
-        return "%s need%s you" % (" and ".join(asks), "s" if len(asks) == 1 else "")
-    return "%d things need you: %s, %d container error%s" % (n, ", ".join(asks), len(mine), "" if len(mine) == 1 else "s")
+# ---------------------------------------------------------------------------------------------------- the daily mail
+# The mail answers one question first: does anything need the operator today? (2026-12-02 rework.) It has four parts,
+# built once by digest_view() so the text and the HTML say the same thing:
+#   needs   what needs the operator: owner items (container errors past their rule's bar), an app's action lines that
+#           are new or changed since the day before, and any error of a never-hide kind (disk/SMART, data loss, backup,
+#           deploy, security) wherever it came from, each with its next step
+#   still   the same action lines (or never-hide errors) as the day before: one compact line each, never dropped
+#   since   what changed without needing anything: items not seen again, an app that posted nothing, Plex buffering,
+#           a never-hide item still below its rule's bar
+#   rest    one count line: log lines, Claude's items, held items, the apps' routine lines (all in the full digest)
+# The day before is rec["before"] (day_keys() of that day's record, set by cmd_run).
+
+# Never-hide kinds: an error line of one of these goes to the operator whatever routed it (Claude, a held rule, an
+# app's routine lines). Error level only; a noise rule can still fold a known-harmless line.
+CRITICAL = (
+    ("disk", re.compile(r"(?-i:SMART)\b|\bparity\b|\b(?:disk|ssd|nvme)\b[^.]{0,60}\b(?:fail\w*|errors?|disabled|missing"
+                        r"|emulated|offline)|\bI/O error|read-only file ?system|no space left|reallocated sector"
+                        r"|pending sector|uncorrectable|\bspare\b[^.]{0,40}\bthreshold", re.I)),
+    ("data", re.compile(r"data loss|\bcorrupt(?:ed|ion)?\b|disk image is malformed|lost (?:data|files)", re.I)),
+    ("backup", re.compile(r"\bbackups?\b[^.]{0,60}\bfail|\bfail\w*\b[^.]{0,60}\bbackups?\b", re.I)),
+    ("deploy", re.compile(r"\bdeploy\w*\b[^.]{0,60}\bfail|\bfail\w*\b[^.]{0,60}\bdeploy|\bupdate\.sh\b[^.]{0,60}fail"
+                          r"|\brolled back\b", re.I)),
+    ("security", re.compile(r"\bfailed log ?ins?\b|invalid (?:password|credentials)|brute.?force|\bintrusion"
+                            r"|authentication failure", re.I)),
+)
+CRITICAL_TITLE = {"disk": "Disk trouble", "data": "Possible data loss", "backup": "A backup failed",
+                  "deploy": "A deploy failed", "security": "A security event"}
+NEVER_HIDE = set(CRITICAL_TITLE)
+# An app that says it needs the operator but marks no line "ALERT ": the lines that read as a request are its actions.
+NEEDS_HINT = re.compile(r"\bcheck\b|\bneeds? (?:you|a manual|an? update|attention)\b|\bfix\b|\bfailed\b|\bbehind main\b",
+                        re.I)
+_AGE = re.compile(r"\b\d+\s*(?:d|days?|h|hours?|min)\b", re.I)     # ages that tick up by themselves day to day
+SHOW_CMD = "python3 ~/bin/error_digest.py show %s"
 
 
-def notify_text(rec):
-    """(subject, text) of the daily message to the operator: their items first (example lines through mail_sample(),
-    none for a names rule), the apps' lines and Playback, then counts only (held items too: they are not sent)."""
+def critical_class(text):
+    for name, rx in CRITICAL:
+        if rx.search(text or ""):
+            return name
+    return None
+
+
+def _norm(line):
+    """A line as compared with the day before: ages folded ("oldest 93 days" == "oldest 94 days"), case and spaces."""
+    return re.sub(r"\s+", " ", _AGE.sub("<age>", str(line))).strip().lower()
+
+
+def _md(day):
+    try:
+        return dt.date.fromisoformat(day).strftime("%b %-d")
+    except (TypeError, ValueError):
+        return str(day)
+
+
+def _app_actions(e):
+    """(actions, routine) of one app's lines: ALERT lines, else (when the app says it needs the operator) the lines
+    that read as a request, else its first line; plus any routine line of a never-hide kind."""
+    act, rest = split_actions(e.get("lines"))
+    if not act and e.get("needs_you"):
+        act = [x for x in rest if NEEDS_HINT.search(x)] or rest[:1]
+        rest = [x for x in rest if x not in act]
+    crit = [x for x in rest if critical_class(x)]
+    return act + crit, [x for x in rest if x not in crit]
+
+
+def digest_view(rec):
+    """The day's mail as data (see the block comment above). Never reads anything but rec."""
     al = rec.get("alerts") or {}
     day = rec["day"]
-    wd = dt.date.fromisoformat(day).strftime("%a %b %-d")
-    mine, held = al.get("owner") or [], al.get("held") or []
-    fresh = sum(1 for i in mine if not i.get("seen_days"))
-    extra = rec.get("extra") or []
-    asks = [e["title"] for e in extra if e.get("needs_you")]
-    subj = "Unraid %s: %s" % (wd, "nothing needs you" if not mine else "%d thing%s for you%s" % (
-        len(mine), "" if len(mine) == 1 else "s",
-        "" if fresh == len(mine) else ", %s new" % (fresh or "none")))
-    if asks:
-        subj = "Unraid %s: %s need%s you%s" % (wd, " and ".join(asks), "s" if len(asks) == 1 else "",
-                                                "" if not mine else "; %d thing%s for you" % (len(mine), "" if len(mine) == 1 else "s"))
-    mine = sorted(mine, key=lambda i: bool(i.get("seen_days")))      # new first
-    t = []
-    for it in mine:
-        t.append("- %s (%s; %s)" % (it["what"], ", ".join(it["containers"]), _when(it)))
-        if not it.get("names"):            # a line that names a download or file stays in the digest on Unraid
-            t.append("    e.g. %s" % _short(mail_sample(it["sample"]), 200).replace("`", "'"))
-        if it.get("do"):
-            t.append("    Do: %s" % it["do"])
-    if not mine:
-        t.append("Containers: nothing needs you." if asks else
-                 "No errors need you today." if extra else "Nothing needs you today.")
-    for e in extra:
-        t += ["", "%s%s:" % (e["title"], " (needs you)" if e.get("needs_you") else "")]
-        act, rest = split_actions(e["lines"])
-        t += ["- %s" % _short(x, 200) for x in act]
-        if act and rest:
-            t += ["", "Routine:"]
-        t += ["- %s" % _short(x, 200) for x in rest]
+    before = rec.get("before") or {}
+    prev = before.get("items") or {}
+    needs, still, since = [], [], []
+    seen = set()
+    owner = sorted(al.get("owner") or [], key=lambda i: bool(i.get("seen_days")))       # new first
+    for it in owner:
+        key = "log:" + it["what"]
+        seen.add(key)
+        tag = "ongoing" if key in prev else "again" if it.get("seen_days") else "new"    # vs the day before, then the week
+        since_day = (prev.get(key) or {}).get("since") or day
+        needs.append({"key": key, "src": "log", "title": it["what"], "tag": tag,
+                      "where": "%s; %s%s" % (", ".join(it["containers"]), _when(it),
+                                             "; in the mail since %s" % _md(since_day) if since_day != day else ""),
+                      "do": it.get("do") or "", "cmd": it.get("cmd") or "",
+                      "sample": "" if it.get("names") else mail_sample(it["sample"]), "since": since_day})
+    held_show, held_rest = [], []
+    for it in al.get("held") or []:
+        cls = it.get("class") if it.get("class") in NEVER_HIDE else critical_class(it["what"] + " " + it.get("sample", ""))
+        (held_show if cls else held_rest).append(it)
+    owned = set(al.get("owner_sigs") or []) | {i.get("sample") for i in owner + (al.get("held") or [])}
+    promoted = set()
+    for c, info in sorted((rec.get("containers") or {}).items()):
+        for sc in info.get("sigs") or []:
+            if sc.get("level") != "error" or sc["id"] in owned or sc.get("text") in owned:
+                continue
+            cls = critical_class(sc.get("text"))
+            if not cls:
+                continue
+            promoted.add(sc["id"])
+            key = "flag:" + sc["id"]
+            seen.add(key)
+            where = "a one-off container" if c.startswith("(") else c
+            item = {"key": key, "src": "flag", "cls": cls, "title": "%s in %s" % (CRITICAL_TITLE[cls], where),
+                    "where": "%s; %s" % (where, _when(sc)), "sample": mail_sample(sc["text"]),
+                    "do": "Read the log lines in the full digest; fix it or hand it to Claude.",
+                    "cmd": SHOW_CMD % day, "norm": [_norm(sc["text"])]}
+            p = prev.get(key)
+            if p:
+                still.append(dict(item, lines=[item["sample"]], since=p.get("since") or before.get("day") or day))
+            else:
+                needs.append(dict(item, tag="new", since=day))
+    routine, posted = {}, set()
+    for e in rec.get("extra") or []:
+        posted.add(e["app"])
+        act, rest = _app_actions(e)
+        if rest:
+            routine[e["title"]] = len(rest)
+        if not act:
+            continue
+        key = "app:" + e["app"]
+        seen.add(key)
+        norm = [_norm(x) for x in act]
+        p = prev.get(key)
+        item = {"key": key, "src": "app", "title": e["title"], "lines": act, "norm": norm, "app": e,
+                "cls": next((critical_class(x) for x in act if critical_class(x)), None)}
+        if p and p.get("norm") == norm:
+            still.append(dict(item, since=p.get("since") or before.get("day") or day))
+        else:
+            old = set((p or {}).get("norm") or [])
+            needs.append(dict(item, tag="changed" if p else "new", fresh=[n not in old for n in norm],
+                              since=(p or {}).get("since") or day))
+    for key, p in sorted(prev.items()):
+        if key in seen:
+            continue
+        if key.startswith("app:") and key[4:] not in posted:
+            since.append(("Not posted", "%s sent no lines for this day (the day before: %s)" % (
+                p.get("title") or key[4:], _short(p.get("first") or "", 120))))
+        else:
+            since.append(("Not seen again", "%s%s" % (p.get("title") or key, " (was: %s)" % _short(p["first"], 120)
+                                                if key.startswith("app:") and p.get("first") else "")))
     if (rec.get("playback") or {}).get("spells"):
         try:
             import plex_playback
-            t += ["", "Plex buffering (stalls, not skips):"] + ["- %s" % _short(x, 240)
-                                                                for x in plex_playback.notify_lines(rec["playback"])]
+            since += [("Plex buffering", _short(x, 240)) for x in plex_playback.notify_lines(rec["playback"])]
         except Exception:  # noqa: BLE001 - the message goes out without it
             pass
-    if held:                                # below the bar its rule sets: named with the reason, no example line
-        t += ["", "Below the bar (no action needed):"]
-        t += ["- %s (%s): %s" % (it["what"], _when(it), it["held"]) for it in held]
+    since += [("Below its alert bar", "%s (%s; %s)" % (it["what"], _when(it), it["held"])) for it in held_show]
     cs = rec.get("containers") or {}
-    n_lines = sum(sc["count"] for i in cs.values() for sc in i["sigs"])
-    nc = len(al.get("claude") or []) + len(al.get("new_for_claude") or []) + (al.get("new_for_claude_more") or 0)
-    t += ["", "Also logged: %s error/warning lines from %d container%s; %d item%s for Claude to look at (not for you)." % (
-        f"{n_lines:,}", len(cs), "" if len(cs) == 1 else "s", nc, "" if nc == 1 else "s")]
-    t.append("Full digest: error-digest/digests/%s.md on Unraid." % day)
+    new_kinds = [k for k in al.get("new_for_claude") or [] if k.get("id") not in promoted]
+    rest = {"lines": sum(sc["count"] for i in cs.values() for sc in i["sigs"]), "containers": len(cs),
+            "claude": len(al.get("claude") or []) + len(new_kinds) + (al.get("new_for_claude_more") or 0),
+            "held": len(held_rest), "routine": routine}
+    return {"day": day, "before": before.get("day"), "needs": needs, "still": still, "since": since, "rest": rest}
+
+
+def day_keys(rec):
+    """What tomorrow's mail compares with: {day, items: {key: {title, norm, first, since}}} (rec["before"])."""
+    if not rec or not rec.get("day") or not rec.get("alerts"):
+        return {}
+    try:
+        v = digest_view(rec)
+    except Exception:  # noqa: BLE001 - a bad old record: tomorrow's mail just has nothing to compare with
+        return {}
+    items = {}
+    for it in v["needs"] + v["still"]:
+        items[it["key"]] = {"title": it["title"], "norm": it.get("norm") or [], "since": it.get("since") or rec["day"]}
+        if it.get("lines"):
+            items[it["key"]]["first"] = _short(it["lines"][0], 160)
+    return {"day": rec["day"], "items": items}
+
+
+def _plural(n, one, many=None):
+    return "%d %s" % (n, one if n == 1 else (many or one + "s"))
+
+
+def _rest_line(r):
+    bits = ["%s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container"))]
+    if r["claude"]:
+        bits.append("%s for Claude" % _plural(r["claude"], "item"))
+    if r["held"]:
+        bits.append("%s below its alert bar" % _plural(r["held"], "item"))
+    if r["routine"]:
+        bits.append("%s from %s" % (_plural(sum(r["routine"].values()), "routine line"), " and ".join(r["routine"])))
+    return "Not for you: " + "; ".join(bits) + "."
+
+
+def _headline(v):
+    n = len(v["needs"])
+    return "Nothing needs you" if not n else "%s need%s you" % (_plural(n, "thing"), "s" if n == 1 else "")
+
+
+def _subline(v):
+    """One sentence under the headline: how much of it is new, and what is still open."""
+    bits = []
+    fresh = sum(1 for i in v["needs"] if i.get("tag") != "ongoing")
+    if v["needs"] and v["before"]:
+        bits.append("%d new or changed since %s" % (fresh, _md(v["before"])) if fresh != len(v["needs"])
+                    else "All new or changed since %s" % _md(v["before"]))
+    elif not v["needs"]:
+        bits.append("Nothing new or changed%s" % (" since %s" % _md(v["before"]) if v["before"] else ""))
+    if v["still"]:
+        bits.append("%s still open" % _plural(len(v["still"]), "item"))
+    return ". ".join(bits) + "."
+
+
+def _app_link(e, lines):
+    """The first app page named in the lines, as a full link (text part), when the app posted a link_base."""
+    base = (e or {}).get("link_base")
+    if not base:
+        return ""
+    for x in lines:
+        m = _LINK_RE.search(x)
+        while m and m.group(1) and not e.get("id_path"):
+            m = _LINK_RE.search(x, m.end())
+        if m:
+            return base + (e["id_path"].replace("{id}", m.group(1)) if m.group(1) else m.group(2))
+    return ""
+
+
+def notify_text(rec):
+    """(subject, text) of the daily message: what needs the operator with its next step, what is still open (one line
+    each), what changed, then one count line. Example log lines only through mail_sample(), none for a names rule."""
+    v = digest_view(rec)
+    day = rec["day"]
+    wd = dt.date.fromisoformat(day).strftime("%a %b %-d")
+    if v["needs"]:
+        names = "; ".join(_short(i["title"], 60) for i in v["needs"][:3]) + ("; and more" if len(v["needs"]) > 3 else "")
+        subj = _short("Unraid %s: %s: %s" % (wd, _headline(v), names), 140)
+    else:
+        subj = "Unraid %s: nothing needs you%s" % (wd, " (%d still open)" % len(v["still"]) if v["still"] else "")
+    t = []
+    if v["needs"]:
+        t += ["Needs you", ""]
+        for it in v["needs"]:
+            t.append("* %s [%s]" % (it["title"], it["tag"]))
+            if it.get("where"):
+                t.append("  %s" % it["where"])
+            for x, f in zip(it.get("lines") or [], it.get("fresh") or [True] * 99):
+                t.append("  %s%s" % (_short(x, 200), "" if f or it["tag"] == "new" else " (same as before)"))
+            if it.get("do"):
+                t.append("  Next: %s" % it["do"])
+            if it.get("cmd"):
+                t.append("  Run: %s" % it["cmd"])
+            link = _app_link(it.get("app"), it.get("lines") or [])
+            if link:
+                t.append("  Open: %s" % link)
+            if it.get("sample"):
+                t.append("  Log line: %s" % _short(it["sample"], 200))
+            t.append("")
+    else:
+        t += ["Nothing needs you. %s" % _subline(v), ""]
+    if v["still"]:
+        t += ["Still open", ""]
+        for it in v["still"]:
+            t.append("* %s: %s" % (it["title"], _short((it.get("lines") or [""])[0], 200)))
+            more = len(it.get("lines") or []) - 1
+            t.append("  Open since %s%s" % (_md(it["since"]), "; %d more line%s in the full digest" % (
+                more, "" if more == 1 else "s") if more > 0 else ""))
+        t.append("")
+    if v["since"]:
+        t += ["Since the day before", ""] + ["* %s: %s" % (a, b) for a, b in v["since"]] + [""]
+    t.append(_rest_line(v["rest"]))
+    t.append("Full digest: %s" % (SHOW_CMD % day))
     return subj, "\n".join(t) + "\n"
 
 
 # The HTML twin of notify_text: the same facts in the same order. Tables and inline styles only (mail clients drop
-# <style> rules often enough); the few classes are for the dark-mode block, which clients that honour it apply.
-_C = {"ink": "#1d2733", "soft": "#5b6875", "ground": "#eef1f4", "paper": "#ffffff", "rule": "#d9dfe5",
-      "act": "#b25e00", "act_bg": "#fff6e9", "calm": "#2f6b4f"}
-_FONT = "-apple-system,'Segoe UI',Helvetica,Arial,sans-serif"
+# <style> often enough); the classes are for the dark-mode and phone rules, which the clients that honour them apply.
+# One loud element: the headline, in the day's colour (amber: something needs you; green: nothing does).
+_C = {"ground": "#e8ecef", "paper": "#ffffff", "ink": "#1a242e", "soft": "#5f6c78", "rule": "#dfe4e8",
+      "act": "#a8520a", "act_bg": "#fdf4e8", "calm": "#1d6b57", "code_bg": "#f0f3f5"}
+_C_DARK = {"ground": "#0e1317", "paper": "#171e25", "ink": "#e6ecf1", "soft": "#9aa6b2", "rule": "#2a343e",
+           "act": "#f2a65a", "act_bg": "#2a1e12", "calm": "#63c7a8", "code_bg": "#222b34"}
+_FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+_MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
+_CSS = ("@media (prefers-color-scheme:dark){.g{background:%(ground)s!important}.p{background:%(paper)s!important}"
+        ".i{color:%(ink)s!important}.s{color:%(soft)s!important}.r{border-color:%(rule)s!important}"
+        ".am{color:%(act)s!important}.ab{background:%(act_bg)s!important;border-color:%(act)s!important}"
+        ".cm{color:%(calm)s!important}.k{background:%(code_bg)s!important;color:%(ink)s!important}"
+        ".tg{color:%(act)s!important;border-color:%(act)s!important}}"
+        "@media (max-width:520px){.px{padding-left:18px!important;padding-right:18px!important}"
+        ".h1{font-size:26px!important}}" % _C_DARK)
 
 
 def _e(s):
@@ -1064,90 +1284,94 @@ def _linked(text, e):
 
 
 def notify_html(rec):
-    """The daily message as HTML (the mail Worker sends it next to the plain text; a Worker that does not know the
-    field sends the text alone). Same rules as notify_text: no example line for a names rule, held items named with
-    their reason, no container log text beyond mail_sample()."""
-    al = rec.get("alerts") or {}
+    """The daily message as HTML (the mail Worker sends it next to the plain text). Same facts as notify_text, in the
+    same order; no container log text beyond mail_sample()."""
+    v = digest_view(rec)
     wd = dt.date.fromisoformat(rec["day"]).strftime("%A, %B %-d")
-    mine = sorted(al.get("owner") or [], key=lambda i: bool(i.get("seen_days")))
-    held, extra = al.get("held") or [], rec.get("extra") or []
-    asks = [e["title"] for e in extra if e.get("needs_you")]
-    n = len(mine) + len(asks)
-    verdict = _verdict(asks, mine)
-    bar = _C["act"] if n else _C["calm"]
-    o = ['<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">'
-         '<meta name="viewport" content="width=device-width,initial-scale=1"><style>'
-         '@media (prefers-color-scheme:dark){.g{background:#12181f!important}.p{background:#1a222c!important}'
-         '.i{color:#e6ebf0!important}.s{color:#9aa7b4!important}.a{background:#2b2113!important}'
-         '.r{border-color:#2c3743!important}}</style></head>',
-         '<body class="g" style="margin:0;padding:0;background:%s">' % _C["ground"],
-         '<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" class="g" style="background:%s">'
-         '<tr><td align="center" style="padding:20px 12px">' % _C["ground"],
-         '<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" class="p" style="max-width:600px;'
-         'background:%s;border-top:6px solid %s;font-family:%s">' % (_C["paper"], bar, _FONT),
-         '<tr><td style="padding:26px 28px 8px"><div class="s" style="font-size:14px;color:%s">Unraid, %s</div>'
-         '<div class="i" style="font-size:30px;line-height:1.2;font-weight:700;color:%s;padding-top:4px">%s</div>'
-         '</td></tr>' % (_C["soft"], _e(wd), _C["ink"], _e(verdict))]
+    busy = bool(v["needs"])
+    state, state_cls = (_C["act"], "am") if busy else (_C["calm"], "cm")
+    o = ['<!doctype html><html lang="en"><head><meta charset="utf-8">'
+         '<meta name="viewport" content="width=device-width,initial-scale=1">'
+         '<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">'
+         '<title>%s</title><style>%s</style></head>' % (_e(_headline(v)), _CSS),
+         '<body class="g" style="margin:0;padding:0;background:%s;-webkit-text-size-adjust:100%%">' % _C["ground"],
+         '<div style="display:none;max-height:0;overflow:hidden">%s</div>' % _e(_subline(v)),
+         '<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" border="0" class="g" '
+         'style="background:%s"><tr><td align="center" style="padding:16px 8px">' % _C["ground"],
+         '<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" border="0" class="p" '
+         'style="max-width:620px;background:%s;border-top:5px solid %s;font-family:%s">' % (_C["paper"], state, _FONT),
+         '<tr><td class="px" style="padding:24px 30px 4px">'
+         '<div class="s" style="font-size:13px;line-height:1.4;color:%s">Unraid daily, %s</div>'
+         '<div class="h1 %s" style="font-size:30px;line-height:1.15;font-weight:800;letter-spacing:-0.4px;color:%s;'
+         'padding-top:6px">%s</div>'
+         '<div class="s" style="font-size:15px;line-height:1.45;color:%s;padding-top:6px">%s</div></td></tr>' % (
+             _C["soft"], _e(wd), state_cls, state, _e(_headline(v)), _C["soft"], _e(_subline(v)))]
 
-    def section(title):
-        o.append('<tr><td style="padding:22px 28px 0"><div class="i r" style="font-size:16px;font-weight:700;color:%s;'
-                 'border-bottom:1px solid %s;padding-bottom:6px">%s</div></td></tr>' % (_C["ink"], _C["rule"], _e(title)))
+    def heading(title):
+        o.append('<tr><td class="px" style="padding:26px 30px 2px"><div class="i r" style="font-size:16px;'
+                 'font-weight:700;line-height:1.3;color:%s;border-bottom:1px solid %s;padding-bottom:7px">%s</div>'
+                 '</td></tr>' % (_C["ink"], _C["rule"], _e(title)))
 
-    def lines(items, pad="8px 28px 0"):
-        o.append('<tr><td class="i" style="padding:%s;font-size:15px;line-height:1.5;color:%s">%s</td></tr>' % (
-            pad, _C["ink"], "".join('<div style="padding:3px 0">%s</div>' % x for x in items)))
+    def tag(word):
+        return ('<span class="tg" style="display:inline-block;font-size:12px;font-weight:600;line-height:1;'
+                'color:%s;border:1px solid %s;border-radius:3px;padding:3px 5px;margin-left:6px;vertical-align:2px">'
+                '%s</span>' % (_C["act"], _C["act"], _e(word)))
 
-    for it in mine:
-        where = "%s, %s" % (", ".join(it["containers"]), _when(it))
-        body = ['<div class="i" style="font-size:17px;font-weight:700;color:%s">%s</div>' % (_C["ink"], _e(it["what"])),
-                '<div class="s" style="font-size:13px;color:%s;padding-top:2px">%s</div>' % (_C["soft"], _e(where))]
+    def code(text):
+        return ('<div class="k" style="font-family:%s;font-size:13px;line-height:1.45;color:%s;background:%s;'
+                'padding:7px 10px;margin-top:6px;word-break:break-all">%s</div>' % (
+                    _MONO, _C["ink"], _C["code_bg"], _e(text)))
+
+    if v["needs"]:
+        heading("Needs you")
+    for it in v["needs"]:
+        e = it.get("app")
+        b = ['<div class="i" style="font-size:17px;line-height:1.35;font-weight:700;color:%s">%s%s</div>' % (
+            _C["ink"], _e(it["title"]), tag(it["tag"]))]
+        if it.get("where"):
+            b.append('<div class="s" style="font-size:13px;line-height:1.4;color:%s;padding-top:3px">%s</div>' % (
+                _C["soft"], _e(it["where"])))
+        for x, f in zip(it.get("lines") or [], it.get("fresh") or [True] * 99):
+            old = not f and it["tag"] != "new"
+            b.append('<div class="%s" style="font-size:15px;line-height:1.5;color:%s;padding-top:6px">%s%s</div>' % (
+                "s" if old else "i", _C["soft"] if old else _C["ink"], _linked(_short(x, 200), e),
+                " (same as before)" if old else ""))
         if it.get("do"):
-            body.append('<div class="i" style="font-size:15px;color:%s;padding-top:8px"><b>Do this:</b> %s</div>' % (
-                _C["ink"], _e(it["do"])))
-        if not it.get("names"):
-            body.append('<div class="s" style="font-size:12px;color:%s;padding-top:8px;font-family:Menlo,Consolas,'
-                        'monospace;word-break:break-word">%s</div>' % (
-                            _C["soft"], _e(_short(mail_sample(it["sample"]), 200))))
-        o.append('<tr><td style="padding:14px 28px 0"><table role="presentation" width="100%%" cellpadding="0" '
-                 'cellspacing="0"><tr><td class="a" style="background:%s;border-left:4px solid %s;padding:14px 16px">'
-                 '%s</td></tr></table></td></tr>' % (_C["act_bg"], _C["act"], "".join(body)))
-    if not mine:
-        quiet = "Containers: nothing needs you." if asks else "No container errors need you today."
-        o.append('<tr><td class="s" style="padding:10px 28px 0;font-size:%s;color:%s">%s</td></tr>' % (
-            "12px" if asks else "15px", _C["soft"], quiet))
-    for e in extra:
-        section(e["title"] + (" (needs you)" if e.get("needs_you") else ""))
-        act, rest = split_actions(e["lines"])
-        if act:
-            lines(['<b style="color:%s">%s</b>' % (_C["act"], _linked(_short(x, 200), e)) for x in act])
-        if act and rest:
-            o.append('<tr><td class="s" style="padding:10px 28px 0;font-size:12px;letter-spacing:.04em;'
-                     'text-transform:uppercase;color:%s">Routine</td></tr>' % _C["soft"])
-        if rest:
-            lines(['<span class="s" style="color:%s">%s</span>' % (_C["soft"], _linked(_short(x, 200), e)) if act
-                   else _linked(_short(x, 200), e) for x in rest],
-                  "4px 28px 0" if act else "8px 28px 0")
-    if (rec.get("playback") or {}).get("spells"):
-        try:
-            import plex_playback
-            pl = [_e(_short(x, 240)) for x in plex_playback.notify_lines(rec["playback"])]
-            section("Plex buffering")
-            lines(pl)
-        except Exception:  # noqa: BLE001 - the message goes out without it
-            pass
-    if held:
-        section("Below the bar, no action needed")
-        lines(['%s <span class="s" style="color:%s">(%s; %s)</span>' % (
-            _e(it["what"]), _C["soft"], _e(_when(it)), _e(it["held"])) for it in held])
-    cs = rec.get("containers") or {}
-    n_lines = sum(sc["count"] for i in cs.values() for sc in i["sigs"])
-    nc = len(al.get("claude") or []) + len(al.get("new_for_claude") or []) + (al.get("new_for_claude_more") or 0)
-    o.append('<tr><td class="s r" style="padding:22px 28px 26px;font-size:13px;line-height:1.5;color:%s">'
-             '<div class="r" style="border-top:1px solid %s;padding-top:12px">%s error and warning lines from %d '
-             'container%s. %d item%s went to Claude, not to you. Full digest on Unraid: error-digest/digests/%s.md'
-             '</div></td></tr>' % (_C["soft"], _C["rule"], f"{n_lines:,}", len(cs), "" if len(cs) == 1 else "s", nc,
-                                   "" if nc == 1 else "s",
-                                   _e(rec["day"])))
+            b.append('<div class="i" style="font-size:15px;line-height:1.5;color:%s;padding-top:8px">'
+                     '<b>Next:</b> %s</div>' % (_C["ink"], _e(it["do"])))
+        if it.get("cmd"):
+            b.append(code(it["cmd"]))
+        if it.get("sample"):
+            b.append('<div class="s" style="font-size:12px;line-height:1.45;color:%s;padding-top:8px;font-family:%s;'
+                     'word-break:break-word">%s</div>' % (_C["soft"], _MONO, _e(_short(it["sample"], 200))))
+        o.append('<tr><td class="px" style="padding:12px 30px 0"><table role="presentation" width="100%%" '
+                 'cellpadding="0" cellspacing="0" border="0"><tr><td class="ab" style="background:%s;'
+                 'border-left:3px solid %s;padding:13px 15px">%s</td></tr></table></td></tr>' % (
+                     _C["act_bg"], _C["act"], "".join(b)))
+    if v["still"]:
+        heading("Still open")
+        rows = []
+        for it in v["still"]:
+            more = len(it.get("lines") or []) - 1
+            rows.append('<div class="r" style="border-bottom:1px solid %s;padding:9px 0">'
+                        '<div class="i" style="font-size:15px;line-height:1.45;color:%s"><b>%s:</b> %s</div>'
+                        '<div class="s" style="font-size:13px;line-height:1.4;color:%s;padding-top:2px">'
+                        'Open since %s%s</div></div>' % (
+                            _C["rule"], _C["ink"], _e(it["title"]), _linked(_short((it.get("lines") or [""])[0], 200),
+                                                                         it.get("app")),
+                            _C["soft"], _e(_md(it["since"])),
+                            _e("; %d more line%s in the full digest" % (more, "" if more == 1 else "s")) if more > 0
+                            else ""))
+        o.append('<tr><td class="px" style="padding:0 30px">%s</td></tr>' % "".join(rows))
+    if v["since"]:
+        heading("Since the day before")
+        o.append('<tr><td class="px i" style="padding:4px 30px 0;font-size:15px;line-height:1.5;color:%s">%s</td>'
+                 '</tr>' % (_C["ink"], "".join('<div style="padding:5px 0"><b>%s:</b> %s</div>' % (_e(a), _e(b))
+                                               for a, b in v["since"])))
+    o.append('<tr><td class="px" style="padding:26px 30px 26px"><div class="s r" style="border-top:1px solid %s;'
+             'padding-top:12px;font-size:13px;line-height:1.5;color:%s">%s<br>Full digest: '
+             '<span style="font-family:%s">%s</span></div></td></tr>' % (
+                 _C["rule"], _C["soft"], _e(_rest_line(v["rest"])), _MONO, _e(SHOW_CMD % rec["day"])))
     o.append("</table></td></tr></table></body></html>")
     return "".join(o)
 
@@ -1382,6 +1606,8 @@ def cmd_run(argv, days=None):
                 rec["extra"] = ex
         except Exception:  # noqa: BLE001 - the digest goes out without them
             pass
+        # the day before, as the mail compares with it (what is new or changed, what is still open since when)
+        rec["before"] = day_keys(_read_day(ddir, (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()))
         want_model = bool(model and model_items(rec))
         if want_model:
             rec["model"] = {"status": "pending", "model": model}
