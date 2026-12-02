@@ -58,7 +58,7 @@ LOOKBACK_DAYS = 14          # a kind is NEW when none of the 14 days before had 
 PAGE = 5000                 # Loki's default max entries per query
 LINE_CAP = 60000            # per container per day; past it the counts are a floor ("capped")
 SIG_LEN = 200
-MODEL_DEFAULT = "qwen3:8b"
+MODEL_DEFAULT = "qwen3:14b"      # the one Unraid model (window 6144); same as prompt_jobs and the pre-gate
 MODEL_SIGS_PER_CONTAINER = 8
 
 # LogQL line filter (RE2): the words that make a line "error-ish". Python re below classifies them.
@@ -1268,7 +1268,7 @@ def enqueue_model_job(ddir, day, model, say=print):
     cmd = [sys.executable, os.path.join(HERE, "ollama-queue.py"), "enqueue", "--model", model, "--host", "unraid",
            "--runner", os.path.join(HERE, "error-digest-runner.py"), "--task-file", str(task),
            "--label", "error-digest-" + day.replace("-", ""), "--cwd", str(ddir), "--task-kind", "research",
-           "--num-ctx", "8192"]
+           "--num-ctx", "6144"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:

@@ -118,8 +118,18 @@ def t_validate():
     chk("text too big", h(body(text="x" * (P.MAX_TEXT + 1)))[0] == 413)
     chk("system too big", h(body(system="x" * (P.MAX_SYSTEM + 1)))[0] == 413)
     chk("body too big", h(b" " * (P.MAX_BODY + 1))[0] == 413)
+    # one Unraid model, 6144 window: a prompt that cannot fit with room for the answer is refused at submit
+    small = h(body(text="x" * 9000))
+    chk("a ~3k-token prompt is taken", small[0] == 202, small)
+    st, out = h(body(ref="big-1", text="x" * 15600))
+    chk("a prompt over the 6144 window is refused with a clear reason",
+        st == 413 and out["error"] == "E_SIZE" and "6144" in out["detail"] and "split" in out["detail"], (st, out))
+    chk("the model default and window are the one-model values", P.MODEL_DEFAULT == "qwen3:14b" and P.NUM_CTX == 6144)
+    chk("room for the answer is held back only up to the reserve",
+        P.too_big("", "x" * 10000, 4096) is None and P.too_big("", "x" * 16000, 4096) is not None
+        and P.too_big("", "x" * 16000, 64) is None)
     chk("GET on the collection -> 405", P.handle(q, "GET", "/api/prompt-jobs", AUTH, base=base)[0] == 405)
-    chk("nothing queued by bad requests", q.state["jobs"] == [])
+    chk("nothing queued by bad or oversize requests", len(q.state["jobs"]) == 1)
     shutil.rmtree(base)
 
 
@@ -135,7 +145,7 @@ def t_create():
     import docsum_private
     chk("row: label is private (kept off handoff lists, auto-clear digests and follow-ups)",
         docsum_private.is_private_label(row["label"]) and not docsum_private.is_docsum_label(row["label"]))
-    chk("row: model from PROMPT_JOB_MODEL default", row["model"] == "qwen3:8b")
+    chk("row: model from PROMPT_JOB_MODEL default", row["model"] == "qwen3:14b" and row["num_ctx"] == 6144)
     d = base / jid
     chk("dir 0700", stat.S_IMODE(d.stat().st_mode) == 0o700)
     chk("task 0600", stat.S_IMODE((d / "task.json").stat().st_mode) == 0o600)
@@ -265,8 +275,8 @@ def t_daemon():
     q = load("q_pj", "ollama-queue.py")
     runner = str(Path.home() / "bin" / "prompt-json-runner.py")
     chk("runner allowlisted", runner in q.ALLOWED_RUNNERS)
-    pj = {"id": "p1", "host_pref": "prompt", "runner": runner, "model": "qwen3:8b", "status": "pending",
-          "num_ctx": 12288, "cwd": "/x", "task_file": "/x/task.json"}
+    pj = {"id": "p1", "host_pref": "prompt", "runner": runner, "model": "qwen3:14b", "status": "pending",
+          "num_ctx": 6144, "cwd": "/x", "task_file": "/x/task.json"}
     other = {"id": "o1", "host_pref": "auto", "runner": runner, "model": "qwen3:8b", "status": "pending"}
     chk("prompt job recognised", q._is_prompt_job(pj) and not q._is_prompt_job(other))
 
@@ -291,7 +301,7 @@ def t_daemon():
     cmd = q._build_cmd(pj, "http://db:8000")
     chk("darkbloom: the loaded model, not a mapped one", cmd[cmd.index("--model") + 1] == "x-model", cmd)
     cmd = q._build_cmd(pj, "http://ur:11434")
-    chk("ollama: the row's model", cmd[cmd.index("--model") + 1] == "qwen3:8b" and cmd[1] == runner, cmd)
+    chk("ollama: the row's model", cmd[cmd.index("--model") + 1] == "qwen3:14b" and cmd[1] == runner, cmd)
     src = (BIN / "ollama-queue.py").read_text()
     chk("drift alert skips prompt jobs", "lambda j: (not _is_prompt_job(j)" in src)
     chk("per-lane darkbloom check in the launch loop", "_pdw = prompt_db_lane_wait()" in src)

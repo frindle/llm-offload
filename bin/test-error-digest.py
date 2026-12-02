@@ -143,6 +143,12 @@ def guarded(fn, *a, **k):
 
 
 # ------------------------------------------------------------------------------------------------ tests
+def test_one_unraid_model():
+    src = (Path(ED.HERE) / "error_digest.py").read_text()
+    chk("the digest asks the one Unraid model (qwen3:14b) in its 6144 window",
+        ED.MODEL_DEFAULT == "qwen3:14b" and '"--num-ctx", "6144"' in src)
+
+
 def test_signature_and_level():
     sig = ED.signature
     chk("numbers, times and addresses fold into one kind",
@@ -1495,6 +1501,7 @@ def main():
         test_notify_lock()
         test_mail_sample()
         test_midnight(lbase)
+        test_one_unraid_model()
         test_supervisor_and_allowlist()
         test_api_read()
         test_remote_show()

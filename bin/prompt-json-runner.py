@@ -212,7 +212,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="prompt job (queue runner): one prompt, JSON back")
     ap.add_argument("--model", required=True)
     ap.add_argument("--host", required=True)
-    ap.add_argument("--num-ctx", type=int, default=12288)
+    ap.add_argument("--num-ctx", type=int, default=6144)
     ap.add_argument("--cwd", required=True)
     ap.add_argument("--task-file", required=True)
     a = ap.parse_args(argv)
