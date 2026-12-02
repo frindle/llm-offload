@@ -60,6 +60,8 @@ briefd-knowledge-sync.py
 briefd-serve-launcher.sh
 # third-party code vendored for a test tool
 ts-mutator/node_modules/*
+# paid-attempt escalator launchd job (owner's own schedule)
+launchd/com.*.local-fix-escalator.plist
 
 [git-sources]
 dashboard|~/Desktop/GitHub Projects.nosync/ollama-queue-dashboard|HEAD
