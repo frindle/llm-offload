@@ -38,7 +38,14 @@ MAX_TEXT = 16 * 1024
 MAX_LIVE_PER_APP = 20
 KEEP_DAYS = 14
 MIN_TOKEN_LEN = 24
-NUM_CTX = 12288
+# One model on the Unraid GPU (2026-12-02): qwen3:14b, whose confirmed-safe window is 6144 tokens (the worker clamps it
+# there too). Measured over 14 days of live jobs: every prompt job was under 2k tokens in plus out, so 6144 holds them;
+# one that cannot is refused at submit (too_big) instead of being cut short on the GPU.
+MODEL_DEFAULT = "qwen3:14b"
+NUM_CTX = 6144
+CHARS_PER_TOKEN = 3          # a low guess (English is ~4, emails and JSON ~3): the estimate errs toward refusing
+OUT_RESERVE = 1024           # room kept for the answer; the real answers are a few hundred tokens
+CTX_MARGIN = 128             # chat template and role tokens
 APP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 REF_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 ID_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -46,7 +53,7 @@ LIVE = ("pending", "queued", "scheduled", "running", "paused", "held")
 
 
 def model():
-    return (os.environ.get("PROMPT_JOB_MODEL") or "qwen3:8b").strip()
+    return (os.environ.get("PROMPT_JOB_MODEL") or MODEL_DEFAULT).strip()
 
 
 def runner_path():
@@ -146,6 +153,22 @@ def view(jid, meta, row, res, lane_name=None):
     return out
 
 
+def est_tokens(system, text):
+    """Rough prompt size in tokens (never below the real count for normal text)."""
+    return -(-(len(system.encode()) + len(text.encode())) // CHARS_PER_TOKEN)
+
+
+def too_big(system, text, max_tokens, num_ctx=None):
+    """None when the prompt plus room for the answer fits the Unraid window, else the reason it was refused."""
+    num_ctx = NUM_CTX if num_ctx is None else num_ctx
+    room = num_ctx - CTX_MARGIN - min(max_tokens, OUT_RESERVE)
+    est = est_tokens(system, text)
+    if est <= room:
+        return None
+    return ("prompt is about %d tokens; the Unraid model (%s) takes %d in a %d-token window with room for the answer: "
+            "shorten the text or split it into smaller jobs" % (est, MODEL_DEFAULT, room, num_ctx))
+
+
 def _body(raw):
     try:
         d = json.loads(raw or b"{}")
@@ -168,8 +191,11 @@ def _body(raw):
         mt = int(d.get("max_tokens") or 2048)
     except (TypeError, ValueError):
         mt = 2048
-    return {"app": app, "ref": ref, "system": system, "text": text, "json": want_json,
-            "max_tokens": max(64, min(mt, 4096))}, None
+    mt = max(64, min(mt, 4096))
+    why = too_big(system, text, mt)
+    if why:
+        return None, (413, {"error": "E_SIZE", "detail": why})
+    return {"app": app, "ref": ref, "system": system, "text": text, "json": want_json, "max_tokens": mt}, None
 
 
 def _rows_by_id(state):

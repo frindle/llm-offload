@@ -34,6 +34,7 @@ echo "@@RUNNING"; pgrep -f 'darkbloom sandbox setup' >/dev/null 2>&1 && echo yes
 printf "\\n@@AGENTJSON\\n"; cat ~/DarkbloomSandbox/agent/agent.json 2>/dev/null
 printf "\\n@@LOG\\n"; tail -c %d ~/DarkbloomSandbox/agent/agent.log 2>/dev/null
 printf "\\n@@REENROLL\\n"; cat ~/.darkbloom/sandbox-reenroll.log 2>/dev/null
+printf "\\n@@STATUS\\n"; cat ~/DarkbloomSandbox/agent/status.json 2>/dev/null
 printf "\\n@@END\\n"
 """ % LOG_TAIL
 
@@ -45,6 +46,54 @@ nohup ~/.darkbloom/bin/darkbloom sandbox setup --yes --no-browser --linux-slots 
 disown 2>/dev/null
 echo LAUNCHED
 """
+
+# Drift fix (no enroll, no approval): the same agent.json edit + agent restart that ~/.darkbloom/sandbox-slots.sh uses on
+# Ingen. Only with 0 jobs and a fresh status.json. Prints APPLIED | JOBS | STALE | BUSY | ERROR.
+# (used with % (linux, macos): literal percent signs must be doubled)
+FIXSLOTS = r"""
+R=$HOME/DarkbloomSandbox; B=$R/app/DarkbloomSandbox.app/Contents/MacOS/darkbloom-sandbox
+CFG=$R/agent/agent.json; JOB=gui/$(id -u)/io.darkbloom.sandbox.agent
+if pgrep -f 'darkbloom sandbox setup' >/dev/null 2>&1; then echo BUSY; exit 0; fi
+st=$(/usr/bin/python3 -c 'import json,os,sys,time; p=sys.argv[1]; print(int(json.load(open(p)).get("jobs_running",0)), int(time.time()-os.path.getmtime(p)))' $R/agent/status.json 2>/dev/null)
+read -r jobs age <<<"$st"
+case "$jobs" in (*[!0-9]*|"") echo STALE; exit 0;; esac
+[ "$jobs" -ne 0 ] && { echo JOBS; exit 0; }
+case "$age" in (*[!0-9]*|"") echo STALE; exit 0;; esac
+[ "$age" -gt 300 ] && { echo STALE; exit 0; }
+/usr/bin/python3 - "$CFG" %d %d <<'EOFJ' || { echo ERROR; exit 0; }
+import json, os, sys, tempfile
+path, linux, mac = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+cfg = json.load(open(path))
+cfg["workers"]["linux_arm64"]["slots"] = linux
+cfg["workers"]["macos_arm64"]["slots"] = mac
+disks = cfg.get("disks") or []
+if disks:
+    if len(disks) != 1:
+        sys.exit("not splitting slots across several disks")
+    disks[0]["linux_slots"] = linux
+    disks[0]["macos_slots"] = mac
+mode = os.stat(path).st_mode & 0o7777
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".agent.json.")
+try:
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cfg, fh, indent=2); fh.write("\n")
+    os.chmod(tmp, mode); os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp); raise
+EOFJ
+pid=$(pgrep -f "^$B agent " | head -1)
+if [ -n "$pid" ]; then
+  pkill -TERM -f "^$B agent "
+  for i in {1..30}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 "$pid" 2>/dev/null && { echo ERROR; exit 0; }
+fi
+launchctl kickstart "$JOB" >/dev/null 2>&1
+for i in {1..60}; do new=$(pgrep -f "^$B agent " | head -1); [ -n "$new" ] && [ "$new" != "$pid" ] && { echo APPLIED; exit 0; }; sleep 1; done
+echo ERROR
+"""
+
+DESIRED_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sandbox_desired.json")
+DRIFT_COOLDOWN_S = 30 * 60
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 LINK_RE = re.compile(r"(https?://\S+/device\?code=([A-Za-z0-9-]+))")
@@ -95,6 +144,39 @@ def parse_slots(agent_json_text):
         return None
 
 
+def load_desired(path=None):
+    """{mac name: (linux, macos)} from sandbox_desired.json. Entries without integer linux+macos (Ingen: slots are
+    dynamic, managed by sandbox-slots.sh) are not enforced."""
+    try:
+        raw = json.loads(open(path or DESIRED_PATH).read())
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for name, v in (raw.get("macs") or {}).items():
+        try:
+            lin, mac = int(v["linux"]), int(v["macos"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if lin >= 0 and mac >= 0:
+            out[name] = (lin, mac)
+    return out
+
+
+def drift(desired, cur):
+    """The (linux, macos) to apply when live slots `cur` differ from `desired`; None when equal or either is unknown."""
+    if not desired or not cur:
+        return None
+    return tuple(desired) if tuple(desired) != tuple(cur) else None
+
+
+def parse_jobs(status_text):
+    """jobs_running from status.json text, or None."""
+    try:
+        return int(json.loads(status_text)["jobs_running"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def parse_reenroll_log(text):
     text = ANSI_RE.sub("", text or "")
     links = []
@@ -115,6 +197,13 @@ class Target:
             return parse_probe(self.runner(PROBE))
         except Exception:
             return None
+
+    def fix_slots(self, linux, macos):
+        out = self.runner(FIXSLOTS % (int(linux), int(macos)))
+        for w in ("APPLIED", "JOBS", "STALE", "BUSY"):
+            if w in out:
+                return w
+        return "ERROR"
 
     def launch(self, linux, macos):
         out = self.runner(LAUNCH % (int(linux), int(macos)))
@@ -172,7 +261,8 @@ class Reenroller:
     """step(now) once per tick. `notify(title, message, url=None, dedupe_key=None)`; `marker` = (set_fn, clear_fn,
     read_fn) hooks for the local watcher's maintenance marker (read_fn() -> truthy when a foreign marker is active)."""
     def __init__(self, targets, state, notify, marker_active=None, set_run_marker=None, clear_run_marker=None,
-                 out=print):
+                 out=print, desired=None):
+        self.desired = desired or {}
         self.targets, self.state, self.notify = targets, state, notify
         self.marker_active = marker_active or (lambda: False)
         self.set_run_marker = set_run_marker or (lambda: None)
@@ -204,10 +294,14 @@ class Reenroller:
 
         if ls["healthy"] and not run:
             st.pop("bad_since", None)
-            if cur and sum(cur) > 0:
+            want = self.desired.get(t.name)
+            if want:
+                st["good_slots"] = list(want)
+            elif cur and sum(cur) > 0:
                 st["good_slots"] = list(cur)
             if not st["tries"]:
                 st.pop("cap_alerted", None)
+            self._drift(t, st, f, cur, now, dry_run)
             return
 
         if run:
@@ -245,7 +339,11 @@ class Reenroller:
             return
         lg = st.get("good_slots")
         # Ingen's slot count is dynamic (sandbox-slots.sh): pass the current values. Studios: last known good first.
-        slots = (cur or (tuple(lg) if lg else None)) if t.local else ((tuple(lg) if lg else None) or cur)
+        want = self.desired.get(t.name)      # the desired file always wins, on every setup we start
+        if want:
+            slots = tuple(want)
+        else:
+            slots = (cur or (tuple(lg) if lg else None)) if t.local else ((tuple(lg) if lg else None) or cur)
         if not slots:
             self.out("reenroll[%s]: no slot values known (agent.json unreadable), not starting" % t.name)
             return
@@ -263,6 +361,51 @@ class Reenroller:
                 self.set_run_marker()
         else:
             st["last_fail"] = now
+
+    def _drift(self, t, st, f, cur, now, dry_run):
+        """Ready Mac whose live slots differ from the desired file: re-apply (same marker, cooldown and daily cap)."""
+        want = drift(self.desired.get(t.name), cur)
+        if not want:
+            st.pop("drift_alerted", None)
+            return
+        dt = st["drift_tries"] = [x for x in st.get("drift_tries", []) if now - x < WINDOW_S]
+        tag = "linux %d / macos %d, want linux %d / macos %d" % (cur[0], cur[1], want[0], want[1])
+        if self.marker_active():
+            self.out("reenroll[%s]: slots drift (%s), held by maintenance marker" % (t.name, tag))
+            return
+        if f["RUNNING"]:
+            self.out("reenroll[%s]: slots drift (%s), setup running, waiting" % (t.name, tag))
+            return
+        if dry_run:
+            self.out("reenroll[%s]: would fix slots drift (%s)" % (t.name, tag))
+            return
+        if len(dt) >= MAX_TRIES:
+            self._drift_alert(t, st, now, "gave up after %d tries in 24 h" % MAX_TRIES, tag)
+            return
+        last = st.get("drift_last")
+        if last and now - last < DRIFT_COOLDOWN_S:
+            self.out("reenroll[%s]: slots drift (%s), cooldown" % (t.name, tag))
+            return
+        jobs = parse_jobs(f.get("STATUS", ""))
+        if jobs is None or jobs > 0:             # never restart the agent under a running job
+            self.out("reenroll[%s]: slots drift (%s), waiting for 0 jobs (jobs=%s)" % (t.name, tag, jobs))
+            return
+        res = t.fix_slots(*want)
+        if res in ("JOBS", "STALE", "BUSY"):     # not attempted: does not count as a try
+            self.out("reenroll[%s]: slots drift fix deferred: %s" % (t.name, res))
+            return
+        dt.append(now)
+        st["drift_last"] = now
+        self.out("reenroll[%s]: slots drift fix (%s) -> %s (try %d/%d in 24 h)" % (t.name, tag, res, len(dt), MAX_TRIES))
+        if res != "APPLIED":
+            self._drift_alert(t, st, now, "the fix failed (%s)" % res, tag)
+
+    def _drift_alert(self, t, st, now, why, tag):
+        if st.get("drift_alerted"):
+            return
+        st["drift_alerted"] = now
+        self._alert(t, st, "drift", "Sandbox settings drifted: " + t.label,
+                    "%s: slots %s; %s. Check ~/DarkbloomSandbox/agent/agent.json there." % (t.label, tag, why), False)
 
     def _active_run(self, t, st, run, f, ls, cur, now, dry_run):
         rl = parse_reenroll_log(f.get("REENROLL", ""))
@@ -289,7 +432,9 @@ class Reenroller:
                 title = "Sandbox re-enrolled: " + t.label
             self._alert(t, st, "done-%d" % run["launched_at"], title, msg, dry_run)
             self.out("reenroll[%s]: success" % t.name)
-            if cur and sum(cur) > 0:
+            if self.desired.get(t.name):
+                st["good_slots"] = list(self.desired[t.name])
+            elif cur and sum(cur) > 0:
                 st["good_slots"] = list(cur)
             for k in ("run", "bad_since", "last_fail", "cap_alerted"):
                 st.pop(k, None)

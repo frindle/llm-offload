@@ -143,6 +143,12 @@ def guarded(fn, *a, **k):
 
 
 # ------------------------------------------------------------------------------------------------ tests
+def test_one_unraid_model():
+    src = (Path(ED.HERE) / "error_digest.py").read_text()
+    chk("the digest asks the one Unraid model (qwen3:14b) in its 6144 window",
+        ED.MODEL_DEFAULT == "qwen3:14b" and '"--num-ctx", "6144"' in src)
+
+
 def test_signature_and_level():
     sig = ED.signature
     chk("numbers, times and addresses fold into one kind",
@@ -443,8 +449,8 @@ def test_alerts():
     aln = ED.decide_alerts(accn, an, {})
     _, ntn = ED.notify_text({"day": "2026-11-02", "alerts": aln, "containers": {}})
     chk("the message leaves out the sample of a names rule, and folds quoted names and paths in the others",
-        "Secret" not in ntn and "Quoted" not in ntn and "Some Dir" not in ntn and "- Unpack (c;" in ntn
-        and "e.g. other '<q>' at <path>" in ntn and [i.get("names") for i in aln["owner"]] == [True, None], ntn)
+        "Secret" not in ntn and "Quoted" not in ntn and "Some Dir" not in ntn and "* Unpack [new]\n  c; " in ntn
+        and "Log line: other '<q>' at <path>" in ntn and [i.get("names") for i in aln["owner"]] == [True, None], ntn)
     md = "".join(ED.render_alerts(al))
     chk("render: owner, held and claude sections",
         "## For you" in md and "**Fatal**" in md and "## Held back" in md and "## For Claude" in md
@@ -527,40 +533,43 @@ def test_headline_and_sections():
     rec = dict(base, extra=extra)
     subj, t = ED.notify_text(rec)
     h = ED.notify_html(rec)
-    plain = re.sub(r"<[^>]+>", "|", h)
-    chk("app needs you: subject and headline name it", subj == "Unraid Sun Nov 29: Resell needs you"
-        and ">Resell needs you<" in h, (subj, h[:900]))
-    chk("app needs you: no container lead line, a muted status line instead",
-        "No errors need you" not in t and "No container errors need you" not in h
-        and t.startswith("Containers: nothing needs you.\n") and "Containers: nothing needs you." in h, t)
-    chk("action lines first, prefix stripped, then Routine (text)",
-        "\nResell (needs you):\n- BG payout: 1 request voided.\n- BG payout: 2 requests still REQUESTED after 5 days.\n\n"
-        "Routine:\n- Dispute with the group: 6 orders\n- 2 new orders\n" in t and "ALERT" not in t, t)
-    ia, ib, ic = h.index("1 request voided"), h.index("Routine<"), h.index("Dispute with the group")
-    chk("action lines first, bold in the action colour, then a Routine sub-heading (HTML)",
-        ia < ib < ic and '<b style="color:%s">BG payout: 1 request voided.' % ED._C["act"] in h and "ALERT" not in h, h)
+    chk("app needs you: the subject counts and names it, the headline counts it",
+        subj == "Unraid Sun Nov 29: 1 thing needs you: Resell" and ">1 thing needs you<" in h, (subj, h[:900]))
+    chk("only its ALERT lines are shown, prefix stripped; its routine lines are only counted",
+        "Needs you\n\n* Resell [new]\n  BG payout: 1 request voided.\n  BG payout: 2 requests still REQUESTED after 5 days.\n"
+        in t and "Dispute with the group" not in t + h and "2 new orders" not in t + h and "ALERT" not in t + h
+        and "2 routine lines from Resell." in t and "2 routine lines from Resell." in h, t)
+    order = ("Needs you", "1 request voided", "2 requests still REQUESTED", "Not for you", "Full digest")
     chk("text and HTML list the same facts in the same order",
-        [h.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders")]
-        == sorted(h.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders"))
-        and [t.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders")]
-        == sorted(t.index(x) for x in ("1 request voided", "2 requests still REQUESTED", "Dispute with the group", "2 new orders")))
-    mine = [{"what": "Fatal thing", "route": "owner", "containers": ["c"], "count": 1, "first_ns": 1, "last_ns": 1, "sample": "boom"}]
+        [t.index(x) for x in order] == sorted(t.index(x) for x in order)
+        and [h.index(x) for x in order] == sorted(h.index(x) for x in order))
+    mine = [{"what": "Fatal thing", "route": "owner", "containers": ["c"], "count": 1, "first_ns": 1, "last_ns": 1,
+             "sample": "boom", "do": "Restart it.", "cmd": "docker restart c"}]
     rec2 = dict(rec, alerts=dict(base["alerts"], owner=mine))
     s2, t2 = ED.notify_text(rec2)
     h2 = ED.notify_html(rec2)
-    chk("app and container error: headline counts and names both", ">2 things need you: Resell, 1 container error<" in h2
-        and s2 == "Unraid Sun Nov 29: Resell needs you; 1 thing for you" and "Containers: nothing" not in t2
-        and "Containers: nothing" not in h2, (s2, h2[:900]))
-    two = dict(rec, extra=extra + [dict(extra[0], title="Plex box")])
-    chk("two apps", ">Resell and Plex box need you<" in ED.notify_html(two) and ED.notify_text(two)[0].endswith("Resell and Plex box need you"))
+    chk("an owner item and an app: both counted and named, the log item first, with its next step and command",
+        s2 == "Unraid Sun Nov 29: 2 things need you: Fatal thing; Resell" and ">2 things need you<" in h2
+        and t2.index("* Fatal thing [new]") < t2.index("* Resell [new]")
+        and "  Next: Restart it.\n  Run: docker restart c\n" in t2 and "<b>Next:</b> Restart it." in h2
+        and ">docker restart c</div>" in h2, (s2, t2))
+    two = dict(rec, extra=extra + [dict(extra[0], app="plex", title="Plex box")])
+    chk("two apps", ED.notify_text(two)[0] == "Unraid Sun Nov 29: 2 things need you: Resell; Plex box")
     quiet = dict(rec, extra=[dict(extra[0], needs_you=False, lines=["3 orders synced"])])
     sq, tq = ED.notify_text(quiet)
-    chk("no ALERT lines: the section renders as before, no Routine heading",
-        "\nResell:\n- 3 orders synced\n" in tq and "Routine" not in tq and "Routine" not in ED.notify_html(quiet)
-        and "No errors need you today." in tq and sq.endswith("nothing needs you"), (sq, tq))
+    hq = ED.notify_html(quiet)
+    chk("a quiet day: 'nothing needs you' in the subject, a short body, the routine line only counted",
+        sq == "Unraid Sun Nov 29: nothing needs you" and tq.startswith("Nothing needs you.") and "3 orders synced" not in tq
+        and "1 routine line from Resell." in tq and len([x for x in tq.splitlines() if x.strip()]) == 3
+        and ">Nothing needs you<" in hq and ED._C["calm"] in hq, (sq, tq))
     allact = dict(rec, extra=[dict(extra[0], lines=["ALERT one", "ALERT two"])])
-    chk("only ALERT lines: no Routine heading", "Routine" not in ED.notify_text(allact)[1]
-        and "Routine" not in ED.notify_html(allact))
+    chk("only ALERT lines: no routine count", "routine" not in ED.notify_text(allact)[1])
+    hint = dict(rec, extra=[{"app": "bloom", "title": "Darkbloom", "needs_you": True, "lines": [
+        "All Macs: 51 paid h of 71 h logged", "Studio: SSD spare 99% close to its 99% threshold (check AppleCare)"]}])
+    _, th = ED.notify_text(hint)
+    chk("needs_you without ALERT lines: the lines that ask for something are its actions, the rest are counted",
+        "* Darkbloom [new]\n  Studio: SSD spare 99% close" in th and "paid h" not in th
+        and "1 routine line from Darkbloom." in th, th)
     md = "\n".join(ED.render_extra(extra))
     chk("markdown: bold action lines, then Routine", md.index("**BG payout: 1 request voided.**") < md.index("_Routine_")
         < md.index("- Dispute with the group: 6 orders") and "ALERT" not in md, md)
@@ -617,22 +626,22 @@ def test_notify(base):
         r = json.loads((tmp / "digests" / (y + ".json")).read_text())
         nt = (tmp / "digests" / (y + ".notify.txt")).read_text()
         chk("no notify URL: shadow, nothing sent, the message is written", rc == 0 and r["notify"]["status"] == "shadow"
-            and not FakeNotify.calls and nt.startswith("Subject: Unraid ") and "1 thing for you" in nt, (out, err, nt))
-        chk("the message: owner item and its sample; vaultwarden under 3 held back: named with its reason, no example "
-            "line; claude items only counted", "Lutron Pico buttons went silent" in nt
-            and "e.g. [Lutron] Failed to re-subscribe" in nt and "Below the bar (no action needed):" in nt
+            and not FakeNotify.calls and nt.startswith("Subject: Unraid ") and "1 thing needs you" in nt, (out, err, nt))
+        chk("the message: owner item and its sample; vaultwarden under 3 held back but of a security class: named "
+            "with its reason, no example line; claude items only counted", "Lutron Pico buttons went silent" in nt
+            and "Log line: [Lutron] Failed to re-subscribe" in nt and "* Below its alert bar: Failed Vaultwarden logins" in nt
             and "Failed Vaultwarden logins" in nt and "3 needed" in nt and "incorrect" not in nt
             and "192.0.2.9" not in nt and "CUDA" not in nt and "1 item for Claude" in nt, nt)
         hrec = dict(r)
         hrec["alerts"] = dict(r["alerts"], owner=[dict(r["alerts"]["owner"][0], do="Restart <the> bridge")])
-        hrec["extra"] = [{"app": "resell", "title": "Resell", "lines": ["2 new <orders>"], "needs_you": False}]
+        hrec["extra"] = [{"app": "resell", "title": "Resell", "lines": ["ALERT 2 new <orders>"], "needs_you": True}]
         hm = ED.notify_html(hrec)
         _, ht = ED.notify_text(hrec)
         chk("the HTML twin: the verdict, the item, its escaped do line and app lines; held named without its line; "
-            "nothing from a claude item", "1 thing needs you" in hm and "Lutron Pico buttons went silent" in hm
-            and "<b>Do this:</b> Restart &lt;the&gt; bridge" in hm and "2 new &lt;orders&gt;" in hm
+            "nothing from a claude item", "2 things need you" in hm and "Lutron Pico buttons went silent" in hm
+            and "<b>Next:</b> Restart &lt;the&gt; bridge" in hm and "2 new &lt;orders&gt;" in hm
             and "Failed Vaultwarden logins" in hm and "incorrect" not in hm and "192.0.2.9" not in hm
-            and "CUDA" not in hm and hm.startswith("<!doctype html>") and "    Do: Restart <the> bridge" in ht, hm)
+            and "CUDA" not in hm and hm.startswith("<!doctype html>") and "  Next: Restart <the> bridge" in ht, hm)
         chk("the HTML twin of a quiet day says nothing needs you", "Nothing needs you" in ED.notify_html(
             {"day": y, "alerts": {"owner": [], "held": []}, "containers": {}}))
         tf = tmp / "tok"
@@ -669,7 +678,7 @@ def test_notify(base):
         c = FakeNotify.calls
         chk("sent once with the bearer token from the file; subject and text in the body",
             r["notify"]["status"] == "sent" and len(c) == 1 and c[0][1] == "Bearer notify-secret"
-            and c[0][2]["app"] == "error-digest" and c[0][2]["ref"] == y and "for you" in c[0][2]["subject"]
+            and c[0][2]["app"] == "error-digest" and c[0][2]["ref"] == y and "needs you" in c[0][2]["subject"]
             and c[0][2].get("html", "").startswith("<!doctype html>")
             and "Lutron" in c[0][2]["text"], (r.get("notify"), c))
         chk("the bearer is an unredirected header (never passed on to a redirect's target)", c and not c[0][3], c)
@@ -683,13 +692,16 @@ def test_notify(base):
         quiet(ED.main, ["run", "--no-model", "--day", y])
         yy = (dt.date.fromisoformat(y) - dt.timedelta(days=1)).isoformat()
         (tmp / "digests" / (yy + ".json")).write_text(json.dumps({"day": yy, "containers": {}, "alerts": {
-            "owner": [{"what": "Lutron Pico buttons went silent (re-subscribe failed)"}], "held": []}}))
+            "owner": [{"what": "Lutron Pico buttons went silent (re-subscribe failed)", "containers": ["homebridge"],
+                       "count": 1, "first_ns": 1, "last_ns": 1, "sample": "x"}], "held": []}}))
         rec = ED.build_day(ED.Loki(base, "tok-test"), y, tmp, ED.noise_rules(tmp), say=lambda *a: None,
                            arules=ED.alert_rules(tmp))
+        rec["before"] = ED.day_keys(ED._read_day(tmp, yy))      # as cmd_run sets it
         subj, text = ED.notify_text(rec)
-        chk("an owner item also seen the day before is marked ongoing; the subject counts the new ones",
-            rec["alerts"]["owner"][0]["seen_days"] == 1 and subj.endswith("1 thing for you, none new")
-            and "also on 1 of the last 7 days" in text, (subj, text))
+        chk("an owner item also in the day before's mail is marked ongoing, with the day it first came",
+            rec["alerts"]["owner"][0]["seen_days"] == 1 and "1 thing needs you: Lutron Pico" in subj
+            and "[ongoing]" in text and "also on 1 of the last 7 days; in the mail since %s" % ED._md(yy) in text
+            and "Nothing new or changed" not in text, (subj, text))
         chk("a rerun of a sent day sends nothing and keeps the sent record", len(FakeNotify.calls) == 1
             and json.loads((tmp / "digests" / (y + ".json")).read_text())["notify"]["status"] == "sent")
         (tmp / "digests" / (y + ".json")).unlink()
@@ -1419,6 +1431,154 @@ def test_remote_show():
             os.environ["ERROR_DIGEST_DIR"] = saved_dir
 
 
+def test_noise_dec2():
+    """12-02 review of the 11-28..12-01 digests: recurring harmless kinds folded, catch-all alerts skip folded lines."""
+    nz = ED.load_noise(BIN / "error_digest_noise.json")
+    ar = ED.load_alerts(BIN / "error_digest_alerts.json")
+    folded = [
+        ("searxng", "2026-12-01 18:25:31,592 WARNING:searx.engines.duckduckgo: ErrorContext('searx/engines/duckduckgo.py', 477, 'raise X')"),
+        ("searxng", "2026-12-01 21:40:29,000 WARNING:searx.network.brave: HTTP Request failed: GET https://search.brave.com/search?q=weather"),
+        ("searxng", "2026-12-01 21:40:29,000 WARNING:searx.engines.google cse: ErrorContext('searx/engines/google_cse.py', 1, 'raise Y')"),
+        ("binhex-jackett", "12-01 10:38:15 Warn Some of the categories provided are unsupported in TorrentLeech: 3010,3030,3040"),
+        ("binhex-deluge", "KeyError: 'd0dcb3f24afb5db638e2452aefd96e57c38d8efb'"),
+        ("reselling-app-1", "[walmart] pageerror: Minified React error #418; visit https://reactjs.org/docs/error-decoder.html"),
+        ("reselling-app-1", "[walmart/page:warning] [.WebGL-0x1]GL Driver Message (OpenGL, Performance): GPU stall"),
+        ("reselling-app-1", "WARN stopped: app (exit status 0)"),
+        ("reselling-app-1", "FatalError: `Termination signal` is detected by the operating system."),
+        ("reselling-app-1", '{"level":"warn","logger":"http","msg":"HTTP/3 skipped because it requires TLS","addr":":8088"}'),
+        ("VoidAuth", "(Use `node --trace-warnings ...` to show where the warning was created)"),
+        ("scrypted", "(Use `node --trace-deprecation ...` to show where the warning was created)"),
+        ("scrypted", "rebroadcast error Error: timeout waiting for data, killing parser session"),
+        ("scrypted", "[Backyard Pool] Video codec is not h264. If there are errors, try changing your camera's encoder output."),
+        ("nominatim", "[2026-12-01 +0000] [9] [WARNING] ASGI app factory detected. Using it, but please consider setting the --factory flag explicitly."),
+        ("nextcloud", "[WARN] Plugin 'libjanus_audiobridge.so' has been disabled, skipping..."),
+        ("logstack", 'level=error ts=x caller=scheduler_processor.go:111 component=querier msg="error processing requests from scheduler" err="rpc error: code = Canceled desc = context canceled"'),
+        ("logstack", 'level=warn ts=x caller=retry.go:125 org_id=fake msg="received an error but not a retryable code" code=Code(400) err="rpc error: code = Code(400) desc = parse error : stage"'),
+        ("tiering", "2026-11-30 WARNING offload.wiring: TIERING_SINGLE_PROVIDER: no secondary NNTP provider; every STAT runs on the primary alone"),
+        ("altmount", 'time=x level=ERROR msg="Failed to stop health worker" error="health worker not running"'),
+        ("Plex-Media-Server", "Starting Plex Media Server. . . (you can ignore the libusb_init error)"),
+        ("Plex-Media-Server", "Critical: libusb_init failed"),
+        ("homebridge", "dbus-daemon[27]: [system] org.freedesktop.DBus.Error.AccessDenied: Failed to set fd limit to 65536"),
+        ("CloudflaredTunnel", 'ERR Request failed error="stream 123 canceled by remote with error code 0" connIndex=1 dest=https://x/library'),
+    ]
+    bad = [(c, l[:60]) for c, l in folded if ED.noise_action(nz, c, l) != "routine"]
+    chk("the 12-02 recurring harmless kinds are folded as routine", not bad, bad)
+    kept = [
+        ("reselling-app-1", "WARN exited: app (exit status 1; not expected)"),
+        ("binhex-deluge", "KeyError: 'category'"),
+        ("altmount", 'time=x level=ERROR msg="Item failed" component=importer-service queue_id=3'),
+        ("CloudflaredTunnel", 'ERR error="Unable to reach the origin service. dial tcp 198.51.100.212:32400: connect: no route to host"'),
+        ("logstack", 'level=error caller=distributor.go:1 msg="push failed" err="ingester unavailable"'),
+        ("scrypted", "[Doorbell] RTSP prebuffer session x with error Error: connect ECONNREFUSED"),
+    ]
+    bad = [(c, l[:60]) for c, l in kept if ED.noise_action(nz, c, l)]
+    chk("real failures next to those kinds stay counted", not bad, bad)
+    gpu = 'time=x level=WARN source=runner.go:1 msg="llama-server GPU discovery watchdog timed out" error="context deadline exceeded"'
+    oom = 'time=x level=ERROR msg="out of memory"'
+    chk("a folded Ollama line no longer counts under the catch-all, a real error does",
+        not ED.match_alerts("ollama", [(1, gpu)], ar, nz) and bool(ED.match_alerts("ollama", [(1, oom)], ar, nz)))
+    chk("without noise rules the catch-all still sees the folded line", bool(ED.match_alerts("ollama", [(1, gpu)], ar)))
+    rb = "rebroadcast error Error: timeout waiting for data, killing parser session"
+    hit = ED.match_alerts("scrypted", [(1, rb)], ar, nz)
+    chk("folded rebroadcast timeouts are still counted for Claude", bool(hit) and ar[next(iter(hit))]["route"] == "claude"
+        and ar[next(iter(hit))]["what"].startswith("A camera stream hiccup"), hit)
+
+
+def test_mail_layout():
+    """12-02 rework of the daily mail: what needs the operator (with the next step), what is still open, what changed
+    since the day before, one count line; never-hidden classes; the Darkbloom push rule; an email-safe HTML twin."""
+    none = {"owner": [], "held": [], "claude": [], "new_for_claude": []}
+    link = "http://tracker.test"
+
+    def app(lines, needs=True, name="resell", title="Resell"):
+        return {"app": name, "title": title, "needs_you": needs, "lines": lines, "link_base": link}
+
+    d1 = {"day": "2026-11-28", "alerts": none, "containers": {}, "extra": [
+        app(["ALERT 3 orders in dispute, oldest 40 days. /orders?status=partial", "4 syncs updated 9 orders"]),
+        app(["All Macs: 20 h logged"], needs=False, name="bloom", title="Darkbloom")]}
+    s1, t1 = ED.notify_text(d1)
+    chk("day 1: the action is new; the link is spelled out in the text part; routine lines from both apps counted",
+        s1 == "Unraid Sat Nov 28: 1 thing needs you: Resell" and "* Resell [new]" in t1
+        and "  Open: http://tracker.test/orders?status=partial\n" in t1
+        and "2 routine lines from Resell and Darkbloom." in t1 and "20 h logged" not in t1, t1)
+    d2 = dict(d1, day="2026-11-29", extra=[app(["ALERT 3 orders in dispute, oldest 41 days. /orders?status=partial",
+                                                "5 syncs updated 9 orders"])])
+    d2["before"] = ED.day_keys(d1)
+    s2, t2 = ED.notify_text(d2)
+    chk("the same action line the next day (only its age ticked up) is still open, not new: the subject says nothing "
+        "needs you", s2 == "Unraid Sun Nov 29: nothing needs you (1 still open)"
+        and "Still open\n\n* Resell: 3 orders in dispute, oldest 41 days" in t2 and "  Open since Nov 28\n" in t2
+        and "Needs you" not in t2, t2)
+    chk("... and the HTML twin says the same, calm", ">Nothing needs you<" in ED.notify_html(d2)
+        and "Open since Nov 28" in ED.notify_html(d2))
+    d3 = dict(d2, day="2026-11-30", extra=[app(["ALERT 4 orders in dispute, oldest 42 days. /orders?status=partial"])])
+    d3["before"] = ED.day_keys(d2)
+    s3, t3 = ED.notify_text(d3)
+    chk("a changed action line needs the operator again, marked changed; open since its first day",
+        s3 == "Unraid Mon Nov 30: 1 thing needs you: Resell" and "* Resell [changed]" in t3
+        and ED.day_keys(d3)["items"]["app:resell"]["since"] == "2026-11-28", t3)
+    d4 = dict(d3, day="2026-12-01", before=ED.day_keys(d3), extra=[app(["2 syncs"], needs=False)])
+    chk("an app whose action lines stopped is named once, under Since the day before",
+        "Since the day before\n\n* Not seen again: Resell (was: 4 orders in dispute" in ED.notify_text(d4)[1], ED.notify_text(d4)[1])
+    chk("an app that posted nothing that day: Not posted", "* Not posted: Resell sent no lines for this day"
+        in ED.notify_text(dict(d4, extra=[]))[1])
+
+    t0 = ns_at("2026-11-28", 3)
+
+    def sig(i, text, lv="error"):
+        return {"id": i, "text": text, "level": lv, "count": 1, "first_ns": t0, "last_ns": t0}
+    crit = {"day": "2026-11-28", "alerts": dict(none, claude=[{"what": "x"}]), "containers": {
+        "backup-job": {"sigs": [sig("b1", "ERROR : offsite-backup sync failed: 403 Forbidden")]},
+        "app1": {"sigs": [sig("w1", "parity check slow", lv="warn"), sig("e1", "request failed: timeout")]},
+        "nas": {"sigs": [sig("d1", "disk 3 read errors, device disabled")]}}}
+    vc = ED.digest_view(crit)
+    chk("never hidden: an error line about a failed backup or a failing disk reaches the operator with no rule for it; "
+        "a warning or an ordinary error does not", sorted(i["title"] for i in vc["needs"])
+        == ["A backup failed in backup-job", "Disk trouble in nas"]
+        and all(i["cmd"] == ED.SHOW_CMD % "2026-11-28" and i["do"] for i in vc["needs"]), vc["needs"])
+    vc2 = ED.digest_view(dict(crit, day="2026-11-29", before=ED.day_keys(crit)))
+    chk("... still there the next day: still open, not new again", not vc2["needs"]
+        and sorted(i["title"] for i in vc2["still"]) == ["A backup failed in backup-job", "Disk trouble in nas"], vc2)
+    chk("... a line an owner rule already covers is not flagged a second time",
+        [i["title"] for i in ED.digest_view(dict(crit, alerts=dict(none, owner_sigs=["b1"])))["needs"]]
+        == ["Disk trouble in nas"])
+    for text, cls in (("SMART error on device sdc", "disk"), ("database disk image is malformed", "data"),
+                      ("authentication failure for admin", "security"), ("deploy of web failed", "deploy"),
+                      ("smart playlist refresh", None), ("Failed to read versioning status", None)):
+        eq("never-hide class of %r" % text, ED.critical_class(text), cls)
+    held = {"what": "Vault sign-ins", "containers": ["vault"], "count": 1, "first_ns": t0, "last_ns": t0,
+            "sample": "bad attempt from <ip>", "held": "1 line, 3 needed", "class": "security"}
+    blip = dict(held, what="Downloader blip", sample="connection refused", **{"class": ""})
+    vh = ED.digest_view(dict(crit, containers={}, alerts=dict(none, held=[held, blip])))
+    chk("a held item of a never-hide class (the rule's class) is named with its reason and no log line; other held "
+        "items are only counted", [a for a, _ in vh["since"]] == ["Below its alert bar"]
+        and vh["since"][0][1].startswith("Vault sign-ins (1×, ") and "3 needed" in vh["since"][0][1]
+        and "bad attempt" not in vh["since"][0][1] and vh["rest"]["held"] == 1, vh)
+
+    ar = ED.load_alerts(BIN / "error_digest_alerts.json")
+    for line, owner in (("alert push failed HTTPError", True), ("alert push error URLError", True),
+                        ("alert push cap reached; dropped", True), ("alert sent ssd_spare", False)):
+        hit = ED.match_alerts("bloom-ledger", [(t0, line)], ar)
+        al = ED.decide_alerts({i: [("bloom-ledger", h)] for i, h in hit.items()}, ar, {})
+        got = [i["what"] for i in al["owner"]]
+        chk("bloom-ledger #39: %r %s the operator" % (line, "reaches" if owner else "does not reach"),
+            (got == ["Darkbloom could not send a Pushover alert"]) == owner and (not owner or al["owner"][0]["do"]), al)
+
+    h = ED.notify_html(dict(d3, alerts=dict(none, owner=[{"what": "Fatal", "containers": ["c"], "count": 1,
+                                                           "first_ns": t0, "last_ns": t0, "sample": "boom",
+                                                           "cmd": "docker restart c"}])))
+    chk("the HTML is email-safe: nested tables and inline styles, at most 620 px wide, system fonts; no images, "
+        "scripts, links to style sheets or web fonts", h.startswith("<!doctype html>") and h.count("<table") >= 3
+        and "max-width:620px" in h and "-apple-system" in h and not re.search(r"<img|<script|<link|@import|url\(|@font-face", h), h[:600])
+    chk("... with dark-mode and phone rules, and a light default that works without them",
+        "@media (prefers-color-scheme:dark)" in h and "@media (max-width:520px)" in h
+        and 'name="color-scheme" content="light dark"' in h and 'style="margin:0;padding:0;background:%s' % ED._C["ground"] in h)
+    chk("... the command in its own block, the app line linked, nothing unescaped",
+        ">docker restart c</div>" in h and 'href="http://tracker.test/orders?status=partial"' in h and "<boom" not in h)
+    _, tt = ED.notify_text(d3)
+    chk("the plain-text part has no markup and no ALERT prefix", "<" not in tt and "ALERT" not in tt, tt)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="ed-test-"))
     lsrv, lbase = serve(FakeLoki)
@@ -1432,15 +1592,18 @@ def main():
         test_model_step(tmp, r2, obase)
         test_noise_local_adds()
         test_alerts()
+        test_noise_dec2()
         test_notify(lbase)
         test_cleanup_1129()
         test_headline_and_sections()
+        test_mail_layout()
         test_tick(lbase)
         test_send_past_midnight(lbase)
         test_model_order(lbase)
         test_notify_lock()
         test_mail_sample()
         test_midnight(lbase)
+        test_one_unraid_model()
         test_supervisor_and_allowlist()
         test_api_read()
         test_remote_show()
