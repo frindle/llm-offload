@@ -94,7 +94,7 @@ class Env:
     def run(self, *args, extra_env=None):
         env = {**os.environ, "T_DIR": str(self.t), "POLLER_HOME": str(self.home), "POLLER_GH": str(self.t / "gh"),
                "POLLER_MINI_AUTO": str(self.t / "auto"), "POLLER_QUEUE_CLI": str(self.t / "queue"),
-               "POLLER_DB_PROBE": str(self.t / "probe"), **(extra_env or {})}
+               "POLLER_DB_PROBE": str(self.t / "probe"), "POLLER_NOTIFY": "true", **(extra_env or {})}
         return subprocess.run([sys.executable, str(POLLER), *args], capture_output=True, text=True, env=env, timeout=60)
 
     def calls(self, name):
@@ -186,7 +186,7 @@ def main():
     e.run()
     (e.t / "outcome.x").write_text("")
     comments = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]
-    check("queued then passed words only", comments == ["queued", "passed checks, awaiting review"], comments)
+    check("pass without a draft PR (no checkout here): only 'queued', no 'awaiting review' yet", comments == ["queued"], comments)
     allowed_words = {"queued", "passed checks, awaiting review", "failed"}
     allowed_labels = {"local-queued", "local-review", "local-failed"}
     edits = [c for c in e.gh_writes() if c[:2] == ["issue", "edit"]]
@@ -196,7 +196,8 @@ def main():
     e.clear()
     e.run()
     check("passed job is reported once only", not e.gh_writes())
-    check("pass stops at awaiting review (no PR command)", not any(c[:2] == ["pr", "create"] for c in e.calls("gh.calls")))
+    check("no local-review label while the PR does not exist", not any("local-review" in json.dumps(c) for c in e.gh_writes()))
+    check("a failed PR attempt is kept for the next tick", json.loads((e.home / "state.json").read_text())["jobs"]["frindle/priv#40"]["status"] == "pr-pending")
 
     # 7. failed job and gate refusal
     e = Env()
@@ -212,7 +213,7 @@ def main():
     e.issues([issue(60)])
     e.run(extra_env={"T_REFUSE": "1"})
     words = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]
-    check("must-not-offload refusal reported as 'failed' only", words == ["failed"], words)
+    check("must-not-offload refusal is handed on: 'needs a person' only", words == ["needs a person"], words)
     check("refusal reason stays local (not on GitHub)", "C3" not in json.dumps(e.gh_writes()))
 
     # 7b. one tick = one search call; nothing new = no repo list, no per-repo issue list, no write
@@ -222,11 +223,11 @@ def main():
     e.clear()
     e.run()
     cs = [c[:2] for c in e.calls("gh.calls")]
-    check("nothing new: exactly one gh call (the search)", cs == [["search", "issues"]], str(cs))
+    check("nothing new: only the two searches (local-fix, claude-fix)", cs == [["search", "issues"]] * 2, str(cs))
     e = Env()
     e.issues([])
     e.run()
-    check("no labelled issue: one search, no repo list", [c[:2] for c in e.calls("gh.calls")] == [["search", "issues"]])
+    check("no labelled issue: searches only, no repo list", [c[:2] for c in e.calls("gh.calls")] == [["search", "issues"]] * 2)
     e.issues([issue(81)])
     e.run()
     check("search call is owner+label scoped", any(c[:2] == ["search", "issues"] and "--owner" in c and "frindle" in c and "local-fix" in c

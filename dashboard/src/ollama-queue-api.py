@@ -9024,6 +9024,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"error": "E_INTERNAL"}, 500)
         return self._json(obj, status)
 
+    def _escalations_status(self):
+        """GET /api/escalations/status: escalation_intake.status() (counts, config summary, the poller's status.json;
+        never fixtures, fields or pointers). A private read: the queue token, or loopback without proxy headers."""
+        if not self._require_private_read_auth("/api/escalations/status"):
+            return
+        try:
+            import escalation_intake
+            obj = escalation_intake.status()
+        except Exception as e:  # noqa: BLE001
+            print(f"[api] escalations status: {type(e).__name__}", file=sys.stderr)
+            return self._json({"error": "E_INTERNAL"}, 500)
+        return self._json(obj)
+
     def _digest_lines(self):
         """POST /api/digest-lines: thin socket wrapper over digest_lines.handle (all rules live there). The body is read
         only after its declared length passes the cap. Never logs the lines."""
@@ -9679,6 +9692,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._mirror()
         if self.path.split("?", 1)[0] == "/api/gpu-hold":
             return self._gpu_hold_route()
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/escalations/status":
+            return self._escalations_status()
         if self.path.split("?", 1)[0] == "/api/state":
             return self._state()
         if self.path.split("?", 1)[0] == "/api/results":
