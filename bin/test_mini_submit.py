@@ -205,7 +205,10 @@ def make_env(tag, runner):
     (h / "mini-selftest").mkdir(parents=True, exist_ok=True)
     e = {**os.environ, "MINI_SUBMIT_HOME": str(h), "MINI_RUNNER": str(runner), "MINI_SUBMIT_QUEUE": str(STUBQ),
          "STUBQ_LOG": str(T / tag / "stubq.log"), "FAILURE_LEDGER": str(T / tag / "failures.jsonl"),
-         "MINI_LIVELOG_DIR": str(T / tag / "livelogs"), "PYTHONDONTWRITEBYTECODE": "1"}
+         "MINI_LIVELOG_DIR": str(T / tag / "livelogs"), "PYTHONDONTWRITEBYTECODE": "1",
+         # the runner copy in home_q/bin has no sibling modules (queue_config, ...): find them in the tree under test
+         "MINI_SPEC_QUEUE_PATH": os.path.dirname(sys.executable) + ":/usr/bin:/bin",  # mini-spec wants a pytest python3 on its fixed Mac PATH
+         "PYTHONPATH": os.pathsep.join(filter(None, [str(BIN), os.environ.get("PYTHONPATH", "")]))}
     (T / tag / "livelogs").mkdir(parents=True, exist_ok=True)
     seed_selftest(e, runner)
     return e

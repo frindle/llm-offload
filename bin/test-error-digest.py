@@ -1419,6 +1419,59 @@ def test_remote_show():
             os.environ["ERROR_DIGEST_DIR"] = saved_dir
 
 
+def test_noise_dec2():
+    """12-02 review of the 11-28..12-01 digests: recurring harmless kinds folded, catch-all alerts skip folded lines."""
+    nz = ED.load_noise(BIN / "error_digest_noise.json")
+    ar = ED.load_alerts(BIN / "error_digest_alerts.json")
+    folded = [
+        ("searxng", "2026-12-01 18:25:31,592 WARNING:searx.engines.duckduckgo: ErrorContext('searx/engines/duckduckgo.py', 477, 'raise X')"),
+        ("searxng", "2026-12-01 21:40:29,000 WARNING:searx.network.brave: HTTP Request failed: GET https://search.brave.com/search?q=weather"),
+        ("searxng", "2026-12-01 21:40:29,000 WARNING:searx.engines.google cse: ErrorContext('searx/engines/google_cse.py', 1, 'raise Y')"),
+        ("binhex-jackett", "12-01 10:38:15 Warn Some of the categories provided are unsupported in TorrentLeech: 3010,3030,3040"),
+        ("binhex-deluge", "KeyError: 'd0dcb3f24afb5db638e2452aefd96e57c38d8efb'"),
+        ("reselling-app-1", "[walmart] pageerror: Minified React error #418; visit https://reactjs.org/docs/error-decoder.html"),
+        ("reselling-app-1", "[walmart/page:warning] [.WebGL-0x1]GL Driver Message (OpenGL, Performance): GPU stall"),
+        ("reselling-app-1", "WARN stopped: app (exit status 0)"),
+        ("reselling-app-1", "FatalError: `Termination signal` is detected by the operating system."),
+        ("reselling-app-1", '{"level":"warn","logger":"http","msg":"HTTP/3 skipped because it requires TLS","addr":":8088"}'),
+        ("VoidAuth", "(Use `node --trace-warnings ...` to show where the warning was created)"),
+        ("scrypted", "(Use `node --trace-deprecation ...` to show where the warning was created)"),
+        ("scrypted", "rebroadcast error Error: timeout waiting for data, killing parser session"),
+        ("scrypted", "[Backyard Pool] Video codec is not h264. If there are errors, try changing your camera's encoder output."),
+        ("nominatim", "[2026-12-01 +0000] [9] [WARNING] ASGI app factory detected. Using it, but please consider setting the --factory flag explicitly."),
+        ("nextcloud", "[WARN] Plugin 'libjanus_audiobridge.so' has been disabled, skipping..."),
+        ("logstack", 'level=error ts=x caller=scheduler_processor.go:111 component=querier msg="error processing requests from scheduler" err="rpc error: code = Canceled desc = context canceled"'),
+        ("logstack", 'level=warn ts=x caller=retry.go:125 org_id=fake msg="received an error but not a retryable code" code=Code(400) err="rpc error: code = Code(400) desc = parse error : stage"'),
+        ("tiering", "2026-11-30 WARNING offload.wiring: TIERING_SINGLE_PROVIDER: no secondary NNTP provider; every STAT runs on the primary alone"),
+        ("altmount", 'time=x level=ERROR msg="Failed to stop health worker" error="health worker not running"'),
+        ("Plex-Media-Server", "Starting Plex Media Server. . . (you can ignore the libusb_init error)"),
+        ("Plex-Media-Server", "Critical: libusb_init failed"),
+        ("homebridge", "dbus-daemon[27]: [system] org.freedesktop.DBus.Error.AccessDenied: Failed to set fd limit to 65536"),
+        ("CloudflaredTunnel", 'ERR Request failed error="stream 123 canceled by remote with error code 0" connIndex=1 dest=https://x/library'),
+    ]
+    bad = [(c, l[:60]) for c, l in folded if ED.noise_action(nz, c, l) != "routine"]
+    chk("the 12-02 recurring harmless kinds are folded as routine", not bad, bad)
+    kept = [
+        ("reselling-app-1", "WARN exited: app (exit status 1; not expected)"),
+        ("binhex-deluge", "KeyError: 'category'"),
+        ("altmount", 'time=x level=ERROR msg="Item failed" component=importer-service queue_id=3'),
+        ("CloudflaredTunnel", 'ERR error="Unable to reach the origin service. dial tcp 198.51.100.212:32400: connect: no route to host"'),
+        ("logstack", 'level=error caller=distributor.go:1 msg="push failed" err="ingester unavailable"'),
+        ("scrypted", "[Doorbell] RTSP prebuffer session x with error Error: connect ECONNREFUSED"),
+    ]
+    bad = [(c, l[:60]) for c, l in kept if ED.noise_action(nz, c, l)]
+    chk("real failures next to those kinds stay counted", not bad, bad)
+    gpu = 'time=x level=WARN source=runner.go:1 msg="llama-server GPU discovery watchdog timed out" error="context deadline exceeded"'
+    oom = 'time=x level=ERROR msg="out of memory"'
+    chk("a folded Ollama line no longer counts under the catch-all, a real error does",
+        not ED.match_alerts("ollama", [(1, gpu)], ar, nz) and bool(ED.match_alerts("ollama", [(1, oom)], ar, nz)))
+    chk("without noise rules the catch-all still sees the folded line", bool(ED.match_alerts("ollama", [(1, gpu)], ar)))
+    rb = "rebroadcast error Error: timeout waiting for data, killing parser session"
+    hit = ED.match_alerts("scrypted", [(1, rb)], ar, nz)
+    chk("folded rebroadcast timeouts are still counted for Claude", bool(hit) and ar[next(iter(hit))]["route"] == "claude"
+        and ar[next(iter(hit))]["what"].startswith("A camera stream hiccup"), hit)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="ed-test-"))
     lsrv, lbase = serve(FakeLoki)
@@ -1432,6 +1485,7 @@ def main():
         test_model_step(tmp, r2, obase)
         test_noise_local_adds()
         test_alerts()
+        test_noise_dec2()
         test_notify(lbase)
         test_cleanup_1129()
         test_headline_and_sections()

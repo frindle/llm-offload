@@ -42,6 +42,7 @@ def test_make_call_requires_loopback_base_url(monkeypatch, base, ok):
 def test_run_job_reports_e_not_local_code_only(tmp_path, monkeypatch, capsys):
     job, root = mkjob(tmp_path, ["Page one " + "text " * 30])
     monkeypatch.setitem(sys.modules, "darkbloom_chat", types.SimpleNamespace(base_url=lambda: "http://8.8.8.8:1"))
+    monkeypatch.setattr(docsum_cli, "current_model", lambda: "m")   # no live Darkbloom needed to reach the URL check
     assert docsum_run.run_job(job["task_file"], "m", "darkbloom", 32768) == 1
     assert status(job, root) == {"ok": False, "code": "E_NOT_LOCAL"}
     assert "Traceback" not in capsys.readouterr().out
@@ -176,6 +177,7 @@ def test_warnings_from_pdf_text_never_reach_stdout_or_stderr(tmp_path):
         "    os.write(2, b'raw stderr ' + %r.encode())\n"
         "    return real(path)\n"
         "docsum_run.extract_pages = noisy\n"
+        "docsum_run.docsum_cli.current_model = lambda: 'm'\n"
         "docsum_run.make_call = lambda h, m: (lambda s, u: '## Bottom line\\nx (p. 1)\\n## Key facts\\n- a\\n## Risks and gaps\\n- b\\n## Citations\\np. 1')\n"
         "sys.exit(docsum_run.main(['--model','m','--task-file',%r]))\n"
     ) % (os.path.dirname(os.path.abspath(__file__)), canary, canary, canary, job["task_file"])

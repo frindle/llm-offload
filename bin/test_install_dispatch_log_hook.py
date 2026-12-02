@@ -6,7 +6,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 INST = HERE / "install-dispatch-log-hook.py"
-SRC = Path(sys.argv.pop(1)) if len(sys.argv) > 1 else Path.home() / ".claude" / "hooks"   # read only: copied
+SRC = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path.home() / ".claude" / "hooks"   # read only: copied
 SETTINGS = {"env": {"X": "1"}, "hooks": {
     "PostToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": "~/.claude/hooks/vault-agent-dispatch-reminder.sh"}]},
                     {"matcher": "Bash", "hooks": [{"type": "command", "command": "~/.claude/hooks/vault-write-tracker.sh"}]}],
@@ -15,6 +15,9 @@ SETTINGS = {"env": {"X": "1"}, "hooks": {
 NAMES = ("vault-agent-dispatch-reminder.sh", "vault-subagent-stop-reminder.sh")
 
 
+# The real reminder hooks live in ~/.claude/hooks on the Mac, outside the ~/bin tree, so the test gate (temp HOME on
+# claude-sandbox) has no copies: skip there instead of failing; pass the dir holding them to run these.
+@unittest.skipUnless(all((SRC / n).is_file() for n in NAMES), "the real reminder hooks are not in %s" % SRC)
 class T(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())

@@ -976,7 +976,7 @@ def host():
     pre_case("resellrepo", "must-not-offload", {"baseline_from": str(resell)})
     pre_case("skipnofn", "diagnose=skip needs", {"diagnose": "skip"})
     pre_case("remotestr", "remote must be an object", {"remote": "yes"})
-    pre_case("py311", "remote.python must be one of", {"remote": {"python": "3.11"}})
+    pre_case("py310", "remote.python must be one of", {"remote": {"python": "3.10"}})  # 3.11 became valid with stage 27b (9b45773)
     pre_case("depslock", "remote.deps_lock is not a file", {"remote": {"python": "3.12", "deps_lock": "/nonexistent"}})
     pre_case("maxcalls0", "remote.max_calls must be 1..2000", {"remote": {"python": "3.12", "max_calls": 0}})
     pre_case("maxcallsT", "remote.max_calls must be 1..2000", {"remote": {"python": "3.12", "max_calls": True}})

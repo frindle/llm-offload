@@ -5,8 +5,8 @@ compare the pass/fail list with the last green baseline. Called by offload-repo-
 Steps: (1) the sandbox holds no `hidden` benchmark data (else exit 3, nothing run); (2) `git archive <commit>` of ~/bin and
 --dash-commit (default HEAD) of the dashboard repo are unpacked into ~/work/test-gate on the sandbox, plus the untracked
 test-fixtures*/fixtures-* data dirs of ~/bin (real job artifacts, kept out of git) and the vendored model cards
-(~/Desktop/GitHub Projects/references/models -> MODEL_CARDS_ROOT) and vault-stack's shim (-> VC_SHIM); (3) every test-*.py and
-`ollama-queue.py --self-test` runs there with ~/venv314/bin/python (python 3.14 + PyYAML), 8 at a time, 300 s each, in a temp
+(~/Desktop/GitHub Projects/references/models -> MODEL_CARDS_ROOT) and vault-stack's shim (-> VC_SHIM); (3) every test-*.py, every test_*.py (under
+pytest, or as a script when pytest collects nothing from it) and `ollama-queue.py --self-test` runs there with ~/venv314/bin/python (python 3.14 + PyYAML), 8 at a time, 300 s each, in a temp
 HOME whose `bin` links to the shipped tree, with that python and ~/gate-tools/bin first on PATH; (4) the result list is
 compared with ~/.ollama-dispatch/test-gate-baseline.json.
 Sandbox setup (once, by hand): ~/venv314 (python 3.14) with openpyxl plus queue-image/requirements-mac.txt (the
@@ -100,6 +100,10 @@ def reg(d):
     return sorted(n for n in os.listdir(d) if n.startswith("test") and n.endswith(".py")
                   and os.path.isfile(os.path.join(d, n)) and not os.path.islink(os.path.join(d, n)))
 jobs = [("bin", n, [n]) for n in reg(B) if n.startswith("test-")]
+# test_*.py: under pytest. A file pytest collects nothing from (exit 5), or that exits while it is collected (exit 3:
+# a script that runs its checks at import), is run as a script instead, as the test-*.py files are.
+PYTEST = ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
+jobs += [("bin", n, PYTEST + [n]) for n in reg(B) if n.startswith("test_")]
 jobs += [("dash/tests", n, [n]) for n in reg(D)]
 if os.path.isfile(os.path.join(B, "ollama-queue.py")):
     jobs.append(("bin", "ollama-queue.py --self-test", ["ollama-queue.py", "--self-test"]))
@@ -123,12 +127,14 @@ def run(j):
             env[var] = os.path.join(base, rel)
     log = os.path.join(out, (sub + "_" + name).replace("/", "_").replace(" ", "_") + ".out")
     try:
-        with open(log, "wb") as f:
-            p = subprocess.Popen([py] + argv, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
-            try: rc = p.wait(timeout=%(timeout)d)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL); p.wait(); rc = 124
+        for a in ([argv, argv[len(PYTEST):]] if argv[:len(PYTEST)] == PYTEST else [argv]):
+            with open(log, "wb") as f:
+                p = subprocess.Popen([py] + a, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+                try: rc = p.wait(timeout=%(timeout)d)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL); p.wait(); rc = 124
+            if rc not in (3, 5): break
         tail = open(log, "rb").read().decode("utf-8", "replace").splitlines()[-%(tail)d:]
         if rc == 124: tail.append("[gate] timed out after %(timeout)d s")
     except Exception as e:

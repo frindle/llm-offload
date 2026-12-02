@@ -338,7 +338,9 @@ def noise_action(rules, container, line):
 #   whole on the day it ends), hold "<why>" (held back whatever the count), names true (its lines name a download or
 #   a file: the daily message leaves the example line out; the digest on Unraid keeps it), counted_only true (only
 #   lines the digest counts as errors or warnings, see level(): for a catch-all rule, so an INFO line that merely
-#   mentions "error", such as supervisord naming the error-digest program, does not match).
+#   mentions "error", such as supervisord naming the error-digest program, does not match), after_noise true (lines
+#   the noise rules fold as routine or leave out do not match: for a catch-all rule, so a line already known to be
+#   harmless is not counted again under "for Claude").
 # do "<one line>" (owner rules: what the operator should do, shown under the item in the daily message).
 # Held-back items are listed in the digest and named with their reason in the message, without an example line. New kinds
 # of error that no rule covers go to Claude, never straight to the operator ("for Claude": the operator's Claude
@@ -367,6 +369,7 @@ def load_alerts(*paths):
                      "min_count": max(1, int(r.get("min_count", 1))), "sustain_min": float(r.get("sustain_min", 0)),
                      "gap_min": float(r.get("gap_min", 10)), "hold": str(r.get("hold") or ""),
                      "names": r.get("names") is True, "counted_only": r.get("counted_only") is True,
+                     "after_noise": r.get("after_noise") is True,
                      "do": str(r.get("do") or "")[:200]}
                 seen.add(key)
                 out.append(a)
@@ -375,8 +378,9 @@ def load_alerts(*paths):
     return out
 
 
-def match_alerts(container, rows, arules):
-    """{rule index: {"ts": [ns], "sample": shape of the first line, "sigs": {sig ids}}} for this container's lines."""
+def match_alerts(container, rows, arules, noise=()):
+    """{rule index: {"ts": [ns], "sample": shape of the first line, "sigs": {sig ids}}} for this container's lines.
+    `noise` (the loaded noise rules) is only used by rules with after_noise."""
     import fnmatch
     mine = [(i, a) for i, a in enumerate(arules) if any(fnmatch.fnmatchcase(container, g) for g in a["globs"])]
     hits = {}
@@ -385,9 +389,15 @@ def match_alerts(container, rows, arules):
     for ns, raw in rows:
         line = unglue(clean(raw))
         lv = level(line) if any(a["counted_only"] for _, a in mine) else None
+        folded = None
         for i, a in mine:
             if a["counted_only"] and lv is None:
                 continue
+            if a["after_noise"]:
+                if folded is None:
+                    folded = bool(noise) and noise_action(noise, container, line) in ("routine", "skip")
+                if folded:
+                    continue
             if a["rx"].search(line):
                 h = hits.get(i)
                 if h is None:
@@ -692,7 +702,7 @@ def build_day(loki, day, ddir, rules, say=print, arules=()):
             capped = capped or cp
         rows.sort(key=lambda x: x[0])
         info = summarize_lines(c, rows, rules)
-        for i, h in match_alerts(c, rows, arules).items():
+        for i, h in match_alerts(c, rows, arules, rules).items():
             acc.setdefault(i, []).append((c, h))
         info["capped"] = capped
         info["loki_count"] = sum(counts[n] for n in names)

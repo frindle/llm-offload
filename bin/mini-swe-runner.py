@@ -10609,7 +10609,7 @@ def auto(a, spec, local, check_only=False):
 # local outage does, and the re-launch ships the accepted diagnosis back, so it is not paid for twice.
 REMOTE_TOOLS = ("mini-swe-runner.py", "mini-spec", "mini-precheck", "mini_mutate.py", "diag_check.py", "mini_graph.py", "mini-graph",
                 "mini_rule_coverage.py", "model_profile.py", "model_profiles.yaml", "infra_incidents.py", "lane_remote.py",
-                "mini_ext/mini_ctx.py", "mini_ext/single_shot_call.py")
+                "mini_ext/mini_ctx.py", "mini_ext/single_shot_call.py", "queue_config.py", "mutation_recovery.py", "queue_size.py")
 REMOTE_RUN_FILE = re.compile(r"^(?:REVIEW[\w.-]*\.md|DIAGNOSIS\.md|TASK-D\.md|TASK\.fix\.md|spec\.auto\.json|auto-state\.json|[\w.-]+\.traj\.json)$",
                              re.A)
 REMOTE_KEEP = ("auto-state.json", "DIAGNOSIS.md")  # shipped back on a re-launch, byte for byte: auto() reuses an accepted diagnosis
