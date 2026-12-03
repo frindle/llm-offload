@@ -101,6 +101,9 @@ fi
 [ -z "${ISSUE_POLLER_GH_TOKEN:-}" ] || { write_secret "$HOME/.config/mini-issue-poller/gh-token" "$ISSUE_POLLER_GH_TOKEN"; log "wrote issue poller gh token file"; }
 [ -z "${ISSUE_POKE_TOKEN:-}" ]      || { write_secret "$HOME/.config/mini-issue-poller/poke-token" "$ISSUE_POKE_TOKEN"; log "wrote issue poke token file"; }
 unset ISSUE_POLLER_GH_TOKEN ISSUE_POKE_TOKEN
+# Paid prompt-job fallback (prompt_paid.py): the Anthropic key goes to a 0600 file and the env copy is dropped.
+[ -z "${ANTHROPIC_API_KEY:-}" ] || { write_secret "$HOME/.config/ollama-queue/anthropic-key" "$ANTHROPIC_API_KEY"; log "wrote anthropic key file"; }
+unset ANTHROPIC_API_KEY
 # Other secrets stay env-only: DARKBLOOM_API_KEY, QUEUE_API_TOKEN, worker search keys.
 
 # ---- required settings, by name only -------------------------------------------------------------

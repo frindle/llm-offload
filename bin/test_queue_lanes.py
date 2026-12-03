@@ -179,5 +179,63 @@ class Log(unittest.TestCase):
             self.assertEqual(json.loads((Path(d) / "local-work-alpha.jsonl").read_text())["purpose"], "unclassified")
 
 
+class FallbackModes(unittest.TestCase):
+    def test_mode(self):
+        self.assertEqual(ql.extra_lanes_mode({}), "overflow")
+        self.assertEqual(ql.extra_lanes_mode({"EXTRA_LANES_MODE": "Fallback"}), "fallback")
+        self.assertEqual(ql.extra_lanes_mode({"EXTRA_LANES_MODE": "bogus"}), "overflow")
+
+    def test_models_ok_parse(self):
+        self.assertEqual(ql.models_ok({}), {})
+        self.assertEqual(ql.models_ok({"EXTRA_LANE_MODELS_OK": "not json"}), {})
+        self.assertEqual(ql.models_ok({"EXTRA_LANE_MODELS_OK": '{"A": ["B", "c"], "d": "E"}'}),
+                         {"a": ["b", "c"], "d": ["e"]})
+
+    def test_model_accepted(self):
+        ok = {"a": ["b"]}
+        self.assertTrue(ql.model_accepted("A", "a", ok))
+        self.assertTrue(ql.model_accepted("a", "B", ok))
+        self.assertFalse(ql.model_accepted("a", "c", ok))
+        self.assertFalse(ql.model_accepted("b", "a", ok))          # substitution is one-way
+        self.assertFalse(ql.model_accepted("", "a", ok))
+        self.assertFalse(ql.model_accepted("a", None, ok))
+        self.assertFalse(ql.model_accepted("", "", ok))
+
+    def test_model_accepted_mapped_id(self):
+        ok = {"b": ["c"]}
+        self.assertTrue(ql.model_accepted("name:27b-q4_K_M", "Served-B", ok, "served-b"))
+        self.assertTrue(ql.model_accepted("name:27b-q4_K_M", "c", ok, "b"))     # a listed substitute of the mapped id
+        self.assertFalse(ql.model_accepted("name:27b-q4_K_M", "served-b", ok))  # no mapped id given
+        self.assertFalse(ql.model_accepted("a", "x", ok, "b"))
+        self.assertFalse(ql.model_accepted("a", "b", ok, "c"))                  # one-way
+        self.assertFalse(ql.model_accepted("a", "", ok, "a"))
+
+    def test_private_row_rules(self):
+        docsum = {"runner": "/h/bin/docsum_run.py"}
+        prompt = {"runner": "/h/bin/prompt-json-runner.py", "host_pref": "prompt"}
+        plain = {"runner": "/h/bin/mini-swe-runner.py", "host_pref": "auto"}
+        self.assertTrue(ql.is_private_row(docsum))
+        self.assertTrue(ql.is_private_row(prompt))
+        self.assertTrue(ql.is_private_row({"host_pref": "prompt"}))
+        self.assertFalse(ql.is_private_row(plain))
+        self.assertFalse(ql.is_private_row(None))
+        for cfg in (None, {}, {"private_ok": False}, {"private_ok": "true"}, {"private_ok": 1}):
+            self.assertFalse(ql.peer_takes_row(docsum, cfg))
+            self.assertTrue(ql.peer_takes_row(plain, cfg))
+        self.assertTrue(ql.peer_takes_row(docsum, {"private_ok": True}))
+        self.assertTrue(ql.peer_takes_row(prompt, {"private_ok": True}))
+
+    def test_reach_grace(self):
+        self.assertEqual(ql.down_grace_s({}), 300.0)
+        self.assertEqual(ql.down_grace_s({"EXTRA_LANES_DOWN_GRACE_S": "60"}), 60.0)
+        st = ql.reach_step({}, False, 100)
+        self.assertFalse(ql.reach_down(st, 399, 300))
+        st = ql.reach_step(st, False, 399)
+        self.assertEqual(st["bad_since"], 100)
+        self.assertTrue(ql.reach_down(st, 400, 300))
+        self.assertEqual(ql.reach_step(st, True, 500), {})
+        self.assertFalse(ql.reach_down({}, 10 ** 9, 300))
+
+
 if __name__ == "__main__":
     unittest.main()

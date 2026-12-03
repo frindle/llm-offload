@@ -180,7 +180,7 @@ def t_view_get_delete():
     chk("running on darkbloom", r["status"] == "running" and r["lane"] == "darkbloom" and r["model"] == "m1")
     r = v("a", {}, {"status": "done"}, {"ok": True, "result": {"x": 1}, "model": "m2", "lane": "ollama"}, "unraid")
     chk("done with result", r == {"id": "a", "status": "done", "lane": "unraid", "model": "m2", "result": {"x": 1},
-                                  "error": None}, r)
+                                  "error": None, "escalated": False, "escalation": None}, r)
     r = v("a", {}, {"status": "done"}, {"ok": False, "result": None, "error": "E_NOT_JSON"})
     chk("failed parse", r["status"] == "failed" and r["error"] == "E_NOT_JSON" and r["result"] is None)
     chk("row gone, no result -> E_LOST", v("a", {}, None, None)["error"] == "E_LOST")

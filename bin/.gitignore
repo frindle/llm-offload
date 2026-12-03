@@ -22,6 +22,8 @@
 !mini-lane
 !lane-bakeoff
 !mini-issue-poller
+!local-fix-escalator
+!runner-submit
 !mini-scorecard
 !mini-testdraft
 !mini-answer

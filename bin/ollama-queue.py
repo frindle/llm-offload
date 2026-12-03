@@ -329,6 +329,38 @@ def _settle_orphaned_gpu_job(job, pid, read=None):
     return st
 
 
+def prompt_job_result(job, read=None):
+    """PURE given `read` (path -> dict | None). A prompt row's <cwd>/result.json, or None. prompt-json-runner.py writes
+    it once, atomically, as its last step (then exits 0), so a readable one means the job finished; prompt_jobs.view
+    reads it the same way."""
+    if read is None:
+        def read(p):
+            try:
+                d = json.loads(Path(p).read_text())
+                return d if isinstance(d, dict) else None
+            except (OSError, ValueError):
+                return None
+    cwd = job.get("cwd")
+    return read(Path(str(cwd)) / "result.json") if cwd else None
+
+
+def _settle_orphaned_prompt_job(job, pid, read=None):
+    """Orphan recovery for a prompt row whose process is gone (both recovery sites call this before their requeue
+    paths). A row whose result.json is written FINISHED (its paid fallback may already be billed): settled done and
+    never re-run. -> True when settled; False (no result) = the caller requeues as before, and the rerun's paid-call
+    marker still blocks a second paid call. Mutates `job` only when settling."""
+    if prompt_job_result(job, read=read) is None:
+        return False
+    job["status"] = "done"
+    job["exit_code"] = 0
+    job["pid"] = None
+    job["lane"] = None
+    job["resume_transcript"] = None
+    print(f"[queue] prompt job {job.get('id')} ({job.get('label')}): pid {pid} is gone after a daemon restart and "
+          f"its result.json is written -- settled DONE; NOT re-run")
+    return True
+
+
 def gpu_exclusive_launch_decision(job, jobs):
     """PURE. (ok, why): may this gpu-exclusive `job` take its lane now? Only when no
     other job runs on that lane and no unresolved gate/regate is pinned to it (gates go
@@ -9863,7 +9895,7 @@ def _external_dispatch_running(lane_name):
 # ---------------------------------------------------------------------------------------------------------------
 _QL_MOD = [None]
 _XL = {"obs": {}, "health": {}, "procs": {}, "probe_at": {}, "probing": set(), "served": {}, "paid_at": {},
-       "ours": {}, "host": {}, "names": (None, 0.0, [])}
+       "ours": {}, "host": {}, "names": (None, 0.0, []), "local_reach": {}}
 _XL_LOCK = threading.Lock()
 EXTRA_LANE_PROBE_S = float(os.environ.get("EXTRA_LANE_PROBE_S") or 30)
 LANE_OBS_MAX_AGE_S = 5 * EXTRA_LANE_PROBE_S
@@ -9971,18 +10003,96 @@ def size_learn_from_log(job, state, lane, now=None):
         return False
 
 
+def _local_db_down():
+    """True when the local Darkbloom lane is DOWN per lane health (stalled / no model), or its own probe has failed
+    continuously for EXTRA_LANES_DOWN_GRACE_S (a dead Mac gives no other signal; one failed probe is not down; the
+    first success clears it). A probe result older than LANE_OBS_MAX_AGE_S is no verdict."""
+    try:
+        if lane_down_wait(DARKBLOOM_LANE):
+            return True
+        r = _XL["local_reach"]
+        now = time.time()
+        if r.get("at") is None or not 0 <= now - r["at"] <= LANE_OBS_MAX_AGE_S:
+            return False
+        return _ql().reach_down(r, now, _ql().down_grace_s())
+    except Exception:
+        return True
+
+
+def _extra_lanes_allowed():
+    """False in EXTRA_LANES_MODE=fallback while the local Darkbloom lane is up: extra lanes then get no new work."""
+    return _ql().extra_lanes_mode() != "fallback" or _local_db_down()
+
+
+def _mapped_model_for(job):
+    """What the local Darkbloom lane would really serve for the job's tag, for the extra-lane model match; None outside
+    EXTRA_LANES_MODE=fallback (default overflow mode matches the job's own model id only)."""
+    try:
+        if _ql().extra_lanes_mode() != "fallback":
+            return None
+        return _darkbloom_model(job.get("model"))
+    except Exception:
+        return None
+
+
 def _size_extra_lanes(job):
-    """[(lane, url)] of enabled extra Darkbloom lanes whose loaded model is the job's model (exact, case-insensitive; an
-    unknown model on either side is not approved). Cache-only."""
-    want = str(job.get("model") or "").lower()
+    """[(lane, url)] of enabled extra Darkbloom lanes whose loaded model serves the job's model (exact, case-insensitive,
+    or a substitute listed in EXTRA_LANE_MODELS_OK; an unknown model on either side is not approved). In fallback mode
+    only while the local lane is down. Cache-only."""
     out = []
-    if not want:
+    if not job.get("model") or not _extra_lanes_allowed():
         return out
     ql = _ql()
+    ok = ql.models_ok()
+    peers = ql.load_peers() if ql.is_private_row(job) else {}
+    mapped = _mapped_model_for(job)
     for i, n in enumerate(_xl_enabled()):
-        if str(_xl_model(n) or "").lower() == want:
+        if not ql.peer_takes_row(job, peers.get(n)):
+            continue
+        if ql.model_accepted(job.get("model"), _xl_model(n), ok, mapped):
             out.append((ql.lane_for_peer(n), _xl_base(n, i)))
     return out
+
+
+def _xl_approve_model(job, lane_url):
+    """The model an extra lane will run `job` with, snapshotted ONCE at launch approval and passed to _build_cmd; None
+    (the row waits) when the lane has no model now, the model is not accepted for this job, or the peer may not take
+    this (private) row. A prompt job takes whatever the lane has loaded. Cache-only."""
+    ql = _ql()
+    r = _extra_lane_route(lane_url)
+    if not r or not r["model"]:
+        return None
+    if ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
+        return None
+    if not _is_prompt_job(job):
+        if not ql.model_accepted(job.get("model"), r["model"], ql.models_ok(), _mapped_model_for(job)):
+            return None
+    return r["model"]
+
+
+def _xl_refusal_why(job, lane_url):
+    """Why _xl_approve_model returned None for this job on this extra lane (for the lane-why note)."""
+    try:
+        ql = _ql()
+        r = _extra_lane_route(lane_url)
+        if r and ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
+            return "private row, peer needs private_ok"
+    except Exception:
+        pass
+    return "no approved model for this job now"
+
+
+def fallback_extra_lanes(job):
+    """Extra lanes for an ordinary job that wants the local Darkbloom lane, in EXTRA_LANES_MODE=fallback while that lane
+    is down: [(lane, url)] (model-checked). [] otherwise (overflow mode keeps its own size-routing use)."""
+    try:
+        if _ql().extra_lanes_mode() != "fallback" or _is_prompt_job(job) or job.get("model") == BONSAI_MODEL:
+            return []
+        if job.get("host_pref") not in DARKBLOOM_PREFS and job.get("host_pref") not in (DARKBLOOM_LANE, DARKBLOOM_HOST_NAME):
+            return []
+        return _size_extra_lanes(job)
+    except Exception:
+        return []
 
 
 def size_admit_launch(job, urls, state, now=None):
@@ -10148,6 +10258,29 @@ def local_lane_tick(now=None):
         now = time.time() if now is None else now
         _XL["obs"]["local"] = {"at": now, "ok": True, "status": darkbloom_status(now) or {},
                                "loaded": _darkbloom_loaded_ids()}
+    except Exception:
+        pass
+    _local_reach_tick(now)
+
+
+LOCAL_REACH_EVERY_S = 10.0
+
+
+def _local_reach_tick(now, probe=None):
+    """Pre-lock, fallback mode only: probe the local Darkbloom lane's own /v1/models (answers = reachable; no endpoint
+    or no answer = failure) and keep the continuous-failure state _local_db_down reads. Never raises."""
+    try:
+        if _ql().extra_lanes_mode() != "fallback" or not _xl_enabled() or _STATE_LOCK_DEPTH > 0:
+            return
+        r = _XL["local_reach"]
+        if r.get("at") is not None and 0 <= now - r["at"] < LOCAL_REACH_EVERY_S:
+            return
+        if probe is None and _darkbloom_url() is not None and _DB_SERVED.get("at") is not None \
+                and 0 <= now - _DB_SERVED["at"] <= DB_SERVED_FRESH_S:
+            ids = _DB_SERVED.get("ids")          # the view prime_darkbloom_view already fetched this tick
+        else:
+            ids = (probe or darkbloom_served_ids)()
+        _XL["local_reach"] = {**_ql().reach_step(r, ids is not None, now), "at": now}
     except Exception:
         pass
 
@@ -13948,7 +14081,12 @@ def park_spec_defect(job, detail, jobs, now_iso=None):
 
 
 
-def _build_cmd(job, host_url):
+def _build_cmd(job, host_url, lane_model=None):
+    """The worker/runner argv. `lane_model`: for an extra Darkbloom lane, the model approved at launch (the lane's cache
+    may have changed since); an extra lane without one is refused (the launch loop never gets here without one)."""
+    _xr = _extra_lane_route(host_url)
+    if _xr and not lane_model:
+        raise ValueError(f"job {job.get('id')}: no approved model for extra lane {_xr['lane']} -- refusing to launch")
     runner = job.get("runner")
     if runner:
         # Alternate runner (allowlisted at enqueue -- re-checked here as defense in depth against a
@@ -13962,7 +14100,9 @@ def _build_cmd(job, host_url):
                              f"(allowed: {sorted(ALLOWED_RUNNERS)}) -- refusing to launch it")
         _rm = job["model"]
         _cl = _route_lane(host_url)
-        if _cl:
+        if _xr:
+            _rm = lane_model
+        elif _cl:
             _rm = _cl["model"]
         elif _is_darkbloom_host(host_url):
             _rm = (prompt_db_model() or _darkbloom_model(job["model"])) if _is_prompt_job(job) \
@@ -13977,7 +14117,7 @@ def _build_cmd(job, host_url):
     cmd = [
         "python3", str(WORKER_PATH),
         # DARKBLOOM: legacy Ollama tags are rewritten to the model Darkbloom serves.
-        "--model", ((_route_lane(host_url) or {}).get("model") or (_darkbloom_model(job["model"])
+        "--model", (lane_model if _xr else (_route_lane(host_url) or {}).get("model") or (_darkbloom_model(job["model"])
                     if _is_darkbloom_host(host_url)
                     else job["model"])),
         "--host", host_url,
@@ -14389,6 +14529,14 @@ def _prompt_lanes(w):
     out = []
     names = list(PROMPT_JOB_LANES)
     xurls = dict((_ql().lane_for_peer(n), u) for n, u in _xl_urls())
+    if not _extra_lanes_allowed():                        # fallback mode, local lane up: extra lanes get nothing
+        names = [n for n in names if n not in xurls]
+        xurls = {}
+    if xurls:                                             # prompt jobs are private: only peers with private_ok
+        _peers = _ql().load_peers()
+        _okl = {_ql().lane_for_peer(n) for n in _xl_enabled() if (_peers.get(n) or {}).get("private_ok") is True}
+        names = [n for n in names if n not in xurls or n in _okl]
+        xurls = {l: u for l, u in xurls.items() if l in _okl}
     extra = [l for l in xurls if l not in names]          # EXTRA_DARKBLOOM_LANES not named in PROMPT_JOB_LANES
     if extra:
         at = names.index(DARKBLOOM_HOST_NAME) + 1 if DARKBLOOM_HOST_NAME in names else 0
@@ -16718,6 +16866,8 @@ def cmd_run(args):
             if not _alive and _is_gpu_exclusive_job(j):
                 _settle_orphaned_gpu_job(j, pid)     # never requeued (see GPU_JOB_KIND)
                 continue
+            if not _alive and _is_prompt_job(j) and _settle_orphaned_prompt_job(j, pid):
+                continue     # result.json written: finished, never re-run (a paid answer may already be billed)
             if not _alive:
                 # RACE THIS CLOSES (job a01402d61d79, 2026-09-14): a restart that lands
                 # AFTER the worker converged+exited but BEFORE the reap must NOT relaunch it.
@@ -17082,6 +17232,9 @@ def cmd_run(args):
                     continue
                 if job is not None and job.get("status") == "running":
                     _accrue_active_s(job)
+                    if _is_prompt_job(job) and _settle_orphaned_prompt_job(job, pid):
+                        changed = True       # result.json written: finished, never re-run (see the settle)
+                        continue
                     # Same already-converged guard as the daemon-start recovery: if this
                     # orphan's checkpoint transcript shows it finished, mark it done and gate
                     # it (via gated_jobs, fired after save) rather than requeuing+relaunching.
@@ -17853,6 +18006,7 @@ def cmd_run(args):
                         {"kind": "nsample", "detail": str(_ns_block)})
                     continue
                 chosen = None
+                _approved_model = None          # an extra lane's model, snapshotted at approval and passed to _build_cmd
                 _lane_why = []
                 _lanes_try = list(_candidate_lanes(job, w))
                 if (_commit_key is not None and is_bundle_gate_job(job)
@@ -17862,6 +18016,9 @@ def cmd_run(args):
                         _lanes_try += gate_alt_lane_urls(job, w)
                     except Exception:
                         pass
+                for _fl, _fu in fallback_extra_lanes(job):     # EXTRA_LANES_MODE=fallback: only while the local lane is down
+                    if _fu not in _lanes_try:
+                        _lanes_try.append(_fu)
                 _plex_why = None
                 _down_why, _down_lanes = [], []
                 if not _is_prompt_job(job) and (job.get("est_prompt_tokens") or job.get("avoid_lanes")):
@@ -17919,6 +18076,10 @@ def cmd_run(args):
                         # another Mac's Darkbloom: one job at a time, no slot probing over the network
                         if running_here:
                             _lane_why.append(f"{name} busy")
+                            continue
+                        _approved_model = _xl_approve_model(job, lane_url)
+                        if not _approved_model:
+                            _lane_why.append(f"{name}: {_xl_refusal_why(job, lane_url)}")
                             continue
                         chosen = lane_url
                         break
@@ -18153,7 +18314,7 @@ def cmd_run(args):
                               f"of re-reading its in-progress edits as dirt", file=sys.stderr)
                     else:
                         apply_launch_baseline(job, measure_baseline(job["cwd"]))
-                    cmd = _build_cmd(job, chosen)  # raises OSError if task file vanished since enqueue
+                    cmd = _build_cmd(job, chosen, _approved_model)  # raises OSError if task file vanished since enqueue
                     if _lplan is not None:
                         # SHADOW: log every plan-vs-legacy-argv difference (the legacy argv still launches); ENFORCE: the
                         # plan decides it. Adds --plan/--plan-sha and (LANE_PLAN_KEY_FD=1) --key-fd + the pipe fd to pass.
@@ -18171,6 +18332,7 @@ def cmd_run(args):
                         _env["MINI_LANE_PROMPT_CAP"] = str(_lcap)
                     _crl = _route_lane(chosen)
                     if _crl:                       # the worker reads its Darkbloom endpoint from these (queue_config)
+                        job["model_used"] = _approved_model if _extra_lane_route(chosen) else _crl.get("model")   # what the lane really serves (may be a listed substitute)
                         _env.update({"DARKBLOOM_BASE_URL": _crl["base"], "DARKBLOOM_API_KEY": str(_crl["api_key"] or "")})
                         if _extra_lane_route(chosen):   # that Mac's key, not the queue Mac's own agent key
                             _env["DARKBLOOM_KEY_FROM_ENV"] = "1"

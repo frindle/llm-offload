@@ -77,6 +77,11 @@ mini-lane's describe step (judge_describe), which writes the job description; th
 Test hooks (env): POLLER_CLONE_BASE (clone URL prefix), POLLER_HOME, POLLER_GH, POLLER_MINI_AUTO, POLLER_QUEUE_CLI, POLLER_DB_PROBE (a command; exit 0 = up and
 serving the model named in $POLLER_MODEL), POLLER_NOTIFY (the notify command; it gets --dedupe-key K title message).
 
+Next rung: an issue this poller leaves as local-failed (3rd failure) or hands over as claude-fix (must-not-offload refusal),
+when it also carries auto-escalated and sits in a PUBLIC repo, gets ONE paid Sonnet attempt on the owner's API credits from
+~/bin/local-fix-escalator (Mac only, launchd every 15 min; labels api-queued / api-review / api-failed / api-skip; ends in a
+draft PR). Nothing in this poller depends on it.
+
 Later: when ~/bin/mini-lane exists, the submit+report steps (submit_issue, outcome_of) can be replaced by one
 `mini-lane run` call with a judge that returns the same three words; the lock, allow-list, author check, cap and Darkbloom
 gate here stay as they are. Not depended on.
