@@ -5,13 +5,14 @@
 status is ready, partial, off or error. build() is pure: it takes zero-argument callables and never raises.
 A source that raises becomes an error card (only the exception class name is shown). Keys, tokens and passwords
 are never carried: build() copies a fixed set of fields and turns every key-like field into a yes/no."""
+import calendar
 import re
 import urllib.parse
 from datetime import datetime
 
 RECENT_ROWS = 15
 _LOG_ID = re.compile(r"ca-[0-9]{14}-[0-9]{1,10}")
-IDS = ("local", "darkbloom", "paid", "api_calls")
+IDS = ("local", "darkbloom", "anthropic")
 
 
 def _num(v, default=0.0):
@@ -100,63 +101,126 @@ def _darkbloom(src):
 
 
 def _paid(src):
+    """The app fallback half of the Anthropic card: (on, detail)."""
     src = src or {}
-    code = bool(src.get("code_present"))
-    if not code:
-        return "off", "not in this image", {"code_present": False}
+    if not src.get("code_present"):
+        return False, {"code_present": False, "key_present": False, "apps": []}
     key = bool(src.get("key_present"))
-    apps = sorted(_s(a, 60) for a in src.get("apps") or [])
     caps = src.get("caps") if isinstance(src.get("caps"), (list, tuple)) and len(src.get("caps")) == 2 else (0, 0)
     b = src.get("burn") if isinstance(src.get("burn"), dict) else {}
-    detail = {"code_present": True, "key_present": key, "apps": apps, "model": _s(src.get("model"), 80),
-              "shadow_model": _s(src.get("shadow"), 80), "day_cap_usd": _num(caps[0]), "month_cap_usd": _num(caps[1]),
-              "day_usd": _num(b.get("day_usd")), "month_usd": _num(b.get("month_usd")),
-              "calls_today": int(_num(b.get("calls_today"))), "calls_month": int(_num(b.get("calls_month"))),
-              "month_usd_by_model": {_s(k, 80): _num(v) for k, v in (b.get("month_usd_by_model") or {}).items()},
-              "recent": [{"time": _s(r.get("time"), 24), "job": _s(r.get("job"), 80), "app": _s(r.get("app"), 60),
-                          "in_tokens": int(_num(r.get("in_tokens"))), "out_tokens": int(_num(r.get("out_tokens"))),
-                          "cost_usd": _num(r.get("cost_usd")), "model": _s(r.get("model"), 80),
-                          "role": _s(r.get("role"), 20), "reserved": bool(r.get("reserved"))}
-                         for r in (src.get("recent") or [])[:RECENT_ROWS] if isinstance(r, dict)]}
-    if not key:
-        return "off", "no key set", detail
-    if not apps:
-        return "partial", "no apps allowed", detail
-    return "ready", "%d app%s allowed" % (len(apps), "" if len(apps) == 1 else "s"), detail
+    return key, {"code_present": True, "key_present": key, "apps": sorted(_s(a, 60) for a in src.get("apps") or []),
+                 "model": _s(src.get("model"), 80), "shadow_model": _s(src.get("shadow"), 80),
+                 "day_cap_usd": _num(caps[0]), "month_cap_usd": _num(caps[1]),
+                 "day_usd": _num(b.get("day_usd")), "month_usd": _num(b.get("month_usd")),
+                 "calls_today": int(_num(b.get("calls_today"))), "calls_month": int(_num(b.get("calls_month")))}
+
+
+def _paid_rows(src):
+    rows = []
+    for r in ((src or {}).get("recent") or [])[:RECENT_ROWS]:
+        if not isinstance(r, dict):
+            continue
+        try:
+            ts = calendar.timegm(datetime.strptime(_s(r.get("time"), 24), "%Y-%m-%dT%H:%M:%SZ").timetuple())
+        except ValueError:
+            ts = 0
+        job = _s(r.get("job"), 80)
+        rows.append({"started": float(ts), "from": _s(r.get("app"), 60) or "app", "name": job, "model": _s(r.get("model"), 80),
+                     "status": _s(r.get("role"), 20) + (" (reserved)" if r.get("reserved") else ""),
+                     "cost_usd": _num(r.get("cost_usd")),
+                     "log_url": "/api/jobs/%s/livelog" % urllib.parse.quote(job, safe="") if job else None})
+    return rows
 
 
 def _api_calls(src):
+    """The Mac half of the Anthropic card: (on, detail, rows)."""
     src = src or {}
     m, t = src.get("month") or {}, src.get("today") or {}
     n = int(_num(m.get("calls")))
+    running = len(src.get("running") or [])
     detail = {"month_calls": n, "month_spent_usd": _num(m.get("spent_usd")), "month_cap_usd": m.get("cap_usd") if
               isinstance(m.get("cap_usd"), (int, float)) and not isinstance(m.get("cap_usd"), bool) else None,
-              "today_calls": int(_num(t.get("calls"))), "today_cost_usd": _num(t.get("cost_usd")),
-              "running": len(src.get("running") or [])}
+              "today_calls": int(_num(t.get("calls"))), "today_cost_usd": _num(t.get("cost_usd")), "running": running}
     runs = [c for c in list(src.get("running") or []) + list(src.get("recent") or []) if isinstance(c, dict)]
-    runs.sort(key=lambda c: _num(c.get("started")), reverse=True)
-    detail["recent"] = [{"started": _num(c.get("started")), "name": _s(c.get("name") or c.get("id"), 80),
-                         "model": _s(c.get("model"), 64), "status": _s(c.get("state"), 20),
-                         "cost_usd": c.get("cost_usd") if isinstance(c.get("cost_usd"), (int, float)) else None,
-                         "tokens": int(sum(_num(c.get(k)) for k in ("input_tokens", "output_tokens", "cache_read_tokens"))),
-                         "log_url": "/api/api-calls/%s/log" % c["id"]
-                         if isinstance(c.get("id"), str) and _LOG_ID.fullmatch(c["id"]) else None}
-                        for c in runs[:RECENT_ROWS]]
-    if n > 0:
-        return "ready", "%d call%s this month" % (n, "" if n == 1 else "s"), detail
-    return "off", "no calls this month", detail
+    rows = [{"started": _num(c.get("started")), "from": "mac", "name": _s(c.get("name") or c.get("id"), 80),
+             "model": _s(c.get("model"), 64), "status": _s(c.get("state"), 20),
+             "cost_usd": c.get("cost_usd") if isinstance(c.get("cost_usd"), (int, float)) else None,
+             "log_url": "/api/api-calls/%s/log" % c["id"]
+             if isinstance(c.get("id"), str) and _LOG_ID.fullmatch(c["id"]) else None} for c in runs]
+    return n > 0 or running > 0, detail, rows
 
 
-_CARDS = (("local", "Local Ollama hosts", "hosts", _local), ("darkbloom", "Darkbloom (paid network lane)", "darkbloom", _darkbloom),
-          ("paid", "Anthropic paid fallback", "paid", _paid), ("api_calls", "Claude API runs from the Mac", "api_calls", _api_calls))
+def _anthropic(paid, calls):
+    """One card for both callers of the same Anthropic account and monthly credit. Each argument is a source value or
+    the exception its source raised; a broken half is named and the other half still shows."""
+    broken = {}
+    fb_on, fb, mac_on, mac, rows = False, None, False, None, []
+    if isinstance(paid, Exception):
+        broken["app fallback"] = type(paid).__name__
+    else:
+        fb_on, fb = _paid(paid)
+        rows += _paid_rows(paid)
+    if isinstance(calls, Exception):
+        broken["Mac runs"] = type(calls).__name__
+    else:
+        mac_on, mac, mrows = _api_calls(calls)
+        rows += mrows
+    rows.sort(key=lambda r: r["started"], reverse=True)
+    mac = mac or {}
+    fb = fb or {}
+    cap = mac.get("month_cap_usd")
+    detail = {"month_spent_usd": mac.get("month_spent_usd", 0.0) + fb.get("month_usd", 0.0), "month_cap_usd": cap,
+              "month_calls": mac.get("month_calls", 0) + fb.get("calls_month", 0),
+              "today_calls": mac.get("today_calls", 0) + fb.get("calls_today", 0),
+              "today_cost_usd": mac.get("today_cost_usd", 0.0) + fb.get("day_usd", 0.0),
+              "running": mac.get("running", 0), "broken": broken,
+              "mac": None if "Mac runs" in broken else dict(mac, on=mac_on),
+              "fallback": None if "app fallback" in broken else dict(fb, on=fb_on),
+              "recent": rows[:RECENT_ROWS]}
+    parts = []
+    if "Mac runs" in broken:
+        parts.append("Mac runs unavailable (%s)" % broken["Mac runs"])
+    else:
+        parts.append("Mac runs " + ("ready" if mac_on else "off (no calls this month)"))
+    if "app fallback" in broken:
+        parts.append("app fallback unavailable (%s)" % broken["app fallback"])
+    elif not fb.get("code_present"):
+        parts.append("app fallback off (not in this image)")
+    elif not fb_on:
+        parts.append("app fallback off (no key on the queue)")
+    elif not fb.get("apps"):
+        parts.append("app fallback ready but no apps allowed")
+    else:
+        parts.append("app fallback ready")
+    why = "; ".join(parts)
+    if len(broken) == 2:
+        return "error", why, detail
+    if broken:
+        return "partial", why, detail
+    return ("ready" if (mac_on or fb_on) else "off"), why, detail
+
+
+_CARDS = (("local", "Local Ollama hosts", ("hosts",), _local), ("darkbloom", "Darkbloom (paid network lane)", ("darkbloom",), _darkbloom),
+          ("anthropic", "Anthropic API", ("paid", "api_calls"), _anthropic))
 
 
 def build(sources, now):
     out = []
-    for pid, name, key, fn in _CARDS:
+    for pid, name, keys, fn in _CARDS:
+        vals = []
+        for k in keys:
+            try:
+                vals.append(sources[k]())
+            except Exception as e:  # noqa: BLE001 -- one broken source must not take down the others
+                vals.append(e)
         try:
-            status, why, detail = fn(sources[key]())
-        except Exception as e:  # noqa: BLE001 -- one broken source must not take down the others
+            if len(keys) == 1:
+                if isinstance(vals[0], Exception):
+                    raise vals[0]
+                status, why, detail = fn(vals[0])
+            else:
+                status, why, detail = fn(*vals)
+        except Exception as e:  # noqa: BLE001
             status, why, detail = "error", type(e).__name__, {}
         out.append({"id": pid, "name": name, "status": status, "why": why, "detail": detail})
     return {"ok": True, "now": now, "providers": out}
@@ -253,7 +317,6 @@ function table(head, rows) {
   }
   return t;
 }
-const tokTxt = v => Number(v || 0).toLocaleString();
 const RENDER = {
   local: (c, d) => {
     if (!d.hosts.length) { c.append(el('div', 'why', 'No hosts configured.')); return; }
@@ -272,32 +335,28 @@ const RENDER = {
                            (d.host.models.length ? ', ' + d.host.models.join(', ') : '')]);
     c.append(dl(rows));
   },
-  paid: (c, d) => {
-    if (!d.code_present) { c.append(el('div', 'why', 'not in this image')); return; }
-    const by = Object.entries(d.month_usd_by_model || {}).map(([k, v]) => k + ' ' + usd(v)).join(', ');
-    c.append(dl([['key present', yn(d.key_present)], ['allowed apps', (d.apps || []).join(', ') || 'none'],
-                 ['model', d.model || 'none'], ['shadow model', d.shadow_model || 'off'],
-                 ['today', usd(d.day_usd) + ' of ' + usd(d.day_cap_usd) + ', ' + d.calls_today + ' calls'],
-                 ['month', usd(d.month_usd) + ' of ' + usd(d.month_cap_usd) + ', ' + d.calls_month + ' calls'],
-                 ['month by model', by || 'none']]));
-    c.append(el('div', 'sub', 'recent paid calls'));
-    const rs = d.recent || [];
-    if (!rs.length) { c.append(el('div', 'why', 'none yet')); return; }
-    c.append(table(['time (UTC)', 'job', 'app', 'in', 'out', 'cost', 'model', 'role'],
-      rs.map(r => [r.time, {text: r.job, href: '/api/jobs/' + encodeURIComponent(r.job) + '/livelog'}, r.app,
-                   tokTxt(r.in_tokens), tokTxt(r.out_tokens), '$' + Number(r.cost_usd).toFixed(4), r.model,
-                   r.role + (r.reserved ? ' (reserved)' : '')])));
-  },
-  api_calls: (c, d) => {
-    c.append(dl([['month spent', usd(d.month_spent_usd) + (d.month_cap_usd != null ? ' of ' + usd(d.month_cap_usd) : '')],
+  anthropic: (c, d) => {
+    for (const [k, v] of Object.entries(d.broken || {})) c.append(el('div', 'err', k + ' source failed: ' + v));
+    c.append(dl([['month spent', usd(d.month_spent_usd) + (d.month_cap_usd != null ? ' of ' + usd(d.month_cap_usd) + ' credit' : '')],
                  ['month calls', String(d.month_calls)], ['today', d.today_calls + ' calls, ' + usd(d.today_cost_usd)],
                  ['running now', String(d.running)]]));
-    c.append(el('div', 'sub', 'recent runs'));
+    c.append(el('div', 'sub', 'by caller'));
+    if (d.mac) c.append(dl([['Mac runs', d.mac.month_calls + ' calls, ' + usd(d.mac.month_spent_usd) + ' this month' + (d.mac.on ? '' : ' (off)')]]));
+    const f = d.fallback;
+    if (f) {
+      if (!f.code_present) c.append(dl([['app fallback', 'not in this image']]));
+      else c.append(dl([['app fallback', f.calls_month + ' calls, ' + usd(f.month_usd) + ' this month'],
+                        ['key on queue', yn(f.key_present)], ['allowed apps', (f.apps || []).join(', ') || 'none'],
+                        ['model', f.model || 'none'], ['shadow model', f.shadow_model || 'off'],
+                        ['today', usd(f.day_usd) + ' of ' + usd(f.day_cap_usd)],
+                        ['month', usd(f.month_usd) + ' of ' + usd(f.month_cap_usd)]]));
+    }
+    c.append(el('div', 'sub', 'recent calls'));
     const rs = d.recent || [];
     if (!rs.length) { c.append(el('div', 'why', 'none yet')); return; }
-    c.append(table(['time', 'name', 'model', 'status', 'cost', 'tokens', 'log'],
-      rs.map(r => [r.started ? new Date(r.started * 1000).toLocaleString() : '', r.name, r.model, r.status,
-                   r.cost_usd == null ? '' : '$' + Number(r.cost_usd).toFixed(3), tokTxt(r.tokens),
+    c.append(table(['time', 'from', 'name', 'model', 'status', 'cost', 'log'],
+      rs.map(r => [r.started ? new Date(r.started * 1000).toLocaleString() : '', r.from, r.name, r.model, r.status,
+                   r.cost_usd == null ? '' : '$' + Number(r.cost_usd).toFixed(3),
                    r.log_url ? {text: 'log', href: r.log_url} : ''])));
   },
 };
