@@ -3390,6 +3390,7 @@ DISPATCH_METRICS_PATH = LOG_DIR / "dispatch-metrics.jsonl"
 # since main()'s crash handler needs to see whatever was accumulated even
 # when run_task never reaches a normal return -- see write_dispatch_metrics).
 _dispatch_metrics: dict = {}
+_INFLUX_TASK_KIND = None   # set in main() from --task-kind; an enum, the only job label the Influx point carries
 
 
 def write_dispatch_metrics(metrics: dict) -> None:
@@ -3408,6 +3409,15 @@ def write_dispatch_metrics(metrics: dict) -> None:
             f.write(json.dumps(metrics) + "\n")
     except Exception as e:
         log(f"[worker] dispatch metrics logging failed (non-fatal): {e}")
+    # One InfluxDB point per finished job (tokens by model/machine). Bounded (<= ~3s), never raises, skipped
+    # silently when this host has no write token. Kill switch LOCAL_LLM_INFLUX=0.
+    try:
+        import local_llm_influx as _lli
+        _lli.record_job(metrics, _INFLUX_TASK_KIND, metrics.get("host"), log=log, state_dir=LOG_DIR,
+                        darkbloom_hosts=queue_config.darkbloom_lane_hosts(),
+                        studio_url=STUDIO_OLLAMA_URL, unraid_url=UNRAID_OLLAMA_URL)  # machine comes from metrics['host'] (the endpoint called)
+    except BaseException as e:   # noqa: BLE001
+        log(f"[worker] local-llm-influx unavailable (non-fatal): {type(e).__name__}")
 
 
 # --- Darkbloom (local OpenAI endpoint) auth -------------------------------------
@@ -10431,6 +10441,8 @@ def main():
                           "A-B) into the first prompt (repeatable). Also read from `Prefetch:` lines in "
                           "the task / TASK.md / AUTO-TASK.md.")
     args = ap.parse_args()
+    global _INFLUX_TASK_KIND
+    _INFLUX_TASK_KIND = args.task_kind
     if args.budget_policy is not None and _bb is not None:
         _bp_chk, _bp_bad = _bb.parse_policy_list(args.budget_policy)
         if _bp_bad:

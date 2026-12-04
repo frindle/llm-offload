@@ -41,7 +41,10 @@ _DROP = re.compile(r"<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?</\1[ \t\r\n
 
 def shape_html(raw, max_lines: int = 300, max_chars: int = 12000) -> str:
     """HTML or XML as tag and attribute names only: no text, no attribute values."""
-    text = _DROP.sub("", str(raw or "")[:1_000_000])
+    # Drop comments and script/style bodies until nothing changes, so a removal cannot splice a new one together.
+    text, prev = str(raw or "")[:1_000_000], None
+    while prev != text:
+        prev, text = text, _DROP.sub("", text)
     lines, seen, depth = [], {}, 0
     for m in _TAG.finditer(text):
         name = _digits(m.group(2))[:32]

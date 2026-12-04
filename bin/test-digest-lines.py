@@ -69,7 +69,7 @@ def t_validate():
             chk(name, s == code and o.get("error") == want and (detail is None or detail in o.get("detail", "")), (s, o))
         bad("not JSON", b"{nope")
         bad("not an object", b"[1]")
-        bad("unknown app", body(app="plex"), detail="unknown app")
+        bad("unknown app", body(app="jellyfin"), detail="unknown app")
         bad("bad day", body(day="11/16/2026"))
         bad("a compact day (fromisoformat takes it; the file name would not match)", body(day="20261116"))
         bad("a week day", body(day="2026-W47-1"))
@@ -132,7 +132,12 @@ def t_store():
         chk("bloom is allowed by default, titled Darkbloom",
             [(x["app"], x["title"]) for x in r] == [("bloom", "Darkbloom")], r)
         post(td, body(app="bloom", lines=[]))
-        (Path(td) / "extra" / "plex-2026-11-16.json").write_text(json.dumps({"lines": ["x"]}))
+        post(td, body(app="plex", lines=["Restore failed: 1 (3 tries)"]))
+        r = L.read_day("2026-11-16", td)
+        chk("plex is allowed by default, titled Plex offload",
+            [(x["app"], x["title"]) for x in r] == [("plex", "Plex offload")], r)
+        post(td, body(app="plex", lines=[]))
+        (Path(td) / "extra" / "jellyfin-2026-11-16.json").write_text(json.dumps({"lines": ["x"]}))
         chk("an app not allowed is not read", L.read_day("2026-11-16", td) == [])
         old = Path(td) / "extra" / "resell-2026-10-01.json"
         old.write_text("{}")

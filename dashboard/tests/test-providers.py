@@ -46,19 +46,62 @@ def test_darkbloom_rules():
     assert get(src(darkbloom=dict(DARK, status={"daemon_running": False})), "darkbloom")["status"] != "ready"
 
 
-def test_paid_rules():
-    assert get(src(), "paid")["status"] == "ready"
-    p = get(src(paid=dict(PAID, key_present=False)), "paid")
-    assert p["status"] == "off" and p["why"] == "no key set"
-    p = get(src(paid=dict(PAID, apps=[])), "paid")
-    assert p["status"] == "partial" and p["why"] == "no apps allowed"
-    p = get(src(paid={"code_present": False}), "paid")
-    assert p["status"] == "off" and "not in this image" in p["why"]
+def test_anthropic_merged_totals():
+    s = src(paid=dict(PAID, burn=dict(PAID["burn"], day_usd=0.25, month_usd=1.0, calls_today=1, calls_month=3)),
+            api_calls=dict(CALLS, running=[{"id": "x", "started": 5.0}]))
+    a = get(s, "anthropic")
+    d = a["detail"]
+    assert a["name"] == "Anthropic API" and a["status"] == "ready"
+    assert d["month_spent_usd"] == 2.5 and d["month_cap_usd"] == 50 and d["month_calls"] == 5
+    assert d["today_calls"] == 2 and d["today_cost_usd"] == 0.75 and d["running"] == 1
+    assert d["mac"]["month_calls"] == 2 and d["fallback"]["month_usd"] == 1.0 and d["fallback"]["apps"] == ["app-a"]
+    assert d["fallback"]["day_cap_usd"] == 1.0 and d["fallback"]["month_cap_usd"] == 10.0
 
 
-def test_api_calls_rules():
-    assert get(src(), "api_calls")["status"] == "ready"
-    assert get(src(api_calls={"month": {"calls": 0}, "today": {}, "running": []}), "api_calls")["status"] == "off"
+def test_anthropic_halves_on_off():
+    off_calls = {"month": {"calls": 0}, "today": {}, "running": []}
+    a = get(src(paid=dict(PAID, key_present=False)), "anthropic")
+    assert a["status"] == "ready" and "Mac runs ready" in a["why"] and "app fallback off (no key on the queue)" in a["why"]
+    a = get(src(api_calls=off_calls), "anthropic")
+    assert a["status"] == "ready" and "Mac runs off" in a["why"] and "app fallback ready" in a["why"]
+    a = get(src(api_calls=off_calls, paid=dict(PAID, key_present=False)), "anthropic")
+    assert a["status"] == "off"
+    a = get(src(api_calls=off_calls, paid={"code_present": False}), "anthropic")
+    assert a["status"] == "off" and "not in this image" in a["why"]
+    a = get(src(paid=dict(PAID, apps=[])), "anthropic")
+    assert "no apps allowed" in a["why"]
+
+
+def test_anthropic_recent_merged_newest_first():
+    paid = dict(PAID, recent=[{"time": "2026-01-02T00:00:10Z", "job": "job-1", "app": "app-a", "cost_usd": 0.01,
+                               "model": "model-x", "role": "main"},
+                              {"time": "2026-01-01T00:00:00Z", "job": "job-0", "app": "app-b", "cost_usd": 0.02}])
+    mac = {"month": {"calls": 2, "spent_usd": 1.0, "cap_usd": 200}, "today": {}, "running": [{"id": "ca-20260102000000-1", "started": 1767312000.0 + 20, "state": "running"}],
+           "recent": [{"id": "ca-20260102000000-2", "name": "run-b", "started": 1767312000.0 - 100, "state": "done", "cost_usd": 0.5, "model": "m"}]}
+    rows = get(src(paid=paid, api_calls=mac), "anthropic")["detail"]["recent"]
+    assert [r["from"] for r in rows] == ["mac", "app-a", "mac", "app-b"], rows
+    assert rows[0]["log_url"] == "/api/api-calls/ca-20260102000000-1/log" and rows[1]["log_url"] == "/api/jobs/job-1/livelog"
+    assert rows[1]["name"] == "job-1" and rows[1]["status"] == "main" and rows[2]["name"] == "run-b"
+    many = [{"time": "2026-01-01T00:00:%02dZ" % i, "job": "j%d" % i, "app": "a"} for i in range(40)]
+    assert len(get(src(paid=dict(PAID, recent=many)), "anthropic")["detail"]["recent"]) <= providers.RECENT_ROWS
+
+
+def test_anthropic_one_broken_source_keeps_other_half():
+    def boom():
+        raise KeyError(SENTINEL)
+    s = src()
+    s["paid"] = boom
+    a = get(s, "anthropic")
+    assert a["status"] == "partial" and "app fallback unavailable (KeyError)" in a["why"] and SENTINEL not in json.dumps(a)
+    assert a["detail"]["fallback"] is None and a["detail"]["mac"]["month_calls"] == 2 and a["detail"]["month_spent_usd"] == 1.5
+    s = src()
+    s["api_calls"] = boom
+    a = get(s, "anthropic")
+    assert a["status"] == "partial" and "Mac runs unavailable (KeyError)" in a["why"]
+    assert a["detail"]["mac"] is None and a["detail"]["fallback"]["key_present"] is True
+    s["paid"] = boom
+    a = get(s, "anthropic")
+    assert a["status"] == "error" and a["detail"]["broken"] == {"app fallback": "KeyError", "Mac runs": "KeyError"}
 
 
 def test_raising_source_isolated():
@@ -70,7 +113,7 @@ def test_raising_source_isolated():
     r = providers.build(s, 1.0)
     d = next(p for p in r["providers"] if p["id"] == "darkbloom")
     assert d["status"] == "error" and d["why"] == "ValueError" and SENTINEL not in json.dumps(r)
-    assert [p["status"] for p in r["providers"] if p["id"] != "darkbloom"] == ["ready", "ready", "ready"]
+    assert [p["status"] for p in r["providers"] if p["id"] != "darkbloom"] == ["ready", "ready"]
 
 
 def test_no_secret_in_output():

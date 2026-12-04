@@ -324,9 +324,12 @@ def test_paid_card_recent_table():
     paid = {"code_present": True, "key_present": True, "apps": ["app-a"], "model": "model-x", "shadow": "",
             "caps": [1.0, 10.0], "burn": {}, "recent": providers.paid_recent(LEDGER) + ["junk", None]}
     s = {"hosts": lambda: {"hosts": []}, "darkbloom": lambda: {}, "paid": lambda: paid, "api_calls": lambda: {}}
-    card = next(p for p in providers.build(s, 1.0)["providers"] if p["id"] == "paid")
-    assert [r["job"] for r in card["detail"]["recent"]] == ["job-7", "job-3", "job-1"]
-    assert card["status"] == "ready"
+    card = next(p for p in providers.build(s, 1.0)["providers"] if p["id"] == "anthropic")
+    rec = card["detail"]["recent"]
+    assert [r["name"] for r in rec] == ["job-7", "job-3", "job-1"]
+    assert [r["from"] for r in rec] == ["app-a", "app-b", "app-a"]
+    assert rec[0]["log_url"] == "/api/jobs/job-7/livelog"
+    assert card["status"] == "ready" and card["detail"]["fallback"]["key_present"] is True
 
 
 def test_api_calls_card_recent_runs():
@@ -335,16 +338,16 @@ def test_api_calls_card_recent_runs():
     runs.append({"id": "odd-id-1", "state": "running", "name": "run-odd", "started": T + 100})
     src = {"month": {"calls": 21}, "today": {}, "running": [runs[-1]], "recent": runs[:-1]}
     s = {"hosts": lambda: {"hosts": []}, "darkbloom": lambda: {}, "paid": lambda: {}, "api_calls": lambda: src}
-    card = next(p for p in providers.build(s, 1.0)["providers"] if p["id"] == "api_calls")
+    card = next(p for p in providers.build(s, 1.0)["providers"] if p["id"] == "anthropic")
     rec = card["detail"]["recent"]
     assert len(rec) == 15 and rec[0]["name"] == "run-odd" and rec[0]["log_url"] is None
-    assert rec[1]["name"] == "run-19" and rec[1]["tokens"] == 60 and rec[1]["log_url"] == "/api/api-calls/%s/log" % cid(19)
-    assert set(rec[1]) == {"started", "name", "model", "status", "cost_usd", "tokens", "log_url"}
+    assert rec[1]["name"] == "run-19" and rec[1]["from"] == "mac" and rec[1]["log_url"] == "/api/api-calls/%s/log" % cid(19)
+    assert set(rec[1]) == {"started", "from", "name", "model", "status", "cost_usd", "log_url"}
 
 
 def test_providers_page_uses_textcontent_only():
     h = providers.PAGE_HTML
-    assert "recent paid calls" in h and "recent runs" in h
+    assert "recent calls" in h and "by caller" in h and "recent paid calls" not in h
     assert "innerHTML" not in h and "insertAdjacentHTML" not in h and "outerHTML" not in h
 
 

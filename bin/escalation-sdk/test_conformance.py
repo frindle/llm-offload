@@ -103,5 +103,13 @@ class DefaultPost(unittest.TestCase):
             with self.assertRaises(ValueError):
                 escalate._default_post(url, {}, b"{}", 1)
 
+
+class SplicedMarkup(unittest.TestCase):
+    def test_removal_cannot_splice_a_script_or_comment_back_together(self):
+        shape = escalate.shape_html((HERE / "fixtures" / "spliced.html").read_text())
+        self.assertNotIn("script", shape)
+        self.assertEqual(shape, "div @class\n  p @id\n")
+
+
 if __name__ == "__main__":
     unittest.main()

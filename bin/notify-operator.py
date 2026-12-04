@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """notify-operator -- one alert to the operator, without Claude in the loop.
 
-Pushover when Keychain has `pushover-token` + `pushover-user-key` (generic
-passwords; never printed), else a macOS desktop notification. Every alert is also
-appended to ~/bin/ollama-queue-logs/notify-operator.jsonl so it is never lost.
+First the bloom-ledger relay: the Pushover keys saved in the ledger's Settings ("Notifications (Pushover)"),
+reached with POST /v1/notify and this Mac's own ledger ingest token (Keychain "bloom-ledger-ingest", account =
+machine_id from ~/.darkbloom/ledger.json; only to a LAN/loopback ledger address, redirects refused). Then Pushover
+from this Mac's Keychain `pushover-token` + `pushover-user-key`, else a macOS desktop notification. No key or token
+is ever printed or logged. Every alert is also appended to ~/bin/ollama-queue-logs/notify-operator.jsonl.
 
   notify-operator.py "title" "message" [--url URL] [--dedupe-key K --dedupe-s 3600]
 
@@ -19,6 +21,7 @@ if _qc_dir not in _qc_sys.path:
 import queue_config
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import subprocess
@@ -30,6 +33,9 @@ from pathlib import Path
 
 LOG = queue_config.state_dir() / "ollama-queue-logs" / "notify-operator.jsonl"
 DEDUPE = Path.home() / ".ollama-dispatch" / "notify-dedupe.json"
+LEDGER_HOME = Path.home() / ".darkbloom"
+LEDGER_SERVICE = "bloom-ledger-ingest"
+LEDGER_TITLE, LEDGER_MESSAGE = 100, 1000      # the ledger's /v1/notify limits
 
 
 def _keychain(service):
@@ -39,6 +45,70 @@ def _keychain(service):
         return r.stdout.strip() or None if r.returncode == 0 else None
     except Exception:
         return None
+
+
+def _keychain_account(service, account):
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() or None if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The ledger token goes only to the address the Mac paired with: a redirect is an error, never followed."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _lan_url(url):
+    """True only for an http(s) URL whose host is localhost or a private, loopback, link-local or CGNAT IP literal."""
+    try:
+        u = urllib.parse.urlparse(url)
+        if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+            return False
+        if u.hostname == "localhost":
+            return True
+        ip = ipaddress.ip_address(u.hostname)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
+
+
+def _ledger_body(title, message, url=None):
+    title = " ".join(str(title).split())[:LEDGER_TITLE] or "alert"
+    message = str(message).strip() or "-"
+    if url and len(url) < LEDGER_MESSAGE // 2:
+        message = message[:LEDGER_MESSAGE - len(url) - 1].rstrip() + "\n" + url    # the link survives a long message
+    return {"title": title, "message": message[:LEDGER_MESSAGE]}
+
+
+def _ledger(title, message, url=None, home=None, keychain=None, opener=None):
+    """Send through the bloom-ledger relay. -> True only when the ledger answered 200 (Pushover accepted it)."""
+    home = LEDGER_HOME if home is None else Path(home)
+    try:
+        cfg = json.loads((home / "ledger.json").read_text())
+        base = str(cfg.get("ingest_url") or "").strip().rstrip("/")
+        mid = str(cfg.get("machine_id") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not base or not mid or not _lan_url(base):
+        return False
+    tok = (keychain or _keychain_account)(LEDGER_SERVICE, mid)
+    if not tok:
+        return False
+    req = urllib.request.Request(base + "/v1/notify", data=json.dumps(_ledger_body(title, message, url)).encode(),
+                                 method="POST", headers={"Authorization": "Bearer " + tok,
+                                                         "Content-Type": "application/json"})
+    try:
+        with (opener or _OPENER).open(req, timeout=15) as r:
+            return getattr(r, "status", None) == 200
+    except Exception:
+        return False
 
 
 def _stamp(path, key):
@@ -92,7 +162,7 @@ def _deduped(key, window, now, path=DEDUPE):
 
 def notify(title, message, url=None, dedupe_key=None, dedupe_s=3600, now=None,
            sender=None):
-    """Returns the channel used ('pushover' | 'desktop' | 'deduped' | 'none')."""
+    """Returns the channel used ('ledger' | 'pushover' | 'desktop' | 'deduped' | 'standby' | 'none')."""
     now = time.time() if now is None else now
     if _deduped(dedupe_key, dedupe_s, now):
         return "deduped"
@@ -101,6 +171,8 @@ def notify(title, message, url=None, dedupe_key=None, dedupe_s=3600, now=None,
         channel = "standby"           # the standby container never alerts; the log line below still records it
     elif sender is not None:
         channel = sender(title, message, url)
+    elif _ledger(title, message, url):
+        channel = "ledger"
     else:
         tok, usr = _keychain("pushover-token"), _keychain("pushover-user-key")
         if tok and usr:
