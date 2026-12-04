@@ -23,7 +23,9 @@ const DROP = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1[ \t\r\n\f]*>/
 
 /** HTML or XML as tag and attribute names only: no text, no attribute values. */
 export function shapeHtml(raw: unknown, maxLines = 300, maxChars = 12000): string {
-  const text = String(raw ?? '').slice(0, 1_000_000).replace(DROP, '');
+  // Drop comments and script/style bodies until nothing changes, so a removal cannot splice a new one together.
+  let text = String(raw ?? '').slice(0, 1_000_000);
+  for (let prev = ''; prev !== text; ) { prev = text; text = text.replace(DROP, ''); }
   const lines: string[] = [];
   const seen = new Map<string, number>();
   let depth = 0;
