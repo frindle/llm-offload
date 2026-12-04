@@ -292,6 +292,40 @@ def bloom_manager(m, want, cfg, s):
     return r
 
 
+# `darkbloom cluster status` exit codes (Darkbloom docs/provider/cli-reference.md, "darkbloom cluster status").
+# Docs: 3 covers loading/not_serving/unknown; with no JSON we cannot tell them apart, so 3 -> not_serving.
+RC_STATE = {0: "serving", 3: "not_serving", 4: "stopped", 5: "other_mac_away", 6: "not_paired", 7: "pairing_unreadable"}
+# States where this Mac may be in a pair: never act as if unpaired when we cannot read it (7).
+PAIRED_STATES = ("serving", "loading", "not_serving", "stopped", "other_mac_away", "pairing_unreadable")
+# States where a `cluster stop --local-only` is still needed to hand the Mac back.
+LOCAL_STOP_STATES = ("serving", "loading", "not_serving", "other_mac_away", "pairing_unreadable")
+
+
+def _reloading(st):
+    """Darkbloom's own {"state": "unknown"} with exit 3: the docs show it while the pair reloads."""
+    return st.get("state") == "unknown" and st.get("_rc") == 3
+
+
+def needs_local_stop(st):
+    return st.get("state") in LOCAL_STOP_STATES or _reloading(st)
+
+
+def wait_fails_fast(st):
+    """While waiting for serving: a readable stopped/unpaired state ends the wait early.
+    Exit 3 with no JSON may still be loading, so it never does."""
+    return (st.get("state") in ("stopped", "not_serving", "other_mac_away", "not_paired")
+            and st.get("detail") != "from exit status 3")
+
+
+def may_be_paired(st):
+    """True/False from a readable state; None when the Mac or its status could not be read."""
+    if st.get("state") in PAIRED_STATES or _reloading(st):
+        return True
+    if st.get("state") == "not_paired":
+        return False
+    return None
+
+
 def cluster_status(m):
     """-> dict from `darkbloom cluster status --json` plus '_rc'; {'state': 'unreachable'} when the Mac is."""
     rc, out, err = run_on(m, PATH_FIX + _darkbloom(m) + " cluster status --json 2>/dev/null; echo \"__rc=$?\"", 60)
@@ -310,6 +344,8 @@ def cluster_status(m):
         if not isinstance(d, dict):
             raise ValueError
     except ValueError:
+        if code in RC_STATE:     # no usable JSON: Darkbloom's documented exit status still says the state
+            return {"state": RC_STATE[code], "_rc": code, "detail": "from exit status %d" % code}
         return {"state": "unknown", "_rc": code, "detail": "unreadable cluster status"}
     d["_rc"] = code
     return d
@@ -489,7 +525,7 @@ def solo_steps(cfg, s, why):
         res.append(("cluster stop (leader)", rc == 0, (out or err)[-120:]))
         for m in (L, F):
             st = cluster_status(m)
-            if st.get("state") in ("serving", "loading"):
+            if needs_local_stop(st):
                 rc, out, err = run_on(m, PATH_FIX + _darkbloom(m) + " cluster stop --local-only 2>&1", int(cfg["step_timeout_s"]))
                 res.append(("cluster stop --local-only (%s)" % m["name"], rc == 0, (out or err)[-120:]))
     for name, hook in sorted(DOWN_HOOKS.items()):
@@ -576,7 +612,7 @@ def do_big(cfg, model, apply):
             st = cluster_status(L)
             if st.get("state") == "serving":
                 break
-            if st.get("state") in ("stopped", "not_serving", "other_mac_away", "not_paired") and time.time() > end - float(cfg["serve_timeout_s"]) + 60:
+            if wait_fails_fast(st) and time.time() > end - float(cfg["serve_timeout_s"]) + 60:
                 return fail("wait serving", "leader state %s" % st.get("state"))
             if time.time() > end:
                 return fail("wait serving", "timeout, last state %s" % st.get("state"))
@@ -841,6 +877,7 @@ def do_status(cfg):
             problems.append("%s: %s" % (m["name"], cs.get("state")))
         serving += cs.get("state") == "serving"
         loading += cs.get("state") == "loading"
+        d["macs"][m["name"]]["paired"] = may_be_paired(cs)
         if bm.get("ok") is False:
             problems.append("%s: manager unreadable (%s)" % (m["name"], bm.get("refused")))
         elif bm.get("manager_on"):

@@ -6,10 +6,9 @@
 #   darkbloom-apply-wide-models.sh --models "gemma-4-26b-qat-4bit,Foo-Model"      # dry run (plan only)
 #   darkbloom-apply-wide-models.sh --models "..." --apply                         # do it
 #   darkbloom-apply-wide-models.sh --rollback                                     # restore the last snapshot
-#   darkbloom-apply-wide-models.sh --pair-config [--apply]                        # only normalise provider.toml for the pair
-#                                    (slots=2, idle_timeout_mins=0, preload_models canonical case); dry run by default
 # NOTE (2026-10-08): the queue now widens/narrows automatically (bloom_control.py hold = pair ONLY while
-# the queue has work). This script remains for manual one-off widening and for --pair-config.
+# the queue has work). This script remains for manual one-off widening.
+# --pair-config is retired: provider.toml model settings belong to BloomGauge (it refuses, exit 2).
 #
 # What --apply does:
 #   1. REFUSES if any queue job is running (or the queue state is unreadable). Pending jobs only warn
@@ -198,9 +197,11 @@ def main():
     ap.add_argument("--rollback", action="store_true")
     ap.add_argument("--force-pending", action="store_true")
     ap.add_argument("--pair-config", action="store_true",
-                    help="show (dry run) / write (--apply) ONLY the provider.toml normalisation the queue's pair "
-                         "needs: max_model_slots=2, idle_timeout_mins=0, preload_models=[pair, canonical case]")
+                    help="retired: refuses and exits 2")
     a = ap.parse_args()
+    if a.pair_config:
+        say("provider.toml model settings belong to BloomGauge; --pair-config is retired")
+        return 2
     if (a.apply or a.rollback) and not E("DBAPPLY_BIN") and E("DARKBLOOM_BY_OWNER") != "1":
         say("REFUSED: retired: BloomGauge runs Darkbloom and the queue's BloomGauge control picks models; a hand-run darkbloom/BloomGauge change fights it and spends BloomGauge's hourly change budget. The owner only: DARKBLOOM_BY_OWNER=1")
         return 2
@@ -222,21 +223,6 @@ def main():
             say("no snapshot found at %s" % p)
             return 1
         return rollback(snap["enabled_models"], PAIR, "requested") if qj is not None else 1
-    if a.pair_config:
-        sys.path.insert(0, str(H / "bin"))
-        import bloom_control as bc
-        new, changes = bc.desired_toml(TOML.read_text(), PAIR)
-        say("provider.toml normalisation for the pair %s:" % PAIR)
-        for c in changes or ["(already normalised)"]:
-            say("  " + c)
-        if not a.apply or not changes:
-            say("DRY RUN: nothing changed." if changes else "nothing to do.")
-            return 0
-        snap = snapshot()
-        TOML.write_text(new)
-        say("WROTE provider.toml (snapshot %s). Takes effect at the next `darkbloom start` "
-            "(bloom_control hold does that)." % snap)
-        return 0
     extra = [m.strip() for m in a.models.split(",") if m.strip()]
     if not extra:
         say("pass --models 'A,B,...' (the extra models to serve); nothing to do")

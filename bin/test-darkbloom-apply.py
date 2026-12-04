@@ -116,6 +116,14 @@ w = W()
 r = w.run("--apply")
 check("no --models: nothing done", r.returncode == 1 and w.starts() == [], w.out)
 w.close()
+w = W()
+before = w.toml.read_text()
+for extra in ([], ["--apply"]):
+    r = w.run("--pair-config", *extra)
+    check("--pair-config %s: refused (exit 2) with the retirement line, nothing written or started" % " ".join(extra),
+          r.returncode == 2 and "--pair-config is retired" in w.out and w.toml.read_text() == before and w.starts() == [], (r.returncode, w.out))
+w.close()
+check("the script no longer writes provider.toml", "TOML.write_text" not in SH.read_text())
 check("the script feeds its program WITHOUT a heredoc (a >512B heredoc deadlocks bash 5.3 when macOS shrinks pipes to 512B)",
       "<<'PY'" not in SH.read_text() and "#@@PYBODY@@" in SH.read_text())
 print("ALL PASS" if not FAILS else "FAILED %s" % FAILS)
