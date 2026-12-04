@@ -51,7 +51,12 @@ class FakeIntake:
 
 m.gh = fake_gh
 m._intake = lambda: FakeIntake
-m.pick_model = lambda models: "m1"
+def _pick(cfg, st=None, tried=()):
+    left = [x for x in ("m1",) if x not in tried]
+    return (left[0] if left else None), {"served": ["m1"], "picked_from": "config" if left else None, "no_profile": [], "untried_served": left, "reason": None}
+
+
+m.pick_model = _pick
 m.log = lambda msg: None
 ISSUES = {}
 m.search_issues = lambda owner, label: ISSUES.get(label, {})
@@ -169,7 +174,7 @@ def pr(repo, n, rec, checkout=None):
     return "https://github.com/frindle/priv/pull/12"
 m.open_draft_pr = pr
 real_status = m.set_status
-m.set_status = lambda repo, n, word, label, extra=None: (order.append(word), real_status(repo, n, word, label, extra))
+m.set_status = lambda repo, n, word, label, extra=None, detail=None: (order.append(word), real_status(repo, n, word, label, extra, detail))
 GH.clear()
 run_main(); run_main()
 check("PR failing: no 'awaiting review', no local-review", not any("local-review" in json.dumps(c) for c in GH) and "passed checks, awaiting review" not in comments(), str(GH))
@@ -198,18 +203,18 @@ opens = []
 m.open_draft_pr = lambda *a, **k: opens.append(1) or "https://github.com/frindle/priv/pull/3"
 m.set_status = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gh down"))
 run_main()
-m.set_status = lambda repo, n, word, label, extra=None: real_status(repo, n, word, label, extra)
+m.set_status = lambda repo, n, word, label, extra=None, detail=None: real_status(repo, n, word, label, extra, detail)
 run_main()
 check("PR exists, comment retried without a second PR", len(opens) == 1 and m.load_state()["jobs"]["frindle/priv#13"]["status"] == "passed")
 reset(issues=[14])
 run_main()
 OUTCOME["job1"] = "failed"
 GH.clear(); run_main()
-check("failed job: 'failed', local-failed, notified", comments() == ["failed"] and len(notes()) == 1)
+check("failed job (its only model tried): 'failed' + tried names, local-failed, notified", comments() == ["failed\n\ntried: m1"] and len(notes()) == 1, str(comments()))
 
 # 4. WAIT episodes
 reset(issues=[15])
-m.pick_model = lambda models: None
+m.pick_model = lambda cfg, st=None, tried=(): (None, {"served": [], "picked_from": None, "no_profile": [], "untried_served": [], "reason": "no served model"})
 run_main()
 st = m.load_state()
 check("WAIT starts an episode, no notification", st["wait_since"] and not notes())
@@ -217,7 +222,7 @@ st["wait_since"] = time.time() - 3 * 3600
 m.save_state(st)
 run_main(); run_main()
 check("WAIT over 2 h: notified once", len(notes()) == 1, str(notes()))
-m.pick_model = lambda models: "m1"
+m.pick_model = _pick
 run_main()
 check("WAIT cleared: notified once more and the episode closed", len(notes()) == 2 and m.load_state()["wait_since"] is None, str(notes()))
 run_main()
@@ -245,18 +250,18 @@ check("label created before the first edit", GH.index(mk[0]) < first_edit)
 def status():
     p = T / "home" / "status.json"
     return json.loads(p.read_text()), stat.S_IMODE(p.stat().st_mode)
-KEYS = {"ts", "result", "wait_since", "model", "accepted_today", "daily_cap", "jobs_by_status", "last_error", "intake"}
+KEYS = {"ts", "result", "wait_since", "model", "accepted_today", "daily_cap", "jobs_by_status", "last_error", "intake", "served", "picked_from", "served_no_profile", "issues"}
 reset(issues=[40])
 run_main()
 d, mode = status()
 check("status ok: keys, mode 0600, model, counts, intake passthrough", set(d) == KEYS and mode == 0o600 and d["result"] == "ok" and d["model"] == "m1"
       and d["accepted_today"] == 1 and d["daily_cap"] == 5 and d["jobs_by_status"] == {"queued": 1} and d["intake"]["mode"] == "dry"
       and d["last_error"] is None and isinstance(d["ts"], float), str(d))
-m.pick_model = lambda models: None
+m.pick_model = lambda cfg, st=None, tried=(): (None, {"served": [], "picked_from": None, "no_profile": [], "untried_served": [], "reason": "no served model"})
 run_main()
 d, _ = status()
 check("status wait: result wait, wait_since set, model null", d["result"] == "wait" and d["model"] is None and isinstance(d["wait_since"], float) and set(d) == KEYS, str(d))
-m.pick_model = lambda models: "m1"
+m.pick_model = _pick
 reset(issues=[41])
 SUBMIT[:] = [(None, False)]
 run_main()
@@ -315,7 +320,7 @@ check("final failure with gh down: failed-pending, no notification", st["jobs"][
 m.gh = fake_gh
 GH.clear(); run_main()
 st = m.load_state()
-check("failed write retried: failed, comment, one notification", st["jobs"]["frindle/priv#61"]["status"] == "failed" and comments() == ["failed"] and len(notes()) == 1)
+check("failed write retried: failed, comment, one notification", st["jobs"]["frindle/priv#61"]["status"] == "failed" and comments() == ["failed\n\ntried: m1"] and len(notes()) == 1)
 reset(issues=[62])
 SUBMIT[:] = [(None, "paused")]
 run_main()

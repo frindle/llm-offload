@@ -46,6 +46,11 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:    # the live settings file (QUEUE_ENV_FILE, written by the Settings page); without it the plain environment
+    import queue_config as _QC
+except ImportError:  # pragma: no cover - queue_config sits next to this file in every install
+    _QC = None
+
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 MODEL = "claude-sonnet-5-5"
@@ -80,13 +85,19 @@ def _check_model(name, var):
     return name
 
 
+def _setting(name, env=None):
+    """A setting: from the given mapping, else the settings file (QUEUE_ENV_FILE) then the environment."""
+    if env is not None:
+        return env.get(name)
+    return _QC.env_setting(name) if _QC else os.environ.get(name)
+
+
 def pick_model(env=None):
-    return _check_model(((env if env is not None else os.environ).get("PROMPT_PAID_MODEL") or "").strip() or MODEL,
-                        "PROMPT_PAID_MODEL")
+    return _check_model((_setting("PROMPT_PAID_MODEL", env) or "").strip() or MODEL, "PROMPT_PAID_MODEL")
 
 
 def pick_shadow(env=None):
-    n = ((env if env is not None else os.environ).get("PROMPT_PAID_SHADOW_MODEL") or "").strip()
+    n = (_setting("PROMPT_PAID_SHADOW_MODEL", env) or "").strip()
     return _check_model(n, "PROMPT_PAID_SHADOW_MODEL") if n else ""
 
 
@@ -112,13 +123,13 @@ def usd(model, tin, tout):
 
 
 def allowed_apps():
-    return {a.strip() for a in (os.environ.get("PROMPT_PAID_APPS") or "").split(",") if a.strip()}
+    return {a.strip() for a in (_setting("PROMPT_PAID_APPS") or "").split(",") if a.strip()}
 
 
 def _float_env(name, default):
     """A cap from the env: unset or empty = default; set but unparsable, negative or not finite = 0 (fail closed: no
     paid call until the setting is fixed)."""
-    raw = (os.environ.get(name) or "").strip()
+    raw = (_setting(name) or "").strip()
     if not raw:
         return default
     try:
@@ -137,7 +148,17 @@ def ledger_dir():
 
 
 def read_key():
-    """The API key, or "" (never raises, never logs). A key file readable by group/other is refused."""
+    """The API key, or "" (never raises, never logs). Order: an ANTHROPIC_API_KEY line in the settings file (QUEUE_ENV_FILE,
+    what the Settings page writes; present but empty = no key, whatever the key file or the environment say), then the 0600
+    key file, then the environment. A key file readable by group/other is refused."""
+    try:
+        d, unreadable = _QC.env_file_read() if _QC else ({}, False)
+    except Exception:  # noqa: BLE001
+        d, unreadable = {}, True
+    if "ANTHROPIC_API_KEY" in d:
+        return (d["ANTHROPIC_API_KEY"] or "").strip()
+    if unreadable:   # the settings file exists but cannot be read: a Clear may be in it, fail closed
+        return ""
     f = (os.environ.get("PROMPT_PAID_KEY_FILE") or "").strip() or KEY_FILE_DEFAULT
     try:
         p = Path(f).expanduser()

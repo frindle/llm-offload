@@ -108,7 +108,7 @@ def _read_local():
     try:
         rec = json.loads(LOCAL_JSON.read_text())
     except OSError:
-        if not (os.environ.get("DARKBLOOM_API_KEY") or os.environ.get("DARKBLOOM_BASE_URL")):
+        if not (queue_config.darkbloom_setting("DARKBLOOM_API_KEY") or queue_config.darkbloom_setting("DARKBLOOM_BASE_URL")):
             raise
         rec = {}
     return queue_config.darkbloom_apply_env(rec, v1=True)

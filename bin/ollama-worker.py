@@ -3433,7 +3433,7 @@ def _darkbloom_known_host(host):
     h = str(host or "").rstrip("/")
     if h.endswith("/v1"):
         h = h[:-3]
-    env = (os.environ.get("DARKBLOOM_BASE_URL") or "").rstrip("/")
+    env = (queue_config.darkbloom_setting("DARKBLOOM_BASE_URL") or "").rstrip("/")
     if env.endswith("/v1"):
         env = env[:-3]
     return bool(h) and (h in _DARKBLOOM_LOCAL_HOSTS or (bool(env) and h == env) or queue_config.is_darkbloom_host(h))
@@ -3487,7 +3487,7 @@ def _darkbloom_key_rotated_retry(host, state, sleep=time.sleep, clock=time.monot
 
 def _darkbloom_key_rotated_retry_legacy(host, state, sleep=time.sleep, clock=time.monotonic):
     try:
-        if (os.environ.get("DARKBLOOM_API_KEY") or "").strip():
+        if (queue_config.darkbloom_setting("DARKBLOOM_API_KEY") or "").strip():
             return False                      # a key from the environment cannot rotate under us: a 401 is a bad key
         if not _darkbloom_401_retry_enabled() or state.get("k401", 0) >= 1:
             return False

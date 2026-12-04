@@ -1,0 +1,4 @@
+Hello Jane, your refund of $12.50 for order 123456 was sent to jane@example.com.
+See https://example.com/orders/000 for details.
+
+Total 1,234.00 due 2026-01-31. Call 000-000-0000.

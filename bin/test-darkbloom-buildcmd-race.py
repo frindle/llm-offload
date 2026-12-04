@@ -52,7 +52,7 @@ q.DARKBLOOM_STICKY_S = 0.0                            # isolate _is_darkbloom_ho
 q._DARKBLOOM_LAST_URL[0] = None                       # (a) fresh daemon, first build lands in the restart window
 q._darkbloom_record = lambda: {}
 chk("fresh process + EMPTY local.json: the fixed local endpoint alone still means Darkbloom",
-    api_of(q._build_cmd(dict(job), q.DARKBLOOM_DEFAULT_BASE)) == "openai")
+    api_of(q._build_cmd(dict(job), q._darkbloom_default_base())) == "openai")
 ALT = "http://127.0.0.1:8001"                         # (b) a non-default base_url seen once, then the file empties
 q._darkbloom_record = lambda: {"api_key": "k", "base_url": ALT + "/v1"}
 chk("non-default base_url, good read: --api openai", api_of(q._build_cmd(dict(job), ALT)) == "openai")

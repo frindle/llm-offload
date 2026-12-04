@@ -5,8 +5,12 @@
 status is ready, partial, off or error. build() is pure: it takes zero-argument callables and never raises.
 A source that raises becomes an error card (only the exception class name is shown). Keys, tokens and passwords
 are never carried: build() copies a fixed set of fields and turns every key-like field into a yes/no."""
+import re
 import urllib.parse
+from datetime import datetime
 
+RECENT_ROWS = 15
+_LOG_ID = re.compile(r"ca-[0-9]{14}-[0-9]{1,10}")
 IDS = ("local", "darkbloom", "paid", "api_calls")
 
 
@@ -26,6 +30,27 @@ def _safe_url(u):
         return _s((p.scheme + "://" if p.scheme else "") + host + p.path.rstrip("/"))
     except ValueError:
         return ""
+
+
+def paid_recent(text, n=RECENT_ROWS):
+    """The last n rows (newest first) of prompt_paid's ledger text: utc time, job id, app, in tokens, out tokens, cost,
+    model, role, optional R. Malformed lines are skipped, never fatal."""
+    rows = []
+    for ln in str(text or "").splitlines():
+        c = ln.rstrip("\r").split("\t")
+        try:
+            if len(c) < 6:
+                raise ValueError("short row")
+            datetime.strptime(c[0], "%Y-%m-%dT%H:%M:%SZ")
+            tin, tout, cost = int(c[3]), int(c[4]), float(c[5])
+            if tin < 0 or tout < 0 or not 0 <= cost < 1e12:
+                raise ValueError("bad number")
+        except ValueError:
+            continue
+        rows.append({"time": c[0], "job": _s(c[1], 80), "app": _s(c[2], 60), "in_tokens": tin, "out_tokens": tout,
+                     "cost_usd": cost, "model": _s(c[6], 80) if len(c) > 6 else "",
+                     "role": _s(c[7], 20) if len(c) > 7 else "", "reserved": len(c) > 8 and c[8] == "R"})
+    return rows[-n:][::-1]
 
 
 def _local(src):
@@ -87,7 +112,12 @@ def _paid(src):
               "shadow_model": _s(src.get("shadow"), 80), "day_cap_usd": _num(caps[0]), "month_cap_usd": _num(caps[1]),
               "day_usd": _num(b.get("day_usd")), "month_usd": _num(b.get("month_usd")),
               "calls_today": int(_num(b.get("calls_today"))), "calls_month": int(_num(b.get("calls_month"))),
-              "month_usd_by_model": {_s(k, 80): _num(v) for k, v in (b.get("month_usd_by_model") or {}).items()}}
+              "month_usd_by_model": {_s(k, 80): _num(v) for k, v in (b.get("month_usd_by_model") or {}).items()},
+              "recent": [{"time": _s(r.get("time"), 24), "job": _s(r.get("job"), 80), "app": _s(r.get("app"), 60),
+                          "in_tokens": int(_num(r.get("in_tokens"))), "out_tokens": int(_num(r.get("out_tokens"))),
+                          "cost_usd": _num(r.get("cost_usd")), "model": _s(r.get("model"), 80),
+                          "role": _s(r.get("role"), 20), "reserved": bool(r.get("reserved"))}
+                         for r in (src.get("recent") or [])[:RECENT_ROWS] if isinstance(r, dict)]}
     if not key:
         return "off", "no key set", detail
     if not apps:
@@ -103,6 +133,15 @@ def _api_calls(src):
               isinstance(m.get("cap_usd"), (int, float)) and not isinstance(m.get("cap_usd"), bool) else None,
               "today_calls": int(_num(t.get("calls"))), "today_cost_usd": _num(t.get("cost_usd")),
               "running": len(src.get("running") or [])}
+    runs = [c for c in list(src.get("running") or []) + list(src.get("recent") or []) if isinstance(c, dict)]
+    runs.sort(key=lambda c: _num(c.get("started")), reverse=True)
+    detail["recent"] = [{"started": _num(c.get("started")), "name": _s(c.get("name") or c.get("id"), 80),
+                         "model": _s(c.get("model"), 64), "status": _s(c.get("state"), 20),
+                         "cost_usd": c.get("cost_usd") if isinstance(c.get("cost_usd"), (int, float)) else None,
+                         "tokens": int(sum(_num(c.get(k)) for k in ("input_tokens", "output_tokens", "cache_read_tokens"))),
+                         "log_url": "/api/api-calls/%s/log" % c["id"]
+                         if isinstance(c.get("id"), str) and _LOG_ID.fullmatch(c["id"]) else None}
+                        for c in runs[:RECENT_ROWS]]
     if n > 0:
         return "ready", "%d call%s this month" % (n, "" if n == 1 else "s"), detail
     return "off", "no calls this month", detail
@@ -172,6 +211,9 @@ PAGE_HTML = r"""<!doctype html>
   dd { margin: 0; overflow-wrap: anywhere; }
   .sub { font-weight: 600; font-size: .85rem; margin-top: 6px; }
   .err { color: var(--bad); }
+  table { border-collapse: collapse; font-size: .8rem; width: 100%; display: block; overflow-x: auto; }
+  th, td { text-align: left; padding: 2px 8px 2px 0; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
 </style></head>
 <body>
 <div class="wrap">
@@ -179,6 +221,7 @@ PAGE_HTML = r"""<!doctype html>
   <h1>Providers</h1>
   <a href="/">Queue &rarr;</a>
   <a href="/board">Board &rarr;</a>
+  <a href="/settings">Settings &rarr;</a>
   <span class="upd" id="upd">loading&hellip;</span>
 </header>
 <div class="grid" id="cards"></div>
@@ -194,6 +237,23 @@ function dl(rows) {
   for (const [k, v] of rows) { d.append(el('dt', null, k), el('dd', null, v)); }
   return d;
 }
+function table(head, rows) {
+  const t = el('table'); const hr = el('tr');
+  for (const h of head) hr.append(el('th', null, h));
+  t.append(hr);
+  for (const cells of rows) {
+    const tr = el('tr');
+    for (const c of cells) {
+      const td = el('td');
+      if (c && typeof c === 'object') { const a = el('a', null, c.text); a.href = c.href; td.append(a); }
+      else td.textContent = c == null ? '' : String(c);
+      tr.append(td);
+    }
+    t.append(tr);
+  }
+  return t;
+}
+const tokTxt = v => Number(v || 0).toLocaleString();
 const RENDER = {
   local: (c, d) => {
     if (!d.hosts.length) { c.append(el('div', 'why', 'No hosts configured.')); return; }
@@ -220,11 +280,25 @@ const RENDER = {
                  ['today', usd(d.day_usd) + ' of ' + usd(d.day_cap_usd) + ', ' + d.calls_today + ' calls'],
                  ['month', usd(d.month_usd) + ' of ' + usd(d.month_cap_usd) + ', ' + d.calls_month + ' calls'],
                  ['month by model', by || 'none']]));
+    c.append(el('div', 'sub', 'recent paid calls'));
+    const rs = d.recent || [];
+    if (!rs.length) { c.append(el('div', 'why', 'none yet')); return; }
+    c.append(table(['time (UTC)', 'job', 'app', 'in', 'out', 'cost', 'model', 'role'],
+      rs.map(r => [r.time, {text: r.job, href: '/api/jobs/' + encodeURIComponent(r.job) + '/livelog'}, r.app,
+                   tokTxt(r.in_tokens), tokTxt(r.out_tokens), '$' + Number(r.cost_usd).toFixed(4), r.model,
+                   r.role + (r.reserved ? ' (reserved)' : '')])));
   },
   api_calls: (c, d) => {
     c.append(dl([['month spent', usd(d.month_spent_usd) + (d.month_cap_usd != null ? ' of ' + usd(d.month_cap_usd) : '')],
                  ['month calls', String(d.month_calls)], ['today', d.today_calls + ' calls, ' + usd(d.today_cost_usd)],
                  ['running now', String(d.running)]]));
+    c.append(el('div', 'sub', 'recent runs'));
+    const rs = d.recent || [];
+    if (!rs.length) { c.append(el('div', 'why', 'none yet')); return; }
+    c.append(table(['time', 'name', 'model', 'status', 'cost', 'tokens', 'log'],
+      rs.map(r => [r.started ? new Date(r.started * 1000).toLocaleString() : '', r.name, r.model, r.status,
+                   r.cost_usd == null ? '' : '$' + Number(r.cost_usd).toFixed(3), tokTxt(r.tokens),
+                   r.log_url ? {text: 'log', href: r.log_url} : ''])));
   },
 };
 let lastOk = 0;

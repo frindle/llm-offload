@@ -5607,8 +5607,9 @@ def _darkbloom_record():
 # 27de99a9d14c, 1977f33a6919, 759f2ebc2ea1, edf9e823be47 crashed there on a pull).
 # An api_key-bearing record IS the local endpoint being on; its address is the
 # fixed local port. Same rule as darkbloom_chat.base_from_record.
-DARKBLOOM_DEFAULT_BASE = queue_config.get_str("darkbloom.base_url", "http://127.0.0.1:8000",
-                                              env="DARKBLOOM_BASE_URL").rstrip("/")
+def _darkbloom_default_base():
+    """Read live (not at import): a base cleared on the Settings page must not come back from the container env."""
+    return queue_config.darkbloom_default_base()
 # The big-memory ("studio") host's native Ollama. Loopback is the real meaning when the queue
 # runs on that host; a queue running elsewhere sets ollama.studio_url (env OLLAMA_STUDIO_URL).
 STUDIO_OLLAMA_URL = queue_config.get_str("ollama.studio_url", "http://127.0.0.1:11434",
@@ -5621,7 +5622,7 @@ def _darkbloom_base_from_record(rec):
     rec = rec if isinstance(rec, dict) else {}
     base = str(rec.get("base_url") or "").strip().rstrip("/")
     if not base and rec.get("api_key"):
-        base = DARKBLOOM_DEFAULT_BASE
+        base = _darkbloom_default_base()
     if base.endswith("/v1"):
         base = base[:-3]
     return base if base.startswith("http") else None
@@ -5723,7 +5724,7 @@ def _is_darkbloom_host(host_url):
     a good read, but _build_cmd re-read an empty file, concluded 'not Darkbloom', and
     launched the worker WITHOUT --api openai -- the worker then tried to pull a
     Darkbloom-only model on 'Ollama' host :8000 (psc-C10-a465e147cf00, 2026-10-13,
-    reason=crashed). So the fixed local endpoint (DARKBLOOM_DEFAULT_BASE) and the last
+    reason=crashed). So the fixed local endpoint (_darkbloom_default_base()) and the last
     URL a good read returned also count."""
     h = str(host_url or "").rstrip("/")
     if h.endswith("/v1"):
@@ -5733,7 +5734,7 @@ def _is_darkbloom_host(host_url):
     cur = _darkbloom_url()
     if cur:
         _DARKBLOOM_LAST_URL[0] = cur
-    return h in {u for u in (cur, _DARKBLOOM_LAST_URL[0], DARKBLOOM_DEFAULT_BASE) if u}
+    return h in {u for u in (cur, _DARKBLOOM_LAST_URL[0], _darkbloom_default_base()) if u}
 
 
 DARKBLOOM_PROVIDER_TOML = Path.home() / ".config" / "darkbloom" / "provider.toml"
@@ -18333,7 +18334,8 @@ def cmd_run(args):
                     _crl = _route_lane(chosen)
                     if _crl:                       # the worker reads its Darkbloom endpoint from these (queue_config)
                         job["model_used"] = _approved_model if _extra_lane_route(chosen) else _crl.get("model")   # what the lane really serves (may be a listed substitute)
-                        _env.update({"DARKBLOOM_BASE_URL": _crl["base"], "DARKBLOOM_API_KEY": str(_crl["api_key"] or "")})
+                        _env.update({"DARKBLOOM_BASE_URL": _crl["base"], "DARKBLOOM_API_KEY": str(_crl["api_key"] or ""),
+                                     "DARKBLOOM_LANE_FROM_ENV": "1"})     # this lane's address, not the Settings file's
                         if _extra_lane_route(chosen):   # that Mac's key, not the queue Mac's own agent key
                             _env["DARKBLOOM_KEY_FROM_ENV"] = "1"
                     proc = subprocess.Popen(cmd, cwd=job["cwd"], stdout=logf,
@@ -18528,7 +18530,7 @@ def _self_test():
     _hermetic_dir = _tf_h.mkdtemp(prefix="oq-selftest-darkbloom-")
     DARKBLOOM_LOCAL_JSON = Path(_hermetic_dir) / "local.json"
     DARKBLOOM_LOCAL_JSON.write_text(json.dumps({"api_key": "selftest-fixture-key",
-                                                "base_url": DARKBLOOM_DEFAULT_BASE}))
+                                                "base_url": _darkbloom_default_base()}))
     _DARKBLOOM_URL_GOOD[0], _DARKBLOOM_URL_GOOD[1] = None, 0.0
 
     def check(name, got, want):

@@ -18,6 +18,9 @@ services:
       - ${QUEUE_APPDATA}/dispatch-worktrees:/home/queue/dispatch-worktrees                          # job worktrees (large)
       - ${QUEUE_APPDATA}/logs:/home/queue/Library/Logs                                              # API and supervisord logs
       - ${QUEUE_APPDATA}/config:/config:ro                                                          # config.toml
+      # The Settings page's own folder, read-write (settings.env inside; the image sets QUEUE_ENV_FILE to it). update.sh
+      # creates it 99:100, mode 0700, before compose up. The compose .env above is never mounted into the container.
+      - ${QUEUE_APPDATA}/settings:/home/queue/settings
     networks:
       lan:
         ipv4_address: ${QUEUE_IP:?set QUEUE_IP in .env}

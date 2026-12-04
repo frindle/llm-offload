@@ -287,6 +287,8 @@ test_served_helpers.py
 test_watcher_git_timeout.py
 test_watcher_needsinfo.py
 test_queue_config.py
+test_env_setting.py
+test_settings_processes.py
 test_queue_lanes.py
 test_queue_lanes_wiring.py
 test_queue_size.py

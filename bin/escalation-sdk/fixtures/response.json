@@ -1,0 +1,2 @@
+{"user": {"id": 12345, "email": "jane@example.com", "tags": ["a", "b"], "active": true, "plan": null},
+ "items": [{"sku": "000-1", "price": 12.5}, {"sku": "000-2", "price": 3}], "total": 15.5, "ok": "yes"}

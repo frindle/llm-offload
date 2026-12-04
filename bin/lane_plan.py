@@ -46,7 +46,7 @@ SCHEMA = 1
 DARKBLOOM_LANE = "studio-db"          # alias kept: gate env GATE_REGATE_HOST uses it
 BONSAI_LANE = "bonsai"
 DEFAULT_MODEL = os.environ.get("DARKBLOOM_DEFAULT_MODEL", "qwen3.6-35b-a3b-vl-mtp-mxfp8")
-DEFAULT_BASE = queue_config.get_str("darkbloom.base_url", "http://127.0.0.1:8000", env="DARKBLOOM_BASE_URL").rstrip("/")
+DEFAULT_BASE = queue_config.darkbloom_default_base()   # at import; norm_url callers below ask again, so a Settings change is live
 DISABLE_FILE = Path(os.path.expanduser("~/.ollama-dispatch/lane-plan.disabled"))
 _SECRET_FIELD_RE = re.compile(r"(^|_)(api_?key|secret|token|password|bearer)(_|$)", re.I)
 
@@ -246,7 +246,7 @@ def base_from_record(rec, default=None):
     rec = rec if isinstance(rec, dict) else {}
     b = norm_url(rec.get("base_url"))
     if not b and rec.get("api_key"):
-        b = norm_url(default or DEFAULT_BASE)
+        b = norm_url(default or queue_config.darkbloom_default_base())
     return b or None
 
 
@@ -391,7 +391,7 @@ def take_snapshot(prev=None, now=None, sources=None, sticky_s=None, pid_alive=No
     st, rec = _json_obj(src.local_json)
     if st == "ok":
         rec = queue_config.darkbloom_apply_env(rec)          # env DARKBLOOM_BASE_URL / DARKBLOOM_API_KEY laid over (no-op unset)
-    elif st == "missing" and (os.environ.get("DARKBLOOM_API_KEY") or os.environ.get("DARKBLOOM_BASE_URL")):
+    elif st == "missing" and (queue_config.env_setting("DARKBLOOM_API_KEY") or queue_config.env_setting("DARKBLOOM_BASE_URL")):
         st, rec = "ok", queue_config.darkbloom_apply_env({})   # container: no vendor file, the environment names the endpoint
 
     def last_good(why):

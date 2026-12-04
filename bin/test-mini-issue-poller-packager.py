@@ -192,7 +192,7 @@ check("success: description via stdin, --file/--fn passed, coder is text only", 
       and "wrong total" in s["stdin"] and "--model" in s["args"])
 
 # --- full tick: failure shows only the status words
-P.set_status = lambda repo, n, word, label: writes.append((n, word, label))
+P.set_status = lambda repo, n, word, label, extra=None, detail=None: writes.append((n, word, label))
 writes = []
 cfg(packager="on", packager_judge="claude-api:haiku", owner="frindle", label="local-fix", daily_cap=5, models=["m1"], retry_gap_s=0,
     owner_repos=False, repos={"frindle/pub": RC})

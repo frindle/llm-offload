@@ -1294,7 +1294,7 @@ def llm_upstream():
     try:
         txt = _local_json_path().read_text()
     except OSError:
-        if not (os.environ.get("DARKBLOOM_API_KEY") or os.environ.get("DARKBLOOM_BASE_URL")):
+        if not (queue_config.env_setting("DARKBLOOM_API_KEY") or queue_config.env_setting("DARKBLOOM_BASE_URL")):
             return None, None
         txt = "{}"               # no vendor file (the container): the environment names the endpoint
     try:
