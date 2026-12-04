@@ -11,8 +11,18 @@ far faster than the NVMe enclosure can (13 vs 3.7 GB/s), copied over the Thunder
         min_ram_gb <= its RAM) and that it lacks.
 
 Safety:
-  * Only adds. It never deletes, overwrites or changes a model folder that is already there; the only thing
-    it ever removes is its own staging copy when the model folder appeared by other means meanwhile.
+  * A folder that is already there is never trusted by name: its contents are checked against the source's (every
+    file's size and sha256, symlink targets, folders; hashes cached in the state file per host, remote hashing in one
+    ssh call per model, reads only). Identical = skipped ("verified identical"). A folder is replaced only after
+    its replacement fully verifies against the source, and only when ALL hold: it differs, both folders are
+    settled (nothing changed within SETTLE_S), the source side's Darkbloom lists the model and the destination's
+    does not. Both listing it and differing is a conflict: logged, nothing touched. The repair clones the folder
+    (cp -c, no data written; no clone = no repair, never a full copy), copies only the missing or different files,
+    verifies the whole staging folder, renames the old folder aside, renames the new one in, deletes the old one
+    (any failure puts the original back). Otherwise it never deletes or overwrites a model folder; the only thing
+    it removes is its own staging copy when the model folder appeared by other means meanwhile. A new copy is
+    verified by hash too before the rename. A copy that still ends in "exists" is recorded in the state file
+    ("exists"): later runs skip that (model, peer, direction) until the folder is gone.
   * A copy goes to a staging folder inside the cache (.model-pool-staging), and is renamed into place
     only once complete, so Darkbloom never sees half a model. If the folder appeared meanwhile (Darkbloom
     downloaded it), that copy wins and ours is dropped. A failed copy stays in staging and the next run
@@ -35,7 +45,7 @@ id) must sit in <cache parent>/darkbloom-cluster-models on both Studios before t
 folder is <id's last segment>-<catalog version>/ with the CDN's own manifest.json, which cannot be rebuilt
 from the pool cache, so a folder is only ever COPIED whole from another store (the pool's, or a Studio's)
 and a model no store has is reported, not made: Darkbloom's own pairing (clone-in or download on the
-leader) has to create it once. Same safety as above: only adds, staged in a sibling folder
+leader) has to create it once. Same safety as above: verified, adds or repairs only, staged in a sibling folder
 (.model-pool-store-staging, never inside the store the cluster scans) and renamed into place, tombstones
 for folders that were removed on purpose, disk floor, settle check, pair members from cluster.json.
 
@@ -52,10 +62,11 @@ cable against ~1.7 GB/s per tar stream. A copy resumes by skipping files already
 is checked file by file (sizes, symlinks) before the rename.
 
 Env overrides (tests): MPS_PEERS, MPS_STATE, MPS_LOCK, MPS_DARKBLOOM, MPS_SSH (whole ssh command, no
-options added), MPS_SETTLE_S, MPS_DISK_FLOOR_GB, MPS_STREAMS.
+options added), MPS_SETTLE_S, MPS_DISK_FLOOR_GB, MPS_STREAMS, MPS_CLONE_ANY (tests: a plain copy counts as a clone).
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -241,6 +252,17 @@ class Peer:
         rc, out, err = self.sh('find %s -type f -mmin -%d 2>/dev/null | head -1\n' % (shlex.quote(path), mins))
         return rc != 0 or bool(out.strip())
 
+    def existing(self, names):
+        """Which of these folder names exist in the peer's cache: ONE ssh call for all of them."""
+        names = [n for n in names if SAFE_DIR.fullmatch(n)]
+        if not names:
+            return set()
+        rc, out, err = self.sh("cd %s || exit 3\nfor n in %s; do [ -e \"$n\" ] && echo \"$n\"; done\nexit 0\n"
+                               % (shlex.quote(self.cache), " ".join(shlex.quote(n) for n in names)))
+        if rc != 0:
+            raise CopyError("could not list %s (exit %s)" % (self.cache, rc))
+        return {l.strip() for l in out.splitlines() if l.strip() in names}
+
     def settling(self, name):
         mins = max(1, int(SETTLE_S // 60)) if SETTLE_S > 0 else 0
         if not mins:
@@ -374,6 +396,62 @@ def _run_streams(peer, direction, src, dst, lists):
     return errs
 
 
+# A model folder can hold a snapshot that is a byte-for-byte copy of another: Darkbloom's .revision-<hash> beside local/.
+# On an APFS drive that copy is a clone and costs no space, but tar sends it and writes it out in full (45 GB extra on a
+# fresh Studio, 2026-11-30). So an exact twin stays out of the stream and is remade on the other side as a clone of the
+# snapshot it copies (cp -c on macOS, --reflink=auto elsewhere, which falls back to a plain copy).
+# $1 = model folder; prints "<twin>\t<original>" per twin. Symlinks or any difference (names, folders, bytes): no twin.
+TWIN_SH = r'''
+cd "$1/snapshots" 2>/dev/null || exit 0
+for r in .revision-*; do
+  [ -d "$r" ] && [ ! -L "$r" ] || continue
+  for s in *; do
+    [ -d "$s" ] && [ ! -L "$s" ] || continue
+    [ -z "$(find "$r" "$s" -type l -print 2>/dev/null | head -n 1)" ] || continue
+    a=$(cd "$r" && find . -type f | LC_ALL=C sort); b=$(cd "$s" && find . -type f | LC_ALL=C sort)
+    [ -n "$a" ] && [ "$a" = "$b" ] || continue
+    [ "$(cd "$r" && find . -type d | LC_ALL=C sort)" = "$(cd "$s" && find . -type d | LC_ALL=C sort)" ] || continue
+    same=1
+    while IFS= read -r f; do cmp -s "$r/$f" "$s/$f" || { same=0; break; }; done <<EOF
+$a
+EOF
+    if [ "$same" = 1 ]; then printf '%s\t%s\n' "$r" "$s"; break; fi
+  done
+done
+'''
+SAFE_SNAP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*|\.revision-[A-Za-z0-9._-]+")
+TWIN_TIMEOUT_S = 1800             # cmp reads both copies: ~40 GB for the largest pooled model
+
+
+def _sh_at(peer, here, script, timeout=CMD_TIMEOUT_S):
+    """Run a bash script here or on the peer, on stdin either way."""
+    return run(["bash", "-s"], stdin=script, timeout=timeout) if here else peer.sh(script, timeout=timeout)
+
+
+def find_twins(peer, here, folder):
+    """{twin snapshot: the snapshot it copies} in model folder `folder`; {} when unsure (the copy then sends it all)."""
+    try:
+        rc, out, _ = _sh_at(peer, here, "set -- %s\n%s" % (shlex.quote(folder), TWIN_SH), TWIN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {}
+    twins = {}
+    for line in out.splitlines() if rc == 0 else []:
+        r, _, s = line.partition("\t")
+        if SAFE_SNAP.fullmatch(r) and SAFE_SNAP.fullmatch(s) and r.startswith(".revision-") and not s.startswith("."):
+            twins[r] = s
+    return twins
+
+
+def clone_twins(peer, here, folder, twins):
+    """Remake each twin in `folder` (a staging copy) as a clone of its original. -> (0, "") or (1, why)."""
+    lines = ['cd %s/snapshots || exit 3' % shlex.quote(folder),
+             'if [ "$(uname)" = Darwin ]; then cl() { cp -cpR "$1" "$2"; }; else cl() { cp -pR --reflink=auto "$1" "$2"; }; fi']
+    for r, s in sorted(twins.items()):
+        lines.append('rm -rf %s && cl %s %s || exit 4' % (shlex.quote(r), shlex.quote(s), shlex.quote(r)))
+    rc, _, err = _sh_at(peer, here, "\n".join(lines) + "\n", TWIN_TIMEOUT_S)
+    return (0, "") if rc == 0 else (1, "could not clone %d snapshot twin(s) (exit %s: %s)" % (len(twins), rc, err.strip()[-200:]))
+
+
 def copy_tree(peer, direction, src, dst, streams=None):
     """Copy folder src to staging folder dst: pull = src on the peer, dst here; push = the other way.
     Files already in dst at full size (an earlier run that stopped) are not sent again; afterwards every source file
@@ -393,6 +471,15 @@ def copy_tree(peer, direction, src, dst, streams=None):
             have = _remote_listing(peer, dst, make=True)
         if not sfiles:
             return 1, "no files in %s" % src
+        all_files, all_links = dict(sfiles), set(slinks)
+        twins = find_twins(peer, direction == "push", src)
+        if twins:
+            under = tuple("./snapshots/%s/" % r for r in twins)
+            roots = {"./snapshots/%s" % r for r in twins}
+            keep = lambda p: p not in roots and not p.startswith(under)  # noqa: E731
+            sfiles = {p: s for p, s in sfiles.items() if keep(p)}
+            slinks = {p for p in slinks if keep(p)}
+            sdirs = {p for p in sdirs if keep(p)}
         todo = [(p, s) for p, s in sfiles.items() if have[0].get(p) != s]
         lists = _split(todo, n)
         # folders and symlinks first, in one pass of their own: two tars making the same parent folder at once
@@ -402,6 +489,11 @@ def copy_tree(peer, direction, src, dst, streams=None):
             errs = _run_streams(peer, direction, src, dst, batch if batch is lists else [batch])
             if errs:
                 return 1, "; ".join(errs)[-400:]
+        if twins:
+            rc, why = clone_twins(peer, direction == "pull", dst, twins)
+            if rc != 0:
+                return 1, why
+        sfiles, slinks = all_files, all_links
         after = _local_listing(dst) if direction == "pull" else _remote_listing(peer, dst)
         bad = sorted(p for p, s in sfiles.items() if after[0].get(p) != s) + sorted(slinks - after[1])
         if bad:
@@ -417,10 +509,246 @@ def copy_tree(peer, direction, src, dst, streams=None):
     except CopyError as e:
         return 1, str(e)
     sent, dt = sum(s for _, s in todo) / GB, max(time.time() - t0, 0.001)
-    say("    sent %.1f GB in %.0fs (%.2f GB/s, %d stream%s)%s" % (
+    say("    sent %.1f GB in %.0fs (%.2f GB/s, %d stream%s)%s%s" % (
         sent, dt, sent / dt, len(lists), "" if len(lists) == 1 else "s",
-        "" if not have[0] else ", %d file(s) already there" % (len(sfiles) - len(todo))))
+        "" if not have[0] else ", %d file(s) already there" % (len(sfiles) - len(todo)),
+        "" if not twins else ", %d snapshot twin(s) cloned, not sent" % len(twins)))
     return 0, ""
+
+
+# ------------------------------------------------------------------------------------------------ verify
+# A model folder that is already at the destination is never trusted by name: its CONTENTS are checked against the
+# source's. A manifest is {relative path: (size, sha256)} for files, {path: target} for symlinks and the set of
+# folders. Hashes are cached in the state file per host (keyed by path, size, mtime), so a file is read again only
+# when it is new or changed. Verification only reads.
+MANIFEST_TIMEOUT_S = 7200
+HASHES = {}                       # host -> folder -> {rel: [size, mtime, sha256]}; saved in the state file
+SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def local_manifest(path, host="local"):
+    """-> (files {rel: (size, sha256)}, links {rel: target}, dirs {rel}) of a folder here; unreadable = CopyError."""
+    cache = HASHES.setdefault(host, {})
+    old, new = cache.get(path) or {}, {}
+    files, links, dirs = {}, {}, set()
+
+    def boom(e):
+        raise CopyError("cannot read %s: %s" % (e.filename, e.strerror))
+    for root, ds, fs in os.walk(path, onerror=boom):
+        for n in ds + fs:
+            if n in SKIP_NAMES:
+                continue
+            p = os.path.join(root, n)
+            rel = "./" + os.path.relpath(p, path)
+            try:
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    links[rel] = os.readlink(p)
+                elif stat.S_ISDIR(st.st_mode):
+                    dirs.add(rel)
+                elif stat.S_ISREG(st.st_mode):
+                    m, ent = str(st.st_mtime_ns), old.get(rel)
+                    sha = ent[2] if ent and ent[0] == st.st_size and ent[1] == m else _sha256_file(p)
+                    files[rel] = (st.st_size, sha)
+                    new[rel] = [st.st_size, m, sha]
+            except OSError as e:
+                raise CopyError("cannot read %s: %s" % (p, e.strerror))
+    cache[path] = new
+    return files, links, dirs
+
+
+REMOTE_MANIFEST_SH = r'''
+set -o pipefail
+cd "$base" || exit 3
+if [ "$(uname)" = Darwin ]; then st() { stat -f '%z %Fm' -- "$1"; }; else st() { stat -c '%s %.9Y' -- "$1"; }; fi
+if command -v shasum >/dev/null 2>&1; then hs() { shasum -a 256 -- "$1" | cut -d' ' -f1; }; else hs() { sha256sum -- "$1" | cut -d' ' -f1; }; fi
+find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r p; do
+  case "${p##*/}" in .DS_Store) continue;; esac
+  if [ -L "$p" ]; then printf 'L\t%s\t%s\n' "$p" "$(readlink "$p")"
+  elif [ -d "$p" ]; then printf 'D\t%s\t-\n' "$p"
+  elif [ -f "$p" ]; then s=$(st "$p") || exit 5; printf 'F\t%s\t%s\t%s\n' "$p" "${s% *}" "${s#* }"
+  fi
+done | awk -F'\t' -v OFS='\t' 'NR==FNR{k[$1 FS $2 FS $3]=$4; next} $1=="F"{key=$2 FS $3 FS $4; print $0, (key in k)?k[key]:"?"; next} {print}' "$tmp" - | while IFS=$'\t' read -r t p a b c; do
+  if [ "$t" = F ]; then
+    if [ "$c" = "?" ]; then c=$(hs "$p") || exit 7; fi
+    printf 'F\t%s\t%s\t%s\t%s\n' "$p" "$a" "$b" "$c"
+  else printf '%s\t%s\t%s\n' "$t" "$p" "$a"; fi
+done
+'''
+
+
+def remote_manifest(peer, path):
+    """Same as local_manifest for a folder on the peer: ONE ssh call, hashing only files the cache doesn't know."""
+    cache = HASHES.setdefault(peer.name, {})
+    old = cache.get(path) or {}
+    known = "-\t0\t0\t-\n" + "".join("%s\t%d\t%s\t%s\n" % (rel, e[0], e[1], e[2]) for rel, e in sorted(old.items())
+                    if "\t" not in rel and "\n" not in rel)
+    script = ("base=%s\ntmp=$(mktemp) || exit 6\ntrap 'rm -f \"$tmp\"' EXIT\ncat > \"$tmp\" <<'MPS_KNOWN_EOF'\n%sMPS_KNOWN_EOF\n%s"
+              % (shlex.quote(path), known, REMOTE_MANIFEST_SH))
+    rc, out, err = peer.sh(script, timeout=MANIFEST_TIMEOUT_S)
+    if rc != 0:
+        raise CopyError("manifest of %s failed (exit %s: %s)" % (path, rc, err.strip()[-200:]))
+    files, links, dirs, new = {}, {}, set(), {}
+    for line in out.splitlines():
+        f = line.split("\t")
+        try:
+            if f[0] == "F" and len(f) == 5 and SHA_RE.fullmatch(f[4]):
+                files[f[1]] = (int(f[2]), f[4])
+                new[f[1]] = [int(f[2]), f[3], f[4]]
+            elif f[0] == "L" and len(f) == 3:
+                links[f[1]] = f[2]
+            elif f[0] == "D" and len(f) == 3:
+                dirs.add(f[1])
+            else:
+                raise ValueError
+        except ValueError:
+            raise CopyError("unreadable manifest line %r" % line[:120])
+    cache[path] = new
+    return files, links, dirs
+
+
+def diff_manifests(src, dst):
+    """What makes dst differ from src (dicts of sorted lists); d["same"] when nothing does."""
+    sf, sl, sd = src
+    df, dl, dd = dst
+    d = {"fix": sorted(p for p, v in sf.items() if df.get(p) != v),            # missing or different in dst
+         "drop_files": sorted(p for p in df if sf.get(p) != df[p]),             # in dst but wrong or extra
+         "drop_links": sorted(p for p, t in dl.items() if sl.get(p) != t),
+         "new_links": sorted(p for p, t in sl.items() if dl.get(p) != t),
+         "drop_dirs": sorted(dd - sd, reverse=True), "new_dirs": sorted(sd - dd)}
+    d["same"] = not any(d.values())
+    return d
+
+
+def manifests(peer, direction, src, dst):
+    if direction == "push":
+        return local_manifest(src), remote_manifest(peer, dst)
+    return remote_manifest(peer, src), local_manifest(dst)
+
+
+def verify_copy(peer, direction, src, stage):
+    """The finished staging copy must match the source in every file's size AND hash. -> (True, "") or (False, why)."""
+    try:
+        d = diff_manifests(*manifests(peer, direction, src, stage))
+    except CopyError as e:
+        return False, str(e)
+    if d["same"]:
+        return True, ""
+    first = (d["fix"] or d["new_links"] or d["new_dirs"] or d["drop_files"] or d["drop_links"] or d["drop_dirs"])[0]
+    return False, "verification failed: %d file(s) differ, first %s" % (len(d["fix"]), first)
+
+
+def gate(peer, direction, mid, src, dst, dst_exists, state, src_listed=True, dst_listed=False):
+    """Decide what to do with a model whose folder `dst` may already exist. -> ("copy"|"skip"|"repair", plan).
+    Never writes. An existing folder is replaced only when it differs from the source, both folders are settled,
+    the source's Darkbloom lists the model and the destination's does not (both listing it = conflict, untouched)."""
+    key = "%s|%s|%s" % (direction, peer.name, mid)
+    ex = state.setdefault("exists", [])
+    tag = "  %s %s %s %s" % (direction, mid, "from" if direction == "pull" else "to", peer.name)
+    if key in ex:
+        if dst_exists:
+            say("%s: recorded as already there, skipped" % tag)
+            return "skip", None
+        ex.remove(key)
+    if not dst_exists:
+        return "copy", None
+    busy = settling(dst) if direction == "pull" else peer.settling_path(dst)
+    if SETTLE_S > 0 and busy:
+        say("%s: skipped, the folder already there is still being written" % tag)
+        return "skip", None
+    try:
+        src_m, dst_m = manifests(peer, direction, src, dst)
+    except CopyError as e:
+        say("%s: skipped, could not verify the folder already there (%s)" % (tag, e))
+        return "skip", None
+    d = diff_manifests(src_m, dst_m)
+    if d["same"]:
+        say("%s: verified identical, skipped" % mid)
+        return "skip", None
+    if dst_listed:
+        say("%s: CONFLICT, both sides list it and the folders differ (%d file(s)); touched nothing" % (tag, len(d["fix"])))
+        return "skip", None
+    if not src_listed:
+        say("%s: skipped, folder there differs but the source does not list the model" % tag)
+        return "skip", None
+    return "repair", (src_m, dst_m)
+
+
+def _clone_script(dst, stage):
+    anyfs = bool(E("MPS_CLONE_ANY"))
+    return ('dst=%s; stg=%s\nmkdir -p "$(dirname "$stg")" || exit 3\nrm -rf "$stg"\n'
+            'if [ "$(uname)" = Darwin ]; then cp -cpR "$dst" "$stg"\n'
+            'elif [ %s ]; then cp -a "$dst" "$stg"\nelse cp -a --reflink=always "$dst" "$stg"; fi || { rm -rf "$stg"; exit 4; }\n'
+            % (shlex.quote(dst), shlex.quote(stage), "1 = 1" if anyfs else "0 = 1"))
+
+
+def repair_folder(peer, direction, src, dst, stage, plan):
+    """Make the folder at dst match src without a full copy: clone dst into `stage` (cp -c, no data written; no clone =
+    no repair), send only the missing or different files, check the whole staging folder against the source's manifest
+    (sizes and hashes), then swap it in (dst renamed aside, stage renamed into place, aside deleted; any failure puts
+    the original back). -> (0, "repaired N file(s), X GB") or (1, why)."""
+    if "/%s/" % STAGING not in stage and "/%s/" % STORE_STAGING not in stage:
+        raise ValueError("repair only writes into a staging folder: %s" % stage)
+    src_m, dst_m = plan
+    d = diff_manifests(src_m, dst_m)
+    dst_here = direction == "pull"
+    rc, _, err = _sh_at(peer, dst_here, _clone_script(dst, stage), TWIN_TIMEOUT_S)
+    if rc != 0:
+        return 1, "repair refused: could not clone the folder (exit %s: %s); not copying it in full" % (rc, err.strip()[-150:])
+    q = shlex.quote
+    rm = ["cd %s || exit 3" % q(stage)]
+    for key, flags in (("drop_files", "-f"), ("drop_links", "-f"), ("drop_dirs", "-rf")):
+        rm += ["rm %s -- %s" % (flags, q(p)) for p in d[key]]
+    rc, _, err = _sh_at(peer, dst_here, "\n".join(rm) + "\n", CMD_TIMEOUT_S * 5)
+    if rc != 0:
+        return 1, "could not trim the staging clone (exit %s)" % rc
+    try:
+        rc, why = copy_tree(peer, direction, src, stage)
+    except (CopyError, ValueError) as e:
+        return 1, str(e)
+    if rc != 0:
+        return 1, why
+    ok, why = verify_copy(peer, direction, src, stage)
+    if not ok:
+        return 1, why
+    aside = stage + ".replaced"
+    if dst_here:
+        shutil.rmtree(aside, ignore_errors=True)
+        try:
+            os.rename(dst, aside)
+        except OSError as e:
+            return 1, "could not set the old folder aside: %s" % e.strerror
+        try:
+            os.rename(stage, dst)
+        except OSError as e:
+            os.rename(aside, dst)
+            return 1, "swap failed, original put back: %s" % e.strerror
+        shutil.rmtree(aside, ignore_errors=True)
+    else:
+        script = ('dst=%s; stg=%s; old=%s\nrm -rf "$old"\nmv "$dst" "$old" || { echo setaside; exit 0; }\n'
+                  'mv "$stg" "$dst" || { mv "$old" "$dst"; echo swap; exit 0; }\nrm -rf "$old"; echo ok\n'
+                  % (q(dst), q(stage), q(aside)))
+        rc, out, _ = peer.sh(script)
+        if rc != 0 or out.strip() != "ok":
+            return 1, "swap failed (%s), original kept" % (out.strip() or "exit %s" % rc)
+    gb = sum(src_m[0][p][0] for p in d["fix"]) / GB
+    return 0, "repaired %d file(s), %.1f GB" % (len(d["fix"]), gb)
+
+
+def run_repair(peer, mid, direction, src, dst, stage, plan):
+    rc, msg = repair_folder(peer, direction, src, dst, stage, plan)
+    if rc != 0:
+        return "repair failed (%s)" % msg
+    say("  %s: %s" % (mid, msg))
+    return "ok"
 
 
 def place_local(stage_dir, final):
@@ -447,24 +775,35 @@ def place_remote(peer, stage_dir, final, name):
     return out.strip() if rc == 0 else "rename failed (exit %s)" % rc
 
 
-def pull(peer, mid, name, pool_cache):
+def pull(peer, mid, name, pool_cache, repair=None):
     stage = os.path.join(pool_cache, STAGING)
     os.makedirs(stage, exist_ok=True)
-    rc, msg = copy_tree(peer, "pull", peer.cache + "/" + name, os.path.join(stage, name))
+    src, dst = peer.cache + "/" + name, os.path.join(pool_cache, name)
+    if repair:
+        return run_repair(peer, mid, "pull", src, dst, os.path.join(stage, name), repair)
+    rc, msg = copy_tree(peer, "pull", src, os.path.join(stage, name))
     if rc != 0:
         return "copy failed (%s)" % msg
-    return place_local(os.path.join(stage, name), os.path.join(pool_cache, name))
+    ok, why = verify_copy(peer, "pull", src, os.path.join(stage, name))
+    if not ok:
+        return "copy failed (%s)" % why
+    return place_local(os.path.join(stage, name), dst)
 
 
-def push(peer, mid, name, pool_cache):
+def push(peer, mid, name, pool_cache, repair=None):
     rc, out, err = peer.sh("mkdir -p %s\n" % shlex.quote(peer.staging()))
     if rc != 0:
         return "staging folder failed (exit %s)" % rc
-    rc, msg = copy_tree(peer, "push", os.path.join(pool_cache, name), peer.staging() + "/" + name)
+    src, dst = os.path.join(pool_cache, name), peer.cache + "/" + name
+    if repair:
+        return run_repair(peer, mid, "push", src, dst, peer.staging() + "/" + name, repair)
+    rc, msg = copy_tree(peer, "push", src, peer.staging() + "/" + name)
     if rc != 0:
         return "copy failed (%s)" % msg
-    return place_remote(peer, peer.staging() + "/" + name, peer.cache + "/" + name, name)
-
+    ok, why = verify_copy(peer, "push", src, peer.staging() + "/" + name)
+    if not ok:
+        return "copy failed (%s)" % why
+    return place_remote(peer, peer.staging() + "/" + name, dst, name)
 
 
 # ------------------------------------------------------------------------------------------------ cluster store
@@ -549,15 +888,24 @@ def sync_store(apply, peers, pool_cache, state):
             if SETTLE_S > 0 and src.settling_path(peer_store(src) + "/" + name):
                 say("  store pull %s from %s: skipped, still being written" % (name, src.name))
                 continue
+            act, plan = gate(src, "pull", "store:" + name, peer_store(src) + "/" + name, os.path.join(pool_store, name),
+                             os.path.exists(os.path.join(pool_store, name)), state, dst_listed=False)
+            if act == "skip":
+                continue
             if not apply:
-                say("  would pull store %s (%.1f GB) from %s" % (name, size, src.name))
+                say("  would %s store %s (%.1f GB) from %s" % ("repair" if plan else "pull", name, size, src.name))
             else:
                 stage = os.path.join(os.path.dirname(pool_store), STORE_STAGING)
                 os.makedirs(stage, exist_ok=True)
                 os.makedirs(pool_store, exist_ok=True)
-                rc, msg = copy_tree(src, "pull", peer_store(src) + "/" + name, os.path.join(stage, name))
-                res = place_local(os.path.join(stage, name), os.path.join(pool_store, name)) if rc == 0 \
-                    else "copy failed (%s)" % msg
+                s_src, s_dst = peer_store(src) + "/" + name, os.path.join(pool_store, name)
+                if plan:
+                    res = run_repair(src, name, "pull", s_src, s_dst, os.path.join(stage, name), plan)
+                else:
+                    rc, msg = copy_tree(src, "pull", s_src, os.path.join(stage, name))
+                    if rc == 0:
+                        rc, msg = (0, "") if verify_copy(src, "pull", s_src, os.path.join(stage, name))[0] else (1, "verification failed")
+                    res = place_local(os.path.join(stage, name), s_dst) if rc == 0 else "copy failed (%s)" % msg
                 say("  store pull %s from %s: %s" % (name, src.name, res))
                 if res not in ("ok", "exists"):
                     failed += 1
@@ -577,8 +925,13 @@ def sync_store(apply, peers, pool_cache, state):
             if p.lan_only():
                 say("  store push %s to %s: waits for Thunderbolt" % (name, p.name))
                 continue
+            rc, _, _ = p.sh("test -e %s\n" % shlex.quote(peer_store(p) + "/" + name))
+            act, plan = gate(p, "push", "store:" + name, os.path.join(pool_store, name), peer_store(p) + "/" + name,
+                             rc == 0, state)
+            if act == "skip":
+                continue
             if not apply:
-                say("  would push store %s (%.1f GB) to %s" % (name, size, p.name))
+                say("  would %s store %s (%.1f GB) to %s" % ("repair" if plan else "push", name, size, p.name))
                 continue
             stage = os.path.join(os.path.dirname(peer_store(p)), STORE_STAGING)
             rc, out, _ = p.sh("mkdir -p %s %s\n" % (shlex.quote(stage), shlex.quote(peer_store(p))))
@@ -586,9 +939,16 @@ def sync_store(apply, peers, pool_cache, state):
                 say("  store push %s to %s: staging folder failed" % (name, p.name))
                 failed += 1
                 continue
-            rc, msg = copy_tree(p, "push", os.path.join(pool_store, name), stage + "/" + name)
-            res = place_remote(p, stage + "/" + name, peer_store(p) + "/" + name, name) if rc == 0 \
-                else "copy failed (%s)" % msg
+            if plan:
+                res = run_repair(p, name, "push", os.path.join(pool_store, name), peer_store(p) + "/" + name,
+                                 stage + "/" + name, plan)
+            else:
+                rc, msg = copy_tree(p, "push", os.path.join(pool_store, name), stage + "/" + name)
+                if rc == 0:
+                    ok, why = verify_copy(p, "push", os.path.join(pool_store, name), stage + "/" + name)
+                    rc, msg = (0, "") if ok else (1, why)
+                res = place_remote(p, stage + "/" + name, peer_store(p) + "/" + name, name) if rc == 0 \
+                    else "copy failed (%s)" % msg
             say("  store push %s to %s: %s" % (name, p.name, res))
             if res in ("ok", "exists"):
                 p.free_gb -= size
@@ -602,10 +962,11 @@ def load_state():
     try:
         s = json.loads(STATE_FILE.read_text())
         if isinstance(s, dict):
-            return {"seen": dict(s.get("seen") or {}), "removed": dict(s.get("removed") or {})}
+            return {"seen": dict(s.get("seen") or {}), "removed": dict(s.get("removed") or {}),
+                    "hashes": dict(s.get("hashes") or {}), "exists": list(s.get("exists") or [])}
     except (OSError, ValueError):
         pass
-    return {"seen": {}, "removed": {}}
+    return {"seen": {}, "removed": {}, "hashes": {}, "exists": []}
 
 
 def note_seen(state, where, ids):
@@ -652,6 +1013,9 @@ def main(argv=None):
     catalog = local_catalog()
     pool, pool_cache = local_pool()
     state = load_state()
+    HASHES.clear()
+    HASHES.update(state["hashes"])
+    state["hashes"] = HASHES
     pool_removed = note_seen(state, "pool", pool)
     say("catalog %d active, pool %d models at %s" % (len(catalog), len(pool), pool_cache))
 
@@ -682,6 +1046,10 @@ def main(argv=None):
         except OSError as e:
             res = "failed: %s" % e
         ok = res == "ok"
+        if res == "exists":       # the folder was there after all: don't copy this (model, peer, direction) again
+            key = "%s|%s|%s" % (kind, peer.name, mid)
+            if key not in state["exists"]:
+                state["exists"].append(key)
         failed += 0 if ok or res == "exists" else 1
         say("  %s %s (%.1f GB) %s %s: %s%s" % (kind, mid, size, "from" if kind == "pull" else "to", peer.name,
                                               res, " in %.0fs" % (time.time() - t0) if ok else ""))
@@ -714,11 +1082,22 @@ def main(argv=None):
             if peer.lan_only():
                 say("  pull %s from %s: waits for Thunderbolt" % (mid, peer.name))
                 continue
+            try:
+                act, plan = gate(peer, "pull", mid, peer.cache + "/" + name, os.path.join(pool_cache, name),
+                                 os.path.exists(os.path.join(pool_cache, name)), state)
+            except subprocess.TimeoutExpired:
+                peer.dead = True
+                say("  %s: stopped answering, skipped" % peer.name)
+                continue
+            if act == "skip":
+                continue
             if not apply:
-                say("  would pull %s (%.1f GB) from %s" % (mid, size, peer.name))
+                say("  would %s %s (%.1f GB) from %s" % ("repair" if plan else "pull", mid, size, peer.name))
                 pool[mid] = peer.models[mid]     # so the plan shows it going on to the other Macs
                 continue
-            if attempt("pull", mid, size, peer, pull, name, pool_cache):
+            if attempt("pull", mid, size, peer, pull, name, pool_cache, plan):
+                if plan:               # a repaired folder is not a new model: Darkbloom may still not list it here
+                    continue
                 pool[mid] = peer.models[mid]
                 pool_free -= size
                 pulled.append(mid)
@@ -736,6 +1115,12 @@ def main(argv=None):
 
     for peer in peers:
         copied = []
+        try:       # one ssh call: which candidate folders the peer already holds, whatever its Darkbloom lists
+            held = peer.existing([folder(m) for m in pool if m not in peer.models and m in catalog and folder(m)]) \
+                if not peer.dead else set()
+        except (CopyError, subprocess.TimeoutExpired) as e:
+            say("  %s: could not check which folders it holds (%s), no pushes" % (peer.name, e))
+            continue
         for mid in sorted(pool):
             name = folder(mid)
             if peer.dead or mid in peer.models or mid not in catalog or not name:
@@ -755,10 +1140,21 @@ def main(argv=None):
             if peer.lan_only():
                 say("  push %s to %s: waits for Thunderbolt" % (mid, peer.name))
                 continue
-            if not apply:
-                say("  would push %s (%.1f GB) to %s" % (mid, size, peer.name))
+            try:
+                act, plan = gate(peer, "push", mid, os.path.join(pool_cache, name), peer.cache + "/" + name,
+                                 name in held, state)
+            except subprocess.TimeoutExpired:
+                peer.dead = True
+                say("  %s: stopped answering, skipped" % peer.name)
                 continue
-            if attempt("push", mid, size, peer, push, name, pool_cache):
+            if act == "skip":
+                continue
+            if not apply:
+                say("  would %s %s (%.1f GB) to %s" % ("repair" if plan else "push", mid, size, peer.name))
+                continue
+            if attempt("push", mid, size, peer, push, name, pool_cache, plan):
+                if plan:
+                    continue
                 copied.append(mid)
                 peer.free_gb -= size
                 state["seen"][peer.name] = sorted(set(state["seen"][peer.name]) | {mid})

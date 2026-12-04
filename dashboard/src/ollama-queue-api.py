@@ -1923,6 +1923,7 @@ FRONTEND_HTML = r"""<!doctype html>
   <a href="/chat">Chat &rarr;</a>
   <a href="/docsum/">Docs &rarr;</a>
   <a href="/board">Board &rarr;</a>
+  <a href="/providers">Providers &rarr;</a>
   <span class="spacer"></span>
   <span class="upd" id="updated">loading&hellip;</span>
   <button class="btn" id="clearFinished" title="Remove every done/failed row from the queue state">Clear finished</button>
@@ -7531,6 +7532,56 @@ def _api_calls_fold(lines, now=None):
     return calls
 
 
+def _provider_sources():
+    """Zero-argument callables for providers.build. Keys are reduced to bools HERE: no secret leaves this function."""
+    def hosts():
+        out = _hosts_summary()
+        for h in out.get("hosts") or []:
+            if h.get("engine") == "darkbloom":
+                h["up"] = True
+                continue
+            try:
+                with urllib.request.urlopen(str(h.get("url") or "").rstrip("/") + "/api/version", timeout=2):
+                    h["up"] = True
+            except Exception:  # noqa: BLE001
+                h["up"] = False
+        return out
+
+    def darkbloom():
+        import queue_config as QC
+        remote = QC.darkbloom_remote_record(refresh=False)
+        env_key = bool((os.environ.get("DARKBLOOM_API_KEY") or "").strip())
+        key_set = bool(QC._darkbloom_key(remote))
+        from_status = bool((remote or {}).get("api_key"))
+        base = (os.environ.get("DARKBLOOM_BASE_URL") or "").strip() or (remote or {}).get("base_url") or ""
+        try:
+            st = q.darkbloom_status() or {}
+        except Exception:  # noqa: BLE001
+            st = {}
+        try:
+            host = _darkbloom_host_summary()
+        except Exception:  # noqa: BLE001
+            host = None
+        return {"key_set": key_set, "key_from": "status service" if from_status else ("env" if env_key else ""),
+                "base_set": bool(base), "base_url": base, "status": st,
+                "lane_hosts": list(QC.darkbloom_lane_hosts()), "host": host}
+
+    def paid():
+        try:
+            import prompt_paid as PP
+        except Exception:  # noqa: BLE001
+            return {"code_present": False}
+        return {"code_present": True, "key_present": bool(PP.read_key()), "apps": sorted(PP.allowed_apps()),
+                "model": PP.pick_model(), "shadow": PP.pick_shadow(), "caps": list(PP.caps()), "burn": PP.burn()}
+
+    return {"hosts": hosts, "darkbloom": darkbloom, "paid": paid, "api_calls": _api_calls_view}
+
+
+def _providers_payload():
+    import providers
+    return providers.build(_provider_sources(), time.time())
+
+
 def _api_calls_summary(lines, now=None):
     """What the dashboard shows: running calls, the newest finished ones, this month's and today's spend.
     month.spent_usd is the newest month_spent_usd claude-api reported this month (its own ledger, which also counts
@@ -9702,6 +9753,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error_digest()
         if _is_docsum_path(self.path):
             return self._docsum()
+        if self.path.split("?", 1)[0].rstrip("/") == "/providers":
+            try:
+                import providers
+            except Exception as e:  # noqa: BLE001
+                return self._text("providers unavailable: %s" % type(e).__name__, 503)
+            return self._html(providers.PAGE_HTML)
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/providers":
+            # Shows spend: gated exactly like GET /api/api-calls (same trust as every other dashboard read).
+            return self._json(_cached_response("providers", _providers_payload, ttl=15, stale=60))
         if _is_board_path(self.path):
             return self._board("GET")
         if self.path.startswith("/api/cpu/"):

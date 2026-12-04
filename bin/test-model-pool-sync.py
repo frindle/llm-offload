@@ -128,7 +128,7 @@ class Env:
                  MPS_PEERS=str(self.root / "peers.json"), MPS_STATE=str(self.root / "state.json"),
                  MPS_LOCK=str(self.root / "sync.lock"), MPS_DARKBLOOM=str(self.root / "darkbloom"),
                  MPS_SSH=str(self.root / "ssh"), MPS_SETTLE_S="0", MPS_DISK_FLOOR_GB="0",
-                 MPS_CLUSTER=str(self.root / "cluster.json"), MPS_LOCAL_RAM_BYTES=str(64 * GiB))
+                 MPS_CLONE_ANY="1", MPS_CLUSTER=str(self.root / "cluster.json"), MPS_LOCAL_RAM_BYTES=str(64 * GiB))
         e.update({k: str(v) for k, v in kw.items()})
         return e
 
@@ -600,6 +600,264 @@ def test_store_pair_only_is_decided_from_the_catalog_not_an_id():
     (env.root / "peers" / "peerA" / "ram").write_text(str(192 * GiB))      # one Mac now holds 128 GB: not pair-only
     rc, out = env.run("--store")
     assert rc == 0 and "0 model(s) need the pair" in out, out
+
+
+# ------------------------------------------------------------------------------------------------ content verification
+import contextlib
+import io
+
+
+def load_mod(env):
+    """Import model-pool-sync.py in this process with the test env applied (restored by the returned closer)."""
+    saved = dict(os.environ)
+    os.environ.update(env.env())
+    spec = importlib.util.spec_from_file_location("mps_under_test", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, lambda: (os.environ.clear(), os.environ.update(saved))
+
+
+class FakePeer:
+    """A 'remote' that is this machine: sh runs bash -s locally."""
+    def __init__(self, name, cache):
+        self.name, self.cache, self.calls = name, str(cache), 0
+
+    def sh(self, script, timeout=0):
+        self.calls += 1
+        p = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True)
+        return p.returncode, p.stdout, p.stderr
+
+    def settling_path(self, path):
+        return False
+
+    def staging(self):
+        return self.cache + "/.model-pool-staging"
+
+
+def hide(root, where, *mids):
+    (Path(root) / where / "hide").write_text(" ".join(mids))
+
+
+def test_pull_skips_a_model_the_list_omits_when_its_folder_is_there_and_identical():
+    env = Env()
+    shutil.copytree(env.model(env.peer("peerA"), "Org/slash-b"), env.model(env.pool, "Org/slash-b"))
+    hide(env.root, "nvme", "Org/slash-b")                 # Darkbloom here does not list it (e.g. not enough RAM)
+    before = tree_digest(env.model(env.pool, "Org/slash-b"))
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "Org/slash-b: verified identical, skipped" in out, out
+    assert "pull Org/slash-b from peerA: copy" not in out and "pull Org/slash-b (" not in out, out
+    assert tree_digest(env.model(env.pool, "Org/slash-b")) == before
+    assert staging_empty(env)
+    assert any(env.state()["hashes"].values()), "hashes should be cached in the state file"
+
+
+def test_push_skips_a_model_the_peer_omits_when_its_folder_is_there_and_identical_one_ssh_check():
+    env = Env()
+    shutil.copytree(env.model(env.pool, "small-a"), env.model(env.peer("peerA"), "small-a"))
+    hide(env.root, "peers/peerA", "small-a")
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "small-a: verified identical, skipped" in out, out
+    assert not any(l.startswith("  push small-a") and " to peerA" in l for l in out.splitlines()), out
+    assert env.same(env.model(env.pool, "small-a"), env.model(env.peer("peerB"), "small-a"))   # peerB still got it
+    # the existence check is one call per peer: Peer.existing is exercised directly below
+    fp = FakePeer("p", env.peer("peerA"))
+    mod, done = load_mod(env)
+    try:
+        fp.cache = str(env.peer("peerA"))
+        got = mod.Peer.existing(fp, ["models--small-a", "models--nothere", "models--Org--slash-b"])
+        assert got == {"models--small-a", "models--Org--slash-b"} and fp.calls == 1, (got, fp.calls)
+    finally:
+        done()
+
+
+def test_pull_repair_copies_only_the_truncated_and_missing_files_then_swaps():
+    env = Env()
+    mine = env.model(env.pool, "Org/slash-b")
+    shutil.copytree(env.model(env.peer("peerA"), "Org/slash-b"), mine)
+    snap = next((mine / "snapshots").iterdir())
+    big = snap / "model.safetensors"
+    big.write_bytes(big.read_bytes()[:1000])              # truncated
+    (snap / "config.json").unlink()                       # missing
+    untouched = tree_digest(mine / "refs")
+    hide(env.root, "nvme", "Org/slash-b")
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "Org/slash-b: repaired 2 file(s)" in out, out
+    assert env.same(env.model(env.peer("peerA"), "Org/slash-b"), mine), out
+    assert tree_digest(mine / "refs") == untouched
+    assert not (env.pool / ".model-pool-staging" / "models--Org--slash-b.replaced").exists()
+    assert staging_empty(env), list((env.pool / ".model-pool-staging").iterdir())
+
+
+def test_push_repair_fixes_a_same_size_corrupt_file_on_the_peer():
+    env = Env()
+    theirs = env.model(env.peer("peerA"), "small-a")
+    shutil.copytree(env.model(env.pool, "small-a"), theirs)
+    f = next((theirs / "snapshots").iterdir()) / "model.safetensors"
+    data = bytearray(f.read_bytes())
+    data[100] ^= 0xFF                                     # same size, different hash
+    f.write_bytes(bytes(data))
+    hide(env.root, "peers/peerA", "small-a")
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "small-a: repaired 1 file(s)" in out, out
+    assert env.same(env.model(env.pool, "small-a"), theirs), out
+    assert staging_empty(env)
+
+
+def _darkbloom_manifest(snap, doc):
+    (snap / ".darkbloom-manifest.json").write_text(json.dumps(doc, indent=2))
+
+
+def test_pull_repairs_a_reordered_darkbloom_manifest_once_then_skips():
+    # Byte compare, no per-file exceptions: a manifest that differs only in key order is a different file, so the
+    # first run copies that one file; the next run finds the folders identical and writes nothing.
+    env = Env()
+    theirs, mine = env.model(env.peer("peerA"), "Org/slash-b"), env.model(env.pool, "Org/slash-b")
+    doc = {"schema_version": 1, "files": [{"path": "config.json", "size_bytes": 12, "role": "config"}]}
+    _darkbloom_manifest(next((theirs / "snapshots").iterdir()), doc)
+    shutil.copytree(theirs, mine)
+    reordered = {"files": [{"role": "config", "path": "config.json", "size_bytes": 12}], "schema_version": 1}
+    _darkbloom_manifest(next((mine / "snapshots").iterdir()), reordered)
+    hide(env.root, "nvme", "Org/slash-b")
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "Org/slash-b: repaired 1 file(s)" in out, out
+    assert env.same(theirs, mine), out
+    after = tree_digest(mine)
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "repaired" not in out and "copied" not in out, out
+    assert tree_digest(mine) == after
+    assert staging_empty(env)
+
+
+def test_pull_repairs_a_darkbloom_manifest_whose_content_differs():
+    env = Env()
+    theirs, mine = env.model(env.peer("peerA"), "Org/slash-b"), env.model(env.pool, "Org/slash-b")
+    _darkbloom_manifest(next((theirs / "snapshots").iterdir()), {"files": [{"path": "config.json", "size_bytes": 12}]})
+    shutil.copytree(theirs, mine)
+    _darkbloom_manifest(next((mine / "snapshots").iterdir()), {"files": [{"path": "config.json", "size_bytes": 13}]})
+    hide(env.root, "nvme", "Org/slash-b")
+    rc, out = env.run("--apply")
+    assert rc == 0, out
+    assert "Org/slash-b: repaired 1 file(s)" in out, out
+    assert env.same(theirs, mine), out
+    assert staging_empty(env)
+
+
+def test_same_size_different_hash_with_both_sides_listing_it_is_a_conflict_and_untouched():
+    env = Env()
+    a, b = env.model(env.pool, "small-a"), env.model(env.peer("peerA"), "small-a")
+    shutil.copytree(a, b)
+    f = next((b / "snapshots").iterdir()) / "model.safetensors"
+    data = bytearray(f.read_bytes())
+    data[5] ^= 0x01
+    f.write_bytes(bytes(data))
+    before_a, before_b = tree_digest(a), tree_digest(b)
+    mod, done = load_mod(env)
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            act, plan = mod.gate(FakePeer("peerA", env.peer("peerA")), "push", "small-a", str(a), str(b), True,
+                                 {"exists": []}, src_listed=True, dst_listed=True)
+    finally:
+        done()
+    assert act == "skip" and plan is None and "CONFLICT" in buf.getvalue(), buf.getvalue()
+    assert tree_digest(a) == before_a and tree_digest(b) == before_b
+
+
+def test_an_unsettled_destination_is_skipped():
+    env = Env()
+    mine = env.model(env.pool, "Org/slash-b")
+    shutil.copytree(env.model(env.peer("peerA"), "Org/slash-b"), mine)
+    f = next((mine / "snapshots").iterdir()) / "model.safetensors"
+    f.write_bytes(f.read_bytes()[:500])
+    hide(env.root, "nvme", "Org/slash-b")
+    env.age(env.root / "peers")
+    for d in env.pool.iterdir():
+        if d != mine:
+            env.age(d)
+    before = tree_digest(mine)
+    rc, out = env.run("--apply", MPS_SETTLE_S=3600)
+    assert rc == 0, out
+    assert "the folder already there is still being written" in out, out
+    assert tree_digest(mine) == before
+
+
+def test_the_hash_cache_means_an_unchanged_file_is_not_hashed_again():
+    env = Env()
+    mod, done = load_mod(env)
+    try:
+        mod.HASHES.clear()
+        calls = []
+        real = mod._sha256_file
+        mod._sha256_file = lambda p: (calls.append(p), real(p))[1]
+        m = env.model(env.pool, "small-a")
+        first = mod.local_manifest(str(m))
+        n = len(calls)
+        assert n == len(first[0]) and n > 0
+        assert mod.local_manifest(str(m)) == first and len(calls) == n          # nothing re-hashed
+        f = next((m / "snapshots").iterdir()) / "config.json"
+        f.write_text("changed")
+        os.utime(f, (time.time() + 5, time.time() + 5))
+        again = mod.local_manifest(str(m))
+        assert len(calls) == n + 1 and again != first                           # only the changed file
+        # remote side: second manifest sends the cache back, so the script hashes nothing new
+        fp = FakePeer("p", env.peer("peerA"))
+        r1 = mod.remote_manifest(fp, str(m))
+        assert r1 == again
+        r2 = mod.remote_manifest(fp, str(m))
+        assert r2 == r1 and fp.calls == 2
+    finally:
+        done()
+
+
+def test_a_post_copy_hash_mismatch_means_no_rename():
+    env = Env()
+    mod, done = load_mod(env)
+    try:
+        peer = FakePeer("peerA", env.peer("peerA"))
+
+        def fake_copy(peer_, direction, src, dst, streams=None):
+            shutil.copytree(src, dst)
+            f = next((Path(dst) / "snapshots").iterdir()) / "model.safetensors"
+            data = bytearray(f.read_bytes())
+            data[7] ^= 0x10                              # same size: only the hash can tell
+            f.write_bytes(bytes(data))
+            return 0, ""
+        mod.copy_tree = fake_copy
+        res = mod.pull(peer, "Org/slash-b", "models--Org--slash-b", str(env.pool))
+        assert res.startswith("copy failed (verification failed"), res
+        assert not (env.pool / "models--Org--slash-b").exists()
+    finally:
+        done()
+
+
+def test_a_copy_that_ends_in_exists_is_recorded_and_not_repeated():
+    env = Env()
+    hide(env.root, "nvme", "Org/slash-b")
+    mod, done = load_mod(env)
+    calls = []
+    try:
+        def exists_pull(peer, mid, name, pool_cache, repair=None):
+            calls.append(mid)
+            os.makedirs(os.path.join(pool_cache, name, "snapshots"), exist_ok=True)     # appeared meanwhile
+            return "exists"
+        mod.pull = exists_pull
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert mod.main(["--apply"]) == 0
+        assert calls == ["Org/slash-b"], calls
+        assert "pull|peerA|Org/slash-b" in json.loads((env.root / "state.json").read_text())["exists"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mod.main(["--apply"])
+        assert calls == ["Org/slash-b"], calls            # not tried again
+        assert "recorded as already there, skipped" in buf.getvalue(), buf.getvalue()
+    finally:
+        done()
 
 
 if __name__ == "__main__":
