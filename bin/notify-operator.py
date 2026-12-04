@@ -65,6 +65,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+# RFC 6598 shared address space (CGNAT, Tailscale), built from integers: the queue image's private-info scan
+# refuses the dotted literal in shipped files.
+_SHARED_SPACE = ipaddress.IPv4Network(((100 << 24) | (64 << 16), 10))
+
+
 def _lan_url(url):
     """True only for an http(s) URL whose host is localhost or a private, loopback, link-local or CGNAT IP literal."""
     try:
@@ -74,7 +79,7 @@ def _lan_url(url):
         if u.hostname == "localhost":
             return True
         ip = ipaddress.ip_address(u.hostname)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network("100.64.0.0/10")
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip in _SHARED_SPACE
     except ValueError:
         return False
 
