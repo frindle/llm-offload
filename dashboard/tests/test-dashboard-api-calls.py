@@ -18,7 +18,7 @@ MUTANTS = [
      "            if not ended or k not in c:\n                c[k] = v\n        if ev[\"state\"] != \"running\" and not ended:",
      "            c[k] = v\n        if ev[\"state\"] != \"running\":"),
     ("a run with no end stays running forever",
-     "        if c[\"state\"] == \"running\" and now - c[\"first_t\"] > _API_CALL_STALE_S:",
+     "        if c[\"state\"] == \"running\" and now - c[\"seen_t\"] > _API_CALL_STALE_S:",
      "        if False:"),
     ("unknown fields are kept",
      "    for k, n in _API_CALL_TEXT:\n        v = body.get(k)",

@@ -115,6 +115,7 @@ ENV HOME=/home/queue \
     QUEUE_STANDBY=1 \
     QUEUE_BG_AUTOSTART=false \
     QUEUE_CONFIG=/config/config.toml \
+    QUEUE_ENV_FILE=/home/queue/settings/settings.env \
     QUEUE_STATE_DIR=/home/queue/state \
     MINI_BIN=/opt/mini-venv/bin/mini \
     PYTHONUNBUFFERED=1 \

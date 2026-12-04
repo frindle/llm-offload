@@ -4,11 +4,15 @@ run: a short timeout, and an event that cannot be sent goes to a spool that the 
 Only ids, names, model, money and token counts are sent -- never prompt or reply text (the wrapper hands over a
 jq-reduced metadata object, not the run's output).
   claude_api_report.py start ID NAME MODEL BUDGET CAP MONTH_SPENT
-  claude_api_report.py end   ID NAME MODEL BUDGET CAP MONTH_SPENT RC META_JSON"""
+  claude_api_report.py end   ID NAME MODEL BUDGET CAP MONTH_SPENT RC META_JSON
+  claude_api_report.py admit ID NAME MODEL BUDGET CAP MONTH_SPENT   exit 0 admit, 75 wait, 3 refuse (why on stderr);
+                             exit 0 with a note when the queue is down or answers an error (fail open)
+  claude_api_report.py progress ID TURNS TOKENS TOOL_USES ELAPSED_S   numbers only, sent once, never spooled"""
 import fcntl
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 TIMEOUT = 4
 SPOOL_MAX = 500          # events kept while the queue is unreachable (oldest dropped)
 FLUSH_MAX = 50           # spooled events sent per report
+FLUSH_BUDGET_S = 6       # most an admission spends sending the spool first (best effort, never holds a run up)
 
 
 def spool_path():
@@ -59,6 +64,9 @@ def build_event(argv):
         n = _num(v)
         if n is not None and not isinstance(v, bool):
             ev[k] = n
+    n = _num(rc)
+    if n is not None:
+        ev["exit_code"] = n
     failed = str(rc) != "0" or meta.get("is_error") is True
     ev["state"] = "failed" if failed else "done"
     if failed:
@@ -108,7 +116,116 @@ def report(ev, base, headers, path=None):
         return sent
 
 
+def flush_spool(base, headers, path=None, budget_s=FLUSH_BUDGET_S):
+    """Send what is spooled (oldest first) without adding an event; stops at the first failure or after budget_s.
+    Best effort: a busy lock, an unreadable spool or an unreachable queue just means nothing is sent. Returns the
+    sent count. Without this a spooled "end" (queue restarting when the run ended) would leave its run "running"
+    on the queue, holding a slot, until some later report happened to flush it."""
+    path = path or spool_path()
+    end = time.monotonic() + budget_s
+    try:
+        if not path.exists() or not path.read_text().strip():
+            return 0
+        with open(path.with_suffix(".lock"), "a") as lk:
+            while True:
+                try:
+                    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= end:
+                        return 0
+                    time.sleep(0.2)
+            try:
+                pending = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+            except (OSError, ValueError):
+                return 0
+            sent = 0
+            for e in pending[:FLUSH_MAX]:
+                if time.monotonic() >= end or not _post_ok(e, base, headers):
+                    break
+                sent += 1
+            if sent:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text("".join(json.dumps(e) + "\n" for e in pending[sent:][-SPOOL_MAX:]))
+                os.replace(tmp, path)
+            return sent
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+EXIT_WAIT, EXIT_REFUSE = 75, 3
+
+
+def _target():
+    try:
+        import queue_config
+        base, _ = queue_config.queue_api()
+        return base, queue_config.queue_api_headers()
+    except Exception:
+        return os.environ.get("QUEUE_API") or "http://127.0.0.1:7684", {}
+
+
+def admit(argv, base=None, headers=None):
+    """Ask the queue whether this run may start. Exit code: 0 admit (or the queue cannot be asked: fail open),
+    75 wait, 3 refuse. The reason goes to stderr."""
+    if len(argv) < 6:
+        print("claude_api_report admit: missing arguments (admitting anyway)", file=sys.stderr)
+        return 0
+    cid, name, model, budget, cap, spent = argv[:6]
+    body = {"event": "admit", "id": cid, "name": name, "model": model}
+    for k, v in (("budget_usd", budget), ("cap_usd", cap), ("month_spent_usd", spent)):
+        n = _num(v)
+        if n is not None:
+            body[k] = n
+    if base is None:
+        base, headers = _target()
+    flush_spool(base, headers or {})          # an "end" spooled while the queue was down must free its slot first
+    try:
+        req = urllib.request.Request(base.rstrip("/") + "/api/api-calls", data=json.dumps(body).encode(), method="POST",
+                                     headers=dict(headers or {}, **{"Content-Type": "application/json"}))
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            ans = json.loads(r.read(65536).decode("utf-8", "replace"))
+        decision = ans.get("decision") if isinstance(ans, dict) else None
+        why = " ".join(str(ans.get("why") or "").split())[:200] if isinstance(ans, dict) else ""
+    except Exception as e:  # noqa: BLE001 -- unreachable, HTTP error, bad JSON: the queue being down never stops work
+        print("claude_api_report: queue admission unavailable (%s); going ahead" % type(e).__name__, file=sys.stderr)
+        return 0
+    if decision == "admit":
+        return 0
+    if decision == "wait":
+        if why:
+            print(why, file=sys.stderr)
+        return EXIT_WAIT
+    if decision == "refuse":
+        print(why or "refused by the queue", file=sys.stderr)
+        return EXIT_REFUSE
+    print("claude_api_report: unexpected admission answer; going ahead", file=sys.stderr)
+    return 0
+
+
+def progress(argv, base=None, headers=None):
+    """One progress event, numbers only. Sent once with a short timeout; a failure is dropped (never spooled)."""
+    if len(argv) < 5:
+        return 0
+    ev = {"event": "progress", "id": argv[0]}
+    for k, v in zip(("turns", "tokens", "tool_uses", "elapsed_s"), argv[1:5]):
+        n = _num(v)
+        if n is not None:
+            ev[k] = n
+    if base is None:
+        base, headers = _target()
+    try:
+        _post(ev, base, headers or {})
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
 def main(argv):
+    if argv and argv[0] == "admit":
+        return admit(argv[1:])
+    if argv and argv[0] == "progress":
+        return progress(argv[1:])
     ev = build_event(argv)
     if ev is None:
         print(__doc__, file=sys.stderr)

@@ -8,11 +8,21 @@ Queue contract (same five flags as the other runners): --model --host --num-ctx 
   --host   the lane the queue picked: the Darkbloom endpoint (OpenAI protocol, via darkbloom_chat) or an Ollama URL
   --model  the model the queue picked for that lane (Darkbloom: the model it has loaded; Ollama: PROMPT_JOB_MODEL)
   --cwd    the job's private dir (0700); --task-file is <cwd>/task.json: {"system", "text", "json", "max_tokens"}
-Writes <cwd>/result.json (0600, atomic): {"ok", "result", "error", "model", "lane", "seconds", "attempts"}.
+Writes <cwd>/result.json (0600, atomic, fsynced): {"ok", "result", "error", "model", "lane", "seconds", "attempts"}.
 error codes: E_TASK (task unreadable), E_LANE (the model could not be reached twice), E_NOT_JSON (no JSON object
 after one retry), E_EMPTY (empty answer).
-Always exits 0 once result.json is written, so a failed parse is an ordinary finished row: nothing retries it,
-nothing escalates it, and it never spends a paid model. Prints only ids, sizes, timing and codes, never the text.
+Always exits 0 once result.json is written, so a failed parse is an ordinary finished row: nothing retries it.
+Opt-in paid fallback (prompt_paid.py): only when task.json carries "fallback": "paid" (the API accepts that only from
+apps the owner listed in PROMPT_PAID_APPS, re-checked here), the local run happens exactly as above, and then ONE paid
+call is made if the local answer is unusable (not ok, a "required" key missing, or an "escalate_if" value matched), within
+the daily/monthly caps. result.json then also has "escalation" (not_needed|used|capped|off|failed|not_allowed),
+"escalated" (bool) and "local": {"ok", "model", "lane", "error"} (no answer text); when the paid answer is used the
+result is that answer with lane "anthropic". A failed paid call keeps the local outcome. With PROMPT_PAID_SHADOW_MODEL
+the shadow model is also asked after a used paid answer and only "shadow": {"model", "ok", "value", "agrees"} is kept.
+"paid_now": true skips the local run (local = {"ok": false, "error": "skipped"}) for back-tests.
+A rerun of a job whose result.json already shows a paid step (escalation used or failed) returns that result unchanged:
+a requeued finished job never pays twice.
+Prints only ids, sizes, timing and codes, never the text, the answer or the key.
 """
 import argparse
 import json
@@ -130,18 +140,126 @@ def parse_object(raw):
 
 
 def write_result(cwd, rec):
+    """Durable and atomic: temp file, fsync, rename, fsync the dir. Raises OSError (then the paid marker stays)."""
     p = Path(cwd) / "result.json"
     tmp = p.with_name(".result.json.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(rec, f)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, p)
+    dfd = os.open(str(p.parent), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
-def run(a, call=None):
-    """-> the result record (also written). `call(system, user)` is injectable for tests."""
+def finished_paid(cwd):
+    """result.json of an earlier run of this job whose paid step ran (escalation used or failed), else None. A requeue
+    of a finished job (a daemon restart lost its exit code) gets that record back as it is: running again could pay
+    twice, and the started marker is already cleared once result.json is written."""
+    try:
+        d = json.loads((Path(cwd) / "result.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) and d.get("escalation") in ("used", "failed") else None
+
+
+def needs_escalation(task, rec):
+    """True when the local outcome is unusable for a task that asked for the paid fallback."""
+    if not rec["ok"]:
+        return True
+    res = rec["result"] if isinstance(rec["result"], dict) else {}
+    if any(k not in res for k in task.get("required") or []):
+        return True
+    esc = task.get("escalate_if")
+    return bool(isinstance(esc, dict) and isinstance(res.get(esc.get("key")), str) and res[esc["key"]] in (esc.get("in") or []))
+
+
+def paid_step(task, rec, jid, cwd, system_full, text, max_tokens, want_json, paid_opener, paid_alert=None):
+    """Run the paid fallback on `rec` in place (the local rec is kept on any failure)."""
+    local = {"ok": rec["ok"], "model": rec["model"], "lane": rec["lane"], "error": rec["error"]}
+    rec.update(escalation="not_needed", escalated=False, local=local)
+    if task.get("fallback") != "paid":
+        return
+    if not needs_escalation(task, rec):
+        return
+    try:
+        import prompt_paid as PP
+    except Exception:       # missing module or a refused model name: no paid lane
+        rec["escalation"] = "off"
+        return
+    app = str(task.get("app") or "")
+    if app not in PP.allowed_apps():
+        rec["escalation"] = "not_allowed"
+        return
+    base = Path(cwd).parent.parent
+    esc = task.get("escalate_if")
+    # the shadow is billed only when a compare row can result: a key to compare and a JSON answer to read it from
+    shadow = bool(want_json and isinstance(esc, dict) and esc.get("key"))
+    skey = esc.get("key") if shadow else None
+
+    def shadow_if(t):       # the primary answer must be a JSON object holding the compare key, or the shadow row is wasted
+        o = parse_object(t)
+        return o is not None and skey in o
+    try:
+        r = PP.escalate(jid, app, system_full, text, max_tokens, base_dir=base, opener=paid_opener, log=lambda m: emit(m),
+                        alert=paid_alert, shadow=shadow, shadow_if=shadow_if)
+    except OSError as e:     # lock/ledger dir trouble: keep the local answer
+        emit("%s: paid step failed (%s), local answer kept" % (jid, type(e).__name__))
+        rec["escalation"], rec["escalation_reason"] = "failed", "paid_io_error"
+        return
+    rec["escalation"] = r["state"]
+    if r.get("reason"):
+        rec["escalation_reason"] = r["reason"]
+    obj = None
+    if r["state"] == "used":
+        if want_json:
+            obj = parse_object(r["text"])
+        elif (r["text"] or "").strip():
+            obj = {"text": r["text"].strip()}
+        if obj is None:
+            rec["escalation"] = "failed"
+            return
+        rec.update(ok=True, result=obj, error=None, model=r["model"], lane="anthropic", escalated=True)
+        if r["shadow_state"] is not None:
+            esc = task.get("escalate_if") or {}
+            key = esc.get("key") if isinstance(esc, dict) else None
+            sobj = parse_object(r["shadow_text"]) if (want_json and r["shadow_state"] == "used") else None
+            both = bool(key) and sobj is not None and key in obj and key in sobj
+            pv = PP.short_value(obj[key]) if both else None
+            sv = PP.short_value(sobj[key]) if both else None
+            agrees = both and obj[key] == sobj[key] and type(obj[key]) is type(sobj[key])
+            rec["shadow"] = {"model": r["shadow_model"], "ok": sobj is not None, "value": sv, "agrees": agrees}
+            if both:        # a compare row only when both answers exist and the job names the key to compare
+                try:
+                    PP.record_compare(jid, app, r["model"], pv, r["shadow_model"], sv, agrees, base_dir=base)
+                except OSError:
+                    pass
+
+
+def paid_marker_done(cwd, jid, rec):
+    """After result.json is durably written: clear the paid-call started marker (never after a requeue block or an I/O error)."""
+    if rec.get("escalation") in (None, "not_needed", "off", "not_allowed") or rec.get("escalation_reason") in (
+            "requeued_after_paid_call", "paid_io_error"):
+        return
+    try:
+        import prompt_paid as PP
+        PP.clear_started(Path(cwd).parent.parent, jid)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run(a, call=None, paid_opener=None, paid_alert=None):
+    """-> the result record (also written). `call(system, user)` and `paid_opener(req, timeout=)` are injectable."""
     t0 = time.time()
     jid = Path(a.cwd).name
+    prev = finished_paid(a.cwd)
+    if prev is not None:
+        emit("%s: already finished (escalation %s), result kept, not run again" % (jid, prev["escalation"]))
+        return prev
     rec = {"ok": False, "result": None, "error": None, "model": a.model, "lane": None, "seconds": 0, "attempts": 0}
     try:
         task = json.loads(Path(a.task_file).read_text())
@@ -155,6 +273,17 @@ def run(a, call=None):
         rec["error"] = "E_TASK"
         write_result(a.cwd, rec)
         emit("%s: E_TASK" % jid)
+        return rec
+    if task.get("paid_now") and task.get("fallback") == "paid":      # back-test: no local run, straight to the paid call
+        rec["error"] = "skipped"
+        paid_step(task, rec, jid, a.cwd, system + (JSON_HINT if want_json else ""), text, max_tokens, want_json,
+                  paid_opener, paid_alert)
+        if not rec["ok"]:
+            rec["error"] = "E_SKIPPED" if rec["escalation"] != "failed" else "E_PAID_FAILED"
+        rec["seconds"] = round(time.time() - t0, 1)
+        write_result(a.cwd, rec)
+        paid_marker_done(a.cwd, jid, rec)
+        emit("%s: paid_now %s" % (jid, rec["escalation"]))
         return rec
     if call is None:
         base = resolve_host(a.host)
@@ -200,8 +329,10 @@ def run(a, call=None):
     elif rec["result"] is None:
         rec["error"] = "E_EMPTY" if not (raw or "").strip() else "E_NOT_JSON"
     rec["ok"] = rec["error"] is None
+    paid_step(task, rec, jid, a.cwd, sys_full, text, max_tokens, want_json, paid_opener, paid_alert)
     rec["seconds"] = round(time.time() - t0, 1)
     write_result(a.cwd, rec)
+    paid_marker_done(a.cwd, jid, rec)
     emit("%s: %s, %d chars in, %d chars out, %d attempt(s), %.0fs" % (
         jid, "ok" if rec["ok"] else rec["error"], len(system) + len(text), len(raw or ""), rec["attempts"],
         rec["seconds"]))

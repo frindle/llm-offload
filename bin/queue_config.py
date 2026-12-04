@@ -10,6 +10,8 @@ An empty environment variable counts as unset. The file is cached and re-read wh
 changes. A missing or unreadable file is not an error (the defaults apply). Stdlib only, Python 3.11+.
 """
 import os
+import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -203,6 +205,153 @@ def _env_nonempty(name):
     return v.strip() if v and v.strip() else None
 
 
+# ---- the settings file the web UI writes (QUEUE_ENV_FILE) -------------------------------------------------------
+# In the container the Settings page owns one small file, <settings dir>/settings.env, in a directory of its own that is
+# mounted read-write (QUEUE_ENV_FILE names the file inside it). It is NOT the compose .env. env_setting() reads that file
+# first (parsed like compose parses a .env), then the process environment, so the API and every daemon see a change on
+# their next read. A key line that is present in the file wins over the environment even when its value is empty: an
+# empty value is an explicit "off" written by Clear. Values are never logged.
+_ENV_FILE_CACHE = {"path": None, "sig": None, "data": {}}
+
+
+def parse_env_text(text):
+    """KEY=VALUE lines the way compose reads a .env: blank lines and lines starting with # are skipped, an optional
+    leading "export ", whitespace around the key and value trimmed, a value in matching single or double quotes is
+    taken as is (no comment inside), an unquoted value ends at " #" (a comment). The last repeat of a key wins."""
+    out = {}
+    for raw in str(text).split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[7:].lstrip()
+        k, sep, v = line.partition("=")
+        k = k.strip()
+        if not sep or not k or any(c.isspace() for c in k):
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        else:
+            for i, c in enumerate(v):
+                if c == "#" and i > 0 and v[i - 1] in " \t":
+                    v = v[:i].rstrip()
+                    break
+            if v.startswith("#"):
+                v = ""
+        out[k] = v
+    return out
+
+
+def env_file_path():
+    """The mounted settings file, or None when QUEUE_ENV_FILE is not set."""
+    p = (os.environ.get("QUEUE_ENV_FILE") or "").strip()
+    return Path(p).expanduser() if p else None
+
+
+_ENV_FILE_STATE = {"warned": None}
+_SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD)", re.I)
+
+
+def _env_file_warn(path, why):
+    if _ENV_FILE_STATE["warned"] != path:
+        _ENV_FILE_STATE["warned"] = path
+        print(f"queue_config: cannot read {path} ({why}); secrets are treated as not set", file=sys.stderr)
+    return {}, True
+
+
+def env_file_read():
+    """(values, unreadable) from ONE read of QUEUE_ENV_FILE: {key: value} with empty values included, and whether the read
+    failed. Only a missing file (ENOENT) is "absent" ({}, False). Anything else fails closed ({}, True) with one warning on
+    stderr: an error opening or reading it, a symlink (dangling or not; opened with O_NOFOLLOW), or a path that is not a
+    regular file (a directory, a FIFO). Callers that need both answers take them from this one call, so a file that
+    changes between two reads cannot pair one read's values with the other's verdict. Cached by (mtime, ctime, size,
+    inode) of the open file, so a file replaced by hand or by an atomic rename is seen on the next call."""
+    p = env_file_path()
+    if p is None:
+        return {}, False
+    sp = str(p)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(sp, flags)
+    except FileNotFoundError:
+        return {}, False
+    except OSError as e:
+        return _env_file_warn(sp, e.__class__.__name__)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return _env_file_warn(sp, "not a regular file")
+        sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        c = _ENV_FILE_CACHE
+        if c["path"] == sp and c["sig"] == sig:
+            data = c["data"]
+        else:
+            chunks = []
+            while True:
+                b = os.read(fd, 65536)
+                if not b:
+                    break
+                chunks.append(b)
+            data = parse_env_text(b"".join(chunks).decode("utf-8", "replace"))
+            c["path"], c["sig"], c["data"] = sp, sig, data
+    except OSError as e:
+        return _env_file_warn(sp, e.__class__.__name__)
+    finally:
+        os.close(fd)
+    _ENV_FILE_STATE["warned"] = None
+    return data, False
+
+
+def env_file_unreadable():
+    """True when QUEUE_ENV_FILE exists (or is a symlink) but cannot be read as a regular file. Use env_file_read() when the
+    values are needed too."""
+    return env_file_read()[1]
+
+
+def env_file_values():
+    """{key: value} from QUEUE_ENV_FILE ({} when unset, absent or unreadable). See env_file_read()."""
+    return env_file_read()[0]
+
+
+def env_file_entry(name):
+    """(present, value): whether a `name=` line exists in QUEUE_ENV_FILE, and its value (may be "")."""
+    d = env_file_values()
+    return (name in d), d.get(name, "")
+
+
+def env_file_get(name):
+    """The value of `name` in QUEUE_ENV_FILE only, or None when absent or empty."""
+    v = env_file_values().get(name)
+    return v if v not in (None, "") else None
+
+
+def env_setting(name, default=None):
+    """`name` from QUEUE_ENV_FILE when a line for it is present there (an empty value too: that is "off", it does not fall
+    back), else from os.environ (an empty value counts as unset), else default."""
+    d, unreadable = env_file_read()
+    if name in d:
+        return d[name]
+    if unreadable and _SECRET_NAME.search(name):
+        return default
+    v = os.environ.get(name)
+    return v if v not in (None, "") else default
+
+
+def _setting_nonempty(name):
+    v = env_setting(name)
+    return v.strip() if v and v.strip() else None
+
+
+def darkbloom_setting(name):
+    """DARKBLOOM_* for the Darkbloom lookups: the settings file, then the environment. A job the queue started on a lane
+    of its own (DARKBLOOM_LANE_FROM_ENV=1, or DARKBLOOM_KEY_FROM_ENV=1 for another Mac's lane) carries that lane's address
+    and key in its environment, and that environment wins there: the settings file describes the queue's own Darkbloom."""
+    if _env_nonempty("DARKBLOOM_LANE_FROM_ENV") == "1" or _env_nonempty("DARKBLOOM_KEY_FROM_ENV") == "1":
+        return _env_nonempty(name)
+    return _setting_nonempty(name)
+
+
 # The Mac status service's /v1/darkbloom-endpoint answer ({"api_key": ..., "base_url": ...} when the Mac relays
 # Darkbloom on its LAN address), cached so the lane chooser never waits on the network per lookup. Only used when
 # QUEUE_AGENT_URL is set (the queue runs in the container); on the Mac it is never asked.
@@ -240,7 +389,7 @@ def darkbloom_remote_record(refresh=True, now=None):
 def _darkbloom_key(remote):
     """The Darkbloom key: the Mac status service's, then DARKBLOOM_API_KEY. With DARKBLOOM_KEY_FROM_ENV=1 (set by the
     queue for a job on another Mac's lane) the variable wins: the agent's key belongs to the queue Mac's own Darkbloom."""
-    env_key = _env_nonempty("DARKBLOOM_API_KEY")
+    env_key = darkbloom_setting("DARKBLOOM_API_KEY")
     if env_key and _env_nonempty("DARKBLOOM_KEY_FROM_ENV") == "1":
         return env_key
     return (remote or {}).get("api_key") or env_key
@@ -254,7 +403,7 @@ def darkbloom_apply_env(rec, v1=False, refresh=True):
     v1=True: callers that use base_url as an OpenAI API root (the real local.json carries ".../v1") get "/v1"
     added to a base that lacks it. refresh=False: use the cached agent answer only (no network)."""
     remote = darkbloom_remote_record(refresh)
-    base = _env_nonempty("DARKBLOOM_BASE_URL") or remote.get("base_url")
+    base = darkbloom_setting("DARKBLOOM_BASE_URL") or remote.get("base_url")
     key = _darkbloom_key(remote)
     if not base and not key:
         return rec
@@ -272,7 +421,13 @@ def darkbloom_apply_env(rec, v1=False, refresh=True):
 def darkbloom_default_base():
     """Base used when a record carries a key but no base_url: DARKBLOOM_BASE_URL, then darkbloom.base_url,
     then http://127.0.0.1:8000. No trailing slash."""
-    return get_str("darkbloom.base_url", DARKBLOOM_FALLBACK_BASE, env="DARKBLOOM_BASE_URL").rstrip("/")
+    v = darkbloom_setting("DARKBLOOM_BASE_URL")
+    if v:
+        return v.rstrip("/")
+    # a base line cleared in the settings file (present, empty) also switches the container's variable off
+    cleared = env_file_entry("DARKBLOOM_BASE_URL")[0] and _env_nonempty("DARKBLOOM_LANE_FROM_ENV") != "1"
+    return get_str("darkbloom.base_url", DARKBLOOM_FALLBACK_BASE,
+                   env=None if cleared else "DARKBLOOM_BASE_URL").rstrip("/")
 
 
 def darkbloom_endpoint():
@@ -281,7 +436,7 @@ def darkbloom_endpoint():
     only), then the default http://127.0.0.1:8000 (key None). Base has no trailing slash."""
     rec = darkbloom_local_record()
     remote = darkbloom_remote_record()
-    base = _env_nonempty("DARKBLOOM_BASE_URL") or remote.get("base_url") or (str(rec.get("base_url") or "").strip() or None)
+    base = darkbloom_setting("DARKBLOOM_BASE_URL") or remote.get("base_url") or (str(rec.get("base_url") or "").strip() or None)
     key = _darkbloom_key(remote)
     if not key and isinstance(rec.get("api_key"), str) and rec["api_key"]:
         key = rec["api_key"]

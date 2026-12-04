@@ -13,8 +13,14 @@ KEY_FILE = os.path.expanduser("~/.darkbloom/local.json")
 
 
 def _api_key(path=None):
-    if path is None and os.environ.get("DARKBLOOM_API_KEY", "").strip():
-        return os.environ["DARKBLOOM_API_KEY"].strip()
+    if path is None:
+        try:
+            import queue_config
+            live = queue_config.env_setting("DARKBLOOM_API_KEY") or ""
+        except ImportError:  # queue_config sits next to this file in every install
+            live = os.environ.get("DARKBLOOM_API_KEY", "")
+        if live.strip():
+            return live.strip()
     try:
         with open(path or KEY_FILE, "r") as f:
             data = json.load(f)

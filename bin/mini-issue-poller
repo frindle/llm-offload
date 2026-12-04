@@ -4,8 +4,10 @@
 Run every 60 s in the queue container (issue_poke.py loop), or by a LaunchAgent on a Mac. One tick:
   1. take an exclusive lock (a second tick exits at once);
   2. report finished jobs back to their issues (status words only);
-  3. Darkbloom gate: the coding model is Darkbloom only. If Darkbloom is not up and serving a configured model
-     (the queue's own launch check, ollama-queue.darkbloom_launch_wait's parts), WAIT: nothing is enqueued, the next tick
+  3. Darkbloom gate: the coding model is Darkbloom only, and it is ANY model Darkbloom serves right now that the local
+     harness has a profile for (model_profiles.yaml): config "models" first (owner preference), then any other served model,
+     skipping config "exclude_models". Each candidate must pass the queue's own launch check
+     (ollama-queue.darkbloom_launch_wait's parts). If none does, WAIT: nothing is enqueued, the next tick
      tries again. There is no fallback to Unraid or Claude, ever;
   4. for each allow-listed repo: open issues labelled `local-fix`, authored by the owner, without `local-queued`, up to the
      daily cap, each becomes
@@ -16,20 +18,55 @@ Run every 60 s in the queue container (issue_poke.py loop), or by a LaunchAgent 
 
 Rules (all enforced here):
   * issue text is UNTRUSTED: it only ever becomes the task description, every line quoted as data;
-  * the must-not-offload gate (mini-submit C3) still runs inside mini-auto; a refusal is reported as "failed";
-  * GitHub only ever sees: the labels local-queued / local-review / local-failed and the comments "queued",
-    "passed checks, awaiting review", "failed". No logs, paths, hostnames, model output or run dirs, ever;
-  * after a pass the poller says "passed checks, awaiting review" and calls open_draft_pr(): a DRAFT pull request whose
-    body says it awaits review (the PR review is the review; nothing is merged here). A failure there is logged, never
-    fatal, and not retried;
+  * the must-not-offload gate (mini-submit C3, the runner's AUTO_FORBID / AUTO_FORBID_TEXT, any refusal before a model call)
+    still runs inside mini-auto. A refusal is final for the local lane but handed on: local-fix is removed, claude-fix is
+    added, one comment "needs a person" is posted (no detail of the refusal), the daily cap is not spent, the operator is
+    notified once (same dedupe key as the claude-fix lister's, so one alert). Nothing local ever touches that issue again. The one
+    exception is the operator kill switch (mini-submit C3 "auto mode is OFF", MINI_AUTO=off): that only pauses the lane, nothing
+    is counted or handed on, the tick stops like a WAIT and one deduped notification goes out;
+  * try every model first (owner rule 12-03): a job that ran and FAILED (RESULT FAIL, not class=INFRA) is recorded in state "tries"
+    and the issue goes back for another try on the next untried candidate (pick_model's order, minus models it failed on).
+    local-failed (the paid rung's input) only once no served, profiled, non-excluded model is left untried. Untried models that
+    are in the catalog (POLLER_CATALOG_CMD, else config "catalog_models") but not served make it WAIT up to config
+    "try_all_wait_s" (default 172800); then it escalates, the comment naming the models tried. Config "max_local_attempts"
+    (default 12, a safety stop above the profiled model count) is a hard ceiling. An infrastructure stop (class=INFRA) is not the model's failure and is not recorded
+    against it (config "max_infra_retries", default 10, then it escalates). A retry does not spend the daily cap;
+  * transient failures are not final: a clone, fetch, package, sample-commit or submit error that is not a refusal is retried
+    on later ticks (state "attempts", spaced config "retry_gap_s", default 300 s), up to 3 attempts per issue. They do not
+    count against the daily cap: only an enqueued job does. A retry first moves the earlier attempt's run dir aside
+    (<name>.attempt-<k>), because mini-auto refuses a --name whose run dir exists. After the 3rd failure: local-failed, the
+    comment "failed", a notification. A job that ran and failed is final at once (same label, comment and notification);
+  * a final label/comment write that gh rejects is not lost: the job stays "failed-pending" / "handoff-pending" in state and the
+    write is retried on later ticks (spaced by retry_gap_s); the notification goes out only after it succeeded, or, after 5
+    failed tries, as a "GitHub could not be updated" alert;
+  * GitHub only ever sees: the labels local-queued / local-review / local-failed (and claude-fix on a hand-off) and the
+    comments "queued", "passed checks, awaiting review" (plus the draft PR's link), "failed", "needs a person". No logs,
+    paths, hostnames, model output or run dirs, ever;
+  * a passing job first gets its draft PR (open_draft_pr(): a DRAFT pull request whose body says it awaits review; the PR
+    review is the review; nothing is merged here). Only once the PR exists does the poller post "passed checks, awaiting
+    review" with the PR link and set local-review. A failed PR attempt is retried on later ticks (3 tries in all); after the
+    3rd: local-failed + notification;
+  * notifications (notify-operator.py, or the command in env POLLER_NOTIFY; each with a dedupe key, state "notified"; the
+    text is only repo#number and a fixed phrase): draft PR opened (with its link), final failure, refusal handed to claude-fix,
+    a Darkbloom WAIT longer than config "wait_notify_s" (default 7200; once per wait episode, and once more when it clears),
+    and each NEW open issue labelled claude-fix (config "claude_label"; listed only, never worked here; the first run only
+    records the ones already open);
+  * visibility: every tick (also WAIT, error and lock-held ticks) writes status.json in the state dir (0600, atomic) and prints one
+    "tick done" line; --status prints state plus status.json. status.json: {ts, result ok|wait|error|locked, wait_since, model,
+    accepted_today, daily_cap, jobs_by_status, last_error (<=200 chars), intake (what escalation_intake.tick() returned, or null)};
+    the packager judge is paid per call if "packager_judge" is a claude-api one, and a packager retry pays again (the default
+    darkbloom judge is free);
   * repos: every repo owned by the configured owner is allowed (not only the config's "repos"; those entries give a
     checkout and base). An owner repo with no entry uses <checkout_root>/<name> (default ~/dispatch-repos) and is skipped
     when that checkout is absent. The label, owner-author and daily-cap gates apply to all of them.
 
-State: ~/.ollama-dispatch/issue-poller/  (config.json, state.json, lock, poller.log). Config example:
+State: ~/.ollama-dispatch/issue-poller/  (config.json, state.json, status.json, lock, poller.log). Config example:
   {"owner": "frindle", "label": "local-fix", "daily_cap": 5,
    "models": ["qwen3.6-35b-a3b-vl-mtp-mxfp8"],
    "repos": {"frindle/some-private-repo": {"checkout": "~/dispatch-repos/some-private-repo", "base": "origin/main"}}}
+A repo entry may also carry "remote": true, "remote_python": "3.12", "deps_lock": "<pinned requirements file>": passed to
+mini-auto new as --remote / --remote-python / --deps-lock (the only way the job's tests get dependencies installed: the
+runner's venv comes from the lock, else `-e . pytest`; nothing reads requirements.txt, and nothing installs Node packages).
 
 Usage: mini-issue-poller [--dry-run] [--forget OWNER/REPO#N] [--status]
 Packager (config "packager": "on" by default, "off" only for tests): before mini-auto, each accepted issue goes through
@@ -47,7 +84,12 @@ mini-lane's describe step (judge_describe), which writes the job description; th
   * a tick is one `gh search issues --owner` call (falling back to per-repo lists only when the search fails); repo
     work happens only for hits.
 Test hooks (env): POLLER_CLONE_BASE (clone URL prefix), POLLER_HOME, POLLER_GH, POLLER_MINI_AUTO, POLLER_QUEUE_CLI, POLLER_DB_PROBE (a command; exit 0 = up and
-serving the model named in $POLLER_MODEL).
+serving the model named in $POLLER_MODEL), POLLER_NOTIFY (the notify command; it gets --dedupe-key K title message).
+
+Next rung: an issue this poller leaves as local-failed (3rd failure) or hands over as claude-fix (must-not-offload refusal),
+when it also carries auto-escalated and sits in a PUBLIC repo, gets ONE paid Sonnet attempt on the owner's API credits from
+~/bin/local-fix-escalator (Mac only, launchd every 15 min; labels api-queued / api-review / api-failed / api-skip; ends in a
+draft PR). Nothing in this poller depends on it.
 
 Later: when ~/bin/mini-lane exists, the submit+report steps (submit_issue, outcome_of) can be replaced by one
 `mini-lane run` call with a judge that returns the same three words; the lock, allow-list, author check, cap and Darkbloom
@@ -81,6 +123,11 @@ DEFAULTS = {"owner": "frindle", "label": "local-fix", "daily_cap": 5,
 LABEL_QUEUED, LABEL_REVIEW, LABEL_FAILED = "local-queued", "local-review", "local-failed"
 # The ONLY text this tool ever writes to GitHub.
 WORD_QUEUED, WORD_PASSED, WORD_FAILED = "queued", "passed checks, awaiting review", "failed"
+WORD_HANDOFF = "needs a person"
+LABEL_CLAUDE = "claude-fix"
+MAX_ATTEMPTS = 3
+NOTIFY_CMD = os.environ.get("POLLER_NOTIFY")
+PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/\d+")
 PACKAGER_BUDGET_USD = 0.15
 IMG_HOSTS = ("github.com", "private-user-images.githubusercontent.com", "user-images.githubusercontent.com")
 IMG_MAX = 5
@@ -142,7 +189,8 @@ def accepted_today(st):
 def _load_queue_module():
     spec = importlib.util.spec_from_file_location("ollama_queue_for_poller", str(HERE / "ollama-queue.py"))
     mod = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(HERE))
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
     spec.loader.exec_module(mod)
     return mod
 
@@ -173,12 +221,148 @@ def darkbloom_serving(model):
         return False
 
 
-def pick_model(models):
-    """The first configured Darkbloom model that is serving now, else None (wait)."""
-    for m in models:
-        if darkbloom_serving(m):
-            return m
-    return None
+def served_models():
+    """Model ids Darkbloom lists right now (the queue's own /v1/models read), [] when unreachable. POLLER_SERVED_CMD
+    (tests) prints one model per line instead. Read-only."""
+    cmd = os.environ.get("POLLER_SERVED_CMD")
+    try:
+        if cmd:
+            p = subprocess.run(cmd.split(), capture_output=True, text=True, timeout=60)
+            return [x.strip() for x in p.stdout.splitlines() if x.strip()] if p.returncode == 0 else []
+        if DB_PROBE_CMD:
+            return []
+        return [str(x) for x in (_load_queue_module().darkbloom_served_ids() or []) if x]
+    except Exception as e:
+        log(f"served-model listing error ({type(e).__name__})")
+        return []
+
+
+def has_profile(model):
+    """True when the local harness has a working profile for `model` (model_profiles.yaml, aliases and names included).
+    Test mode (POLLER_DB_PROBE set): POLLER_PROFILED, a comma list, names the profiled ones; unset means all."""
+    if DB_PROBE_CMD:
+        v = os.environ.get("POLLER_PROFILED")
+        return True if v is None else model in [x.strip() for x in v.split(",")]
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import model_profile as mp
+        data = mp.load_profiles()
+        resolved, _ = mp.resolve_alias(model, None, data)
+        return mp._find_entry(data, resolved)[0] is not None
+    except Exception as e:
+        log(f"profile lookup error ({type(e).__name__}); treating {model} as unprofiled")
+        return False
+
+
+def catalog_models(cfg):
+    """Model ids in the Darkbloom catalog that may not be served right now. The catalog is Mac-side
+    (`darkbloom models list --all --json`) and nothing in the queue module exposes it to the container, so the source is
+    POLLER_CATALOG_CMD (prints one id per line; a Mac wrapper or a test) else config "catalog_models" (a list). Neither
+    set = [] and "available" means served-now only. Read-only."""
+    cmd = os.environ.get("POLLER_CATALOG_CMD")
+    if cmd:
+        try:
+            p = subprocess.run(cmd.split(), capture_output=True, text=True, timeout=60)
+            return [x.strip() for x in p.stdout.splitlines() if x.strip()] if p.returncode == 0 else []
+        except Exception as e:
+            log(f"catalog listing error ({type(e).__name__})")
+            return []
+    return [str(m) for m in cfg.get("catalog_models") or []]
+
+
+def pick_model(cfg, st=None, tried=()):
+    """-> (model or None, info). Candidates: config "models" first, then any other served model; "exclude_models" skipped;
+    `tried` (models this issue already failed on) skipped; a model without a harness profile is never picked (listed in
+    info["no_profile"], logged once per model per day); each must pass darkbloom_serving().
+    info: served, picked_from (config|served), no_profile, untried_served (served, profiled, not excluded, not tried: the
+    models still owed an attempt), reason (when none)."""
+    models = [str(m) for m in cfg.get("models") or []]
+    excl = {str(m) for m in cfg.get("exclude_models") or []}
+    done = {str(m) for m in tried or ()}
+    served = served_models()
+    cands = models + [m for m in served if m not in models]
+    info = {"served": served, "picked_from": None, "no_profile": [], "untried_served": [], "reason": None}
+    skipped = 0
+    pick = None
+    for m in cands:
+        if m in excl:
+            skipped += 1
+            continue
+        if not has_profile(m):
+            info["no_profile"].append(m)
+            logged = st.setdefault("noprofile_logged", {}) if st is not None else {}
+            if logged.get(m) != today():
+                logged[m] = today()
+                log(f"served model {m} has no harness profile (model_profiles.yaml); not picked")
+            continue
+        if m in done:
+            continue
+        if m in served:
+            info["untried_served"].append(m)
+        if pick is None and darkbloom_serving(m):
+            pick = m
+            info["picked_from"] = "config" if m in models else "served"
+    if pick:
+        return pick, info
+    if info["no_profile"]:
+        info["reason"] = "served but no profile"
+    elif cands and skipped == len(cands):
+        info["reason"] = "all excluded"
+    else:
+        info["reason"] = "no served model"
+    return None, info
+
+
+def untried_unserved(cfg, tried, served):
+    """Catalog models with a harness profile that are not excluded, not tried and not served right now."""
+    excl = {str(m) for m in cfg.get("exclude_models") or []}
+    done = {str(m) for m in tried or ()}
+    return [m for m in catalog_models(cfg) if m not in served and m not in excl and m not in done and has_profile(m)]
+
+
+def tried_models(st, key):
+    return [str(e.get("model")) for e in ((st.get("tries") or {}).get(key) or {}).get("models", []) if e.get("model")]
+
+
+def next_step(cfg, st, key, now=None):
+    """What a failed issue does next, by the owner rule "try every available Darkbloom model before the paid rung".
+    -> (step, detail, info): ("submit", model) | ("wait", None) | ("escalate", reason: ceiling|exhausted|not-served|infra).
+    Candidates: pick_model's order (config models, then other served ones with a profile, minus exclude_models) minus the
+    models this issue already failed on. Escalate only when none is left that is served now, no profiled catalog model is
+    waiting to be served, or the wait passed try_all_wait_s, or max_local_attempts models have been tried."""
+    now = time.time() if now is None else now
+    tr = (st.setdefault("tries", {})).setdefault(key, {"models": [], "infra": 0})
+    tried = tried_models(st, key)
+    if len(tried) >= int(cfg.get("max_local_attempts", 12)):
+        return "escalate", "ceiling", None
+    if int(tr.get("infra") or 0) > int(cfg.get("max_infra_retries", 10)):
+        return "escalate", "infra", None
+    model, info = pick_model(cfg, st, tried=tried)
+    if model:
+        tr.pop("wait_since", None)
+        return "submit", model, info
+    unserved = untried_unserved(cfg, tried, info["served"])
+    if info["served"] and not info["untried_served"] and not unserved:
+        return "escalate", "exhausted", info
+    # something is still owed an attempt (served but not ready, in the catalog but not served, or Darkbloom unreachable)
+    since = tr.setdefault("wait_since", now)
+    if now - float(since) > float(cfg.get("try_all_wait_s", 172800)):
+        return "escalate", "not-served", info
+    return "wait", None, info
+
+
+def escalation_detail(cfg, st, key, reason):
+    """The comment text after "failed" for an escalation: model names only, never output, paths or hosts."""
+    tried = tried_models(st, key)
+    names = ", ".join(dict.fromkeys(tried)) or "none"
+    if reason == "ceiling":
+        return f"tried: {names}; stopped at the limit of {int(cfg.get('max_local_attempts', 12))} attempts"
+    if reason == "not-served":
+        return f"tried: {names}; the remaining models were not served in time"
+    if reason == "infra":
+        return f"tried: {names}; the local lane kept hitting infrastructure errors"
+    return f"tried: {names}"
 
 
 # ------------------------------------------------------------------------------------------------ GitHub (gh) wrappers
@@ -233,16 +417,60 @@ def search_issues(owner, label):
     return out
 
 
-def ensure_label(repo, name):
-    gh("label", "create", name, "-R", repo, "--force", check=False)
+_ENSURED = set()      # "repo|label" pairs created (or seen to exist) by this process; persisted in state "labels_ok"
 
 
-def set_status(repo, n, word, label):
-    """The only writes to GitHub: one label and one status-word comment."""
+def ensure_label(repo, name, force=True):
+    """Create the label in repo once (per repo and label, remembered in state). force=False never changes an existing one
+    (labels another component owns, such as claude-fix)."""
+    k = f"{repo}|{name}"
+    if k in _ENSURED:
+        return
+    p = gh("label", "create", name, "-R", repo, *(["--force"] if force else []), check=False)
+    if not p.returncode or "already exist" in (p.stderr or "").lower():
+        _ENSURED.add(k)
+
+
+DETAIL_RE = re.compile(r"[A-Za-z0-9 .,;:_/+()-]{1,400}")
+
+
+def set_status(repo, n, word, label, extra=None, detail=None):
+    """The only writes to GitHub: one label and one status-word comment (extra: a validated PR link after the passed word;
+    detail: after "failed" only, model names and a fixed phrase, validated against DETAIL_RE)."""
     assert word in (WORD_QUEUED, WORD_PASSED, WORD_FAILED)
     ensure_label(repo, label)
     gh("issue", "edit", str(n), "-R", repo, "--add-label", label)
-    gh("issue", "comment", str(n), "-R", repo, "--body", word)
+    body = word + (f"\n\n{extra}" if extra and PR_URL_RE.fullmatch(extra) else "")
+    if detail and word == WORD_FAILED and DETAIL_RE.fullmatch(detail):
+        body += f"\n\n{detail}"
+    gh("issue", "comment", str(n), "-R", repo, "--body", body)
+
+
+def hand_off(repo, n, label):
+    """A refusal is final for the local lane: take the issue off local-fix, put it on claude-fix, one fixed comment."""
+    ensure_label(repo, LABEL_CLAUDE, force=False)
+    gh("issue", "edit", str(n), "-R", repo, "--remove-label", label, "--add-label", LABEL_CLAUDE)
+    gh("issue", "comment", str(n), "-R", repo, "--body", WORD_HANDOFF)
+
+
+# ------------------------------------------------------------------------------------------------ notifications
+def notify(st, key, title, message):
+    """One operator alert per dedupe key (state "notified" remembers it for good; notify-operator dedupes again). The text
+    is a fixed phrase plus repo#number: never issue text."""
+    done = st.setdefault("notified", {})
+    if key in done:
+        return False
+    cmd = (NOTIFY_CMD or f"{sys.executable} {HERE / 'notify-operator.py'}").split()
+    try:
+        subprocess.run([*cmd, "--dedupe-key", key, title, message], capture_output=True, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        log(f"notify failed ({type(e).__name__}); will try again")
+        return False
+    done[key] = time.time()
+    if len(done) > 2000:
+        for k in sorted(done, key=done.get)[:200]:
+            done.pop(k, None)
+    return True
 
 
 # ------------------------------------------------------------------------------------------------ selection
@@ -294,7 +522,8 @@ def eligible(issue, cfg, st, repo):
     labels = {(lb.get("name") if isinstance(lb, dict) else str(lb)) for lb in (issue.get("labels") or [])}
     if cfg["label"] not in labels:
         return False, "no-label"
-    if LABEL_QUEUED in labels:
+    retrying = bool(((st.get("tries") or {}).get(f"{repo}#{n}") or {}).get("pending"))
+    if LABEL_QUEUED in labels and not retrying:           # a retry keeps the label from its first queueing
         return False, "already-queued"
     if f"{repo}#{n}" in st["jobs"]:
         return False, "already-tracked"
@@ -638,15 +867,27 @@ def ensure_checkout(repo, rc):
 
 
 def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
-    """Run mini-auto new ... --submit. -> (job_id or None, ok)."""
+    """Run mini-auto new ... --submit. -> (job_id or None, ok). ok: True = enqueued; False = a transient failure (the caller
+    retries on a later tick; a job already enqueued under this issue's label by an earlier unrecorded submit is adopted: found by
+    queue label, never enqueued twice); None = the judge is not answering (nothing happened); "refused" = a must-not-offload refusal
+    (final for the local lane); "paused" = the MINI_AUTO=off kill switch (nothing counted, tried again later)."""
     n = issue["number"]
     if is_excluded(repo, load_config()):
         log(f"{repo}#{n}: excluded repo")
         return None, False
+    if auto_off():            # the same switch mini-submit's c3_auto reads: stop before any checkout, packager call or run dir
+        return None, "paused"
     if not ensure_checkout(repo, rc):
         log(f"{repo}#{n}: no checkout")
         return None, False
     name = job_name(repo, n)
+    jid, known = adopt_or_clear(name)
+    if jid:                    # an earlier submit enqueued this job but the poller never recorded it: track it, never enqueue a second
+        log(f"{repo}#{n}: adopted the already-enqueued job {jid}")
+        return jid, True
+    if not known:
+        log(f"{repo}#{n}: queue lookup failed; not submitting a second time")
+        return None, False
     co, base = str(Path(rc["checkout"]).expanduser()), rc.get("base") or "origin/main"
     meta = escalation_meta(repo, n)
     if meta and (meta.get("fixture") or {}).get("path"):
@@ -657,6 +898,12 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
             return None, False
     cmd = [*MINI_AUTO, "new", "--repo", co, "--base", base,
            "--name", name, "--desc-file", "-", "--submit", "--model", model, "--label", name]
+    if rc.get("remote"):
+        cmd += ["--remote"]
+        if rc.get("remote_python"):
+            cmd += ["--remote-python", str(rc["remote_python"])]
+        if rc.get("deps_lock"):
+            cmd += ["--deps-lock", str(Path(str(rc["deps_lock"])).expanduser())]
     if meta:
         desc = escalation_desc(meta)
         ptr = meta.get("pointer") or {}
@@ -685,17 +932,139 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
         p = subprocess.run(cmd, input=desc, capture_output=True, text=True, timeout=900)
     except Exception as e:
         log(f"{repo}#{n}: submit error {type(e).__name__}")
+        jid, _known = find_job(name)          # a timeout can land after the enqueue: the job is real, track it
+        if jid:
+            stamp_bundle(name, jid)
+            return jid, True
         return None, False
     out = (p.stdout or "") + (p.stderr or "")
     m = re.search(r"^job_id:\s*([\w.-]+)\s*$", out, re.M)
-    if p.returncode or not m:
+    if not m:
         # keep the reason in the LOCAL log only (never on GitHub)
         why = [ln for ln in out.splitlines() if "FAIL" in ln][:2]
         log(f"{repo}#{n}: submit refused rc={p.returncode} {' | '.join(why)[:300]}")
-        return None, False
+        return None, ("paused" if is_paused(out) else "refused" if is_refusal(out) else False)
     jid = m.group(1)
     stamp_bundle(name, jid)
     return jid, True
+
+
+# Only real refusal lines: mini-submit's C3 pass line ("C3 ok auto: no must-not-offload area; ...") contains the bare word and
+# shows up in the output of any later failure (a remote submit timeout, a traceback), so the word alone never counts.
+REFUSAL_RE = re.compile(r"^mini-submit: FAIL C3 must-not-offload|AUTO_FORBID|phase=refused", re.M)
+PAUSED_RE = re.compile(r"^mini-submit: FAIL C3 auto mode is OFF", re.M)
+
+
+def is_refusal(text):
+    """True when mini-auto / mini-submit / the runner output is a must-not-offload policy refusal (before a model call).
+    The MINI_AUTO=off kill switch is not one (is_paused); anything else that failed is transient."""
+    return bool(REFUSAL_RE.search(str(text or "")))
+
+
+def is_paused(text):
+    """True when mini-submit says auto mode is OFF (the operator's kill switch): the lane is paused, nothing is wrong with the issue."""
+    return bool(PAUSED_RE.search(str(text or "")))
+
+
+def auto_off():
+    """True when the operator kill switch MINI_AUTO is off (the exact test of mini-submit's c3_auto)."""
+    return os.environ.get("MINI_AUTO", "on").strip().lower() in ("off", "0", "no", "false")
+
+
+JOB_ROW_RE = re.compile(r"^\s*\[\s*(\S+?)\s*\]\s+([\w.-]+)\s+(\S+)")   # local: "[status ] id label model ..."
+JOB_ID_RE = re.compile(r"[\w.-]+")
+
+
+def status_row_job(ln, name):
+    """The job id of one `status` row whose label is `name`, else None. Two formats: the local queue's
+    "[status ] id label model ..." and the remote client's "id status model label" (label last; the model may be blank)."""
+    m = JOB_ROW_RE.match(ln)
+    if m:
+        return m.group(2) if m.group(3) == name else None
+    t = ln.split()
+    return t[0] if len(t) >= 3 and t[-1] == name and JOB_ID_RE.fullmatch(t[0]) else None
+
+
+def queue_jobs(name):
+    """Every job id the queue holds under label `name`, found where it already is: the live rows of `ollama-queue.py status`
+    ("[status ] id  label  model ...") and the finished records of `results --label name --json`. mini-auto and mini-submit
+    do not record the job id in runs/<name> (the receipt SUBMIT-OK.json has none), but every job carries the label.
+    -> (ids, ok): ok False = one of the two reads failed, so a missing id means nothing (a live job is only in `status`,
+    a finished one only in `results`)."""
+    ids, ok_status, ok_results = [], False, False
+    try:
+        p = subprocess.run([*QUEUE_CLI, "status"], capture_output=True, text=True, timeout=120)
+        if p.returncode == 0:
+            ok_status = True
+            for ln in (p.stdout or "").splitlines():
+                j = status_row_job(ln, name)
+                if j and j not in ids:
+                    ids.append(j)
+    except Exception:
+        pass
+    try:
+        p = subprocess.run([*QUEUE_CLI, "results", "--label", name, "--json", "--limit", "0"], capture_output=True, text=True, timeout=120)
+        if p.returncode == 0:
+            rows = json.loads(p.stdout or "[]")
+            if isinstance(rows, list):
+                ok_results = True
+                for r in rows:
+                    if isinstance(r, dict) and r.get("label") == name and r.get("id") and str(r["id"]) not in ids:
+                        ids.append(str(r["id"]))
+    except Exception:
+        pass
+    return ids, ok_status and ok_results
+
+
+def stale_jobs(name):
+    """Job ids --forget retired for label `name`: an earlier lifecycle's jobs, never adopted again (the label is reused)."""
+    v = load_state().get("stale_jobs")
+    v = v.get(name) if isinstance(v, dict) else None
+    return {str(x) for x in v} if isinstance(v, list) else set()
+
+
+def find_job(name):
+    """The job the queue holds under label `name` for this lifecycle (ids --forget retired are skipped).
+    -> (job_id or None, known): known False = the queue could not be fully read, so "none" means nothing."""
+    ids, ok = queue_jobs(name)
+    skip = stale_jobs(name)
+    for j in ids:
+        if j not in skip:
+            return j, True
+    return None, ok
+
+
+def adopt_or_clear(name):
+    """Called before a submit. No run dir for `name` = nothing was ever started: (None, True). A leftover run dir means an
+    earlier submit started; it may have enqueued a job the poller never recorded (timeout after the enqueue, a restart or a
+    killed tick before save_state). Look the job up by label first: found = (job_id, True), adopt it; not found = the old
+    attempt really failed before the enqueue, move the dir aside and (None, True); queue unreadable = (None, False)."""
+    runs = Path(os.environ.get("MINI_RUNS") or Path.home() / ".ollama-dispatch/mini-runs")
+    if not (runs / name).exists():
+        return None, True
+    jid, known = find_job(name)
+    if jid:
+        return jid, True
+    if not known:
+        return None, False
+    clear_stale_run(name)
+    return None, True
+
+
+def clear_stale_run(name):
+    """mini-auto refuses a --name whose run dir exists, so an earlier attempt's leftovers (adopt_or_clear found no enqueued
+    job for them) are moved aside to <name>.attempt-<k>; the clean worktree is reused by mini-spec."""
+    runs = Path(os.environ.get("MINI_RUNS") or Path.home() / ".ollama-dispatch/mini-runs")
+    old = runs / name
+    if not old.exists():
+        return
+    k = 1
+    while (runs / f"{name}.attempt-{k}").exists():
+        k += 1
+    try:
+        old.rename(runs / f"{name}.attempt-{k}")
+    except OSError as e:
+        log(f"{name}: stale run dir not moved aside ({type(e).__name__})")
 
 
 def stamp_bundle(bundle, jid):
@@ -710,7 +1079,8 @@ def stamp_bundle(bundle, jid):
 
 # ------------------------------------------------------------------------------------------------ outcomes
 def outcome_of(jid):
-    """'passed' | 'failed' | None (not finished, or paused). Read through `mini-auto show` (it fetches a finished remote
+    """'passed' | 'failed' | 'infra' (the RESULT line is class=INFRA: the provider, host or harness stopped it, the model never got
+    a fair try) | 'refused' (the runner's must-not-offload refusal) | None (not finished, or paused). Read through `mini-auto show` (it fetches a finished remote
     job's record); a job with no finished record makes it exit non-zero."""
     try:
         p = subprocess.run([*MINI_AUTO, "show", jid], capture_output=True, text=True, timeout=300)
@@ -725,38 +1095,194 @@ def outcome_of(jid):
         return None
     if re.match(r"(PASS|NEEDS-REVIEW)\b", res):
         return "passed"
+    if is_refusal(res):
+        return "refused"
+    if re.search(r"\bclass=INFRA\b", res):
+        return "infra"
     return "failed"
 
 
-def report_finished(st, dry):
-    for key, rec in sorted(st["jobs"].items()):
-        if rec.get("status") != "queued" or not rec.get("job"):
+def now_str():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def retry_gap(cfg=None):
+    return float((cfg or load_config()).get("retry_gap_s", 300))
+
+
+PENDING = ("failed-pending", "handoff-pending")
+MAX_GH_TRIES = 5
+
+
+def _gh_pending(st, key, rec, pending, final, what):
+    """A final label/comment write failed: keep the job in `pending` state and retry on a later tick (spaced). After
+    MAX_GH_TRIES the job is `final` and the operator is told GitHub could not be updated. -> True when still pending."""
+    rec["gh_tries"] = int(rec.get("gh_tries") or 0) + 1
+    if rec["gh_tries"] >= MAX_GH_TRIES:
+        rec["status"] = final
+        st["jobs"][key] = rec
+        save_state(st)
+        notify(st, f"ghfail-{key}", "GitHub not updated", f"{key}: {what}, but GitHub could not be updated; look at the issue")
+        save_state(st)
+        return False
+    rec["status"] = pending
+    rec["gh_at"] = time.time() + retry_gap()
+    st["jobs"][key] = rec
+    save_state(st)
+    return True
+
+
+def finalize_failed(st, repo, n, key, rec):
+    """A final failure: local-failed, the comment "failed", one notification. The notification (and the final state) wait for
+    the GitHub write: if gh fails the job stays "failed-pending" and a later tick tries again."""
+    rec.setdefault("finished", now_str())
+    st["jobs"][key] = rec
+    try:
+        set_status(repo, n, WORD_FAILED, LABEL_FAILED, detail=rec.get("fail_detail"))
+    except Exception as e:
+        log(f"{key}: failed and label/comment failed ({e}); retry next tick")
+        _gh_pending(st, key, rec, "failed-pending", "failed", "the local fix failed")
+        return
+    rec["status"] = "failed"
+    save_state(st)
+    notify(st, f"fail-{key}", "Local fix failed", f"{key}: the local fix failed; look at the issue")
+    save_state(st)
+
+
+def finalize_handoff(st, repo, n, key, rec, refund):
+    """A must-not-offload refusal: final for the local lane, handed to claude-fix, the cap not spent, one notification. The
+    refund happens once (first call); the label/comment write is retried while "handoff-pending", and the notification goes
+    out only once it succeeded."""
+    rec.setdefault("finished", now_str())
+    st["jobs"][key] = rec
+    if refund and not rec.get("refunded") and not rec.get("retry") and str(rec.get("queued") or "")[:10] == today():
+        st["accepted"][today()] = max(0, accepted_today(st) - 1)
+        if rec.get("auto"):
+            st.setdefault("accepted_auto", {})[today()] = max(0, int(st["accepted_auto"].get(today(), 0)) - 1)
+    rec["refunded"] = True
+    try:
+        hand_off(repo, n, load_config()["label"])
+    except Exception as e:
+        log(f"{key}: hand-off label/comment failed ({e}); retry next tick")
+        _gh_pending(st, key, rec, "handoff-pending", "handed-off", "the issue was refused by the local lane")
+        return
+    rec["status"] = "handed-off"
+    save_state(st)
+    notify(st, f"claude-fix-{key}", "Needs a person", f"{key}: refused by the local lane, handed to claude-fix")
+    save_state(st)
+
+
+def retry_on_next_model(st, cfg, key, rec, out):
+    """A job that ran and failed (out "failed": a judged model failure) or was stopped by infrastructure (out "infra": not the
+    model's failure, nothing is recorded against it). Owner rule: no local-failed until every available Darkbloom model with a
+    harness profile had an attempt (next_step). -> True when the issue goes back for another try (its job is retired and the
+    issue is left to the next ticks, which submit on the next untried model, wait for one to be served, or escalate), False
+    when it is final: rec["fail_detail"] then holds the names for the comment."""
+    tr = st.setdefault("tries", {}).setdefault(key, {"models": [], "infra": 0})
+    if out == "failed":
+        tr["models"].append({"model": rec.get("model"), "outcome": "failed", "job": rec.get("job"), "at": now_str()})
+    else:
+        tr["infra"] = int(tr.get("infra") or 0) + 1
+    step, detail, _info = next_step(cfg, st, key)
+    if step == "escalate":
+        rec["fail_detail"] = escalation_detail(cfg, st, key, detail)
+        log(f"{key}: escalating ({detail}); tried {tried_models(st, key)}")
+        return False
+    name = job_name(*key.rsplit("#", 1))
+    sj = st.get("stale_jobs") if isinstance(st.get("stale_jobs"), dict) else {}
+    prev = sj.get(name) if isinstance(sj.get(name), list) else []
+    sj[name] = sorted({str(x) for x in prev} | ({str(rec["job"])} if rec.get("job") else set()))
+    st["stale_jobs"] = sj                                   # the finished job is never adopted again; the run dir moves aside
+    clear_stale_run(name)
+    st["jobs"].pop(key, None)
+    tr["pending"] = True
+    st.setdefault("retry_at", {})[key] = time.time() + retry_gap(cfg)
+    log(f"{key}: {'failed on ' + str(rec.get('model')) if out == 'failed' else 'infrastructure stop'}; "
+        f"next: {detail or step}; tried {tried_models(st, key)}")
+    save_state(st)
+    return True
+
+
+def escalate_waiting(st, cfg, dry):
+    """Issues sent back for another try (state "tries", pending, no job record) whose next step is now "escalate"
+    (the models ran out, the wait for an unserved one passed try_all_wait_s, the attempt ceiling): local-failed with the
+    names in the comment. Runs every tick before the Darkbloom gate, so it also fires while nothing is served."""
+    for key, tr in sorted((st.get("tries") or {}).items()):
+        if not tr.get("pending") or key in st["jobs"]:
             continue
-        out = outcome_of(rec["job"])
-        if out is None:
+        step, detail, _i = next_step(cfg, st, key)
+        if step != "escalate" or dry:
             continue
         repo, n = key.rsplit("#", 1)
-        word, label = (WORD_PASSED, LABEL_REVIEW) if out == "passed" else (WORD_FAILED, LABEL_FAILED)
-        log(f"{key}: job {rec['job']} finished: {word}")
-        if dry:
+        tr["pending"] = False
+        rec = {"job": None, "name": job_name(repo, n), "queued": now_str(), "status": "queued",
+               "fail_detail": escalation_detail(cfg, st, key, detail)}
+        log(f"{key}: escalating ({detail}); tried {tried_models(st, key)}")
+        finalize_failed(st, repo, n, key, rec)
+
+
+def report_finished(st, dry):
+    cfg = load_config()
+    for key, rec in sorted(st["jobs"].items()):
+        repo, n = key.rsplit("#", 1)
+        if rec.get("status") in PENDING:                   # a final GitHub write that failed earlier
+            if not dry and time.time() >= float(rec.get("gh_at") or 0):
+                if rec["status"] == "failed-pending":
+                    finalize_failed(st, repo, n, key, rec)
+                else:
+                    finalize_handoff(st, repo, n, key, rec, refund=False)
             continue
+        if rec.get("status") not in ("queued", "pr-pending") or not rec.get("job"):
+            continue
+        if rec["status"] == "queued":
+            out = outcome_of(rec["job"])
+            if out is None:
+                continue
+            log(f"{key}: job {rec['job']} finished: {out}")
+            if dry:
+                continue
+            if out in ("failed", "infra"):
+                if retry_on_next_model(st, cfg, key, rec, out):
+                    continue
+                finalize_failed(st, repo, n, key, rec)
+                continue
+            if out == "refused":
+                finalize_handoff(st, repo, n, key, rec, refund=True)
+                continue
+            rec["status"] = "pr-pending"        # passed: the draft PR comes first, "awaiting review" only once it exists
+            rec["pr_attempts"] = 0
+            save_state(st)
+        elif dry:
+            continue
+        if not rec.get("pr_url") and not rec.get("pr_open"):
+            if time.time() < float(rec.get("pr_at") or 0):
+                continue
+            try:
+                got = open_draft_pr(repo, n, rec)
+            except Exception as e:
+                got = False
+                log(f"{key}: draft PR failed ({type(e).__name__}: {str(e)[:120]})")
+            if not got:
+                rec["pr_attempts"] = int(rec.get("pr_attempts") or 0) + 1
+                rec["pr_at"] = time.time() + retry_gap(cfg)
+                if rec["pr_attempts"] >= MAX_ATTEMPTS:
+                    finalize_failed(st, repo, n, key, rec)
+                else:
+                    save_state(st)
+                continue
+            rec["pr_open"] = True
+            rec["pr_url"] = got if isinstance(got, str) else ""
+            save_state(st)
+            notify(st, f"pr-{key}", "Draft PR opened", f"{key}: draft PR opened" + (f" {rec['pr_url']}" if rec["pr_url"] else ""))
         try:
-            set_status(repo, n, word, label)
+            set_status(repo, n, WORD_PASSED, LABEL_REVIEW, extra=rec.get("pr_url"))
         except Exception as e:
             log(f"{key}: report failed ({e}); retry next tick")
             continue
-        rec["status"] = out
-        rec["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        rec["status"] = "passed"
+        rec["pr"] = "opened"
+        rec["finished"] = now_str()
         save_state(st)
-        if out == "passed" and not rec.get("pr"):
-            rec["pr"] = "tried"            # once only: a failure is logged, not retried every tick
-            save_state(st)
-            try:
-                if open_draft_pr(repo, n, rec):
-                    rec["pr"] = "opened"
-            except Exception as e:
-                log(f"{key}: draft PR failed ({type(e).__name__}: {str(e)[:120]})")
-            save_state(st)
 
 
 PR_BODY = "Fixes #{n}. Awaiting review."
@@ -765,7 +1291,22 @@ PR_BODY = "Fixes #{n}. Awaiting review."
 def open_draft_pr(repo, n, rec, checkout=None):
     """After "passed checks": land the job's files into a throwaway worktree of the private checkout, commit, push a
     branch named only issue-<n> (no job id, no paths) and open a DRAFT PR titled "Fix for issue #<n>" whose body says it
-    awaits review. Title and body carry no model output, logs, hostnames or run dirs. Returns True when the PR was opened."""
+    awaits review. Title and body carry no model output, logs, hostnames or run dirs. Returns the PR's URL (True when gh printed none) when the PR
+    was opened, else raises. A later call after a push that was not followed by a PR (rec["pushed"]) only retries the PR."""
+    def create():
+        try:
+            pr = gh("pr", "create", "--draft", "-R", repo, "--head", f"issue-{int(n)}", "--title", f"Fix for issue #{int(n)}",
+                    "--body", PR_BODY.format(n=int(n)))
+        except Exception:
+            # a timeout may still have created the PR: look before calling it a failure
+            pr = gh("pr", "list", "-R", repo, "--head", f"issue-{int(n)}", "--state", "open", "--json", "url", "--jq", ".[0].url")
+            if not PR_URL_RE.search(pr.stdout or ""):
+                raise
+        found = PR_URL_RE.search(pr.stdout or "")
+        log(f"{repo}#{n}: draft PR opened")
+        return found.group(0) if found else True
+    if rec.get("pushed"):
+        return create()
     rc = checkout or load_config().get("repos", {}).get(repo) or owner_repos(load_config()).get(repo)
     if not rc:
         log(f"{repo}#{n}: no checkout for a draft PR")
@@ -785,6 +1326,8 @@ def open_draft_pr(repo, n, rec, checkout=None):
         base = (bp.stdout or "").strip().splitlines()[-1] if bp.returncode == 0 and (bp.stdout or "").strip() else ""
         if not re.fullmatch(r"[0-9a-f]{7,40}", base) or git("cat-file", "-e", base + "^{commit}", check=False).returncode:
             raise RuntimeError("job base commit unknown")
+        if git("branch", "--show-current", check=False).stdout.strip() != branch:   # never the checked-out branch
+            git("branch", "-D", branch, check=False)      # left by an earlier attempt that stopped before its push
         git("worktree", "add", "-b", branch, str(wt / "w"), base)
         p = subprocess.run([*MINI_AUTO, "land", rec["job"], "--into", str(wt / "w"), "--assume-ok"],
                            capture_output=True, text=True, timeout=300,
@@ -808,33 +1351,164 @@ def open_draft_pr(repo, n, rec, checkout=None):
         # The token as for clone/fetch (the container has no credential helper); none on the Mac = gh's own login.
         subprocess.run([*w, "push", "-q", "-u", "origin", branch], check=True, capture_output=True, timeout=300,
                        env=git_auth_env())
-        gh("pr", "create", "--draft", "-R", repo, "--head", branch, "--title", f"Fix for issue #{int(n)}",
-           "--body", PR_BODY.format(n=int(n)))
-        log(f"{repo}#{n}: draft PR opened")
-        return True
+        rec["pushed"] = True
+        return create()
     finally:
         git("worktree", "remove", "--force", str(wt / "w"), check=False)
         shutil.rmtree(wt, ignore_errors=True)
 
 
+# ------------------------------------------------------------------------------------------------ claude-fix lister
+def list_claude_fix(cfg, st):
+    """Notify (once per issue) about each NEW open claude-fix issue of the owner. Only lists: nothing here ever works one.
+    The first run only records the issues already open. A failed search changes nothing."""
+    label = str(cfg.get("claude_label") or LABEL_CLAUDE)
+    found = search_issues(str(cfg["owner"]), label)
+    if found is None:
+        return False
+    seen = st.get("claude_seen")
+    first = seen is None
+    seen = list(seen or [])
+    for repo, issues in sorted(found.items()):
+        if is_excluded(repo, cfg):
+            continue
+        for i in sorted(issues, key=lambda x: (x or {}).get("number", 0)):
+            key = f"{repo}#{int((i or {}).get('number') or 0)}"
+            if key in seen:
+                continue
+            seen.append(key)
+            if not first:
+                notify(st, f"claude-fix-{key}", "claude-fix issue", f"{key}: new issue labelled {label}")
+    st["claude_seen"] = seen[-2000:]
+    save_state(st)
+    return True
+
+
+# ------------------------------------------------------------------------------------------------ status.json
+def issue_tries(st, cfg, pick):
+    """status.json "issues": per open job/issue, the models tried (names) and the candidates still owed an attempt (names)."""
+    out = {}
+    served = (pick or {}).get("served") or []
+    keys = set((st.get("tries") or {}).keys()) | {k for k, r in st["jobs"].items() if r.get("status") == "queued"}
+    for key in sorted(keys):
+        tr = (st.get("tries") or {}).get(key) or {}
+        rec = st["jobs"].get(key) or {}
+        open_ = bool(tr.get("pending")) or rec.get("status") == "queued"
+        if not open_:
+            continue
+        tried = tried_models(st, key)
+        now_on = [rec["model"]] if rec.get("status") == "queued" and rec.get("model") else []
+        excl = {str(m) for m in cfg.get("exclude_models") or []}
+        cands = list(served) + catalog_models(cfg)
+        left = [m for m in dict.fromkeys(cands) if m not in tried and m not in now_on and m not in excl and has_profile(m)]
+        out[key] = {"tried": tried, "running": now_on, "remaining": left,
+                    "infra_stops": int(tr.get("infra") or 0), "wait_since": tr.get("wait_since"),
+                    "state": "queued" if now_on else ("waiting" if tr.get("wait_since") else "retry")}
+    return out
+
+
+def write_status(result, st, cfg, model=None, last_error=None, intake=None, pick=None):
+    """status.json (0600, atomic replace): the poller's visible state, written at the end of every tick."""
+    by = {}
+    for rec in st["jobs"].values():
+        k = str(rec.get("status") or "?")
+        by[k] = by.get(k, 0) + 1
+    d = {"ts": time.time(), "result": result, "wait_since": st.get("wait_since"), "model": model,
+         "accepted_today": accepted_today(st), "daily_cap": int(cfg.get("daily_cap", 5)), "jobs_by_status": by,
+         "last_error": (str(last_error)[:200] if last_error else None), "intake": intake,
+         "served": (pick or {}).get("served", []), "picked_from": (pick or {}).get("picked_from"),
+         "served_no_profile": (pick or {}).get("no_profile", []), "issues": issue_tries(st, cfg, pick)}
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        tmp = HOME / f"status.json.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(d, sort_keys=True, default=str) + "\n")
+        os.replace(tmp, HOME / "status.json")
+    except (OSError, TypeError, ValueError) as e:
+        log(f"status.json not written ({type(e).__name__})")
+    return d
+
+
+def read_status():
+    try:
+        return json.loads((HOME / "status.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def note_wait(st, cfg, waiting):
+    """Track a Darkbloom WAIT episode: notify once when it passes wait_notify_s, and once more when it clears."""
+    since = st.get("wait_since")
+    if waiting:
+        if not since:
+            st["wait_since"], st["wait_notified"] = time.time(), False
+        elif not st.get("wait_notified") and time.time() - float(since) > float(cfg.get("wait_notify_s", 7200)):
+            if notify(st, f"wait-{int(since)}", "Local lane waiting", f"darkbloom has not served a usable model for over {float(cfg.get('wait_notify_s', 7200)) / 3600:g} hours; no local jobs start"):
+                st["wait_notified"] = True
+    elif since:
+        if st.get("wait_notified"):
+            notify(st, f"wait-clear-{int(since)}", "Local lane resumed", "darkbloom serves a usable model again")
+        st["wait_since"], st["wait_notified"] = None, False
+    save_state(st)
+
+
 # ------------------------------------------------------------------------------------------------ tick
 def tick(dry=False):
+    """One pass. -> the summary dict; summary["state"] carries the state main() writes status.json from."""
     cfg = load_config()
     st = load_state()
-    summary = {"queued": 0, "skipped": {}, "waited": False, "capped": False}
+    if st.get("labels_day") == today():                    # a label deleted on GitHub is recreated: re-check once a day
+        _ENSURED.update(st.get("labels_ok") or [])
+    summary = {"queued": 0, "skipped": {}, "waited": False, "capped": False, "errors": [], "model": None, "intake": None}
+    try:
+        _tick(dry, cfg, st, summary)
+    finally:
+        st["labels_ok"], st["labels_day"] = sorted(_ENSURED), today()
+        if not dry:
+            save_state(st)
+        summary["state"] = st
+    return summary
 
+
+def _transient(st, cfg, key, why, summary):
+    """A failed attempt that is not a refusal: count it, try again on a later tick (spaced), final after MAX_ATTEMPTS.
+    -> True when this was the last attempt."""
+    n = int(st.setdefault("attempts", {}).get(key, 0)) + 1
+    st["attempts"][key] = n
+    st.setdefault("retry_at", {})[key] = time.time() + retry_gap(cfg)
+    summary["errors"].append(why)
+    log(f"{key}: transient failure ({why}); attempt {n} of {MAX_ATTEMPTS}")
+    save_state(st)
+    return n >= MAX_ATTEMPTS
+
+
+def _tick(dry, cfg, st, summary):
     report_finished(st, dry)
     if not dry:
         try:                                               # stored program reports -> issues or operator alerts
-            _intake().tick(gh=lambda *a: gh(*a).stdout, log=log, base=HOME / "escalations")
+            r = _intake().tick(gh=lambda *a: gh(*a).stdout, log=log, base=HOME / "escalations")
+            summary["intake"] = r if isinstance(r, dict) else None
         except Exception as e:
             log(f"escalation intake error ({type(e).__name__})")
+            summary["errors"].append("escalation intake error")
+        try:
+            if list_claude_fix(cfg, st) is False:
+                summary["errors"].append("claude-fix search failed")
+        except Exception as e:
+            log(f"claude-fix listing error ({type(e).__name__})")
+            summary["errors"].append("claude-fix listing error")
 
-    model = pick_model(cfg["models"])
+    escalate_waiting(st, cfg, dry)                         # before the gate: runs even while nothing is served
+    model, pick = pick_model(cfg, st)
+    summary["pick"] = pick
+    if not dry:
+        note_wait(st, cfg, model is None)
     if model is None:
-        log("WAIT: darkbloom not up and serving a configured model; nothing enqueued, retry next tick")
+        log(f"WAIT: {pick['reason']} (darkbloom serves no usable model); nothing enqueued, retry next tick")
         summary["waited"] = True
-        return summary
+        return
+    summary["model"] = model
 
     found = search_issues(str(cfg["owner"]), cfg["label"])
     if found is not None:
@@ -842,7 +1516,7 @@ def tick(dry=False):
         found = {r: [i for i in iss if eligible(i, cfg, st, r)[0]] for r, iss in found.items()}
         found = {r: iss for r, iss in found.items() if iss}
         if not found:
-            return summary
+            return
     allowed = owner_repos(cfg)
     if found is None:                                      # search failed: the per-repo lists
         found = {}
@@ -851,6 +1525,7 @@ def tick(dry=False):
                 found[repo] = list_issues(repo, cfg["label"])
             except Exception as e:
                 log(f"{repo}: list failed ({e})")
+                summary["errors"].append("issue list failed")
     for repo, issues in sorted(found.items()):
         rc = allowed.get(repo)
         if rc is None:
@@ -860,13 +1535,26 @@ def tick(dry=False):
             if not ok:
                 summary["skipped"][why] = summary["skipped"].get(why, 0) + 1
                 continue
-            if accepted_today(st) >= int(cfg["daily_cap"]):
+            key = f"{repo}#{issue['number']}"
+            if time.time() < float(st.get("retry_at", {}).get(key) or 0):
+                summary["skipped"]["retry-wait"] = summary["skipped"].get("retry-wait", 0) + 1
+                continue
+            if accepted_today(st) >= int(cfg["daily_cap"]) and not ((st.get("tries") or {}).get(key) or {}).get("pending"):
                 summary["capped"] = True
                 log(f"{repo}#{issue['number']}: daily cap {cfg['daily_cap']} reached; left for tomorrow")
                 continue
-            key = f"{repo}#{issue['number']}"
             use, meta = model, escalation_meta(repo, issue["number"])
-            if meta:                                       # filed by the intake: its own smaller cap, a model per fix class
+            retry = bool(((st.get("tries") or {}).get(key) or {}).get("pending"))
+            if retry:                                      # a failed issue: the next untried model, or wait, or escalate
+                step, detail, _i = next_step(cfg, st, key)
+                if step == "wait":
+                    summary["skipped"]["try-all-wait"] = summary["skipped"].get("try-all-wait", 0) + 1
+                    continue
+                if step == "escalate":                     # handled at the top of the next tick (escalate_waiting)
+                    summary["skipped"]["escalating"] = summary["skipped"].get("escalating", 0) + 1
+                    continue
+                use = detail
+            if meta and not retry:                         # filed by the intake: its own smaller cap, a model per fix class
                 auto = st.setdefault("accepted_auto", {})
                 if int(auto.get(today(), 0)) >= int(cfg.get("auto_daily_cap", 2)):
                     summary["capped"] = True
@@ -881,61 +1569,102 @@ def tick(dry=False):
             if dry:
                 log(f"{key}: would submit on {use}")
                 continue
-            st["accepted"][today()] = accepted_today(st) + 1      # counted before the attempt: a failure still spends the cap
-            if meta:
-                st["accepted_auto"][today()] = int(st["accepted_auto"].get(today(), 0)) + 1
-            save_state(st)
             jid, ok = submit_issue(repo, rc, issue, use)
             if ok is None:                                 # judge not answering: nothing happened, try next tick
-                st["accepted"][today()] = accepted_today(st) - 1
-                save_state(st)
                 summary["waited"] = True
-                return summary
-            if ok:
-                st["jobs"][key] = {"job": jid, "name": job_name(repo, issue["number"]), "status": "queued",
-                                   "queued": time.strftime("%Y-%m-%dT%H:%M:%S"), "model": use}
+                return
+            if ok == "paused":                             # MINI_AUTO=off: the lane is paused, nothing counted, nothing handed on
+                log(f"{key}: auto mode is OFF (MINI_AUTO=off); lane paused, left for later")
+                notify(st, f"paused-{today()}", "Local lane paused", "mini-auto is switched off (MINI_AUTO=off); no local jobs start")
+                summary["waited"] = True
+                return
+            rec = {"job": None, "name": job_name(repo, issue["number"]), "queued": now_str(), **({"retry": True} if retry else {})}
+            if ok == "refused":                            # final for the local lane, handed to claude-fix; the cap is not spent
+                log(f"{key}: refused by the must-not-offload gate; handed to claude-fix")
+                if retry:
+                    st["tries"][key]["pending"] = False
+                finalize_handoff(st, repo, issue["number"], key, rec, refund=False)
+            elif ok is True:
+                if not retry:                              # only a first enqueue spends the cap; a retry is the same issue
+                    st["accepted"][today()] = accepted_today(st) + 1
+                if retry:
+                    st["tries"][key]["pending"] = False
+                    st["tries"][key].pop("wait_since", None)
+                if meta and not retry:
+                    st.setdefault("accepted_auto", {})[today()] = int(st["accepted_auto"].get(today(), 0)) + 1
+                    rec["auto"] = True
+                st.get("attempts", {}).pop(key, None)
+                st["jobs"][key] = {**rec, "job": jid, "status": "queued", "model": use}
                 save_state(st)
                 try:
-                    set_status(repo, issue["number"], WORD_QUEUED, LABEL_QUEUED)
+                    if not retry:                          # a retry still carries local-queued and its "queued" comment
+                        set_status(repo, issue["number"], WORD_QUEUED, LABEL_QUEUED)
                 except Exception as e:
                     log(f"{key}: queued but label/comment failed ({e})")
                 summary["queued"] += 1
                 log(f"{key}: queued job {jid}")
-            else:
-                st["jobs"][key] = {"job": None, "name": job_name(repo, issue["number"]), "status": "failed",
-                                   "queued": time.strftime("%Y-%m-%dT%H:%M:%S")}
-                save_state(st)
-                try:
-                    set_status(repo, issue["number"], WORD_FAILED, LABEL_FAILED)
-                except Exception as e:
-                    log(f"{key}: failed and label/comment failed ({e})")
-    return summary
+            elif _transient(st, cfg, key, "submit failed", summary):
+                finalize_failed(st, repo, issue["number"], key, rec)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="turn local-fix issues into local mini-swe jobs")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--status", action="store_true", help="print the state and status.json")
     ap.add_argument("--forget", metavar="OWNER/REPO#N", help="drop an issue from the poller's state so it can be tried again")
     a = ap.parse_args(argv)
     HOME.mkdir(parents=True, exist_ok=True)
+    if a.status:
+        st = load_state()
+        print(json.dumps({"accepted_today": accepted_today(st), "jobs": st["jobs"], "status": read_status()}, indent=1))
+        return 0
     lockf = open(HOME / "lock", "w")
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print("another poller tick holds the lock; exiting")
-        return 0
-    if a.status:
-        st = load_state()
-        print(json.dumps({"accepted_today": accepted_today(st), "jobs": st["jobs"]}, indent=1))
-        return 0
+        print("another poller tick holds the lock; exiting" + ("; nothing forgotten, try again" if a.forget else ""))
+        if not a.dry_run and not a.forget:
+            write_status("locked", load_state(), load_config())
+        return 1 if a.forget else 0
     if a.forget:
         st = load_state()
+        r_, _, n_ = a.forget.rpartition("#")
+        if r_ and n_.isdigit():                            # retire every job the queue holds under the label: never adopted again
+            name = job_name(r_, n_)
+            ids, ok = queue_jobs(name)
+            if not ok:
+                print("the queue could not be read; nothing forgotten, try again")
+                return 1
+            old = (st["jobs"].get(a.forget) or {}).get("job")
+            sj = st.get("stale_jobs") if isinstance(st.get("stale_jobs"), dict) else {}
+            prev = sj.get(name) if isinstance(sj.get(name), list) else []
+            sj[name] = sorted({str(x) for x in prev} | set(ids) | ({str(old)} if old else set()))
+            st["stale_jobs"] = sj
         st["jobs"].pop(a.forget, None)
+        st.get("attempts", {}).pop(a.forget, None)
+        st.get("retry_at", {}).pop(a.forget, None)
+        st.get("tries", {}).pop(a.forget, None)
+        r_, _, n_ = a.forget.rpartition("#")
+        if r_ and n_.isdigit():                            # a fresh start: the old run dir must not make the next submit adopt an old job
+            clear_stale_run(job_name(r_, n_))
+        for k in [k for k in st.get("notified", {}) if k.endswith("-" + a.forget)]:   # so a re-run can notify again
+            st["notified"].pop(k, None)
         save_state(st)
         return 0
-    s = tick(dry=a.dry_run)
-    log(f"tick done: {json.dumps(s, sort_keys=True)}")
+    cfg = load_config()
+    try:
+        s = tick(dry=a.dry_run)
+        st = s.pop("state")
+        result = "wait" if s["waited"] else ("error" if s["errors"] else "ok")
+        err = s["errors"][-1] if s["errors"] else None
+    except Exception as e:                                 # the status says so; the next tick starts clean
+        log(f"tick error ({type(e).__name__}: {str(e)[:150]})")
+        s, st, result, err = {"errors": [f"{type(e).__name__}: {str(e)[:150]}"]}, load_state(), "error", f"{type(e).__name__}: {str(e)[:150]}"
+    s["result"] = result
+    if not a.dry_run:
+        write_status(result, st, cfg, model=s.get("model"), last_error=err, intake=s.get("intake"), pick=s.get("pick"))
+    out = {k: v for k, v in s.items() if k not in ("intake",)}
+    log(f"tick done: {json.dumps(out, sort_keys=True)}")
     return 0
 
 

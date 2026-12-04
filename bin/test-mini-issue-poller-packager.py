@@ -8,6 +8,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 t = Path(tempfile.mkdtemp(prefix="pollerpk-"))
 FAILS = []
+os.environ["POLLER_NOTIFY"] = "true"
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 40
 JPG = b"\xff\xd8\xff\xe0" + b"0" * 40
 GIF = b"GIF89a" + b"0" * 40
@@ -191,16 +192,18 @@ check("success: description via stdin, --file/--fn passed, coder is text only", 
       and "wrong total" in s["stdin"] and "--model" in s["args"])
 
 # --- full tick: failure shows only the status words
-P.set_status = lambda repo, n, word, label: writes.append((n, word, label))
+P.set_status = lambda repo, n, word, label, extra=None, detail=None: writes.append((n, word, label))
 writes = []
-cfg(packager="on", packager_judge="claude-api:haiku", owner="frindle", label="local-fix", daily_cap=5, models=["m1"],
+cfg(packager="on", packager_judge="claude-api:haiku", owner="frindle", label="local-fix", daily_cap=5, models=["m1"], retry_gap_s=0,
     owner_repos=False, repos={"frindle/pub": RC})
 mk(t / "probe", "#!/bin/sh\nexit 0\n")
 P.DB_PROBE_CMD = str(t / "probe")
 P.search_issues = lambda owner, label: {"frindle/pub": [dict(ISS, number=9, labels=[{"name": "local-fix"}])]}
 reset("PUBLIC"); (t / "judge.fail").write_text(""); (t / "auto.calls").unlink(missing_ok=True)
+s = P.tick(); s = P.tick()
+check("tick: transient packaging failure is not final yet", writes == [] and "frindle/pub#9" not in P.load_state()["jobs"], str(writes))
 s = P.tick()
-check("tick: packaging failure -> failed, status words only", writes == [(9, "failed", "local-failed")] and not (t / "auto.calls").exists(), str(writes))
+check("tick: packaging failure -> failed after 3 attempts, status words only", writes == [(9, "failed", "local-failed")] and not (t / "auto.calls").exists(), str(writes))
 st = P.load_state()
 check("tick: state records failed", st["jobs"]["frindle/pub#9"]["status"] == "failed")
 

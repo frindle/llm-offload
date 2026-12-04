@@ -78,7 +78,7 @@ def pid_alive(pid):
 
 def health_url(dd_home):
     d = jload(Path(dd_home) / ".darkbloom" / "local.json") or {}      # base_url only; the key is never read
-    base = str(os.environ.get("DARKBLOOM_BASE_URL") or d.get("base_url") or "http://127.0.0.1:8000/v1").rstrip("/")
+    base = str(queue_config.env_setting("DARKBLOOM_BASE_URL") or d.get("base_url") or "http://127.0.0.1:8000/v1").rstrip("/")
     return (base[:-3] if base.endswith("/v1") else base) + "/health"
 
 

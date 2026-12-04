@@ -102,7 +102,13 @@ def record_transient():
 # 759f2ebc2ea1, edf9e823be47) and the worker sent no Bearer key (the 401s). A
 # record that carries an api_key IS the local endpoint being on; its address is
 # the fixed local port (DARKBLOOM_BASE_URL overrides).
-DEFAULT_BASE = _qc.darkbloom_default_base()
+DEFAULT_BASE = _qc.darkbloom_default_base()   # import-time copy, kept for callers; the code below asks again each time
+
+
+def _default_base():
+    """The fixed local endpoint as the settings say NOW (DARKBLOOM_BASE_URL / the Settings page), so a change or a Clear
+    takes effect without a restart."""
+    return _qc.darkbloom_default_base()
 
 
 def base_from_record(rec, default=None):
@@ -111,7 +117,7 @@ def base_from_record(rec, default=None):
     rec = rec if isinstance(rec, dict) else {}
     b = str(rec.get("base_url") or "").strip().rstrip("/")
     if not b and rec.get("api_key"):
-        b = (default or DEFAULT_BASE).rstrip("/")
+        b = (default or _default_base()).rstrip("/")
     if b.endswith("/v1"):
         b = b[:-3]
     return b if b.startswith("http") else None
@@ -181,7 +187,7 @@ def is_darkbloom(host):
     # No usable record. While the file is merely mid-rewrite and there is no last-good value
     # (a fresh process started inside the restart window), the fixed local endpoint still IS
     # Darkbloom. A missing file / explicit off record is never masked.
-    return bool(h) and _sticky_s() > 0 and record_transient() and h == DEFAULT_BASE
+    return bool(h) and _sticky_s() > 0 and record_transient() and h == _default_base().rstrip("/")
 
 
 LEGACY_OLLAMA_HOSTS = ("http://localhost:11434", "http://127.0.0.1:11434")
@@ -194,7 +200,7 @@ def default_host():
     if b:
         return b
     if _sticky_s() > 0 and record_transient():
-        return DEFAULT_BASE
+        return _default_base()
     return LEGACY_OLLAMA_HOSTS[0]
 
 

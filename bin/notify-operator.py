@@ -8,7 +8,9 @@ appended to ~/bin/ollama-queue-logs/notify-operator.jsonl so it is never lost.
   notify-operator.py "title" "message" [--url URL] [--dedupe-key K --dedupe-s 3600]
 
 --dedupe-key suppresses a repeat of the same key within --dedupe-s seconds (the
-stall detector / reaper must send ONE alert, not one per tick). Exit 0 always.
+stall detector / reaper must send ONE alert, not one per tick). When the dedupe
+JSON cannot be saved (full disk) an empty per-key stamp file carries the record.
+Exit 0 always.
 """
 import os as _qc_os, sys as _qc_sys
 _qc_dir = _qc_os.path.dirname(_qc_os.path.realpath(__file__))
@@ -16,7 +18,9 @@ if _qc_dir not in _qc_sys.path:
     _qc_sys.path.append(_qc_dir)
 import queue_config
 import argparse
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -37,22 +41,52 @@ def _keychain(service):
         return None
 
 
+def _stamp(path, key):
+    """The key's fallback record: an EMPTY file next to the dedupe JSON whose mtime is the last send. Creating or
+    touching it writes no data, so dedupe still works on a full disk where the JSON cannot be saved."""
+    return path.with_suffix(".d") / hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def _deduped(key, window, now, path=DEDUPE):
     if not key:
         return False
     try:
         seen = json.loads(path.read_text())
+        if not isinstance(seen, dict):
+            seen = {}
     except (OSError, ValueError):
         seen = {}
-    if now - float(seen.get(key, 0)) < window:
-        return True
-    seen = {k: v for k, v in seen.items() if now - float(v) < 7 * 86400}
-    seen[key] = now
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(seen))
+        last = float(seen.get(key, 0))
+    except (TypeError, ValueError):
+        last = 0.0
+    st = _stamp(path, key)
+    try:
+        last = max(last, st.stat().st_mtime)
     except OSError:
         pass
+    if now - last < window:
+        return True
+    keep = {}
+    for k, v in seen.items():
+        try:
+            if now - float(v) < 7 * 86400:
+                keep[k] = float(v)
+        except (TypeError, ValueError):
+            pass
+    keep[key] = now
+    try:        # temp + rename: a failed write (full disk) never truncates the other keys' records
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(keep))
+        os.replace(str(tmp), str(path))
+    except OSError:
+        try:
+            st.parent.mkdir(parents=True, exist_ok=True)
+            st.touch()
+            os.utime(str(st), (now, now))
+        except OSError:
+            pass
     return False
 
 

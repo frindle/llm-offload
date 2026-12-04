@@ -19,6 +19,23 @@ queue state; ollama-queue.py does the I/O and passes the results in.
    A lane may instead be pointed at an already-running forward or relay with EXTRA_LANE_URL_<PEER>
    (EXTRA_LANE_KEY_<PEER> for its key).
 
+   EXTRA_LANES_MODE (default "overflow" = today's behaviour: an extra lane takes a too-big job, or a prompt job
+   after the local Darkbloom lane). EXTRA_LANES_MODE=fallback: the extra lanes get work ONLY while the local
+   Darkbloom lane is DOWN (lane health: stalled / no-model, or its endpoint is unreachable), for ordinary queue
+   jobs and for prompt jobs (tried before the Unraid lane). When the local lane is back, new work goes there
+   again; a job already running on an extra lane finishes there. The paid-first wait (item 3) stays in force.
+   "The local lane is down" also includes its own reachability probe (GET /v1/models) failing continuously for
+   EXTRA_LANES_DOWN_GRACE_S (default 300); it is up again on the first success. A single failed probe is not down.
+
+   Private rows (docsum runs, prompt jobs: they carry documents / app emails) go to an extra lane only when that
+   peer's peers-file entry has "private_ok": true (default false). Other rows go to any enabled extra lane.
+
+   EXTRA_LANE_MODELS_OK: JSON {"<job model>": ["<lane model>", ...]}. A job may run on an extra lane whose warm
+   model is a listed substitute (e.g. a better model), not only an exact match; the id the local lane would serve
+   for the job's tag (its mapped id) counts as the job's model too. Case-insensitive; an unknown
+   model on either side is refused unless listed. The model actually used is recorded on the job as
+   "model_used". Prompt jobs keep taking whatever model the lane has loaded.
+
 3. Paid-first on a remote Mac (conservative, see remote_paid_wait): Darkbloom status is the only signal there. We
    take work only when the status parses, the daemon runs, a model is warm and nothing is unfinished, and then
    yield EXTRA_LANE_PAID_COOLDOWN_S (default 60) after the "Requests served" counter moves while none of our
@@ -47,6 +64,7 @@ UNREACH_GRACE_S = 180.0
 RECOVER_COOLDOWN_S = 600.0
 PAID_COOLDOWN_S = 60.0
 PORT_BASE_DEFAULT = 18100
+DOWN_GRACE_DEFAULT_S = 300.0
 
 DEFAULT_PURPOSES = {"resell-": "business", "bloom-": "business", "plex-": "personal"}
 PURPOSES = ("business", "personal", "unclassified")
@@ -73,6 +91,81 @@ def enabled_extra_lanes(env=None):
         if n and re.fullmatch(r"[a-z0-9_-]+", n) and n not in out:
             out.append(n)
     return out
+
+
+def extra_lanes_mode(env=None):
+    """"fallback" or "overflow" (default; anything else is overflow)."""
+    env = os.environ if env is None else env
+    return "fallback" if (env.get("EXTRA_LANES_MODE") or "").strip().lower() == "fallback" else "overflow"
+
+
+def models_ok(env=None):
+    """{lower job model: [lower lane models]} from EXTRA_LANE_MODELS_OK; {} when unset or malformed."""
+    env = os.environ if env is None else env
+    try:
+        raw = json.loads(env.get("EXTRA_LANE_MODELS_OK") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        vals = [v] if isinstance(v, str) else v if isinstance(v, list) else []
+        out[str(k).strip().lower()] = [str(x).strip().lower() for x in vals if isinstance(x, str) and x.strip()]
+    return out
+
+
+def model_accepted(want, have, ok=None, mapped=None):
+    """True when a lane serving `have` may run a job for model `want`: exact (case-insensitive) or a listed
+    substitute. `mapped` is the id the local Darkbloom lane would really serve for that job tag (the queue's
+    _darkbloom_model(tag)); a lane serving it, or a listed substitute of it, is accepted too. An empty model on
+    either side is refused; substitution is one-way."""
+    want, have = str(want or "").strip().lower(), str(have or "").strip().lower()
+    if not want or not have:
+        return False
+    ok = models_ok() if ok is None else ok
+    for w in dict.fromkeys([want, str(mapped or "").strip().lower()]):
+        if w and (w == have or have in ok.get(w, [])):
+            return True
+    return False
+
+
+# Private rows: docsum runs and prompt jobs (they carry app emails / documents). A peer may take them only when its
+# peers-file entry has "private_ok": true (default false). The extra lane is a loopback ssh forward, so the
+# runners' own local-only guards cannot tell it from this Mac.
+PRIVATE_RUNNERS = ("docsum_run.py", "prompt-json-runner.py")
+
+
+def is_private_row(job):
+    """PURE. True for a row that must stay on trusted lanes: a docsum run or a prompt job."""
+    if not isinstance(job, dict):
+        return False
+    return os.path.basename(str(job.get("runner") or "")) in PRIVATE_RUNNERS or job.get("host_pref") == "prompt"
+
+
+def peer_takes_row(job, cfg):
+    """PURE. May the peer with peers-file entry `cfg` run this row? Non-private rows: yes. Private rows: only when
+    cfg["private_ok"] is true (a bool; a string or missing key is false)."""
+    return (not is_private_row(job)) or bool((cfg or {}).get("private_ok") is True)
+
+
+def down_grace_s(env=None):
+    """EXTRA_LANES_DOWN_GRACE_S (default 300): how long the local lane's own probe must fail continuously before
+    fallback mode treats it as down."""
+    return _f(os.environ if env is None else env, "EXTRA_LANES_DOWN_GRACE_S", DOWN_GRACE_DEFAULT_S)
+
+
+def reach_step(st, ok, now):
+    """PURE. State of a lane's own reachability probe: {} while it answers, {"bad_since": t} while it fails."""
+    if ok:
+        return {}
+    return {"bad_since": (st or {}).get("bad_since", now)}
+
+
+def reach_down(st, now, grace):
+    """PURE. True once the probe has failed continuously for `grace` seconds."""
+    t = (st or {}).get("bad_since")
+    return t is not None and now - t >= grace
 
 
 def lane_for_peer(name):

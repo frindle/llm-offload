@@ -1923,6 +1923,7 @@ FRONTEND_HTML = r"""<!doctype html>
   <a href="/chat">Chat &rarr;</a>
   <a href="/docsum/">Docs &rarr;</a>
   <a href="/board">Board &rarr;</a>
+  <a href="/providers">Providers &rarr;</a>
   <span class="spacer"></span>
   <span class="upd" id="updated">loading&hellip;</span>
   <button class="btn" id="clearFinished" title="Remove every done/failed row from the queue state">Clear finished</button>
@@ -2368,10 +2369,14 @@ async function moveJob(id, beforeId) {
 
 let livelogInterval = null;
 
-async function loadLivelog(id) {
-  const res = await fetch('/api/jobs/' + id + '/livelog');
+async function loadLivelog(id, url) {
+  const res = await fetch(url || ('/api/jobs/' + id + '/livelog'));
   const el = document.getElementById('livelogContent');
   if (!res.ok) {
+    el.textContent = await res.text();
+    return;
+  }
+  if (url) {   // a Claude API run's log is plain text already
     el.textContent = await res.text();
     return;
   }
@@ -2386,18 +2391,18 @@ async function loadLivelog(id) {
   }
 }
 
-function openLivelog(id, label) {
+function openLivelog(id, label, url) {
   document.getElementById('livelogTitle').textContent = label;
   document.getElementById('livelogBackdrop').style.display = 'block';
   document.getElementById('livelogModal').style.display = 'flex';
-  loadLivelog(id).then(() => {
+  loadLivelog(id, url).then(() => {
     // Jump to bottom on first open regardless of the near-bottom check above
     // (there's no "previous scroll position" yet on a fresh open).
     const el = document.getElementById('livelogContent');
     el.scrollTop = el.scrollHeight;
   });
   if (livelogInterval) clearInterval(livelogInterval);
-  livelogInterval = setInterval(() => loadLivelog(id), 1500);
+  livelogInterval = setInterval(() => loadLivelog(id, url), 1500);
 }
 
 function closeLivelog() {
@@ -3223,8 +3228,16 @@ async function refresh() {
     fetch('/api/triage').catch(() => null),
     fetch('/api/bundle-verdicts?days=' + finishedDays + '&limit=' + finishedLimit).catch(() => null)]);
   checkFrontendVersion(res);   // an open tab notices a new build and reloads once
-  const jobs = await res.json();
-  waitBannerJobs = jobs;   // the banner's own timer (refreshWaitBanner) reads these for its no-state fallback
+  const allRows = await res.json();
+  // Claude API runs ride in the same list as read-only rows (source "claude-api"); everything below that reasons
+  // about the queue (lanes, order, banner) keeps working on the queue's own jobs only.
+  // The main table shows only the runs in progress and the ones that ended in the last 15 minutes; the whole
+  // month stays on the Providers page and in each run's log. API rows are never counted as stuck or failed.
+  const API_ROW_KEEP_S = 15 * 60;
+  const apiRows = allRows.filter(j => j.source === 'claude-api'
+    && (j.status === 'running' || (j.finished != null && Date.now() / 1000 - j.finished <= API_ROW_KEEP_S)));
+  const jobs = allRows.filter(j => j.source !== 'claude-api');
+  waitBannerJobs = jobs;  // the banner's own timer (refreshWaitBanner) reads these for its no-state fallback
   try { if (trRes && trRes.ok) triageOpen = await trRes.json(); } catch (e) { /* keep last */ }
   // Dashboard B: live per-slice truth; an older API (404) just renders as before.
   try { if (bvRes && bvRes.ok) bundleViews = await bvRes.json(); } catch (e) { /* keep last */ }
@@ -3269,7 +3282,7 @@ async function refresh() {
   // bg-captcha showing "3/3 slices done" yet still here). A plan that's genuinely
   // incomplete still shows its failed rows exactly as before, via plan_incomplete.
   const TERMINAL_STATUSES = ['done', 'done_unconverged', 'failed'];
-  const displayJobs = [...jobs].filter(j => !TERMINAL_STATUSES.includes(j.status)
+  const displayQueueJobs = [...jobs].filter(j => !TERMINAL_STATUSES.includes(j.status)
                                             || j.plan_incomplete).sort((a, b) => {
     const seq = j => j.display_seq ?? (STATUS_ORDER[j.status] ?? 5);
     // bundle_rank FIRST (server-side _bundle_display_order): the bundle's place is the
@@ -3279,6 +3292,7 @@ async function refresh() {
     return brank(a) - brank(b)
       || (a.plan_seq ?? seq(a)) - (b.plan_seq ?? seq(b)) || seq(a) - seq(b);
   });
+  const displayJobs = [...displayQueueJobs, ...apiRows];   // Claude API rows last, newest first (server order)
   // VISUAL rank of each pending/paused row among the pending/paused rows, in the
   // plan-grouped display order just computed. This is the ONLY thing that makes the
   // two orderings comparable: pendingIds gives the true FIFO position the daemon and
@@ -3324,7 +3338,7 @@ async function refresh() {
     tr.style.cursor = 'pointer';
     tr.addEventListener('click', e => {
       if (e.target.closest('button, details, a')) return;   // a control, not the row
-      openLivelog(j.id, j.label);
+      openLivelog(j.id, j.label, j.log_url);
     });
     const isPending = j.status === 'pending' || j.status === 'paused';
     const isRunning = j.status === 'running';
@@ -3371,7 +3385,7 @@ async function refresh() {
           el.classList.remove('drop-indicator-above', 'drop-indicator-below'));
         moveJob(movedId, beforeId);
       });
-    } else if (isRunning) {
+    } else if (isRunning && j.source !== 'claude-api') {
       // Drop target for PENDING rows: dropping one here pauses THIS running job gracefully
       // (SIGTERM -> worker finishes its iteration, saves its transcript, exits 3) and runs the
       // dropped one first -- the daemon's promote flow.
@@ -3454,6 +3468,10 @@ async function refresh() {
     if (j.status === 'failed' && !primary) primary = `<button class="btn primary" data-log>View log</button>`;
     else items.push(`<button class="mi" data-log>View log</button>`);
     if (isRemovable) items.push(`<hr><button class="mi danger" data-remove>Remove from queue</button>`);
+    if (j.source === 'claude-api') {   // read-only row: no cancel, retry, pause, delete or priority; only its log
+      items.length = 0; primary = ''; actions = '';
+      if (j.log_url) items.push(`<button class="mi" data-log>View log</button>`);
+    }
     actions += primary + menuHtml(items, 'job:' + j.id);
     // What used to be six mostly-empty columns: one quiet line under the label.
     const meta = [isGpuJob ? `<b title="Non-LLM job with this lane's GPU to itself: resident Ollama models were unloaded first; gates for the lane run before it">GPU-EXCLUSIVE</b> ${escapeHtml(j.gpu_summary || '')}` : '',
@@ -3475,7 +3493,7 @@ async function refresh() {
       <td class="acts">${actions}</td>
     `;
     const logBtn = tr.querySelector('[data-log]');
-    if (logBtn) logBtn.addEventListener('click', () => openLivelog(j.id, j.label));
+    if (logBtn) logBtn.addEventListener('click', () => openLivelog(j.id, j.label, j.log_url));
     const topBtn = tr.querySelector('[data-top]');
     if (topBtn) topBtn.addEventListener('click', async () => {
       // Robust send-to-top: hit the server-side promote endpoint, which inserts
@@ -3505,7 +3523,7 @@ async function refresh() {
     });
     const promoteFrontBtn = tr.querySelector('[data-promote-front]');
     if (promoteFrontBtn) promoteFrontBtn.addEventListener('click', async () => {
-      const runningJob = displayJobs.find(x => x.status === 'running');
+      const runningJob = displayJobs.find(x => x.status === 'running' && x.source !== 'claude-api');
       const runningLabel = runningJob ? runningJob.label : 'the current job';
       if (!confirm(`Pause ${runningLabel} and run ${j.label} now?`)) return;
       if (runningJob) markTransitioning(runningJob.id, 'pausing');
@@ -3861,7 +3879,7 @@ async function refresh() {
       for (const c of g.children) {
         // A standalone job that failed or is parked goes to Needs attention, with its
         // reason on the row; everything else is ordinary queue work.
-        const kind = jobAttentionKind(c);
+        const kind = c.source === 'claude-api' ? null : jobAttentionKind(c);   // API rows are never "stuck"
         // A demoted failure (experiment replay / superseded attempt / child) is filed
         // under the collapsed disclosure -- same row, same buttons, never dropped.
         const demote = kind === 'failed' && c.needs_attention && c.attn_reason;
@@ -3870,7 +3888,7 @@ async function refresh() {
           continue;
         }
         if (demote) attnStats.hidden[attnBucket(c.attn_reason)]++;
-        else if (kind) attnStats[kind]++; else activeJobs++;
+        else if (kind) attnStats[kind]++; else if (c.source !== 'claude-api') activeJobs++;
         tbody = demote ? attnHiddenBody : (kind ? attnBody : activeBody);
         const r = buildQueueRow(c, false);
         if (kind) r.classList.add('needs-attn');
@@ -4421,7 +4439,7 @@ function renderUnattachedVerdicts() {
 document.getElementById('clearFinished').addEventListener('click', async () => {
   const res = await fetch('/api/jobs');
   const jobs = await res.json();
-  for (const j of jobs.filter(j => j.status === 'done' || j.status === 'failed' || j.status === 'done_unconverged')) {
+  for (const j of jobs.filter(j => j.source !== 'claude-api' && (j.status === 'done' || j.status === 'failed' || j.status === 'done_unconverged'))) {
     await fetch('/api/jobs/' + j.id, {method: 'DELETE'});
   }
   refresh();
@@ -7443,17 +7461,24 @@ def _web_search_usage():
 # (POST /api/api-calls, the queue's write token): a "running" event when it starts, then "done" or "failed" with
 # its cost and tokens. Events are appended to api-calls.jsonl in the state dir and folded by id when read; a done
 # or failed call never goes back to running (a late or replayed start event only fills fields it lacks), and a
-# call still "running" after _API_CALL_STALE_S with no end is shown as "lost". Never a prompt or a reply: names,
+# call still "running" with no event of any kind (progress heartbeats included) for _API_CALL_STALE_S is shown as
+# "lost" and stops holding a slot; if its events resume it shows running again. Never a prompt or a reply: names,
 # models, numbers and a short error only.
 _API_CALLS_FILE = "api-calls.jsonl"
-_API_CALL_STATES = ("running", "done", "failed")
-_API_CALL_STALE_S = 3 * 3600
+_API_CALL_STATES = ("running", "done", "failed", "refused")   # refused: only the queue itself writes it (admission)
+_API_CALL_POST_STATES = ("running", "done", "failed")
+_API_CALL_STALE_S = 600                 # a running call with nothing heard for this long is lost (claude-api sends a heartbeat every 60 s)
 _API_CALL_MAX_BYTES = 2_000_000          # past this the file keeps its newest half (whole lines)
 _API_CALL_RECENT = 25
 _API_CALL_TEXT = (("name", 80), ("model", 64), ("source", 40), ("error", 200))
 _API_CALL_NUMS = ("budget_usd", "cost_usd", "cap_usd", "month_spent_usd", "input_tokens", "output_tokens",
-                  "cache_read_tokens", "cache_write_tokens", "duration_ms", "turns")
+                  "cache_read_tokens", "cache_write_tokens", "duration_ms", "turns", "exit_code", "tokens", "tool_uses",
+                  "elapsed_s")
+_API_PROGRESS_NUMS = ("turns", "tokens", "tool_uses", "elapsed_s")   # the ONLY keys a progress event keeps
 _API_CALLS_LOCK = threading.Lock()
+_API_ADMIT_LOCK = threading.Lock()       # one admission decision + its start event at a time (the slot race)
+_API_LOG_ID = re.compile(r"ca-[0-9]{14}-[0-9]{1,10}")
+_API_JOB_ROWS = 50
 
 
 def _api_calls_path():
@@ -7467,7 +7492,15 @@ def _api_call_event(body, now=None):
     cid = body.get("id")
     if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9._-]{6,64}", cid):
         return None, "id: 6 to 64 of A-Z a-z 0-9 . _ -"
-    if body.get("state") not in _API_CALL_STATES:
+    if body.get("event") == "progress":
+        # numbers only: every other key (names, text, anything unexpected) is dropped here
+        ev = {"id": cid, "state": "running", "event": "progress", "t": time.time() if now is None else now}
+        for k in _API_PROGRESS_NUMS:
+            v = body.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v < 1e12:
+                ev[k] = v
+        return ev, None
+    if body.get("state") not in _API_CALL_POST_STATES:
         return None, "state: running, done or failed"
     ev = {"id": cid, "state": body["state"], "t": time.time() if now is None else now}
     for k, n in _API_CALL_TEXT:
@@ -7512,13 +7545,24 @@ def _api_calls_fold(lines, now=None):
                 or not isinstance(ev.get("t"), (int, float)) or isinstance(ev.get("t"), bool):
             continue
         c = calls.get(ev["id"])
+        if c is None and ev.get("event") == "progress":
+            continue                     # a progress report never opens a run (it would hold a slot)
         if c is None:
-            c = calls[ev["id"]] = {"id": ev["id"], "state": "running", "first_t": ev["t"], "last_t": ev["t"]}
+            c = calls[ev["id"]] = {"id": ev["id"], "state": "running", "first_t": ev["t"], "last_t": ev["t"],
+                                   "seen_t": ev["t"]}
         c["first_t"] = min(c["first_t"], ev["t"])
-        c["last_t"] = max(c["last_t"], ev["t"])
+        c["seen_t"] = max(c["seen_t"], ev["t"])          # any event, progress heartbeats included
+        if ev.get("event") != "progress":
+            c["last_t"] = max(c["last_t"], ev["t"])      # a progress event never moves this
         ended = c["state"] != "running"
         for k, v in ev.items():
-            if k in ("id", "t", "state"):
+            if k in ("id", "t", "state", "event"):
+                continue
+            if k == "month_spent_usd":
+                # the month figure belongs to the time of the event that carried it: a run still going can never
+                # replace the newer figure of one that finished (and a late older event never replaces a newer one)
+                if "month_t" not in c or ev["t"] >= c["month_t"]:
+                    c["month_spent_usd"], c["month_t"] = v, ev["t"]
                 continue
             if not ended or k not in c:
                 c[k] = v
@@ -7526,9 +7570,68 @@ def _api_calls_fold(lines, now=None):
             c["state"] = ev["state"]
             c["ended_t"] = ev["t"]
     for c in calls.values():
-        if c["state"] == "running" and now - c["first_t"] > _API_CALL_STALE_S:
+        if c["state"] == "running" and now - c["seen_t"] > _API_CALL_STALE_S:
             c["state"] = "lost"
     return calls
+
+
+def _provider_sources():
+    """Zero-argument callables for providers.build. Keys are reduced to bools HERE: no secret leaves this function."""
+    def hosts():
+        out = _hosts_summary()
+        for h in out.get("hosts") or []:
+            if h.get("engine") == "darkbloom":
+                h["up"] = True
+                continue
+            try:
+                with urllib.request.urlopen(str(h.get("url") or "").rstrip("/") + "/api/version", timeout=2):
+                    h["up"] = True
+            except Exception:  # noqa: BLE001
+                h["up"] = False
+        return out
+
+    def darkbloom():
+        import queue_config as QC
+        remote = QC.darkbloom_remote_record(refresh=False)
+        env_key = bool((QC.env_setting("DARKBLOOM_API_KEY") or "").strip())
+        key_set = bool(QC._darkbloom_key(remote))
+        from_status = bool((remote or {}).get("api_key"))
+        base = (QC.env_setting("DARKBLOOM_BASE_URL") or "").strip() or (remote or {}).get("base_url") or ""
+        try:
+            st = q.darkbloom_status() or {}
+        except Exception:  # noqa: BLE001
+            st = {}
+        try:
+            host = _darkbloom_host_summary()
+        except Exception:  # noqa: BLE001
+            host = None
+        return {"key_set": key_set, "key_from": "status service" if from_status else (("settings" if QC.env_file_get("DARKBLOOM_API_KEY") else "env") if env_key else ""),
+                "base_set": bool(base), "base_url": base, "status": st,
+                "lane_hosts": list(QC.darkbloom_lane_hosts()), "host": host}
+
+    def paid():
+        import providers
+        try:
+            import prompt_paid as PP
+        except Exception:  # noqa: BLE001
+            return {"code_present": False}
+        try:    # the last rows of the ledger (read-only, bounded tail); a missing or bad file is just no rows
+            with open(str(Path(PP.ledger_dir()) / PP.LEDGER), "rb") as _f:
+                _f.seek(0, 2)
+                _f.seek(max(0, _f.tell() - 65536))
+                recent = providers.paid_recent(_f.read().decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            recent = []
+        return {"code_present": True, "key_present": bool(PP.read_key()), "apps": sorted(PP.allowed_apps()),
+                "model": PP.pick_model(), "shadow": PP.pick_shadow(), "caps": list(PP.caps()), "burn": PP.burn(),
+                "recent": recent}
+
+    return {"hosts": hosts, "darkbloom": darkbloom, "paid": paid, "api_calls": _api_calls_view}
+
+
+def _providers_payload():
+    import providers
+    return providers.build(_provider_sources(), time.time())
 
 
 def _api_calls_summary(lines, now=None):
@@ -7550,11 +7653,12 @@ def _api_calls_summary(lines, now=None):
 
     running = sorted((c for c in calls.values() if c["state"] == "running"), key=lambda c: c["first_t"])
     finished = sorted((c for c in calls.values() if c["state"] != "running"), key=lambda c: c["last_t"], reverse=True)
-    month = [c for c in calls.values() if time.strftime("%Y-%m", time.localtime(c["first_t"])) == month_key]
+    month = [c for c in calls.values() if c["state"] != "refused"
+             and time.strftime("%Y-%m", time.localtime(c["first_t"])) == month_key]
     today = [c for c in month if time.strftime("%Y-%m-%d", time.localtime(c["first_t"])) == day_key]
     summed = round(sum(c.get("cost_usd") or 0 for c in month), 4)
     reported = [c for c in month if isinstance(c.get("month_spent_usd"), (int, float))]
-    newest = max(reported, key=lambda c: c["last_t"]) if reported else None
+    newest = max(reported, key=lambda c: c["month_t"]) if reported else None
     caps = [c for c in calls.values() if isinstance(c.get("cap_usd"), (int, float))]
     return {"enabled": bool(calls),
             "running": [view(c) for c in running],
@@ -7572,6 +7676,139 @@ def _api_calls_view():
     except OSError:
         lines = []
     return _api_calls_summary(lines)
+
+
+def _api_max_running():
+    try:
+        n = int(queue_config.env_setting("CLAUDE_API_MAX_RUNNING", "3"))
+    except ValueError:
+        n = 3
+    return n if n >= 0 else 3
+
+
+def _api_month_cost(calls, now):
+    key = time.strftime("%Y-%m", time.localtime(now))
+    return sum(c.get("cost_usd") or 0 for c in calls.values()
+               if c["state"] != "refused" and time.strftime("%Y-%m", time.localtime(c["first_t"])) == key)
+
+
+def _api_calls_admit(body, now=None, path=None, max_running=None):
+    """(answer, None) or (None, why) for an "admit" request. The decision and the start event are one locked step, so
+    two callers cannot both take the last slot. Only ids, names, model and numbers are ever written."""
+    if not isinstance(body, dict):
+        return None, "the body must be a JSON object"
+    cid = body.get("id")
+    if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9._-]{6,64}", cid):
+        return None, "id: 6 to 64 of A-Z a-z 0-9 . _ -"
+    now = time.time() if now is None else now
+    path = Path(path or _api_calls_path())
+    mx = _api_max_running() if max_running is None else max_running
+
+    def num(k):
+        v = body.get(k)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v < 1e12 else None
+    base = {"id": cid}
+    for k, n in _API_CALL_TEXT:
+        v = body.get(k)
+        if isinstance(v, str) and v.strip() and k != "error":
+            base[k] = " ".join(v.split())[:n]
+    for k in ("budget_usd", "cap_usd", "month_spent_usd"):
+        if num(k) is not None:
+            base[k] = num(k)
+    budget, cap, reported = num("budget_usd") or 0, num("cap_usd"), num("month_spent_usd") or 0
+    with _API_ADMIT_LOCK:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            lines = []
+        calls = _api_calls_fold(lines, now)
+        live = [c for c in calls.values() if c["state"] == "running"]      # a stale run is "lost" and holds nothing
+        running = len(live)
+        spent = max(reported, _api_month_cost(calls, now))
+        committed = sum(c.get("budget_usd") or 0 for c in live)           # budgets of runs still going (not yet in spent)
+        mine = calls.get(cid)
+        if mine is not None and mine["state"] == "running":
+            decision, why = "admit", "already admitted"
+        elif cap is not None and spent + committed + budget > cap:
+            decision = "refuse"
+            why = "month cap: $%.2f spent + $%.2f in running budgets + $%.2f budget > $%.2f cap" % (
+                spent, committed, budget, cap)
+        elif running >= mx:
+            decision, why = "wait", "%d of %d slots in use" % (running, mx)
+        else:
+            decision, why = "admit", "slot free"
+        answer = {"decision": decision, "why": why, "running": running, "max_running": mx}
+        if decision == "refuse":
+            _api_calls_append(dict(base, state="refused", event="admit", decision=decision, why=why, t=now), path)
+        elif decision == "admit" and why != "already admitted":
+            _api_calls_append(dict(base, state="running", event="admit", decision=decision, why=why, t=now), path)
+            _api_calls_append(dict(base, state="running", source="claude-api", t=now), path)
+    return answer, None
+
+
+def _api_call_log_text(lines, cid):
+    """Plain text, one line per event of run cid: UTC time, event, numbers (and decision + why for admit). None when
+    the run is unknown. Names, models and error text are not printed."""
+    out = []
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or ev.get("id") != cid or not isinstance(ev.get("t"), (int, float)):
+            continue
+        kind = ev.get("event") or ("start" if ev.get("state") == "running" else "end")
+        parts = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ev["t"])), kind]
+        if kind == "admit":
+            parts.append("decision=%s" % str(ev.get("decision") or "")[:10])
+            parts.append("why=%s" % " ".join(str(ev.get("why") or "").split())[:120])
+        for k, label in (("turns", "turns"), ("tool_uses", "tool_uses"), ("elapsed_s", "elapsed_s"),
+                         ("cost_usd", "cost"), ("exit_code", "exit")):
+            if isinstance(ev.get(k), (int, float)):
+                parts.append("%s=%s" % (label, ev[k]))
+        tok = ev.get("tokens")
+        if not isinstance(tok, (int, float)):
+            ks = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+            tok = sum(ev[k] for k in ks if isinstance(ev.get(k), (int, float))) if any(k in ev for k in ks) else None
+        if tok is not None:
+            parts.append("tokens=%s" % tok)
+        out.append(" ".join(parts))
+    return ("\n".join(out) + "\n") if out else None
+
+
+def _api_job_rows(lines, now=None):
+    """Read-only job rows for this month's Claude API runs, newest first, at most _API_JOB_ROWS."""
+    now = time.time() if now is None else now
+    calls = _api_calls_fold(lines, now)
+    key = time.strftime("%Y-%m", time.localtime(now))
+    mine = sorted((c for c in calls.values() if time.strftime("%Y-%m", time.localtime(c["first_t"])) == key),
+                  key=lambda c: c["first_t"], reverse=True)[:_API_JOB_ROWS]
+    rows = []
+    for c in mine:
+        ks = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+        tok = sum(c[k] for k in ks if isinstance(c.get(k), (int, float))) if any(k in c for k in ks) else c.get("tokens")
+        status = "failed" if c["state"] == "lost" else c["state"]
+        rows.append({"id": "api:" + c["id"], "label": c.get("name") or c["id"], "lane": "claude-api", "host": "mac",
+                     "model": c.get("model"), "status": status, "started": c["first_t"],
+                     "finished": c.get("ended_t") if c["state"] in ("done", "failed", "refused") else None,
+                     "elapsed_s": round((c.get("ended_t") or now) - c["first_t"]) if c["state"] != "lost" else None,
+                     "cost_usd": c.get("cost_usd"), "tokens": tok, "turns": c.get("turns"),
+                     "log_url": "/api/api-calls/%s/log" % c["id"] if _API_LOG_ID.fullmatch(c["id"]) else None,
+                     "source": "claude-api", "read_only": True})
+    return rows
+
+
+def _api_job_rows_view():
+    try:
+        lines = _api_calls_path().read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    return _api_job_rows(lines)
+
+
+def _is_api_job_path(path):
+    """True for a job/run action path naming a Claude API row (id api:<run id>, also url-encoded)."""
+    return re.match(r"^/api/(jobs|runs)/api(:|%3[Aa])", path.split("?", 1)[0]) is not None
 
 
 def _reorder_job(jobs, job_id, before_id):
@@ -8516,7 +8753,7 @@ def _lr_handle(method, path, headers, body):
 #   do_POST   every POST except /api/cpu/*: /api/jobs (enqueue), /api/jobs/move, /api/jobs/move-group,
 #             /api/jobs/<id>/kill|stop|promote|promote-group|run-now|hold|resume, /api/runs/retention/apply,
 #             /api/runs/<id>/clear|accept, /api/handoff/acted, /api/settings/hosts, /api/log-retention*,
-#             /api/chat/*, /api/bypass/*, /docsum*
+#             /api/chat/*, /api/bypass/*, /docsum*, /api/settings (the Settings page: provider keys into the .env)
 #   do_DELETE every DELETE except /api/cpu/*: /api/jobs/<id> (cancel, force=1), /api/log-retention*
 #   do_PUT    every PUT except /api/cpu/* (none exist besides the cpu lane)
 #   do_GET    no GET changes state today; the GETs that need the token are the two mirror routes
@@ -9024,6 +9261,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"error": "E_INTERNAL"}, 500)
         return self._json(obj, status)
 
+    def _escalations_status(self):
+        """GET /api/escalations/status: escalation_intake.status() (counts, config summary, the poller's status.json;
+        never fixtures, fields or pointers). A private read: the queue token, or loopback without proxy headers."""
+        if not self._require_private_read_auth("/api/escalations/status"):
+            return
+        try:
+            import escalation_intake
+            obj = escalation_intake.status()
+        except Exception as e:  # noqa: BLE001
+            print(f"[api] escalations status: {type(e).__name__}", file=sys.stderr)
+            return self._json({"error": "E_INTERNAL"}, 500)
+        return self._json(obj)
+
     def _digest_lines(self):
         """POST /api/digest-lines: thin socket wrapper over digest_lines.handle (all rules live there). The body is read
         only after its declared length passes the cap. Never logs the lines."""
@@ -9047,14 +9297,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw or b"{}")
 
+    def _settings_host_ok(self):
+        """False after a 403 has been sent: the Host header must be an IP, localhost or in QUEUE_ALLOWED_HOSTS (DNS
+        rebinding: with no write token a page on the attacker's name would otherwise pass the same-origin check)."""
+        try:
+            import settings_page
+        except Exception as e:  # noqa: BLE001
+            self._json({"ok": False, "error": "settings unavailable: %s" % type(e).__name__}, 503)
+            return False
+        bad = settings_page.host_refusal(self.headers.get("Host"))
+        if bad:
+            self._refuse_unread(bad[1], bad[0])
+            return False
+        return True
+
+    def _settings_get(self):
+        """GET /api/settings: the allowlisted keys, secrets only as set / not set (settings_page.read_state)."""
+        if not self._settings_host_ok():
+            return
+        try:
+            import settings_page
+            payload = settings_page.read_state(queue_config.env_file_path())
+        except Exception as e:  # noqa: BLE001 -- the class name only, never a message that could carry a value
+            return self._json({"ok": False, "error": "settings unavailable: %s" % type(e).__name__}, 503)
+        self.send_response(200)
+        out = json.dumps(payload).encode()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(out)
+
+    def _settings_post(self):
+        """POST /api/settings {key, value} or {key, clear: true}. Reached only after _require_write_auth. A body over
+        settings_page.MAX_BODY is refused unread. Errors name the key and the rule, never the value."""
+        try:
+            import settings_page
+        except Exception as e:  # noqa: BLE001
+            return self._json({"ok": False, "error": "settings unavailable: %s" % type(e).__name__}, 503)
+        bad = settings_page.refuse_reason(self.headers.get("Content-Type"), self.headers.get("Origin"), self.headers.get("Host"))
+        if bad:      # a cross-site page must not be able to change a key or point Darkbloom at itself
+            return self._refuse_unread(bad[1], bad[0])
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self._refuse_unread("Content-Length required", 411)
+        if length > settings_page.MAX_BODY:
+            return self._refuse_unread("body too large (max %d bytes)" % settings_page.MAX_BODY, 413)
+        key, value, clear, why = settings_page.parse_post(self.rfile.read(length))
+        if why:
+            return self._json({"ok": False, "error": why}, 400)
+        try:
+            status, payload = settings_page.save(queue_config.env_file_path(), queue_config.state_dir(), key, value, clear)
+        except Exception as e:  # noqa: BLE001 -- never let a message through: it could carry the value
+            status, payload = 500, {"ok": False, "key": key, "error": "%s: could not save (%s)" % (key, type(e).__name__)}
+        _invalidate_response_cache()
+        return self._json(payload, status)
+
     def _api_call_post(self):
         """POST /api/api-calls: one Claude API run event from ~/bin/claude-api (display only, see _api_call_event)."""
         try:
             if int(self.headers.get("Content-Length") or 0) > 8192:
                 return self._json({"ok": False, "error": "body too large"}, 413)
-            ev, why = _api_call_event(self._read_json_body())
+            body = self._read_json_body()
+            if isinstance(body, dict) and body.get("event") == "admit":
+                ans, why = _api_calls_admit(body)
+                if ans is None:
+                    return self._json({"ok": False, "error": why}, 400)
+                return self._json(ans)
+            ev, why = _api_call_event(body)
         except (ValueError, TypeError):
             return self._json({"ok": False, "error": "the body is not JSON"}, 400)
+        except OSError as e:
+            return self._json({"ok": False, "error": "could not record: " + type(e).__name__}, 500)
         if ev is None:
             return self._json({"ok": False, "error": why}, 400)
         try:
@@ -9062,6 +9379,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError as e:
             return self._json({"ok": False, "error": "could not record: " + type(e).__name__}, 500)
         return self._json({"ok": True, "id": ev["id"], "state": ev["state"]})
+
+    def _api_call_log(self, cid):
+        """GET /api/api-calls/<id>/log: plain text, one line per event (see _api_call_log_text)."""
+        if not _API_LOG_ID.fullmatch(cid):
+            return self._text("not found", 404)
+        try:
+            lines = _api_calls_path().read_text(errors="replace").splitlines()
+        except OSError:
+            lines = []
+        text = _api_call_log_text(lines, cid)
+        if text is None:
+            return self._text("not found", 404)
+        return self._text(text, 200)
+
+    def _api_job_refuse(self):
+        self._json({"ok": False, "error": "a Claude API run is not a queue job you can change"}, 409)
 
     def _chat(self, method):
         """Delegate /chat and /api/chat/* to dashboard_chat.handle (server-independent
@@ -9666,7 +9999,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             _annotate_attention_groups(_rows)
         except Exception:
             pass
-        return _annotate_queue_wait(_annotate_wait_reason(_annotate_bundle_rank(_rows, state), state))
+        _rows = _annotate_queue_wait(_annotate_wait_reason(_annotate_bundle_rank(_rows, state), state))
+        try:    # read-only Claude API run rows (source "claude-api"); never blocks the queue list
+            _rows = list(_rows) + _api_job_rows_view()
+        except Exception:
+            pass
+        return _rows
 
     def do_GET(self):
         if _is_prompt_jobs_path(self.path):
@@ -9679,6 +10017,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._mirror()
         if self.path.split("?", 1)[0] == "/api/gpu-hold":
             return self._gpu_hold_route()
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/escalations/status":
+            return self._escalations_status()
         if self.path.split("?", 1)[0] == "/api/state":
             return self._state()
         if self.path.split("?", 1)[0] == "/api/results":
@@ -9687,6 +10027,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error_digest()
         if _is_docsum_path(self.path):
             return self._docsum()
+        if self.path.split("?", 1)[0].rstrip("/") == "/providers":
+            try:
+                import providers
+            except Exception as e:  # noqa: BLE001
+                return self._text("providers unavailable: %s" % type(e).__name__, 503)
+            return self._html(providers.PAGE_HTML)
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/providers":
+            # Shows spend: gated exactly like GET /api/api-calls (same trust as every other dashboard read).
+            return self._json(_cached_response("providers", _providers_payload, ttl=15, stale=60))
+        if self.path.split("?", 1)[0].rstrip("/") == "/settings":
+            try:
+                import settings_page
+            except Exception as e:  # noqa: BLE001
+                return self._text("settings unavailable: %s" % type(e).__name__, 503)
+            if not self._settings_host_ok():
+                return None
+            return self._html(settings_page.PAGE_HTML)
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/settings":
+            return self._settings_get()       # which keys are set, never a secret: gated like GET /api/api-calls
         if _is_board_path(self.path):
             return self._board("GET")
         if self.path.startswith("/api/cpu/"):
@@ -9786,6 +10145,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(_cached_response("web-search-usage", _web_search_usage, ttl=15, stale=120))
         elif self.path == "/api/api-calls":
             self._json(_cached_response("api-calls", _api_calls_view, ttl=5, stale=60))
+        elif re.match(r"^/api/api-calls/[^/?]+/log$", self.path):
+            return self._api_call_log(self.path.split("/")[3])
         elif self.path == "/api/handoff":
             # Read the handoff data from handoff-emit.py --json. Bounded: an
             # untimed child here held a request thread (and its socket) for as long
@@ -9884,6 +10245,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._plex_bypass()
         if self.path.split("?")[0].rstrip("/") == "/api/cli":
             return self._cli()
+        if _is_api_job_path(self.path):          # read-only rows: never touch queue state
+            return self._api_job_refuse()
         # Any state change must be visible on the very next poll.
         self._invalidate_for_write()
         if self.path.startswith("/api/cpu/"):
@@ -9894,6 +10257,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._cluster_post()
         if self.path == "/api/api-calls":
             return self._api_call_post()
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/settings":
+            return self._settings_post()
         if self.path == "/api/jobs":
             self._enqueue()
         elif self.path == "/api/jobs/upload":
@@ -9949,6 +10314,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._prompt_jobs("DELETE")
         if not self.path.startswith("/api/cpu/") and not self._require_write_auth():
             return
+        if _is_api_job_path(self.path):
+            return self._api_job_refuse()
         self._invalidate_for_write()
         if self.path.startswith("/api/cpu/"):
             return self._cpu_lane("DELETE")
@@ -10140,6 +10507,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             before_id = data.get("before_id")
             if not job_id:
                 return self._text("id required", 400)
+            if str(job_id).startswith("api:") or str(before_id or "").startswith("api:"):
+                return self._api_job_refuse()
             with q._Locked() as lock:
                 state = lock.load()
                 jobs = state["jobs"]
@@ -10173,6 +10542,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             job_id, before_id, err = _move_group_args(self._read_json_body())
             if err:
                 return self._text(err, 400)
+            if str(job_id).startswith("api:") or str(before_id or "").startswith("api:"):
+                return self._api_job_refuse()
             res = q.move_group_for_job(job_id, before_id)
             try:
                 with q._Locked() as lock:

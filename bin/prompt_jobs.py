@@ -7,11 +7,23 @@ tracker before it sends; it saves what comes back only as "pending review").
 Each job is ONE ordinary queue row (runner prompt-json-runner.py, host_pref "prompt"). The daemon runs it on a FREE
 lane only (_prompt_lanes in ollama-queue.py): Darkbloom local with the model it already has loaded (never a switch),
 else the Unraid Ollama model (PROMPT_JOB_MODEL), which also waits while Plex plays. No free lane = it waits. Never
-paid, never escalated: the runner finishes the row even when the model's answer is not JSON.
+paid unless the app opted in: the runner finishes the row even when the model's answer is not JSON.
 
-  POST   /api/prompt-jobs        {"app", "ref", "system", "text", "json": true, "max_tokens"?}
+Opt-in paid fallback (prompt_paid.py, 2026-12-02): an app the owner listed in PROMPT_PAID_APPS may add "fallback": "paid"
+("sonnet" is an alias; the QUEUE picks the model, PROMPT_PAID_MODEL), plus optional "required": [keys] (the local answer
+must be a JSON object with all of them) and "escalate_if": {"key", "in": [values]} (the local answer counts as "can't
+decide" when answer[key] is one of them). When the local answer is unusable the runner makes ONE paid call within the
+daily/monthly caps; the result then says "escalated" and "escalation" (not_needed|used|capped|off|failed|not_allowed),
+lane "anthropic" when used. Privacy: only allow-listed apps may escalate, and the text then leaves the house, so the app
+strips names, addresses and emails before sending. Apps never hold an API key. "paid_now": true (needs fallback, same
+allow-list) skips the local run and goes straight to the paid call (back-tests of the paid model on past inputs).
+
+  POST   /api/prompt-jobs        {"app", "ref", "system", "text", "json": true, "max_tokens"?, "fallback"?, "required"?,
+                                  "escalate_if"?, "paid_now"?}
                                  -> 202 {"id", "status": "pending"}; the same app+ref while live -> 200, same id
   GET    /api/prompt-jobs/<id>   -> {"id", "status": pending|running|done|failed, "lane", "model", "result", "error"}
+  GET    /api/prompt-jobs/paid-burn  -> {"day_usd", "month_usd", "day_cap", "month_cap", "calls_today", "calls_month",
+                                 "month_usd_by_model", "shadow_agree", "shadow_total", "shadow_agree_rate"}
   DELETE /api/prompt-jobs/<id>   -> {"ok": true} (a pending job is cancelled; a running one -> 409)
 
 Auth: "Authorization: Bearer <QUEUE_PROMPT_TOKEN>" (env, or the file named by QUEUE_PROMPT_TOKEN_FILE); this token
@@ -121,13 +133,23 @@ def sweep(base=None, now=None, keep_days=KEEP_DAYS):
         if now - born > keep_days * 86400:
             shutil.rmtree(d, ignore_errors=True)
             n += 1
+    try:    # paid-call started markers (prompt_paid.STARTED_DIR, next to the jobs dir) older than the retention
+        for m in (base.parent / "paid-started").iterdir():
+            try:
+                if now - m.stat().st_mtime > keep_days * 86400:
+                    m.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
     return n
 
 
 def view(jid, meta, row, res, lane_name=None):
     """PURE. The GET body from the job's meta, its queue row (or None), result.json (or None) and the row's lane
     name as the queue names it ("studio-db" = Darkbloom, "unraid", ...)."""
-    out = {"id": jid, "status": "pending", "lane": None, "model": None, "result": None, "error": None}
+    out = {"id": jid, "status": "pending", "lane": None, "model": None, "result": None, "error": None,
+           "escalated": False, "escalation": None}
     if lane_name:
         out["lane"] = "darkbloom" if lane_name in ("studio-db", "darkbloom") else str(lane_name)
     if res is not None:
@@ -135,8 +157,10 @@ def view(jid, meta, row, res, lane_name=None):
         out["result"] = res.get("result") if res.get("ok") else None
         out["error"] = None if res.get("ok") else (res.get("error") or "E_FAILED")
         out["model"] = res.get("model")
-        if res.get("lane") == "darkbloom":
-            out["lane"] = "darkbloom"
+        if res.get("lane") in ("darkbloom", "anthropic"):
+            out["lane"] = res["lane"]
+        out["escalated"] = bool(res.get("escalated"))
+        out["escalation"] = res.get("escalation")
         return out
     st = (row or {}).get("status")
     if row is None:
@@ -192,10 +216,51 @@ def _body(raw):
     except (TypeError, ValueError):
         mt = 2048
     mt = max(64, min(mt, 4096))
+    paid, err = _paid_fields(d, app)
+    if err:
+        return None, err
     why = too_big(system, text, mt)
     if why:
         return None, (413, {"error": "E_SIZE", "detail": why})
-    return {"app": app, "ref": ref, "system": system, "text": text, "json": want_json, "max_tokens": mt}, None
+    return {"app": app, "ref": ref, "system": system, "text": text, "json": want_json, "max_tokens": mt,
+            "paid": paid}, None
+
+
+def _paid_fields(d, app):
+    """-> (extra task fields or {}, error). fallback "paid"|"sonnet"; required <= 12 short strings; escalate_if."""
+    fb = d.get("fallback")
+    if fb is None:
+        if d.get("paid_now"):
+            return None, (400, {"error": "E_BODY", "detail": "paid_now needs fallback"})
+        return {}, None
+    if fb not in ("paid", "sonnet"):
+        return None, (400, {"error": "bad_fallback", "detail": 'fallback must be "paid" (or "sonnet")'})
+    try:
+        import prompt_paid
+        ok = app in prompt_paid.allowed_apps()
+    except Exception:  # noqa: BLE001  (a refused model name or a broken module: the paid lane is off)
+        return None, (503, {"error": "paid_off", "detail": "the paid fallback is not available on this queue"})
+    if not ok:
+        return None, (403, {"error": "paid_not_allowed"})
+    out = {"fallback": "paid", "app": app}
+    if d.get("paid_now") is not None:
+        if d["paid_now"] is not True and d["paid_now"] is not False:
+            return None, (400, {"error": "E_BODY", "detail": "paid_now: true or false"})
+        if d["paid_now"]:
+            out["paid_now"] = True
+    req = d.get("required")
+    if req is not None:
+        if not (isinstance(req, list) and len(req) <= 12 and all(isinstance(k, str) and 0 < len(k) <= 64 for k in req)):
+            return None, (400, {"error": "E_BODY", "detail": "required: at most 12 short strings"})
+        out["required"] = req
+    esc = d.get("escalate_if")
+    if esc is not None:
+        vals = esc.get("in") if isinstance(esc, dict) else None
+        if not (isinstance(esc, dict) and isinstance(esc.get("key"), str) and 0 < len(esc["key"]) <= 64
+                and isinstance(vals, list) and len(vals) <= 8 and all(isinstance(v, str) and len(v) <= 64 for v in vals)):
+            return None, (400, {"error": "E_BODY", "detail": 'escalate_if: {"key": str, "in": [<= 8 strings]}'})
+        out["escalate_if"] = {"key": esc["key"], "in": vals}
+    return out, None
 
 
 def _rows_by_id(state):
@@ -232,7 +297,7 @@ def create(q, req, base=None, now=None):
             jid = uuid.uuid4().hex[:12]
         d = base / jid
         d.mkdir(mode=0o700)
-        _write_private(d / "task.json", {k: req[k] for k in ("system", "text", "json", "max_tokens")})
+        _write_private(d / "task.json", dict({k: req[k] for k in ("system", "text", "json", "max_tokens")}, **req["paid"]))
         _write_private(d / "meta.json", {"id": jid, "app": req["app"], "ref": req["ref"], "created_ts": now,
                                          "in_bytes": len(req["system"].encode()) + len(req["text"].encode())})
         state["jobs"].append({
@@ -271,6 +336,14 @@ def handle(q, method, path, headers, body=b"", base=None):
             return err
         sweep(base)
         return create(q, req, base)
+    if p == ROUTE + "/paid-burn":
+        if method != "GET":
+            return 405, {"error": "E_METHOD"}
+        try:
+            import prompt_paid
+            return 200, prompt_paid.burn(base.parent)
+        except Exception:  # noqa: BLE001
+            return 503, {"error": "paid_off"}
     jid = p[len(ROUTE) + 1:] if p.startswith(ROUTE + "/") else ""
     if not ID_RE.match(jid):
         return 404, {"error": "E_NOT_FOUND"}

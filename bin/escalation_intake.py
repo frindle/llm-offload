@@ -27,7 +27,27 @@ Code pointers: the config's files / fn / test / test_cmd / expected are TRUSTED 
 also carry "pointer": {"files": [...], "fn": "name", "step": "planStep", "test": "path"}: that is DATA. Each part has a fixed
 shape, every path must sit under one of the component's "pointer_roots" (a component with none ignores report pointers),
 and it is scanned like the rest. test_cmd comes only from the config, with {test} filled from a validated path.
+"daily" and "repo_daily" are caps per lane: an int applies to EACH lane (local and claude), or {"local": n, "claude": m}
+(a lane left out gets the default), so a claude-lane report never uses the local lane's slot.
 A file named OFF in that directory stops tick() at once (kill switch).
+Per-repo mode: sources[repo] may carry "mode": "off" | "dry" | "live". When set it decides that repo's reports, else the
+global mode applies. It only narrows or widens within dry/live: a global "off" (or the OFF file) still stops everything,
+a repo set live under a global dry files, a repo set dry under a global live only logs, a repo set off is left alone (its
+spool stays untouched). An invalid value counts as "off" for that repo, with one log line per tick. Budgets, caps,
+cooldown and min_count are unchanged.
+Filing (live mode): the three labels (local-fix, claude-fix, auto-escalated) are ensured on the repo first (created if
+missing, remembered per repo for the life of the process); if that fails, the report is skipped this tick with no budget
+spent and nothing marked filed. A failed `gh issue create` spends nothing and marks nothing: the report stays in the spool
+and is tried again next tick; after 3 failures in a row for one fingerprint the operator gets ONE alert (key
+esc-fail-<fingerprint>) and the retries slow to one a day (label failures count the same way). Before retrying a create, issues already labelled
+auto-escalated are searched for the fingerprint and a hit is adopted, so a create GitHub finished but reported as failed is
+not filed twice; after one failed create a repo gets no more creates that tick. Failure records of reports no longer in the
+spool are dropped (live mode).
+tick() returns {"mode", "off", "considered", "filed", "would_file", "notified", "skipped": {reason: n}, "errors": n,
+"modes": {repo: effective mode}, "budget": {"local": {"used", "cap"}, "claude": {"used", "cap"}}}; the poller stores it in its status.json.
+status() is the body of GET /api/escalations/status (served by the queue API behind its private-read token): the mode,
+thresholds, sources {repo: {component: lane}}, a spool summary (counts only), today's budget per lane and per repo, the
+issue count and the poller's status.json (contract keys only). It never carries fixtures, fields or pointers.
 """
 import datetime as dt
 import hmac
@@ -50,6 +70,11 @@ CODE_CLASSES = ("selector", "parse", "schema", "logic")
 HUMAN_CLASSES = ("auth", "captcha", "money", "account", "policy", "rate-limit")
 LANES = {"local": "local-fix", "claude": "claude-fix"}
 AUTO_LABEL = "auto-escalated"
+LABEL_META = {"local-fix": ("0e8a16", "a small local model may fix this"),
+              "claude-fix": ("5319e7", "needs a Claude-class fix"),
+              "auto-escalated": ("fbca04", "filed by a running program's own report")}
+FAIL_NOTIFY_AT = 3
+_LABELS_OK = set()          # repos whose three labels are known to exist (per process)
 DEFAULTS = {"mode": "off", "min_count": 3, "daily": 2, "repo_daily": 1, "cooldown_days": 7, "sources": {}}
 REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z")
 NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,47}\Z")
@@ -72,6 +97,7 @@ TITLE = "[auto] {component}: {signal}"
 BODY = ("Automatic report from the running program. Nobody wrote this text by hand.\n\n"
         "- component: {component}\n- error class: {error_class}\n- signal: {signal}\n"
         "- seen: {count} times, first {first_day}, last {last_day}\n- fingerprint: {fingerprint}\n{fields}{fixture}")
+FAIL_NOTIFY = "{repo}: a fix issue could not be filed {n} times in a row. Retrying once a day."
 NOTIFY = "{repo} {component}: {error_class} ({signal}), seen {count} times. A person has to handle this one."
 
 
@@ -104,11 +130,12 @@ def load_config(base=None):
 
 
 def load_state(base=None):
-    st = {"fp": {}, "filed": {}, "issues": {}}
+    st = {"fp": {}, "filed": {}, "issues": {}, "fail": {}}
     try:
         d = json.loads((Path(base or home()) / "state.json").read_text())
         if isinstance(d, dict):
             st.update({k: v for k, v in d.items() if k in st and isinstance(v, dict)})
+            st["filed"] = {k: v for k, v in st["filed"].items() if isinstance(v, dict)}
     except (OSError, ValueError):
         pass
     return st
@@ -391,11 +418,35 @@ def issue_text(rec, comp=None):
 
 def _notify(title, message, key):
     try:
-        subprocess.run([sys.executable, str(HERE / "notify-operator.py"), "--dedupe-key", key, title, message],
+        subprocess.run([sys.executable, str(HERE / "notify-operator.py"), "--dedupe-key", key, "--dedupe-s", "86400", title, message],
                        capture_output=True, timeout=60)
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def caps(cfg, name):
+    """The per-lane caps for "daily" / "repo_daily": an int applies to each lane, a dict names them. -> {lane: int}"""
+    v, default = cfg.get(name), DEFAULTS[name]
+    out = {}
+    for lane in LANES:
+        x = v.get(lane, default) if isinstance(v, dict) else v
+        try:
+            out[lane] = max(0, int(x))
+        except (TypeError, ValueError):
+            out[lane] = default
+    return out
+
+
+def _used(st, today, lane, repo=None):
+    day = st["filed"].get(today.isoformat()) or {}
+    return int(day.get("%s#%s" % (repo, lane) if repo else "_" + lane) or 0)
+
+
+def _spend(st, today, lane, repo):
+    day = st["filed"].setdefault(today.isoformat(), {})
+    for k in ("_" + lane, "%s#%s" % (repo, lane)):
+        day[k] = int(day.get(k) or 0) + 1
 
 
 def decide(rec, cfg, st, today):
@@ -418,36 +469,125 @@ def decide(rec, cfg, st, today):
             return "skip", "already-filed"
         if seen.get("refiled"):
             return "notify", "recurred-after-fix"
-    day = st["filed"].get(today.isoformat()) or {}
-    if int(day.get("_all") or 0) >= int(cfg["daily"]):
+    if _used(st, today, lane) >= caps(cfg, "daily")[lane]:
         return "wait", "daily-limit"
-    if int(day.get(rec["repo"]) or 0) >= int(cfg["repo_daily"]):
+    if _used(st, today, lane, rec["repo"]) >= caps(cfg, "repo_daily")[lane]:
         return "wait", "repo-daily-limit"
     return "file", lane
 
 
+def ensure_labels(repo, gh):
+    """Make sure the three labels exist on `repo` (create the missing ones). Remembered per repo per process.
+    Raises when it cannot be sure; the caller then skips the report without spending anything."""
+    if repo in _LABELS_OK:
+        return
+    def listed():  # GitHub label names are case-insensitive
+        return {str(x.get("name")).lower() for x in json.loads(gh("label", "list", "-R", repo, "--limit", "200", "--json", "name") or "[]")}
+    have = listed()
+    for name, (color, desc) in LABEL_META.items():
+        if name in have:
+            continue
+        try:
+            gh("label", "create", name, "-R", repo, "--color", color, "--description", desc)
+        except Exception as e:  # noqa: BLE001 - made by someone else a moment ago is fine
+            if "already exists" not in str(e).lower() and name not in listed():
+                raise
+    _LABELS_OK.add(repo)
+
+
+def find_filed(repo, fp, gh, exclude=()):
+    """The number of an issue this intake already created for fingerprint `fp` (a create that succeeded but was reported
+    as failed), else None. Looks only at issues labelled auto-escalated; the fingerprint is in the body."""
+    rows = json.loads(gh("issue", "list", "-R", repo, "--label", AUTO_LABEL, "--state", "all", "--search", "%s in:body" % fp,
+                         "--json", "number", "--limit", "5") or "[]")
+    nums = [int(x["number"]) for x in rows if isinstance(x, dict) and str(x.get("number", "")).isdigit()]
+    nums = [x for x in nums if x not in exclude]  # an issue from an earlier cycle of this fingerprint is not this attempt's
+    return min(nums) if nums else None
+
+
+def _budget(cfg, st, today):
+    c = caps(cfg, "daily")
+    return {lane: {"used": _used(st, today, lane), "cap": c[lane]} for lane in LANES}
+
+
+def repo_modes(cfg, log=None):
+    """{repo: effective mode} for every configured source: the repo's own "mode" when set, else the global one. A global
+    mode that is not dry/live makes every repo "off"; an invalid repo value is "off" (one log line when log is given)."""
+    g = cfg.get("mode")
+    g = g if g in ("dry", "live") else "off"
+    out = {}
+    for repo, src in (cfg.get("sources") or {}).items():
+        m = src.get("mode") if isinstance(src, dict) else None
+        if g == "off" or m is None:
+            out[repo] = g
+        elif m in ("off", "dry", "live"):
+            out[repo] = m
+        else:
+            out[repo] = "off"
+            if log:
+                log("escalation: invalid mode for %s, treated as off" % repo)
+    return out
+
+
 def tick(gh=None, log=print, notify=_notify, base=None, today=None):
-    """One pass over the stored reports. gh(*args) runs the GitHub CLI and returns its stdout (the poller's wrapper)."""
+    """One pass over the stored reports. gh(*args) runs the GitHub CLI and returns its stdout (the poller's wrapper).
+    -> the summary dict described in the module docstring."""
     base = Path(base or home())
     cfg = load_config(base)
-    out = {"filed": 0, "notified": 0, "waiting": 0, "mode": cfg.get("mode")}
-    if cfg.get("mode") not in ("dry", "live") or (base / "OFF").exists():
-        return out
     today = today or dt.date.today()
     st = load_state(base)
+    out = {"mode": cfg.get("mode"), "off": False, "considered": 0, "filed": 0, "would_file": 0, "notified": 0,
+           "skipped": {}, "errors": 0, "modes": {}, "budget": _budget(cfg, st, today)}
+
+    seen_keys, broken = set(), set()
+
+    def skip(why):
+        out["skipped"][why] = out["skipped"].get(why, 0) + 1
+
+    def failed(key, rec, what, e):
+        """Count one failed attempt for this report (labels or create): alert once at 3, then retry once a day."""
+        fail = st["fail"].get(key) or {}
+        fail = {"n": int(fail.get("n") or 0) + 1, "day": today.isoformat(), "notified": bool(fail.get("notified"))}
+        log("escalation: %s failed for %s (%s), failure %d" % (what, rec["repo"], type(e).__name__, fail["n"]))
+        if fail["n"] >= FAIL_NOTIFY_AT and not fail["notified"]:
+            notify("Fix issue filing is failing", FAIL_NOTIFY.format(n=fail["n"], **rec), "esc-fail-" + rec["fingerprint"])
+            fail["notified"] = True
+        st["fail"][key] = fail
+        save_state(st, base)
+        out["errors"] += 1
+    if cfg.get("mode") not in ("dry", "live") or (base / "OFF").exists():
+        out["off"] = True
+        out["modes"] = repo_modes(cfg)
+        return out
+    modes = out["modes"] = repo_modes(cfg, log)
     for path in sorted((base / "spool").glob("*.json")):
         try:
             rec = json.loads(path.read_text())
             action, why = decide(rec, cfg, st, today)
         except Exception as e:  # noqa: BLE001 - one bad file never stops the others
             log("escalation: unreadable report skipped (%s)" % type(e).__name__)
+            out["errors"] += 1
             continue
+        out["considered"] += 1
         key = "%s:%s" % (rec["repo"], rec["fingerprint"])
-        if action == "wait":
-            out["waiting"] += 1
+        seen_keys.add(key)
+        mode = modes.get(rec["repo"], cfg["mode"])
+        if mode == "off":
+            skip("repo-off")
             continue
-        if cfg["mode"] == "dry":
-            log("escalation: would %s %s %s (%s)" % (action, rec["repo"], rec["component"], why))
+        if action == "wait" or (action == "skip" and mode == "dry"):
+            skip(why)
+            continue
+        if action == "skip":  # live: already handled (cooldown, unknown component); the report is dropped, a new one restarts it
+            skip(why)
+        if mode == "dry":
+            if action == "file":
+                out["would_file"] += 1
+                log("escalation: would file %s %s class=%s lane=%s labels=%s,%s" % (
+                    rec["repo"], rec["component"], rec["error_class"], why, LANES[why], AUTO_LABEL))
+            else:
+                skip("dry-" + action)
+                log("escalation: would %s %s %s class=%s (%s)" % (action, rec["repo"], rec["component"], rec["error_class"], why))
             continue
         if action == "notify":
             notify("Needs you: " + rec["component"], NOTIFY.format(**rec), "esc-" + rec["fingerprint"])
@@ -455,27 +595,56 @@ def tick(gh=None, log=print, notify=_notify, base=None, today=None):
             out["notified"] += 1
         elif action == "file":
             comp = component_of(cfg, rec["repo"], rec["component"])
-            title, body = issue_text(rec, comp)
-            try:
-                url = gh("issue", "create", "-R", rec["repo"], "--title", title, "--body", body,
-                         "--label", LANES[why], "--label", AUTO_LABEL)
-                n = int(re.search(r"/issues/(\d+)\s*$", str(url).strip()).group(1))
-            except Exception as e:  # noqa: BLE001
-                log("escalation: issue create failed for %s (%s)" % (rec["repo"], type(e).__name__))
+            fail = st["fail"].get(key) or {}
+            if int(fail.get("n") or 0) >= FAIL_NOTIFY_AT and fail.get("day") == today.isoformat():
+                skip("retry-tomorrow")
                 continue
+            if rec["repo"] in broken:  # one create failed for this repo this tick: do not hammer it
+                skip("repo-create-failed")
+                continue
+            try:
+                ensure_labels(rec["repo"], gh)
+            except Exception as e:  # noqa: BLE001
+                failed(key, rec, "label check", e)
+                broken.add(rec["repo"])  # the repo's other reports wait without counting their own failure or alert
+                skip("labels")
+                continue
+            title, body = issue_text(rec, comp)
+            n = None
+            try:
+                if fail.get("n"):  # a create that GitHub finished but reported as failed must not be filed twice
+                    old = set()
+                    prev = (st["fp"].get(key) or {}).get("issue")
+                    if isinstance(prev, int):
+                        old.add(prev)
+                    old |= {int(k.rsplit("#", 1)[1]) for k, m in st["issues"].items()
+                            if k.startswith(rec["repo"] + "#") and isinstance(m, dict) and m.get("fingerprint") == rec["fingerprint"]}
+                    n = find_filed(rec["repo"], rec["fingerprint"], gh, old)
+                if n is None:
+                    url = gh("issue", "create", "-R", rec["repo"], "--title", title, "--body", body,
+                             "--label", LANES[why], "--label", AUTO_LABEL)
+                    n = int(re.search(r"/issues/(\d+)\s*$", str(url).strip()).group(1))
+            except Exception as e:  # noqa: BLE001 - nothing spent, nothing marked: the report stays for the next pass
+                failed(key, rec, "issue create", e)
+                broken.add(rec["repo"])
+                skip("create-failed")
+                continue
+            st["fail"].pop(key, None)
             meta = {k: rec[k] for k in ("fingerprint", "component", "error_class", "signal", "fields", "count")}
             ptr = effective_pointer(comp, rec)
             meta.update({"lane": why, "file": (ptr["files"][0] if ptr["files"] else comp.get("file") or ""), "pointer": ptr})
             if rec.get("fixture"):
                 store = base / "fixtures" / ("%s--%s" % (rec["fingerprint"], rec["fixture"]["name"]))
-                _write(store, rec["fixture"]["text"])
-                meta["fixture"] = {"store": str(store), "path": fixture_dest(comp, rec)}
+                try:
+                    _write(store, rec["fixture"]["text"])
+                    meta["fixture"] = {"store": str(store), "path": fixture_dest(comp, rec)}
+                except OSError as e:  # the issue exists: record it anyway so the next tick does not file it again
+                    log("escalation: fixture not stored (%s)" % type(e).__name__)
+                    out["errors"] += 1
             st["issues"]["%s#%d" % (rec["repo"], n)] = meta
             was = st["fp"].get(key) or {}
             st["fp"][key] = {"status": "filed", "issue": n, "day": today.isoformat(), "refiled": was.get("status") == "filed"}
-            day = st["filed"].setdefault(today.isoformat(), {})
-            day["_all"] = int(day.get("_all") or 0) + 1
-            day[rec["repo"]] = int(day.get(rec["repo"]) or 0) + 1
+            _spend(st, today, why, rec["repo"])
             out["filed"] += 1
             log("escalation: filed %s#%d (%s)" % (rec["repo"], n, why))
         save_state(st, base)
@@ -483,7 +652,85 @@ def tick(gh=None, log=print, notify=_notify, base=None, today=None):
             path.unlink()
         except OSError:
             pass
+    if "live" in modes.values():
+        gone = [k for k in st["fail"] if k not in seen_keys and modes.get(k.rsplit(":", 1)[0]) == "live"]
+        for k in gone:
+            del st["fail"][k]
+        if gone:
+            save_state(st, base)
+    out["budget"] = _budget(cfg, st, today)
     return out
+
+
+POLLER_KEYS = ("ts", "result", "wait_since", "model", "accepted_today", "daily_cap", "jobs_by_status", "last_error", "intake")
+TICK_KEYS = ("mode", "off", "considered", "filed", "would_file", "notified", "skipped", "errors", "modes", "budget")
+
+
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+def poller_status(path=None):
+    """The poller's status.json reduced to the contract keys, else None (missing or unreadable)."""
+    p = Path(path) if path else Path(os.environ.get("POLLER_HOME") or Path.home() / ".ollama-dispatch" / "issue-poller") / "status.json"
+    try:
+        d = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    out = {k: d.get(k) for k in POLLER_KEYS}
+    for k in ("model", "result"):
+        out[k] = str(out[k])[:80] if isinstance(out[k], str) else None
+    out["last_error"] = str(out["last_error"])[:200] if isinstance(out["last_error"], str) else None
+    for k in ("ts", "wait_since", "accepted_today", "daily_cap"):
+        out[k] = _num(out[k])
+    jb = out["jobs_by_status"]
+    out["jobs_by_status"] = ({str(k)[:40]: v for k, v in jb.items() if _num(v) is not None} if isinstance(jb, dict) else None)
+    it = out["intake"]
+    out["intake"] = {k: it.get(k) for k in TICK_KEYS if k in it} if isinstance(it, dict) else None
+    return out
+
+
+def status(base=None, today=None, poller_path=None):
+    """Body of GET /api/escalations/status. Counts and names from the config only; never fixtures, fields or pointers."""
+    base = Path(base or home())
+    cfg = load_config(base)
+    today = today or dt.date.today()
+    st = load_state(base)
+    sources = {}
+    for repo, src in (cfg.get("sources") or {}).items():
+        comps = (src or {}).get("components") if isinstance(src, dict) else None
+        if isinstance(comps, dict):
+            sources[repo] = {c: (v.get("lane") or "notify") for c, v in comps.items() if isinstance(v, dict)}
+    modes = repo_modes(cfg)
+    if (base / "OFF").exists():
+        modes = {r: "off" for r in modes}
+    rows = {}
+    for path in sorted((base / "spool").glob("*.json")):
+        try:
+            rec = json.loads(path.read_text())
+            comp = component_of(cfg, rec["repo"], rec["component"]) or {}
+            k = (rec["repo"], rec["component"], rec["error_class"])
+            row = rows.setdefault(k, {"repo": k[0], "component": k[1], "error_class": k[2], "fingerprints": 0,
+                                      "max_count": 0, "eligible": 0, "filed": 0})
+            n = int(rec["count"])
+            row["fingerprints"] += 1
+            row["max_count"] = max(row["max_count"], n)
+            row["eligible"] += n >= int(comp.get("min_count") or cfg["min_count"])
+            row["filed"] += (st["fp"].get("%s:%s" % (rec["repo"], rec["fingerprint"])) or {}).get("status") == "filed"
+        except Exception:  # noqa: BLE001
+            continue
+    day = st["filed"].get(today.isoformat()) or {}
+    rcaps = caps(cfg, "repo_daily")
+    repos = {r: {lane: {"used": int(day.get("%s#%s" % (r, lane)) or 0), "cap": rcaps[lane]} for lane in LANES} for r in sources}
+    return {"mode": cfg.get("mode"), "off": cfg.get("mode") not in ("dry", "live") or (base / "OFF").exists(),
+            "modes": modes,
+            "thresholds": {"min_count": cfg["min_count"], "cooldown_days": cfg["cooldown_days"],
+                           "daily": caps(cfg, "daily"), "repo_daily": rcaps},
+            "sources": sources, "spool": list(rows.values()),
+            "budget": _budget(cfg, st, today), "repo_budget": repos, "issues": len(st["issues"]),
+            "tracked": len(st["fp"]), "backing_off": len(st["fail"]), "poller": poller_status(poller_path)}
 
 
 def meta_for(repo, n, base=None):
@@ -494,5 +741,5 @@ def meta_for(repo, n, base=None):
 
 if __name__ == "__main__":
     st = load_state()
-    print(json.dumps({"mode": load_config().get("mode"), "issues": len(st["issues"]), "fingerprints": len(st["fp"]),
+    print(json.dumps({"mode": load_config().get("mode"), "modes": repo_modes(load_config()), "issues": len(st["issues"]), "fingerprints": len(st["fp"]),
                       "waiting": len(list((home() / "spool").glob("*.json")))}))

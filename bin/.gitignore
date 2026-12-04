@@ -22,6 +22,8 @@
 !mini-lane
 !lane-bakeoff
 !mini-issue-poller
+!local-fix-escalator
+!runner-submit
 !mini-scorecard
 !mini-testdraft
 !mini-answer
@@ -89,3 +91,5 @@ cashback-unwrap/
 !bloom-mode
 !exo-cluster
 !test-exo-cluster.py
+!escalation-sdk/*.ts
+!escalation-sdk/fixtures/*

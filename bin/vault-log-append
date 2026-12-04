@@ -2,12 +2,14 @@
 """vault-log-append [--base-note Claude/Agent-Dispatch-Log-YYYY-MM] [--part N] TEXT | -   (stdin)
 
 --base-note defaults to this month's dispatch log (local time). Appends TEXT to a dispatch-log note through the vault-shim REST (POST appends; the vault MCP is never used). If the shim answers
-413 (note full), moves to the next part (-part2, -part3, ...) and retries, never trimming. Replaces the per-job vault_logN.py scratch
+413 (note full), moves to the next part (-part2, -part3, ...) and retries, never trimming. A dispatch-log note that does not exist
+yet (404: a new month, or a new part) is created with a heading first; any other missing note is an error, so a typo never makes a note. Replaces the per-job vault_logN.py scratch
 scripts. URL and token via vault_conf.py (env VAULT_URL / VAULT_TOKEN_FILE -> ~/.config/vault/env -> its defaults). The token is
 never printed. Kill switch: VAULT_LOG_APPEND=off exits 0 without writing. Prints the note path written.
 """
 import argparse
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -19,17 +21,34 @@ def note_path(base, part):
     return base if part <= 1 else f"{base}-part{part}"
 
 
-def post(url, token, text):
-    req = urllib.request.Request(url, data=text.encode(), method="POST", headers={"Authorization": f"Bearer {token}", "Content-Type": "text/markdown"})
+DISPATCH_LOG = re.compile(r"(^|/)Agent-Dispatch-Log-(\d{4}-\d{2})(-part(\d+))?\.md$")
+
+
+def post(url, token, text, method="POST"):
+    req = urllib.request.Request(url, data=text.encode(), method=method, headers={"Authorization": f"Bearer {token}", "Content-Type": "text/markdown"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.status
+
+
+def heading(path):
+    m = DISPATCH_LOG.search(path)
+    if not m:
+        return None
+    return f"# Agent Dispatch Log {m.group(2)}" + (f" (part {m.group(4)})" if m.group(4) else "") + "\n\n"
 
 
 def append(base, part, text, url, token, max_part=9):
     while part <= max_part:
         p = note_path(base, part) + ".md"
+        u = f"{url}/vault/{urllib.parse.quote(p)}"
         try:
-            post(f"{url}/vault/{urllib.parse.quote(p)}", token, text)
+            try:
+                post(u, token, text)
+            except urllib.error.HTTPError as e:
+                if e.code != 404 or heading(p) is None:
+                    raise
+                post(u, token, heading(p), method="PUT")
+                post(u, token, text)
             return p
         except urllib.error.HTTPError as e:
             if e.code != 413:
