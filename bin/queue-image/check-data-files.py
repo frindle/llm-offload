@@ -33,6 +33,8 @@ NOT_SHIPPED = {
     "exo-cluster": "bloom_pair.py runs it only for `bloom-mode huge` (exo across the Macs over ssh), which cannot run in "
                    "the container; it also names the Macs' private hosts, so the sync's runtime check refuses it",
     "board": "board.py's X-Requested-With value, not a path; ~/bin/board is the Mac client that posts to the board",
+    "bloom_influx.py": "local_llm_influx.py imports it lazily and skips the Influx point when it is missing; it carries "
+                       "the Influx host and the Macs' power accounting, which the image's private-info scan refuses",
 }
 
 LITERAL = re.compile(r"""["']((?:~/)?[A-Za-z0-9_][A-Za-z0-9_./-]*)["']""")  # absolute paths are not ~/bin files

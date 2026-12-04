@@ -55,6 +55,7 @@ mini-swe-runner.py
 model_profile.py
 model_profiles.yaml
 ollama-worker.py
+local_llm_influx.py   # ollama-worker.py imports it for the per-job Influx point (missing until 12-04: the image check failed)
 pet-portrait-render.py
 plan_cancel.py
 plan_lint.py
