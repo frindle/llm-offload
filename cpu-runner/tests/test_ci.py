@@ -4079,6 +4079,44 @@ class TestFairOrder(Base):
         self.assertEqual(order, ["acme/one", "acme/two", "acme/one", "acme/two"])
         s.stop()
 
+    def test_tick_two_real_launches_go_to_two_repos(self):
+        # A real launch must count toward its repo: with order.send(False) every free slot
+        # would go to acme/one.
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.cfg.max_vms = 2
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)
+        self.gh.add("acme/one", 12, 102)
+        self.gh.add("acme/two", 21, 201)
+        s = self.svc(self.host)
+        s.tick()
+        self.assertEqual(sorted(s.active), [101, 201])
+        s.stop()
+        self.wait_idle(s)
+
+    def test_tick_passes_held_to_fair_iter(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.gh.add("acme/one", 11, 101)
+        s = self.svc()
+        s.active[900] = types.SimpleNamespace(repo="acme/one")
+        seen = []
+        orig = ci.fair_iter
+
+        def spy(*a):
+            seen.append(a)
+            return orig(*a)
+        with mock.patch.object(ci, "fair_iter", spy), mock.patch.object(s, "launch", return_value=False):
+            s.tick()
+        s.active.clear()
+        self.assertEqual(len(seen[0]), 3)
+        self.assertEqual(seen[0][2], {"acme/one": 1})
+        s.stop()
+
+    def test_tie_broken_by_oldest_remaining_job(self):
+        c = [self.cand("acme/a", 1), self.cand("acme/a", 30), self.cand("acme/b", 2), self.cand("acme/b", 25)]
+        self.assertEqual(self.ids(ci.fair_order(c, {})),
+                         [("acme/a", 1), ("acme/b", 2), ("acme/b", 25), ("acme/a", 30)])
+
 
 if __name__ == "__main__":
     unittest.main()
