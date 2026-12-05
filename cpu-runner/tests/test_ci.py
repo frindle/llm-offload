@@ -3869,6 +3869,101 @@ class TestFairOrder(Base):
         s.stop()
         self.wait_idle(s)
 
+    def test_fewest_held_vms_beats_least_recently_served(self):
+        c = [self.cand("acme/one", 1), self.cand("acme/two", 2)]
+        served = {"acme/one": 9}                        # one was served most recently ...
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served, {"acme/two": 1}))], ["acme/one", "acme/two"])
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served, {}))], ["acme/two", "acme/one"])
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {}, {"acme/one": 2, "acme/two": 2}))], ["acme/one", "acme/two"])
+
+    def test_poll_counts_the_vms_a_repo_holds_now(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.cfg.max_vms = 2
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)
+        self.gh.add("acme/one", 12, 102)
+        self.gh.add("acme/two", 21, 201)
+        s = self.svc(self.host)
+        s.served["acme/two"] = 5                        # two was served more recently, but one holds a VM
+        s.active[900] = types.SimpleNamespace(repo="acme/one")
+        self.assertEqual(self.ids(s.poll())[0], ("acme/two", 201))
+        s.active.clear()
+        self.assertEqual(self.ids(s.poll())[0], ("acme/one", 101))
+        s.stop()
+
+    def test_long_jobs_repo_cannot_hold_both_slots_while_a_short_repo_waits(self):
+        """2 slots; repo A runs 25-minute jobs, repo B 2-minute jobs, both with a deep backlog (minute-step simulation)."""
+        dur = {"acme/a": 25, "acme/b": 2}
+        queued = {r: [(r, {"id": i}, {"id": (1 if r == "acme/a" else 2) * 1000 + i}) for i in range(12)] for r in dur}
+        active, served, seq = [], {}, 0
+        last, gaps, both_a = {r: 0 for r in dur}, {r: [] for r in dur}, 0
+        for t in range(400):
+            active = [(r, e) for r, e in active if e > t]
+            cands = [c for r in queued for c in queued[r]]
+            held = {}
+            for r, _ in active:
+                held[r] = held.get(r, 0) + 1
+            for c in ci.fair_order(cands, dict(served), held):
+                if len(active) >= 2:
+                    break
+                r = c[0]
+                queued[r].remove(c)
+                seq += 1
+                served[r] = seq
+                active.append((r, t + dur[r]))
+                gaps[r].append(t - last[r])
+                last[r] = t
+                held[r] = held.get(r, 0) + 1
+            if len(active) == 2 and all(r == "acme/a" for r, _ in active) and queued["acme/b"]:
+                both_a += 1
+        self.assertEqual(both_a, 0)
+        self.assertLessEqual(max(gaps["acme/b"][1:]), 2 + 1)         # about one short job between B's launches
+        self.assertGreater(len(gaps["acme/b"]), 10)
+
+    def test_refused_launches_and_taken_jobs_leave_served_unchanged(self):
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc(self.host)
+        c = s.poll()[0]
+        args = ("owner/proj", c[1], c[2])
+
+        def refused():
+            self.assertFalse(s.launch(*args))
+            self.assertEqual((s.served, s.serve_seq, s.active), ({}, 0, {}))
+
+        with mock.patch.object(s, "_check_images", return_value=(None, False)):    # no image
+            refused()
+        self.host.rules_error = "nft refused"                                       # rules not in place
+        refused()
+        self.host.rules_error = None
+        self.host.free = 0                                                          # no room
+        refused()
+        self.host.free = 100 << 30
+        self.cap.allow = False                                                      # no slots
+        refused()
+        self.cap.allow = True
+        with mock.patch.object(ci, "VmRun", side_effect=OSError(errno.ENOMEM, "no memory")):
+            refused()
+
+        class Boom(threading.Thread):
+            def start(self):
+                raise RuntimeError("can't start new thread")
+        with mock.patch.object(threading, "Thread", Boom):                          # thread would not start
+            refused()
+        s.drain()                                                                   # draining
+        refused()
+        s.stop()
+
+    def test_already_taken_job_leaves_served_unchanged(self):
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc()
+        c = s.poll()[0]
+        self.gh.job_status[311] = "in_progress"
+        self.assertTrue(s.launch("owner/proj", c[1], c[2]))
+        self.assertEqual((s.served, s.serve_seq, s.active), ({}, 0, {}))
+        s.stop()
+
+
     def test_single_slot_alternates(self):
         self.cfg.repos = ["acme/one", "acme/two"]
         self.host = FakeHost(self.cfg, mode="hang")
