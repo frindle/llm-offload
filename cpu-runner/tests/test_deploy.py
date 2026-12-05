@@ -69,7 +69,7 @@ class TestReload(Base):
 
     def start_from_copy(self):
         e = dict(os.environ, CPU_RUNNER_API=self.api, CPU_RUNNER_TOKEN=TOKEN,
-                 CPU_RUNNER_CACHE=os.path.join(self.td, "cache"), CPU_RUNNER_WORK=os.path.join(self.td, "work"),
+                 CPU_RUNNER_CACHE=os.path.join(self.td, "cache"), CPU_RUNNER_STATE_DIR=os.path.join(self.td, "state"), CPU_RUNNER_WORK=os.path.join(self.td, "work"),
                  CPU_RUNNER_ISOLATION="none", CPU_RUNNER_POLL_S="0.2", CPU_RUNNER_HEARTBEAT_S="0.5",
                  CPU_RUNNER_CONCURRENCY="1", CPU_RUNNER_SHUTDOWN_GRACE_S="2", CPU_RUNNER_RELOAD_CHECK_S="0.3", CPU_RUNNER_ID="rl", PATH=self.bin + os.pathsep + os.environ["PATH"],
                  CPU_RUNNER_HEALTH_FILE=os.path.join(self.td, "health"),
