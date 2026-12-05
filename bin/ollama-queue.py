@@ -6683,6 +6683,18 @@ def prime_darkbloom_view(now=None, fetch=None, view=None):
 _BLOOM_LANE_PREFS = ("auto", "studio", "studio-db", "darkbloom")
 
 
+def _running_off_this_gpu(j):
+    """True when a RUNNING row is on a lane that is not this Mac's Darkbloom / local-GPU lane (e.g. an auto job that
+    runs on the Unraid host). No lane recorded yet, or anything unreadable: False (counts as work). Never raises."""
+    try:
+        lane = j.get("lane")
+        if not lane:
+            return False
+        return _lane_name(lane) not in (DARKBLOOM_LANE, "studio", DARKBLOOM_HOST_NAME)
+    except Exception:
+        return False
+
+
 def bloom_lane_work(jobs):
     """PURE. Rows that need (or will need) the Darkbloom lane right now: running; pending
     and launchable (dependency not waiting/blocked -- a job behind a HELD dependency is not
@@ -6699,6 +6711,8 @@ def bloom_lane_work(jobs):
             continue
         jid = str(j.get("id"))[:12]
         if st == "running":
+            if _running_off_this_gpu(j):
+                continue                 # it runs on another lane (an Ollama host): not work on this Mac's GPU
             out.append((jid, "running"))
         elif st == "pending":
             try:
@@ -6813,7 +6827,41 @@ def _bloomgauge_work(state, pk, now):
                 target = _m if _m and ":" not in str(_m) else None
         except Exception:
             target = None
-    return {"busy": bool(busy), "why": why, "target": target}
+    return {"busy": bool(busy), "why": why, "target": target, "gpu_busy": _gpu_busy(state, bool(busy), now)}
+
+
+def _job_waits_on_autopilot(j):
+    """True when this pending row can only wait: its Darkbloom model is listed but not loaded while Autopilot owns loading
+    (darkbloom_autopilot_wait). Never raises; False when it cannot be told."""
+    try:
+        if _darkbloom_url() is None:
+            return False
+        return darkbloom_autopilot_wait(_darkbloom_model(j.get("model")), quiet=True) is not None
+    except Exception:
+        return False
+
+
+def _gpu_busy(state, busy, now=None):
+    """Whether the queue holds (or is about to hold) this Mac's GPU, for the Autopilot pause. Same as `busy`, except that
+    lane rows which only wait for Autopilot to load their model are not GPU work: pausing Autopilot for them would keep
+    it from ever loading the model they wait for (the 6 h max-age resume was their only way out). Never raises."""
+    if not busy:
+        return False
+    try:
+        lw = bloom_lane_work(state.get("jobs") or [])
+        if not lw:
+            # busy without lane rows: bundle bookkeeping, hooks, or rows on another lane. A live row that runs only
+            # off this Mac's GPU (e.g. an auto row on the Unraid host) is not GPU work; anything else fails toward busy
+            live = [j for j in (state.get("jobs") or []) if isinstance(j, dict)
+                    and j.get("status") in _LIVE_ROW_STATES and not j.get("user_hold") and not j.get("fit_hold")]
+            return not (live and all(j.get("status") == "running" and _running_off_this_gpu(j) for j in live))
+        byid = {str(j.get("id"))[:12]: j for j in (state.get("jobs") or []) if isinstance(j, dict)}
+        for jid, why in lw:
+            if why != "pending" or not _job_waits_on_autopilot(byid.get(jid) or {}):
+                return True
+        return False
+    except Exception:
+        return True
 
 
 # The queue runs away from the Mac (QUEUE_AGENT_URL set, 2026-11-12): the control step needs the BloomGauge app on the
@@ -7010,6 +7058,83 @@ def bloomgauge_hook(state, pk, now=None, bgt=None):
 # ===================== END BLOOM LANE WORK ====================================
 
 
+def _autopilot_enrolled():
+    """darkbloom_autopilot.enrolled() for the Mac Darkbloom runs on: True / False / None (cannot tell: treat as
+    enrolled). Never raises. Queue on that Mac: the files here. Queue in the container (QUEUE_AGENT_URL set): the Mac
+    status service's /v1/lane-plan facts["autopilot"]["enrolled"] (it reads the files on the Mac); a missing, old or
+    unreadable answer is None, never False (the container has no Darkbloom files of its own)."""
+    try:
+        if queue_config.agent_url():
+            ap = (_agent_lane_facts() or {}).get("autopilot")
+            v = ap.get("enrolled") if isinstance(ap, dict) else None
+            return v if isinstance(v, bool) else None
+        import darkbloom_autopilot as _dba
+        return _dba.enrolled()
+    except Exception:
+        return None
+
+
+def _darkbloom_loaded_path(path=None):
+    """Darkbloom's loaded list on this Mac: `path`, else $DARKBLOOM_LOADED_JSON, else the file under the CURRENT
+    home (read at call time, unlike DARKBLOOM_LOADED_JSON, so tests that move HOME see their own copy)."""
+    return Path(path or os.environ.get("DARKBLOOM_LOADED_JSON") or Path.home() / ".darkbloom" / "loaded-models.json")
+
+
+def darkbloom_loaded_models(path=None):
+    """The lower-cased model ids Darkbloom lists as loaded (~/.darkbloom/loaded-models.json; in the container the Mac
+    status service's facts), or None when that cannot be read."""
+    try:
+        if path is None and queue_config.agent_url():
+            lm = (_agent_lane_facts() or {}).get("loaded_models")
+            ld = lm.get("models") if isinstance(lm, dict) else None
+        else:
+            lp = _darkbloom_loaded_path(path)
+            ld = json.loads(lp.read_text()).get("models")
+        return {str(x).lower() for x in ld} if isinstance(ld, list) else None
+    except Exception:
+        return None
+
+
+_AP_WAIT_ALERT = {"at": None}
+AP_WAIT_ALERT_EVERY_S = 3600.0
+
+
+def darkbloom_autopilot_wait(dbm, now=None, enr="auto", loaded="auto", alert=None, quiet=False):
+    """The INFRA WAIT note for a launch on Darkbloom model `dbm` while this Mac is enrolled in Autopilot (or that cannot
+    be read: fail closed) and the model is not loaded, else None. Autopilot decides what loads, and a request for a
+    model that is listed but not loaded makes Darkbloom cold-load it, bypassing Autopilot; so the job waits until
+    Autopilot has loaded it. Honest about why (2026-12-04: it used to say a keep-warm guard would re-warm it; that guard
+    does nothing while enrolled, so the job waited forever). One alert per AP_WAIT_ALERT_EVERY_S, deduped on the row."""
+    enr = _autopilot_enrolled() if enr == "auto" else enr
+    if enr is False:
+        return None
+    ld = darkbloom_loaded_models() if loaded == "auto" else loaded
+    if ld is not None and str(dbm).lower() in {str(x).lower() for x in ld}:
+        return None
+    now = time.time() if now is None else now
+    state = "enrolled in" if enr else "possibly enrolled in (its state cannot be read)"
+    reason = ("is not loaded" if ld is not None else "cannot be confirmed as loaded (Darkbloom's loaded list unreadable)")
+    try:
+        last = _AP_WAIT_ALERT["at"]
+        if not quiet and (last is None or not 0 <= now - last < AP_WAIT_ALERT_EVERY_S):
+            _AP_WAIT_ALERT["at"] = now
+            (alert or _control_alert)(
+                "darkbloom-autopilot-hold",
+                f"Queued jobs are waiting for a Darkbloom model that Autopilot has not loaded. This Mac is {state} "
+                f"Darkbloom Autopilot, which decides what loads; the queue does not send a request that would cold-load "
+                f"a model on its own, and it does not pause Autopilot for jobs that only wait for a model, so Autopilot is free to "
+                f"load it. Nothing to run: they launch once Autopilot has the model loaded (an auto job that another lane "
+                f"can run goes there instead).",
+                tag=INFRA_ALERT_TAG)
+    except Exception:
+        pass
+    return wait_note(
+        "infra-darkbloom", f"darkbloom {dbm} not loaded; Autopilot decides what loads",
+        f"INFRA WAIT: {dbm} {reason} and this Mac is {state} Darkbloom Autopilot, which decides what loads; the queue "
+        f"will not send a request that would cold-load it (it launches once Autopilot has {dbm} loaded)",
+        {"kind": "infra", "detail": f"darkbloom not serving {dbm}"})
+
+
 def darkbloom_warm_hold(model, now=None, state_path=None):
     """Why a launch on `model` must WAIT because ~/bin/darkbloom-keepwarm.py is re-warming it
     (it was evicted/unloaded; the guard's 1-token request is loading it), else None. A launch
@@ -7030,8 +7155,10 @@ def darkbloom_warm_hold(model, now=None, state_path=None):
         # longer lists was evicted since its last tick -> wait for the re-warm instead of cold-loading
         # concurrently. A model the guard already knows is missing and gave up on (thrash cap) is not
         # held (cold load is then the only way). Dead guard / unreadable file -> listed is enough.
-        if low not in {str(x).lower() for x in (st.get("missing") or [])}:
-            lp = Path(os.environ.get("DARKBLOOM_LOADED_JSON") or Path.home() / ".darkbloom" / "loaded-models.json")
+        # Enrolled in Autopilot (or unknown): the guard does nothing then (it never re-warms), so no hold with that
+        # reason; darkbloom_autopilot_wait says why the job waits.
+        if low not in {str(x).lower() for x in (st.get("missing") or [])} and _autopilot_enrolled() is False:
+            lp = _darkbloom_loaded_path()
             ld = json.loads(lp.read_text()).get("models")
             if isinstance(ld, list) and low not in {str(x).lower() for x in ld}:
                 return f"{model} is listed but not loaded (evicted); darkbloom-keepwarm will re-warm it"
@@ -7324,6 +7451,10 @@ def darkbloom_launch_wait(dbm, now, ready=None, url=None):
     _cw = darkbloom_crash_wait(dbm, now)
     if _cw is not None:
         return _cw
+    if ready:
+        _apw = darkbloom_autopilot_wait(dbm, now)      # listed but not loaded while Autopilot owns loading
+        if _apw is not None:
+            return _apw
     if not ready:
         _dbfix = darkbloom_fix_hint({dbm})
         _bih = darkbloom_warm_hold(dbm)
@@ -7394,19 +7525,26 @@ def _bloomgauge_control_mode(now=None):
     return mode
 
 
-def darkbloom_fix_hint(models, mode=None):
-    """What to do when Darkbloom does not serve `models` (2026-11-02). BloomGauge runs Darkbloom, so
-    never a command: a hand-run `darkbloom` or BloomGauge write fights the queue's control and burns
-    BloomGauge's hourly change budget (2 picks, 6 Manager changes), the failures seen before. Control
-    'on' (mode None = read it): nothing to do, the control pins the model. Else the operator picks it."""
+def darkbloom_fix_hint(models, mode=None, enr="auto"):
+    """What to do when Darkbloom does not serve `models`. Never a command: a hand-run `darkbloom` write fights whoever
+    picks the models. BloomGauge is off for good, so on an enrolled Mac (enr True / None = cannot tell) Autopilot
+    picks what loads and nothing is the operator's to run; on a Mac that is not enrolled nobody picks, so the operator
+    serves it by hand. Only with the queue's BloomGauge control on (mode "on", not enrolled) does the old text hold:
+    the control pins the model."""
     ms = ", ".join(sorted({str(m) for m in (models or ())})) or "the model"
+    enr = _autopilot_enrolled() if enr == "auto" else enr
+    if enr is not False:
+        return (f"nothing to run: Darkbloom Autopilot picks which models load on this Mac (BloomGauge is off), so "
+                f"{ms} is served once Autopilot loads it; jobs launch then. Never run darkbloom or BloomGauge write "
+                f"tools by hand")
     mode = _bloomgauge_control_mode() if mode is None else mode
     if mode == "on":
         return (f"nothing to run: the queue's BloomGauge control pins {ms} (Manager off + a pick, "
                 f"at most 2 picks an hour); jobs launch once it is served. Never run darkbloom or "
                 f"BloomGauge write tools by hand")
-    return (f"needs {queue_config.operator_name()}: pick {ms} in BloomGauge (or turn on the queue's BloomGauge control); "
-            f"never run darkbloom or BloomGauge write tools by hand")
+    return (f"needs {queue_config.operator_name()}: {ms} is not served and nothing is picking models on this Mac "
+            f"(BloomGauge is off and Autopilot is not enrolled); serve it by hand (the queue never runs darkbloom "
+            f"or BloomGauge write tools itself)")
 
 
 def darkbloom_drift(needed, served_ids):
@@ -7438,7 +7576,7 @@ DRIFT_GRACE_S = 4500.0           # control on: 2 picks an hour + a failed-pick b
 DRIFT_DOWN_GRACE_S = 900.0       # control off, Darkbloom not answering: BloomGauge may be switching
 
 
-def darkbloom_drift_alert(miss, st, now, mode=None, down=False):
+def darkbloom_drift_alert(miss, st, now, mode=None, down=False, enr="auto"):
     """The darkbloom-drift alert text, or None while a drift is inside its grace (2026-11-02).
     miss: the model the next queued run needs (darkbloom_drift_need) that Darkbloom does not serve (down: Darkbloom did not answer
     at all). st: the drift memo; st['since'] is set at the first drift and cleared by the caller
@@ -7454,15 +7592,19 @@ def darkbloom_drift_alert(miss, st, now, mode=None, down=False):
         return None
     ms = ", ".join(sorted(str(m) for m in miss)) or "the model"
     never = ("Jobs wait (INFRA WAIT), none fail. Never run darkbloom or BloomGauge write tools by "
-             "hand: they fight BloomGauge and spend its hourly change budget")
+             "hand: they fight whoever picks the models")
     what = (f"Darkbloom has not answered at {_darkbloom_url()} while the next queued run needs {ms}"
             if down else f"Darkbloom does not serve {ms} but the next queued run needs it")
     if mode == "on":
         return (f"{what}, for over {int(DRIFT_GRACE_S // 60)} min with the queue's BloomGauge control on. "
                 f"Check BloomGauge (app open, agent changes on, Manager not blocked) and the control "
                 f"ledger ~/.ollama-dispatch/bloomgauge-control.jsonl. {never}")
-    return (f"{what}: {'start' if down else 'pick'} it in BloomGauge (or turn on the queue's "
-            f"BloomGauge control). {never}")
+    enr = _autopilot_enrolled() if enr == "auto" else enr
+    if enr is not False:
+        return (f"{what}: this Mac is {'enrolled in' if enr else 'possibly enrolled in'} Darkbloom Autopilot, which "
+                f"picks the models (BloomGauge is off), so the queue cannot change it. {never}")
+    return (f"{what}: nothing is picking models on this Mac (BloomGauge is off, Autopilot is not enrolled); "
+            f"{'start Darkbloom' if down else 'serve it'} by hand. {never}")
 
 
 INFRA_ERR_PREFIX = "darkbloom not serving"
@@ -14566,6 +14708,37 @@ def prompt_db_lane_wait(now=None):
     return None if note is None else "darkbloom: " + str(note.get("short") or "not ready")
 
 
+def _auto_row_leaves_autopilot_wait(job, pref, w):
+    """An `auto` row whose Darkbloom model is listed but not loaded while Autopilot owns loading would wait for it; when
+    the model is not Darkbloom-only an Ollama lane can run it INSTEAD, but only a lane it provably fits (a known size
+    within that host's budget, or a parsed parameter count within its cap / the MoE list; an unknown size is not
+    proof). -> the list of such lane URLs, or [] when the row keeps waiting (a pinned pref, a Darkbloom-only model,
+    nothing that provably fits). Never raises."""
+    try:
+        if pref != "auto" or _is_darkbloom_only_model(job.get("model")) or not _job_waits_on_autopilot(job):
+            return []
+        model = job.get("model")
+        hosts = _hosts_table(w)
+        big, small = _big_host_name(w), _small_host_name(w)
+        size = _model_size_cached(w, model)
+        out = []
+        for name in hosts:
+            budget = _host_budget_or_zero(w, name)
+            url = _host_url_for(w, name)
+            if not budget or not url or name == big or _lane_name(url) == DARKBLOOM_LANE:
+                continue                 # unmeasured / absent, the big host (this Mac's GPU, however its URL reads)
+            is_unraid = name == small
+            if size is None and not (_model_param_b(model) is not None
+                                     or (is_unraid and str(model or "").lower() in {m.lower() for m in _UNRAID_MOE_FIT})):
+                continue                 # no size and no parameter count: nothing proves it fits
+            cap = _UNRAID_PARAM_CAP_B if is_unraid else _STUDIO_PARAM_CAP_B
+            if _fits_host_pure(model, size, budget, cap, is_unraid):
+                out.append(url)
+        return out
+    except Exception:
+        return []
+
+
 def _candidate_lanes(job, w):
     """Ordered list of lanes this job may run on. For auto jobs this mirrors
     pick_host()'s priority exactly: Studio always first; Unraid appended as
@@ -14594,7 +14767,8 @@ def _candidate_lanes(job, w):
     # native Ollama are retired from routing). Unraid and explicit URLs fall through.
     if _darkbloom_url() is not None and pref in DARKBLOOM_PREFS \
             and job.get("model") != BONSAI_MODEL:
-        return [_darkbloom_url()]
+        _elsewhere = _auto_row_leaves_autopilot_wait(job, pref, w)
+        return _elsewhere or [_darkbloom_url()]
     # A job PINNED to the Darkbloom lane (--host studio-db / darkbloom) never falls through to an
     # Ollama lane either: while BloomGauge restarts the provider, local.json is missing and
     # _darkbloom_url() is None, and this pref fell to the auto branch below. 705248c04dfd

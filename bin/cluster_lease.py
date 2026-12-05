@@ -108,7 +108,14 @@ def _spawn(argv):
     return _CHILD["p"]
 
 
-def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, locked=False):
+def autopilot_block(ap=None):
+    """-> why a pairing must not start now, else None. The members are the Studios, whose enrollment bloom_pair reads
+    over ssh (do_big / do_huge refuse and note it); this only keeps the hook from respawning a refused pairing every
+    tick. ap (tests): a callable returning the reason or None."""
+    return ap() if ap is not None else bp.autopilot_refused_recent()
+
+
+def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, locked=False, ap=None):
     """One daemon tick. jobs = the queue's job dicts. -> the decision dict, or None when mode is off (no read, no
     write). locked=True (called under the state lock): only the cached ids are used."""
     mode = mode or bp.control_mode()
@@ -159,6 +166,16 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
         _LAST["key"] = key
         return d
     _LAST["key"] = key
+    if act == "pair" and mode == "on":
+        why_ap = autopilot_block(ap)
+        if why_ap:
+            # a pairing runs `darkbloom cluster` / stops Darkbloom: Autopilot owns the models on an enrolled Mac
+            d.update(action=None, reason="autopilot: " + why_ap)
+            akey = ("autopilot", why_ap)
+            if _LAST.get("ap") != akey:
+                bp.log("cluster lease: pair skipped", reason="autopilot: " + why_ap)
+            _LAST["ap"] = akey
+            return d
     if act and mode == "on":
         exe = str(Path(_HERE) / "bloom-mode")
         if act == "pair":

@@ -338,7 +338,291 @@ def record_outcome(ledger_path, attempt_ts, op_id, status, detail, now, mode):
     return row
 
 
-def apply(decision, client, mode, ledger_path, now, reloader=None):
+
+AP_STATE_NAME = "bloomgauge-autopilot-pause.json"
+AP_RETRY_S = 300.0                # a failed `darkbloom autopilot pause` is retried at most this often
+AP_MAX_PAUSE_S = 6 * 3600.0       # a pause of ours older than this is resumed (and alerted once)
+AP_RESUME_ALERT_AFTER = 3         # failed resumes in a row before the one alert of the episode
+AP_NONPAUSED_DROP = 2             # consecutive reads of a phase that is not "paused" before our ownership is dropped
+AP_SKEW_S = 120.0                 # a persisted timestamp this far ahead of now is a clock that went back: treated as stale
+AP_KEY_RESUME = "darkbloom-autopilot-resume"
+AP_KEY_MAXAGE = "darkbloom-autopilot-maxage"
+_AP_PAUSABLE = ("waiting", "shadow", "active", "transitioning", "recovering")   # phases a pause makes sense in
+
+
+def _ap_mod(ap=None):
+    if ap is not None:
+        return ap
+    import darkbloom_autopilot
+    return darkbloom_autopilot
+
+
+def ap_state_path(ledger_path):
+    """The pause record sits next to the control ledger. Fields: ours (True | "pending" | False), ts (when we
+    paused), hb (last heartbeat of whoever holds it), pid (that process, None when it runs for a remote queue),
+    fails / alerted (failed resumes in a row, the one alert raised), last_try, err (a fixed code, never CLI text),
+    aged_at / owner_resumed_at (hold off re-pausing until the queue has been idle)."""
+    return os.path.join(os.path.dirname(str(ledger_path)) or ".", AP_STATE_NAME)
+
+
+def _ap_read(ledger_path):
+    try:
+        with open(ap_state_path(ledger_path)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _ap_write(ledger_path, rec):
+    p = ap_state_path(ledger_path)
+    if rec is None:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        return
+    tmp = p + f".tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(rec, sort_keys=True))
+    os.replace(tmp, p)
+
+
+def _ap_row(ledger_path, action, phase, reason, now, **extra):
+    row = {"ts": now, "action": action, "model": None, "reason": reason, "mode": "on", "phase": phase}
+    row.update(extra)
+    _ledger_append(ledger_path, row)
+    return row
+
+
+def _ap_deliver(deliver, key, msg):
+    try:
+        if callable(deliver):
+            deliver(key, msg)
+    except Exception:
+        pass
+
+
+def ap_pause_enabled(env=None):
+    """QUEUE_AUTOPILOT_PAUSE=0 / off turns the queue's own pausing off (a resume of our pause still runs)."""
+    v = str((os.environ if env is None else env).get("QUEUE_AUTOPILOT_PAUSE", "")).strip().lower()
+    return v not in ("0", "off", "false", "no")
+
+
+def ts_elapsed(now, ts, default=None):
+    """Seconds since a persisted timestamp, or None when it is missing / not a number. A timestamp more than
+    AP_SKEW_S in the future (the clock went back, or the file came from a clock that ran ahead) reads as an age
+    of infinity: stale, never "fresh forever"."""
+    try:
+        age = float(now) - float(ts)
+    except (TypeError, ValueError):
+        return default
+    return float("inf") if age < -AP_SKEW_S else max(age, 0.0)
+
+
+def autopilot_owned(ledger_path):
+    """True while the record says the pause is ours (or a pause of ours may be in flight: "pending")."""
+    return _ap_read(ledger_path).get("ours") in (True, "pending")
+
+
+def autopilot_record(ledger_path):
+    """True when any pause record exists (ours, pending, a failure note or a hold-off note)."""
+    return bool(_ap_read(ledger_path))
+
+
+def model_change_blocked(ap=None):
+    """True while this Mac is enrolled in Darkbloom Autopilot or that cannot be told (fail closed): a pick or a
+    reload then changes what Autopilot loads, so the control skips it (reason 'autopilot')."""
+    try:
+        return _ap_mod(ap).enrolled() is not False
+    except Exception:
+        return True
+
+
+def autopilot_touch(ledger_path, now, pid=None):
+    """Refresh the heartbeat of our pause (the stale-lease guard resumes one whose holder stopped beating)."""
+    rec = _ap_read(ledger_path)
+    if rec.get("ours") in (True, "pending"):
+        rec.update(hb=now, pid=pid)
+        _ap_write(ledger_path, rec)
+
+
+def autopilot_hold(ledger_path, now, ap=None, run=None, pid=None, deliver=None):
+    """The queue holds the GPU on this Mac: while enrolled, nothing else stops Autopilot from loading models, so
+    pause it (`darkbloom autopilot pause`) and record that we did. Called on every busy tick; driven by the queue's
+    own work, never by BloomGauge. Pauses only when enrolled is True, the phase is known and one of waiting / shadow /
+    active / transitioning / recovering (never when it is paused already - that pause is the owner's - nor "off").
+    The record is written as "pending" BEFORE the CLI runs; a timeout, a non-zero exit or a crash then counts as ours
+    when the phase reads "paused". A pause of ours whose phase later reads anything but "paused" was undone by the
+    owner: ownership is dropped and we do not re-pause until the queue has been idle (a pause the owner makes again
+    while ours is active reads as ours and is resumed by us unless a tick saw the phase in between; ticks are 30 s
+    apart, so that window is short and a resume of an owner's pause then is undone by Autopilot's own next pause
+    at worst). A pause older than AP_MAX_PAUSE_S is resumed and alerted once.
+    -> 'paused' | 'failed' | 'dropped: ...' | 'resumed: max age' | 'skip: <why>'."""
+    ap = _ap_mod(ap)
+    rec = _ap_read(ledger_path)
+    ours = rec.get("ours")
+    try:
+        enr = ap.enrolled()
+        ph = ap.phase()
+    except Exception:
+        return "skip: unreadable"
+    if ours == "pending":
+        if ph == "paused":                       # the pause took effect (timeout, crash between pause and record)
+            rec["ours"] = True
+            rec.pop("np", None)
+            _ap_write(ledger_path, rec)
+            ours = True
+        elif ph is None:
+            return "skip: pending, phase unknown"
+        else:
+            # the same two-reads-in-a-row rule as for a pause that took hold: one odd read must not drop the record
+            np_ = int(rec.get("np") or 0) + 1
+            if np_ < AP_NONPAUSED_DROP:
+                rec["np"] = np_
+                _ap_write(ledger_path, rec)
+                return "skip: pending pause not paused yet (%d of %d reads)" % (np_, AP_NONPAUSED_DROP)
+            _ap_write(ledger_path, {"ours": False, "last_try": now, "err": "unconfirmed"})
+            return "skip: pending pause not in effect"
+    if ours is True:
+        if ph is not None and ph != "paused":
+            # one odd read (a daemon-state.json caught mid-write, a phase flicker) must not cost us the pause: ownership
+            # is dropped only after AP_NONPAUSED_DROP reads in a row (persisted count)
+            np_ = int(rec.get("np") or 0) + 1
+            if np_ >= AP_NONPAUSED_DROP:
+                _ap_write(ledger_path, {"ours": False, "owner_resumed_at": now})
+                _ap_row(ledger_path, "autopilot_pause", "dropped", "autopilot: phase no longer paused, ownership dropped", now)
+                return "dropped: owner resumed"
+            rec["np"] = np_
+            _ap_write(ledger_path, rec)
+            return "skip: phase not paused (%d of %d reads)" % (np_, AP_NONPAUSED_DROP)
+        if rec.get("np"):
+            rec.pop("np", None)
+        age = ts_elapsed(now, rec.get("ts"), 0.0)
+        if age == float("inf"):
+            # a pause stamped in the future (the clock went back): its age is unknown, not "6 h old"; start counting now
+            rec["ts"] = now
+            age = 0.0
+        if age >= AP_MAX_PAUSE_S:
+            if not rec.get("aged_alerted"):
+                rec["aged_alerted"] = True
+                _ap_write(ledger_path, rec)
+                _ap_deliver(deliver, AP_KEY_MAXAGE, "The queue has held Darkbloom Autopilot paused for over %d hours; "
+                            "resuming it now (Autopilot picks the models again)." % int(AP_MAX_PAUSE_S // 3600))
+            res = autopilot_release(ledger_path, now, ap=ap, run=run, why="max-age", deliver=deliver)
+            if not autopilot_owned(ledger_path):
+                _ap_write(ledger_path, {"ours": False, "aged_at": now})
+            return "resumed: max age" if res == "resumed" else res
+        rec.update(hb=now, pid=pid)
+        _ap_write(ledger_path, rec)
+        return "skip: already ours"
+    if rec.get("aged_at") is not None or rec.get("owner_resumed_at") is not None:
+        return "skip: held off until the queue is idle"
+    if enr is not True:
+        return "skip: not enrolled" if enr is False else "skip: enrollment unknown"
+    if not ap_pause_enabled():
+        return "skip: pause disabled"
+    if ph is None:
+        return "skip: phase unknown"
+    if ph == "paused":
+        return "skip: already paused"
+    if ph not in _AP_PAUSABLE:
+        return "skip: phase %s" % ph
+    if rec.get("last_try") is not None and (ts_elapsed(now, rec["last_try"], AP_RETRY_S) or 0.0) < AP_RETRY_S:
+        return "skip: retry later"
+    _ap_write(ledger_path, {"ours": "pending", "ts": now, "hb": now, "pid": pid})
+    _ap_row(ledger_path, "autopilot_pause", "attempt", "autopilot: pause Autopilot while the queue holds the GPU", now)
+    try:
+        ok, code = ap.pause(run=run) if run else ap.pause()
+    except Exception:
+        ok, code = False, "error"
+    code = _ap_mod().scrub(code)
+    if not ok:
+        try:
+            ok = ap.phase() == "paused"          # a timeout or an odd exit that still paused it
+        except Exception:
+            ok = False
+    if ok:
+        _ap_write(ledger_path, {"ours": True, "ts": now, "hb": now, "pid": pid, "err": None if code == "ok" else code})
+        _ap_row(ledger_path, "autopilot_pause", "result", "autopilot: paused", now, result="ok", err=None if code == "ok" else code)
+        return "paused"
+    _ap_write(ledger_path, {"ours": False, "last_try": now, "err": code})
+    _ap_row(ledger_path, "autopilot_pause", "result", "autopilot: pause failed", now, result="failed", err=code)
+    return "failed"
+
+
+def autopilot_release(ledger_path, now, ap=None, run=None, why="idle", deliver=None):
+    """Resume Autopilot (`darkbloom autopilot resume`) when the record says the pause is ours (or "pending"),
+    never a pause we did not make. Retried by every caller until it works (the record stays on a failure); the third
+    failure in a row raises one alert (deliver(key, msg)) for the episode. When the phase reads anything but
+    "paused" the pause is already gone (the owner resumed, or it never took effect): drop the record, run nothing.
+    With no record of ours it only clears a failure / hold-off note. -> 'resumed' | 'failed' | 'skip: <why>'."""
+    rec = _ap_read(ledger_path)
+    if rec.get("ours") not in (True, "pending"):
+        if rec:
+            _ap_write(ledger_path, None)         # a failed-pause or hold-off note: the queue is idle, start afresh
+        return "skip: not ours"
+    ap = _ap_mod(ap)
+    try:
+        ph = ap.phase()
+    except Exception:
+        ph = None
+    if ph is not None and ph != "paused":
+        # the same two-reads-in-a-row rule as the hold: one odd phase read must not cost us the pause
+        np_ = int(rec.get("np") or 0) + 1
+        if np_ < AP_NONPAUSED_DROP:
+            rec["np"] = np_
+            _ap_write(ledger_path, rec)
+            return "skip: phase not paused (%d of %d reads)" % (np_, AP_NONPAUSED_DROP)
+        _ap_write(ledger_path, None)
+        _ap_row(ledger_path, "autopilot_resume", "dropped", "autopilot: phase is not paused, nothing to resume", now)
+        return "skip: not paused"
+    if rec.get("np"):
+        rec.pop("np", None)
+    _ap_row(ledger_path, "autopilot_resume", "attempt", "autopilot: resume Autopilot (our pause, %s)" % why, now)
+    try:
+        ok, code = ap.resume(run=run) if run else ap.resume()
+    except Exception:
+        ok, code = False, "error"
+    code = _ap_mod().scrub(code)
+    if ok:
+        _ap_write(ledger_path, None)
+        _ap_row(ledger_path, "autopilot_resume", "result", "autopilot: resumed", now, result="ok", err=None)
+        return "resumed"
+    rec["fails"] = int(rec.get("fails") or 0) + 1
+    rec.update(last_try=now, err=code)
+    if rec["fails"] >= AP_RESUME_ALERT_AFTER and not rec.get("alerted"):
+        rec["alerted"] = True
+        _ap_deliver(deliver, AP_KEY_RESUME, "Darkbloom Autopilot is still paused by the queue: `darkbloom autopilot "
+                    "resume` failed %d times in a row (last: %s). The queue keeps retrying; run it by hand if it keeps "
+                    "failing." % (rec["fails"], code))
+    _ap_write(ledger_path, rec)
+    _ap_row(ledger_path, "autopilot_resume", "result", "autopilot: resume failed", now, result="failed", err=code)
+    return "failed"
+
+
+def autopilot_deadman(ledger_path, now, ttl=600.0, alive=None, ap=None, run=None, deliver=None):
+    """For the stale-lease guard: a pause of ours (or a pending one) whose holder stopped beating (heartbeat older
+    than ttl and its pid not alive; no pid = a remote queue's service, the heartbeat alone) is resumed - with or
+    without a lease. -> autopilot_release's answer, or None when there is nothing to do."""
+    rec = _ap_read(ledger_path)
+    if rec.get("ours") not in (True, "pending"):
+        return None
+    age = ts_elapsed(now, rec.get("hb") or rec.get("ts") or 0)
+    if age == float("inf"):
+        # a heartbeat stamped in the future (the clock went back): its age is unknown, not "infinitely stale". Do
+        # nothing this time and re-stamp it, so a busy remote queue (no pid) is not resumed under for a tick
+        rec["hb"] = now
+        _ap_write(ledger_path, rec)
+        return None
+    if age is not None and age < ttl:
+        return None
+    if alive is not None and rec.get("pid") is not None and alive(rec.get("pid")):
+        return None
+    return autopilot_release(ledger_path, now, ap=ap, run=run, why="holder gone", deliver=deliver)
+
+
+def apply(decision, client, mode, ledger_path, now, reloader=None, ap=None):
     """Carry out one decision and log it to the JSONL ledger. Write actions (mgr_off, mgr_on,
     pick, reload): mode 'shadow' appends one row {phase: 'shadow'} and sends nothing; mode 'on' appends
     {phase: 'attempt'} BEFORE calling client.set_manager / client.pick_model / reloader(model) (default
@@ -365,6 +649,13 @@ def apply(decision, client, mode, ledger_path, now, reloader=None):
             row["phase"] = "shadow"
             _ledger_append(ledger_path, row)
             return {"ok": True, "posted": False, "err": None, "op_id": None}
+        elif act in ("pick", "reload") and model_change_blocked(ap):
+            # enrolled (or unknown): Autopilot decides what loads; a pick or a reload would fight it
+            row["phase"] = "skip"
+            row["reason"] = "autopilot"
+            row["wanted"] = decision.get("reason")
+            _ledger_append(ledger_path, row)
+            return {"ok": True, "posted": False, "err": None, "op_id": None, "skipped": "autopilot"}
         else:
             row["phase"] = "attempt"
             _ledger_append(ledger_path, row)

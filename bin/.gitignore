@@ -18,6 +18,7 @@
 !mini-graph
 !mini-precheck
 !mini-throttle
+!merge-when-green
 !board
 !mini-lane
 !lane-bakeoff

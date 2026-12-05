@@ -6,7 +6,8 @@ If the queue daemon died while it held BloomGauge's Manager off (real lease file
 dead daemon_pid, or none: the Mac status service runs the step for a queue elsewhere and saves no pid),
 hand the Manager back the way the daemon would (same waits, same budget, same
 yield to a manual change), log it to the ledger with cause=deadman and clear the lease. Never
-acts on the shadow lease; never runs darkbloom, launchctl or touches provider.toml. Meant for a
+acts on the shadow lease; never touches provider.toml; its one darkbloom call is `darkbloom autopilot resume`, for a pause the queue made itself whose
+holder stopped beating (with or without a lease). Meant for a
 com.example.* LaunchAgent every few minutes (com.example.bloomgauge-lease-guard, every 300 s). Run: python3 bloomgauge_lease_guard.py  -> prints the decision as JSON.
 """
 import json
@@ -18,6 +19,9 @@ from pathlib import Path
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+
+
+SKEW_S = 120.0     # a heartbeat further ahead of now than this is a clock that went back: stale
 
 
 def pid_alive(pid):
@@ -37,7 +41,7 @@ def pid_alive(pid):
     return True
 
 
-def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, tick=None, alert=None):
+def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, tick=None, alert=None, ap=None):
     """One fail-safe check: the daemon's own hand-back, run for a daemon that died holding the lease.
     No real lease, a fresh heartbeat (a corrupt lease file: its mtime) or a live daemon_pid: None (no
     read, no write). A lease kept on a yield to a manual change less than cfg yield_s ago
@@ -66,13 +70,22 @@ def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, ti
     now = time.time() if now is None else now
     cfg = cfg or ctl.config()
     alive = alive or pid_alive
+    deliver = alert or (lambda key, msg: print(f"[guard] !!! {key}: {msg}", file=sys.stderr))
+    _autopilot_deadman(ctl, cfg, now, alive, ap, deliver)       # before the lease: it has nothing to do with one
     lease = ctl.lease_load(cfg["lease_path"])
     if lease is None:
         return None
     beat = lease.get("heartbeat")
     if beat is None and lease.get("corrupt"):
         beat = lease.get("since")   # the file's mtime: a live daemon rewrites it on its next tick
-    if now - float(beat or 0) < cfg.get("lease_ttl_s", 600):
+    # a heartbeat from the future (the clock went back) is stale, not fresh for ever; a live daemon_pid still stops us
+    try:
+        age = float(now) - float(beat or 0)
+    except (TypeError, ValueError):
+        age = float("inf")
+    if age < -SKEW_S:
+        age = float("inf")
+    if age < cfg.get("lease_ttl_s", 600):
         return None
     if alive(lease.get("daemon_pid")):
         return None
@@ -82,7 +95,6 @@ def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, ti
         ctl.apply(dec, None, "on", cfg["ledger_path"], now)
         return dec
     client = client or ctl.load_client(cfg.get("mcp_path"))
-    deliver = alert or (lambda key, msg: print(f"[guard] !!! {key}: {msg}", file=sys.stderr))
     view, events, ledger = tick.read_inputs(client, cfg, lease, "on", policy)
     bud = policy.budget(ledger, events, now, cfg)
     tick.note_manual(bud, now, cfg, ctl, "on")
@@ -100,7 +112,7 @@ def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, ti
     else:
         reason = "deadman: " + str(d.get("reason"))
     dec = {"action": act, "model": None, "cause": "deadman", "reason": reason}
-    res = ctl.apply(dec, client, "on", cfg["ledger_path"], now)
+    res = ctl.apply(dec, client, "on", cfg["ledger_path"], now, **({"ap": ap} if ap is not None else {}))
     if not res.get("ok"):
         # its failures count in the daemon's streak: raise the streak's alert when this one makes it
         tick.note_failure(dec, bud, res, policy, ctl, cfg, "on", now, deliver=deliver)
@@ -116,6 +128,18 @@ def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, ti
         kept.pop("mgr_on_seen_at", None)
         ctl.lease_save(cfg["lease_path"], kept)
     return dec
+
+
+def _autopilot_deadman(ctl, cfg, now, alive, ap, deliver):
+    """Resume a pause the queue made when its holder stopped beating (ctl.autopilot_deadman: heartbeat older than the
+    lease TTL and the pid gone). Needs no lease, and works with the BloomGauge control off. Retried every run until
+    it works; the third failure raises the one alert. Never raises."""
+    try:
+        if hasattr(ctl, "autopilot_deadman"):
+            ctl.autopilot_deadman(cfg["ledger_path"], now, ttl=cfg.get("lease_ttl_s", 600), alive=alive, ap=ap,
+                                  deliver=deliver)
+    except Exception as e:
+        print(f"[guard] autopilot resume: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def queue_alert(key, msg):
