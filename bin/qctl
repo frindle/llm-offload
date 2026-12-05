@@ -449,6 +449,8 @@ def cmd_why(a):
             raise Refused(f"no job {a.job} in the queue")
         print(f"{a.job} [{r.get('status')}] {r.get('label')}")
         print(f"  {r.get('wait_reason') or ('not waiting' if r.get('status') not in ('pending', 'held', 'planned') else 'next in line')}")
+        if r.get("route_reason"):
+            print(f"  route: {r['route_reason']}")
         return 0
     raise Refused(f"dashboard API unavailable ({code}: {rows})")
 

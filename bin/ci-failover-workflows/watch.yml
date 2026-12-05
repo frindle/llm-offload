@@ -12,16 +12,19 @@ jobs:
   watch:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ secrets.CI_FAILOVER_TOKEN }}
-      CI_FAILOVER_CONFIG_JSON: ${{ secrets.CI_FAILOVER_CONFIG }}
-      CI_FAILOVER_DRY_RUN: ${{ vars.CI_FAILOVER_DRY_RUN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: bin
       - name: Run watchdog
+        env:
+          GH_TOKEN: ${{ secrets.CI_FAILOVER_TOKEN }}
+          CI_FAILOVER_CONFIG_JSON: ${{ secrets.CI_FAILOVER_CONFIG }}
+          CI_FAILOVER_DRY_RUN: ${{ vars.CI_FAILOVER_DRY_RUN }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::CI_FAILOVER_TOKEN secret is empty; skipping"
+          if [ -z "$GH_TOKEN" ] || [ -z "$CI_FAILOVER_CONFIG_JSON" ]; then
+            echo "::notice::CI_FAILOVER_TOKEN or CI_FAILOVER_CONFIG secret is empty; skipping"
             exit 0
           fi
           python3 bin/ci-failover-watch

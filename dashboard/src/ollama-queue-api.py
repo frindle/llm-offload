@@ -14,6 +14,7 @@ slot, and the daemon already launches strictly in state["jobs"] list order
 (see its "Launch pending jobs, FIFO order" loop), so a reorder here takes
 effect on the daemon's next poll with no daemon-side change needed at all.
 """
+import gzip
 import hashlib
 import inspect
 import http.server
@@ -2402,7 +2403,7 @@ function openLivelog(id, label, url) {
     el.scrollTop = el.scrollHeight;
   });
   if (livelogInterval) clearInterval(livelogInterval);
-  livelogInterval = setInterval(() => loadLivelog(id, url), 1500);
+  livelogInterval = setInterval(() => { if (!document.hidden) loadLivelog(id, url); }, 1500);
 }
 
 function closeLivelog() {
@@ -2669,7 +2670,7 @@ async function refreshCluster() {
     };
   } catch (e) { bar.hidden = true; }
 }
-refreshCluster(); setInterval(refreshCluster, 15000);
+refreshCluster(); setInterval(() => { if (!document.hidden) refreshCluster(); }, 15000);
 function laneChipReason(sentence) {
   const t = String(sentence || '');
   if (/cannot load|load_usable|needs [\d.]+ GB|out of memory|\bOOM\b|memory/i.test(t)) return 'waiting on memory/model load';
@@ -4750,7 +4751,7 @@ lrEl('lrPins').addEventListener('click', ev => {
   if (b) lrUnpin(b.getAttribute('data-id'));
 });
 lrEl('logRetention').addEventListener('toggle', () => { if (lrEl('logRetention').open) refreshLogRetention(); });
-setInterval(() => { if (lrEl('logRetention').open) refreshLogRetention(); }, 60000);
+setInterval(() => { if (!document.hidden && lrEl('logRetention').open) refreshLogRetention(); }, 60000);
 
 function verdictClass(tag) {
   const t = (tag || '').toUpperCase();
@@ -4946,10 +4947,10 @@ refreshWaitBanner();
 refreshHosts();
 refreshHostSettings();
 refreshCpuLane();
-setInterval(refreshCpuLane, 5000);
-setInterval(refresh, 4000);
-setInterval(refreshWaitBanner, 4000);
-setInterval(refreshHosts, 4000);
+setInterval(() => { if (!document.hidden) refreshCpuLane(); }, 5000);
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+setInterval(() => { if (!document.hidden) refreshWaitBanner(); }, 4000);
+setInterval(() => { if (!document.hidden) refreshHosts(); }, 4000);
 
 // Fetch and display web search usage data
 async function refreshWebSearchUsage() {
@@ -4997,7 +4998,7 @@ async function refreshWebSearchUsage() {
 
 // Initial load and refresh every 5 seconds
 refreshWebSearchUsage();
-setInterval(refreshWebSearchUsage, 5000);
+setInterval(() => { if (!document.hidden) refreshWebSearchUsage(); }, 5000);
 
 // Claude API runs (display only): the panel lists running and recent runs; the lane row reads window.apiCalls.
 function apiCallRowsHtml(d) {
@@ -5030,7 +5031,12 @@ async function refreshApiCalls() {
   } catch (e) { /* the lane row keeps the last answer */ }
 }
 refreshApiCalls();
-setInterval(refreshApiCalls, 15000);
+setInterval(() => { if (!document.hidden) refreshApiCalls(); }, 15000);
+// A hidden tab skips every poll above; on becoming visible run each refresher once so the page is current.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  refresh(); refreshWaitBanner(); refreshHosts(); refreshCpuLane(); refreshWebSearchUsage(); refreshCluster(); refreshApiCalls();
+});
 
 // The old refreshHandoff()/markJobAsActed() pair drove the removed handoff panel
 // (Complete -- awaiting action + Pending) against /api/handoff and /api/handoff/acted.
@@ -9172,11 +9178,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # this only ever bounds the wait for the request line/body.
     timeout = 30
 
+    def _accepts_gzip(self):
+        """True when the request's Accept-Encoding allows gzip (q=0 means refused; '*' counts unless gzip is listed)."""
+        hdr = self.headers.get("Accept-Encoding") or ""
+        star = None
+        for part in hdr.split(","):
+            name, _, params = part.strip().partition(";")
+            name = name.strip().lower()
+            q = 1.0
+            for prm in params.split(";"):
+                k, _, v = prm.strip().partition("=")
+                if k.strip().lower() == "q":
+                    try:
+                        q = float(v)
+                    except ValueError:
+                        q = 0.0
+            if name == "gzip":
+                return q > 0
+            if name == "*":
+                star = q > 0
+        return bool(star)
+
+    def _maybe_gzip(self, body):
+        """Compress `body` for a client that accepts gzip (bodies over 1 KB only). Returns (body, compressed)."""
+        if len(body) > 1024 and self._accepts_gzip():
+            return gzip.compress(body, compresslevel=6, mtime=0), True
+        return body, False
+
     def _json(self, obj, status=200):
-        body = json.dumps(obj).encode()
+        body, zipped = self._maybe_gzip(json.dumps(obj).encode())
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Vary", "Accept-Encoding")
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
         # Rides along on the polls an open tab already makes, so a stale front-end
         # can notice itself without any extra request. See FRONTEND_VERSION.
         self.send_header("X-Frontend-Version", FRONTEND_VERSION)
@@ -9192,10 +9228,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _html(self, html):
-        body = html.encode()
+        body, zipped = self._maybe_gzip(html.encode())
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Vary", "Accept-Encoding")
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
         # No Cache-Control was ever sent before this (confirmed live 2026-08-29) --
         # browsers apply their own heuristic freshness caching on a bare 200 with no
         # explicit directive, so a normal reload could silently keep serving an old,

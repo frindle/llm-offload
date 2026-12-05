@@ -36,6 +36,8 @@ class FakeGh(object):
         self.canary = []                      # canary runs on the control repo
         self.clock = [NOW]
         self.dispatches = 0
+        self.canary_base = 9000
+        self.fail_canary_cancel = False
 
     def add_run(self, repo, status, jobs, minutes_ago=0, event="push", head=None):
         rid = self.next_id
@@ -70,7 +72,7 @@ class FakeGh(object):
             if parts[-2] == "runs" and parts[-1].isdigit():
                 r = [c for c in self.canary if c["id"] == int(parts[-1])][0]
                 return json.dumps({k: v for k, v in r.items() if k != "jobs"})
-            if parts[-1] == "jobs" and int(parts[-2]) >= 9000:
+            if parts[-1] == "jobs" and int(parts[-2]) in [c["id"] for c in self.canary]:
                 return json.dumps({"jobs": [c for c in self.canary if c["id"] == int(parts[-2])][0]["jobs"]})
             if parts[-1] == "runs":
                 repo = "/".join(parts[1:3])
@@ -98,11 +100,13 @@ class FakeGh(object):
             if "dispatch" in self.fail_writes:
                 raise cifo.Unreadable("x")
             self.dispatches += 1
-            self.canary.append({"id": 9000 + self.dispatches, "status": "queued",
+            self.canary.append({"id": self.canary_base + self.dispatches, "status": "queued",
                                 "created_at": self.clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
                                 "jobs": [sh_job("queued", created=0)]})
             return ""
-        if argv[:2] == ["run", "cancel"] and int(argv[2]) >= 9000:
+        if argv[:2] == ["run", "cancel"] and int(argv[2]) in [c["id"] for c in self.canary]:
+            if self.fail_canary_cancel:
+                raise cifo.Unreadable("x")
             [c for c in self.canary if c["id"] == int(argv[2])][0]["status"] = "completed"
             return ""
         if any(f in text for f in self.fail_writes):
@@ -608,6 +612,19 @@ def test_workflow_files_shape():
     assert "cancel-in-progress: false" in w and "*/5 * * * *" in w
     assert "runs-on: [self-hosted, unraid]" in c and "CI_HOSTED" not in c
     assert "checkout" not in c and "permissions: {}" in c
+
+
+def test_r5_watch_yml_secrets_only_on_the_run_step():
+    w = open(os.path.join(HERE, "ci-failover-workflows", "watch.yml")).read()
+    head, _, tail = w.partition("- name: Run watchdog")
+    assert tail, "no Run watchdog step"
+    for k in ("GH_TOKEN", "CI_FAILOVER_CONFIG_JSON", "CI_FAILOVER_DRY_RUN", "secrets."):
+        assert k not in head, k
+        assert k in tail, k
+    assert "env:" not in head.split("steps:")[0]          # no job-level env
+    assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4" in head
+    assert "persist-credentials: false" in head and "sparse-checkout: bin" in head
+    assert '[ -z "$GH_TOKEN" ] || [ -z "$CI_FAILOVER_CONFIG_JSON" ]' in tail
 
 
 def test_canary_partial_flip_back_retries_without_alert(env):
@@ -1821,3 +1838,191 @@ def test_r4_retry_stuck_does_nothing_in_dry_run(env):
     assert env.run() == 0
     assert sets(env, "false") == [] and env.state() == {"stuck_hosted": ["o/b"]}
     assert not [l for l in env.out if "would set" in l or "ALERT" in l], env.out
+
+
+# ---- fix round 5: canary alert, no ids in output ----
+def run_rc(env, minutes):
+    env.t[0] = NOW + timedelta(minutes=minutes)
+    return env.run()
+
+
+def finish_canary(env):
+    env.gh.canary[-1]["status"] = "completed"     # ended without a runner start
+
+
+def test_r5_three_stale_canaries_exit_1_and_start_resets(env):
+    canary_env(env)
+    assert run_rc(env, 5) == 0                    # dispatch
+    finish_canary(env)
+    assert run_rc(env, 8) == 0                    # miss 1
+    assert env.state()["canary_misses"] == 1
+    assert run_rc(env, 16) == 0                   # dispatch
+    finish_canary(env)
+    assert run_rc(env, 17) == 0                   # miss 2
+    assert env.state()["canary_misses"] == 2      # survives save/load
+    assert run_rc(env, 28) == 0                   # dispatch
+    finish_canary(env)
+    env.out[:] = []
+    assert run_rc(env, 29) == 1                   # miss 3: the failed run is the alert
+    assert [l for l in env.out if "canary has not started" in l] == ["canary has not started for 3 tries"]
+    assert env.state()["canary_misses"] == 3
+    assert run_rc(env, 30) == 0                   # no new miss: normal rc, no repeat mail
+    assert run_rc(env, 40) == 0
+    c = env.gh.canary[-1]
+    c["status"] = "in_progress"
+    c["jobs"] = [sh_job("in_progress", runner="vm-3", started=0)]
+    assert run_rc(env, 41) == 0                   # started: flip back, count reset
+    assert "canary_misses" not in env.state() and not env.state().get("failed_over")
+
+
+def test_r5_start_in_between_resets_count(env):
+    canary_env(env)
+    run_rc(env, 5)
+    finish_canary(env)
+    run_rc(env, 8)
+    assert env.state()["canary_misses"] == 1
+    run_rc(env, 16)
+    c = env.gh.canary[-1]
+    c["status"] = "in_progress"
+    c["jobs"] = [sh_job("in_progress", runner="vm-3", started=0)]
+    run_rc(env, 17)
+    assert "canary_misses" not in env.state()
+
+
+def test_r5_timed_out_canaries_count_too(env):
+    canary_env(env)
+    run_rc(env, 5)                                # dispatch, never starts
+    assert run_rc(env, 25) == 0                   # timeout: cancelled, miss 1
+    assert env.state()["canary_misses"] == 1 and not env.state().get("canary")
+    run_rc(env, 40)                               # dispatch
+    assert run_rc(env, 60) == 0                   # miss 2
+    run_rc(env, 75)
+    assert run_rc(env, 95) == 1                   # miss 3
+    assert env.state()["canary_misses"] == 3
+
+
+def test_r5_failed_cancel_is_not_counted_twice(env):
+    canary_env(env)
+    run_rc(env, 5)
+    env.gh.fail_canary_cancel = True
+    for m in (25, 30, 35):
+        assert run_rc(env, m) == 0
+    assert env.state().get("canary_misses", 0) == 0     # still in state: cancel never landed
+
+
+def test_r5_dry_run_count_advances_in_memory_only(env):
+    canary_env(env)
+    run_rc(env, 5)
+    finish_canary(env)
+    st = env.state()
+    st["canary_misses"] = 2
+    cifo.save_state(env.cfg, st, env.gh)
+    before = json.dumps(env.state(), sort_keys=True)
+    env.cfg["dry_run"] = True
+    env.out[:] = []
+    assert run_rc(env, 8) == 1                    # 2 + this one = 3
+    assert any("not started for 3 tries" in l for l in env.out)
+    assert json.dumps(env.state(), sort_keys=True) == before
+
+
+@pytest.mark.parametrize("anon", [False, True])
+def test_r5_no_run_or_job_ids_in_any_output(env, anon, capsys):
+    env.gh.next_id = 700000001
+    env.gh.canary_base = 800000000
+    env.cfg.update({"recovery": "canary", "control_repo": "o/ctl", "runner_health_url": None})
+    env.anon = anon
+    if anon:
+        var_env(env)        # Actions mode keeps state in the variable
+    # dry run, fail over
+    env.gh.add_run("o/a", "queued", [dict(sh_job(created=30), id=910000001)])
+    env.cfg["dry_run"] = True
+    env.run()
+    # live fail over: stuck run is cancelled and re-run
+    env.cfg["dry_run"] = False
+    env.run()
+    assert env.state()["failed_over"] is True
+    # rescan: a run still queued for the runner, created before the flip
+    env.gh.add_run("o/b", "queued", [dict(sh_job(created=30), id=910000002)])
+    run_rc(env, 5)
+    # canary dispatch, stale cancel, redispatch, start, flip back
+    run_rc(env, 12)
+    run_rc(env, 40)
+    run_rc(env, 52)
+    c = env.gh.canary[-1]
+    c["status"] = "in_progress"
+    c["jobs"] = [dict(sh_job("in_progress", runner="vm-3", started=0), id=910000003)]
+    run_rc(env, 53)
+    assert not env.state().get("failed_over")
+    # unreadable path and a failing write
+    env.gh.fail_reads = True
+    run_rc(env, 60)
+    env.gh.fail_reads = False
+    env.gh.fail_writes = {"false -R"}
+    ids = [str(r["id"]) for rs in env.gh.runs.values() for r in rs]
+    ids += [str(c["id"]) for c in env.gh.canary] + ["910000001", "910000002", "910000003"]
+    assert len(ids) >= 5 and all(len(i) >= 9 for i in ids)
+    cap = capsys.readouterr()
+    blob = "\n".join(env.out) + "\n".join(env.notes) + cap.out + cap.err
+    assert any("cancel" in l for l in env.out)    # the scenario really cancelled something
+    assert any("canary" in l for l in env.out)
+    for i in ids:
+        assert i not in blob, i
+    assert "/runs/" not in blob and "http" not in blob
+
+
+def test_r5_main_prints_no_exception_text(monkeypatch, capsys):
+    monkeypatch.setattr(cifo, "load_config", lambda: dict(cifo.DEFAULTS))
+
+    def boom(cfg):
+        raise ValueError("run 912345678 on o/secret")
+    monkeypatch.setattr(cifo, "run_once", boom)
+    assert cifo.main() == 1
+    cap = capsys.readouterr()
+    assert "912345678" not in cap.out + cap.err and "secret" not in cap.out + cap.err
+    assert "ValueError" in cap.out
+
+
+def test_r5_dry_run_stale_canary_counts_in_memory_only(env):
+    canary_env(env)
+    run_rc(env, 5)                                # a live canary is in flight, never starts
+    st = env.state()
+    st["canary_misses"] = 2
+    cifo.save_state(env.cfg, st, env.gh)
+    before = json.dumps(env.state(), sort_keys=True)
+    env.cfg["dry_run"] = True
+    assert run_rc(env, 25) == 1                   # timed out: 2 + 1
+    assert json.dumps(env.state(), sort_keys=True) == before
+
+
+def test_r5b_alert_schedule_3_then_15(env):
+    canary_env(env)
+    st = env.state()
+    st["canary_misses"] = 2
+    cifo.save_state(env.cfg, st, env.gh)
+    rcs = {}
+    m = 5
+    for n in range(3, 17):                        # record misses 3..16
+        run_rc(env, m)                            # dispatch
+        m += 16
+        finish_canary(env)
+        env.out[:] = []
+        rcs[n] = run_rc(env, m)
+        assert env.state()["canary_misses"] == n
+        assert any("not started" in l for l in env.out) == (rcs[n] == 1)
+        # a run with no new miss never alerts
+        m += 1
+        assert run_rc(env, m) == 0
+        m += 1
+    assert [n for n, r in rcs.items() if r == 1] == [3, 15]
+
+
+def test_r5b_dry_run_persisted_count_does_not_alert(env):
+    canary_env(env)
+    st = env.state()
+    st["canary_misses"] = 3
+    cifo.save_state(env.cfg, st, env.gh)
+    env.cfg["dry_run"] = True
+    env.out[:] = []
+    assert run_rc(env, 5) == 0
+    assert not any("not started" in l for l in env.out)
+    assert env.state()["canary_misses"] == 3      # round trip unchanged

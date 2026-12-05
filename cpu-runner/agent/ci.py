@@ -1783,33 +1783,6 @@ class VmRun:
 
 
 # ----------------------------------------------------------------------------------------------- service
-def fair_iter(cands, served, held=None):
-    """Water-fill the candidates (repo, run, job) across repos, lazily. Every pick takes the repo with the lowest (VMs it holds
-    right now + VMs picked for it earlier in this tick, least recently served (never served first; `served` maps repo ->
-    launch sequence number), id of its oldest job) and hands out that repo's oldest remaining job, so several slots freed in
-    one tick still end level. The caller sends back False when the pick did not gain the repo a VM (the job was already
-    taken): that repo's count stays what it was for the next pick."""
-    held = held or {}
-    by = {}
-    for c in sorted(cands, key=lambda c: c[2]["id"]):
-        by.setdefault(c[0], []).append(c)
-    nxt = dict.fromkeys(by, 0)           # repo -> index of its oldest unpicked job
-    gained = {}                          # repo -> VMs picked for it this tick
-    while by:
-        r = min(by, key=lambda r: (held.get(r, 0) + gained.get(r, 0), served.get(r, 0), by[r][nxt[r]][2]["id"]))
-        c = by[r][nxt[r]]
-        nxt[r] += 1
-        if nxt[r] >= len(by[r]):
-            del by[r]
-        if (yield c) is not False:
-            gained[r] = gained.get(r, 0) + 1
-
-
-def fair_order(cands, served, held=None):
-    """The whole water-fill order as a list (every pick counted as a launched VM): see fair_iter."""
-    return list(fair_iter(cands, served, held))
-
-
 class CiService:
     """The poller + launcher. cap: object with reserve(slots)->bool, release(slots), slots(cpus, mem_gb)->int.
 
@@ -1827,8 +1800,6 @@ class CiService:
         self.draining = False
         self.etags = {}                   # url -> (etag, json)
         self.skip_until, self.logged = {}, {}
-        self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
-        self.serve_seq = 0
         self.reported_queued = set()
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
@@ -2099,9 +2070,6 @@ class CiService:
         return out
 
     def poll(self):
-        return fair_order(*self._poll_state())
-
-    def _poll_state(self):
         cands = []
         now = self.clock()
         with self.lock:                   # a clock set back while running: no wait is ever longer than the window from now
@@ -2122,12 +2090,7 @@ class CiService:
                                      "or the App is not installed on it); skipped for 10 minutes")
                 else:
                     self.once(("err", repo), "ci_poll_error", every=60, repo=repo, error=str(e))
-        with self.lock:
-            served = dict(self.served)
-            held = {}
-            for vm in self.active.values():
-                held[vm.repo] = held.get(vm.repo, 0) + 1
-        return cands, served, held
+        return sorted(cands, key=lambda c: c[2]["id"])
 
     # ---- launching ---------------------------------------------------------------------------------------------
     def share_usable(self):
@@ -2429,9 +2392,6 @@ class CiService:
             t = threading.Thread(target=body, name="ci-%d" % jid, daemon=True)
             t.start()
             started = True                       # from here the thread owns the VM, its slots and its counts
-            with self.lock:                      # served only once the VM really runs: a launch undone leaves it unchanged
-                self.serve_seq += 1
-                self.served[repo] = self.serve_seq
             self.threads = [x for x in self.threads if x.is_alive()] + [t]
         except Exception as e:
             if started:
@@ -2497,15 +2457,8 @@ class CiService:
         with self.lock:
             if self._gate() == "image build":
                 return
-        order = fair_iter(*self._poll_state())
-        pick = next(order, None)
-        while pick is not None:
-            seq = self.serve_seq
-            if not self.launch(*pick):
-                break
-            try:                                     # an already-taken job started no VM: its repo gained nothing
-                pick = order.send(self.serve_seq != seq)
-            except StopIteration:
+        for repo, run, job in self.poll():
+            if not self.launch(repo, run, job):
                 break
 
     # ---- base image --------------------------------------------------------------------------------------------

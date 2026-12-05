@@ -1537,9 +1537,52 @@ def test_a_single_bundle_row_running_on_another_lane_is_not_gpu_work(ap_queue, m
     nolane = dict(on_unraid)
     nolane.pop("lane")
     assert oq._gpu_busy({"jobs": [nolane]}, True, NOW) is True                          # M01: no lane = on this GPU
-    # a second live row that is not provably off this GPU keeps the pause
+    # a pending row pinned to the Unraid host is not GPU work on this Mac either (the _off_lane rule)
     other = dict(_row("p1", "pending", model="m1:7b", pref="unraid"))
-    assert oq._bloomgauge_work({"jobs": [on_unraid, other]}, pk, NOW)["gpu_busy"] is True
+    assert oq._bloomgauge_work({"jobs": [on_unraid, other]}, pk, NOW)["gpu_busy"] is False
+    auto = dict(_row("p2", "pending", model="m1:7b", pref="auto"))
+    # M4: a user-held row is left out of the live rows (it is not work), so it neither keeps nor breaks the verdict
+    held = dict(auto, user_hold=True)
+    assert oq._gpu_busy({"jobs": [on_unraid, held]}, True, NOW) is False
+    assert oq._gpu_busy({"jobs": [held]}, True, NOW) is True        # nothing live at all: fails toward busy
+
+
+def test_a_pending_prompt_row_and_a_fit_rerouted_row_still_count_as_gpu_work(ap_queue, monkeypatch):
+    oq = ap_queue
+    monkeypatch.setattr(oq, "_lane_name", lambda u: {"unraid": "unraid", "studio-db": "studio-db"}.get(u, u))
+    on_unraid = dict(_row("r1", "running", model="m1:7b"), lane="unraid")
+    assert oq._gpu_busy({"jobs": [on_unraid]}, True, NOW) is False
+    # a prompt row tries this Mac's Darkbloom lane first, whatever its pref says
+    prompt = dict(_row("pr", "pending", model="m1:7b", pref="prompt"), runner="/x/prompt-json-runner.py")
+    assert oq._is_prompt_job(prompt)
+    assert oq._gpu_busy({"jobs": [on_unraid, prompt]}, True, NOW) is True
+    # a row fit-rerouted OFF auto may come back (the _off_lane rule, shared with the bundle hold)
+    away = dict(_row("fr", "pending", model="m1:7b", pref="unraid"), fit_rerouted_from="auto")
+    assert oq._gpu_busy({"jobs": [on_unraid, away]}, True, NOW) is True
+    pinned = dict(away, fit_rerouted_from="unraid")
+    assert oq._gpu_busy({"jobs": [on_unraid, pinned]}, True, NOW) is False
+    assert oq._gpu_busy({"jobs": [on_unraid, dict(pinned, fit_rerouted_from=None)]}, True, NOW) is True
+
+
+def test_held_rows_are_left_out_of_the_live_rows_of_gpu_busy(ap_queue, monkeypatch):
+    oq = ap_queue
+    monkeypatch.setattr(oq, "_lane_name", lambda u: {"unraid": "unraid", "studio-db": "studio-db"}.get(u, u))
+    on_unraid = dict(_row("r1", "running", model="m1:7b"), lane="unraid")
+    away = dict(_row("fr", "pending", model="m1:7b", pref="unraid"), fit_rerouted_from="auto")   # may come back: GPU work
+    assert oq._gpu_busy({"jobs": [on_unraid, away]}, True, NOW) is True
+    for flag in ("user_hold", "fit_hold"):                    # a held row (by the user, or by the fit router) is not work
+        held = dict(away, **{flag: True})
+        assert oq._gpu_busy({"jobs": [on_unraid, held]}, True, NOW) is False, flag
+        assert oq._gpu_busy({"jobs": [held]}, True, NOW) is True, flag       # nothing live at all: fails toward busy
+    paused = dict(away, status="paused", user_hold=True)
+    assert oq._gpu_busy({"jobs": [on_unraid, paused]}, True, NOW) is False
+
+
+def test_gpu_busy_and_the_bundle_hold_share_one_off_lane_rule(ap_queue):
+    oq = ap_queue
+    assert oq._off_lane({"host_pref": "unraid"}) is True and oq._off_lane({"host_pref": "auto"}) is False
+    assert oq._off_lane({"host_pref": "unraid", "fit_rerouted_from": "auto"}) is False
+    assert oq._off_lane({"host_pref": ""}) is False and oq._off_lane({}) is False
 
 
 @pytest.mark.parametrize("lane", ["studio", "studio-db", "darkbloom"])

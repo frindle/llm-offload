@@ -293,6 +293,11 @@ class DarkbloomState:
     stale_s: float = 0.0             # >0 => last-good answer inside the restart window
     good_at: object = None           # `now` of the last real up-read this state derives from
     why: str = ""
+    # daemon-state facts the residency router reads (None / empty = the file did not say)
+    written_at: object = None        # epoch seconds the daemon wrote its state
+    warm_models: tuple = ()          # model ids resident now
+    serving_selection: tuple = ()    # model ids this Mac's Autopilot selected
+    free_for_load_gb: object = None  # memory free for a cold load
 
     def public(self):
         """Dict for logs / plan files. Never contains the key."""
@@ -342,6 +347,30 @@ def _pid_alive(pid):
 
 def _int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def routing_facts(ds):
+    """PURE. The daemon-state fields the residency router needs, from the parsed daemon-state object: written_at (epoch
+    seconds, None unless positive), warm_models, serving_selection (a list of ids or of {"model": id}), free_for_load_gb."""
+    ds = ds if isinstance(ds, dict) else {}
+
+    def ids(v, key):
+        out = []
+        for x in v if isinstance(v, list) else ():
+            m = x if isinstance(x, str) else (x.get(key) or x.get("model_id") if isinstance(x, dict) else None)
+            if isinstance(m, str) and m:
+                out.append(m)
+        return tuple(out)
+    w = _num(ds.get("written_at"))
+    cap = ds.get("capacity") if isinstance(ds.get("capacity"), dict) else {}
+    return {"written_at": w if w is not None and w > 0 else None,
+            "warm_models": ids(ds.get("warm_models"), "model"),
+            "serving_selection": ids(ds.get("serving_selection"), "model"),
+            "free_for_load_gb": _num(cap.get("free_for_load_gb"))}
 
 
 def take_snapshot(prev=None, now=None, sources=None, sticky_s=None, pid_alive=None):
@@ -434,7 +463,7 @@ def take_snapshot(prev=None, now=None, sources=None, sticky_s=None, pid_alive=No
                     served_exact=tuple(served), served_lower=frozenset(x.lower() for x in served),
                     advertised=advertised, provider_pid=prov_pid,
                     provider_alive=(alive(prov_pid) if prov_pid else None),
-                    gen_verified=verified, good_at=t, why="ok")
+                    gen_verified=verified, good_at=t, why="ok", **routing_facts(ds))
 
     # --- other hosts ----------------------------------------------------------------------
     hosts = {}

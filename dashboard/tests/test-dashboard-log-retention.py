@@ -434,7 +434,7 @@ def run(src):
     check("panel states the 04:17 schedule", "<strong>daily at 04:17</strong>" in html, True)
     check("save + unpin handlers wired", ("lrEl('lrSave').addEventListener('click', lrSave);" in html
                                           and "if (b) lrUnpin(b.getAttribute('data-id'));" in html), True)
-    check("panel refreshes only while open", "if (lrEl('logRetention').open) refreshLogRetention(); }, 60000)" in html, True)
+    check("panel refreshes only while open", "if (!document.hidden && lrEl('logRetention').open) refreshLogRetention(); }, 60000)" in html, True)
     js_checks(html)
     api_checks(m, home)
 

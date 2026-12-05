@@ -5828,7 +5828,7 @@ def _darkbloom_model(model):
 _DARKBLOOM_EXACT_CACHE = [0.0, []]
 
 
-_AGENT_LANE_FACTS = {"at": 0.0, "facts": None, "tried": None}
+_AGENT_LANE_FACTS = {"at": 0.0, "facts": None, "tried": None, "snapshot": None}
 AGENT_FACTS_TTL_S = 10.0
 
 
@@ -5847,8 +5847,9 @@ def _agent_lane_facts(refresh=True):
         f = doc.get("facts") if isinstance(doc, dict) else None
         if isinstance(f, dict):
             c["facts"], c["at"] = f, now
+            c["snapshot"] = doc.get("snapshot") if isinstance(doc.get("snapshot"), dict) else None
         elif c["facts"] is not None and now - c["at"] >= DARKBLOOM_STICKY_S:
-            c["facts"] = None             # an agent that stays silent past the sticky window = "no files"
+            c["facts"] = c["snapshot"] = None   # an agent that stays silent past the sticky window = "no files"
     return c["facts"]
 
 
@@ -6683,6 +6684,13 @@ def prime_darkbloom_view(now=None, fetch=None, view=None):
 _BLOOM_LANE_PREFS = ("auto", "studio", "studio-db", "darkbloom")
 
 
+def _off_lane(j):
+    """True when a live row is pinned to a lane Darkbloom does not serve (Unraid, CPU) and was not fit-rerouted off an
+    auto / Studio pref: it can never reach this Mac's Darkbloom lane. The one rule the bundle hold and _gpu_busy share."""
+    return all(p not in (None, "") and p not in _BLOOM_LANE_PREFS
+               for p in (j.get("host_pref"), j.get("fit_rerouted_from", "unraid")))
+
+
 def _running_off_this_gpu(j):
     """True when a RUNNING row is on a lane that is not this Mac's Darkbloom / local-GPU lane (e.g. an auto job that
     runs on the Unraid host). No lane recorded yet, or anything unreadable: False (counts as work). Never raises."""
@@ -6785,11 +6793,6 @@ def bloom_queue_work_remaining(state, pk, now=None, hooks=None, runs_dir=None, c
     # model, for two days. A row fit-rerouted off an auto/Studio pref still counts (it may come
     # back); a bundle with a next step or a gate hook settling still counts.
     _next = state.get("_bundle_next") or {}
-
-    def _off_lane(j):
-        return all(p not in (None, "") and p not in _BLOOM_LANE_PREFS
-                   for p in (j.get("host_pref"), j.get("fit_rerouted_from", "unraid")))
-
     for k in list(keys):
         rows = [j for j in jobs if j.get("status") in _LIVE_ROW_STATES and not j.get("user_hold")
                 and not j.get("fit_hold") and str(pk(j)) == str(k)]
@@ -6854,7 +6857,13 @@ def _gpu_busy(state, busy, now=None):
             # off this Mac's GPU (e.g. an auto row on the Unraid host) is not GPU work; anything else fails toward busy
             live = [j for j in (state.get("jobs") or []) if isinstance(j, dict)
                     and j.get("status") in _LIVE_ROW_STATES and not j.get("user_hold") and not j.get("fit_hold")]
-            return not (live and all(j.get("status") == "running" and _running_off_this_gpu(j) for j in live))
+            # a pending row is off this lane by the same rule as the bundle hold (_off_lane: pinned to another host and not
+            # fit-rerouted off auto); a pending prompt row tries this lane first, so it is always this Mac's GPU work
+            def _off(j):
+                if j.get("status") == "running":
+                    return _running_off_this_gpu(j)
+                return j.get("status") == "pending" and not _is_prompt_job(j) and _off_lane(j)
+            return not (live and all(_off(j) for j in live))
         byid = {str(j.get("id"))[:12]: j for j in (state.get("jobs") or []) if isinstance(j, dict)}
         for jid, why in lw:
             if why != "pending" or not _job_waits_on_autopilot(byid.get(jid) or {}):
@@ -7441,6 +7450,25 @@ def darkbloom_launch_wait(dbm, now, ready=None, url=None):
     stays pending with a loud reason and launches once /v1/models lists the model AND it can load.
     2026-10-12: a model bloom-control reports as unloadable on this memory, or a listed-but-cold one the
     provider's own gate says cannot fit, waits with 'needs X GB, have Y GB usable (Z short)'."""
+    _bw = darkbloom_blocked_wait(dbm, now, ready=ready, url=url)
+    if _bw is not None:
+        return _bw
+    # Listed (/v1/models) is not loaded: a cold model the provider says cannot fit would only make
+    # the worker retry HTTP 429 for up to SLOT_BUSY_WAIT_S holding the lane (resident: no subprocess).
+    _cg = darkbloom_cold_gate(dbm, now)
+    if _cg:
+        return wait_note(
+            "infra-darkbloom", f"darkbloom cannot load {dbm}: {_cg}",
+            f"INFRA WAIT: darkbloom cannot load {dbm}: {_cg} -- needs {queue_config.operator_name()} if it persists "
+            f"(free memory on the M4); launches when it loads, nothing to run",
+            {"kind": "infra", "detail": f"darkbloom cannot load {dbm}: {_cg}"})
+    return None
+
+
+def darkbloom_blocked_wait(dbm, now, ready=None, url=None, quiet=False):
+    """The checks of darkbloom_launch_wait that come BEFORE the cold gate (sandbox hold, crash loop, Autopilot wait, not
+    serving): the INFRA WAIT note, or None when none of them blocks the launch. Cache-only. `quiet`: no Autopilot alert
+    (the residency router asks the same question without being the launch)."""
     ready = darkbloom_model_ready(dbm, now) if ready is None else ready
     # 2026-11-02: a sandbox hold unloads the model while /v1/models still lists it, so the view the
     # pre-lock prime read from the provider log (darkbloom_hold_wait) is checked whether or not
@@ -7452,7 +7480,7 @@ def darkbloom_launch_wait(dbm, now, ready=None, url=None):
     if _cw is not None:
         return _cw
     if ready:
-        _apw = darkbloom_autopilot_wait(dbm, now)      # listed but not loaded while Autopilot owns loading
+        _apw = darkbloom_autopilot_wait(dbm, now, **({"quiet": True} if quiet else {}))      # listed but not loaded while Autopilot owns loading
         if _apw is not None:
             return _apw
     if not ready:
@@ -7475,15 +7503,6 @@ def darkbloom_launch_wait(dbm, now, ready=None, url=None):
             f"({_cause or 'BloomGauge serves another model, or is switching'}) -- fix: {_dbfix}",
             {"kind": "infra", "detail": f"darkbloom not serving {dbm}",
              "cause": (_DB_VIEW.get("cause") if _cause else None)})
-    # Listed (/v1/models) is not loaded: a cold model the provider says cannot fit would only make
-    # the worker retry HTTP 429 for up to SLOT_BUSY_WAIT_S holding the lane (resident: no subprocess).
-    _cg = darkbloom_cold_gate(dbm, now)
-    if _cg:
-        return wait_note(
-            "infra-darkbloom", f"darkbloom cannot load {dbm}: {_cg}",
-            f"INFRA WAIT: darkbloom cannot load {dbm}: {_cg} -- needs {queue_config.operator_name()} if it persists "
-            f"(free memory on the M4); launches when it loads, nothing to run",
-            {"kind": "infra", "detail": f"darkbloom cannot load {dbm}: {_cg}"})
     return None
 
 
@@ -10085,7 +10104,172 @@ def _extra_lane_route(url):
             o = _XL["obs"].get(n) or {}
             return {"lane": _ql().lane_for_peer(n), "peer": n, "base": base, "model": _xl_model(n),
                     "api_key": _xl_env("KEY", n) or o.get("api_key")}
+    for _rl, _rc in _resident_lanes().items():       # residency routing lanes (only with a URL configured)
+        if _rc["url"] and u == _rc["url"]:
+            return {"lane": _rl, "peer": _rl, "base": _rc["url"], "model": None, "resident": True,
+                    "api_key": _rc["key"]}
     return None
+
+
+# RESIDENCY-FIRST ROUTING (darkbloom_routing.py has the rule and its description). A Darkbloom job goes to a Mac where its
+# model is already resident, else this Mac, else a Mac that selects it. mac2-db / mac3-db need a URL in the queue config;
+# with none the decision is only recorded on the job ("would route to ...") and the job runs here (shadow).
+_ROUTING = {"cache": None, "url": None, "busy": {}, "persisted": None}
+ROUTING_FACTS_PATH = queue_config.state_dir() / "routing-facts.json"      # the per-Mac facts ages, for `status`
+ROUTING_FACTS_EVERY_S = 5.0
+
+
+def _routing_mod():
+    _dir = str(Path(__file__).resolve().parent)
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+    import darkbloom_routing
+    return darkbloom_routing
+
+
+def _resident_cfg():
+    try:
+        return _routing_mod().resident_config()
+    except Exception:
+        return None
+
+
+def _resident_lanes():
+    """{lane: {"url", "key"}} for the routing lanes that have a URL configured. {} otherwise. Never raises."""
+    try:
+        cfg = _resident_cfg()
+        if not cfg or not cfg["enabled"]:
+            return {}
+        rm = _routing_mod()
+        return {l: {"url": v["url"], "key": rm.lane_key(v["key_file"])} for l, v in cfg["lanes"].items() if v["url"]}
+    except Exception:
+        return {}
+
+
+def _routing_local_snapshot():
+    """The "darkbloom" block of the lane_plan snapshot for THIS Mac (written_at, warm_models, serving_selection,
+    free_for_load_gb), or None. Queue in the container: the Mac status service's /v1/lane-plan snapshot (already fetched
+    for the other facts, cached, never fetched under the state lock). Queue on the Mac: the tick snapshot, else a fresh one."""
+    try:
+        if queue_config.agent_url():
+            _agent_lane_facts()
+            snap = _AGENT_LANE_FACTS.get("snapshot")
+        else:
+            snap = _PLAN_SNAP[0]
+            if snap is None:
+                import lane_plan as _lp
+                snap = _lp.take_snapshot()
+            snap = snap.public()
+        db = snap.get("darkbloom") if isinstance(snap, dict) else None
+        return db if isinstance(db, dict) else None
+    except Exception:
+        return None
+
+
+def _routing_persist(macs, at, now):
+    """Write the per-Mac facts ages for `status` (a separate process with no ledger cache): atomic, at most every
+    ROUTING_FACTS_EVERY_S, never raises."""
+    try:
+        last = _ROUTING.get("persisted")
+        if last is not None and 0 <= now - last < ROUTING_FACTS_EVERY_S:
+            return False
+        _ROUTING["persisted"] = now
+        return write_wait_state(_routing_mod().facts_doc(macs, at, now), ROUTING_FACTS_PATH)
+    except Exception:
+        return False
+
+
+def _routing_private(job):
+    """Fail closed: a row that cannot be classified is private (stays on this Mac)."""
+    try:
+        return bool(_ql().is_private_row(job))
+    except Exception:
+        return True
+
+
+def _routing_lane_blocked(dbm, now):
+    """True when this Mac's Darkbloom lane would make a launch of `dbm` wait now for a reason other than a running job:
+    the lane is down, or darkbloom_blocked_wait (hold, crash, Autopilot wait, not serving) says so. Cache-only and quiet
+    (no Autopilot alert). An unreadable answer counts as not blocked."""
+    try:
+        return bool(lane_down_wait(DARKBLOOM_LANE)) or darkbloom_blocked_wait(dbm, now, quiet=True) is not None
+    except Exception:
+        return False
+
+
+def route_resident(job, state, now=None):
+    """The residency decision for one pending Darkbloom job: {"lane", "reason", "url", "shadow"} or None (rule does not
+    apply, or anything failed: today's behaviour). Reads cached facts only (the ledger fetch runs in a thread). The cold
+    gate (a `darkbloom status` call, maybe a purge, under the state lock) is only asked while this Mac's lane is free,
+    never while it is busy. Never raises."""
+    try:
+        cfg = _resident_cfg()
+        if not cfg or not cfg["enabled"] or _darkbloom_url() is None or _is_prompt_job(job) or _is_gpu_exclusive_job(job):
+            return None
+        rm = _routing_mod()
+        if not rm.is_darkbloom_job(job, BONSAI_MODEL):
+            return None
+        now = time.time() if now is None else now
+        if _ROUTING["cache"] is None or _ROUTING["url"] != cfg["ledger_url"]:
+            _ROUTING["cache"], _ROUTING["url"] = rm.LedgerCache(cfg["ledger_url"]), cfg["ledger_url"]
+        doc, at = _ROUTING["cache"].get(now)
+        dbm = _darkbloom_model(job.get("model"))
+        busy = sum(1 for j in state.get("jobs") or () if j.get("status") == "running" and j.get("lane") == DARKBLOOM_LANE
+                   and j.get("id") != job.get("id"))
+        rm.forget_busy(_ROUTING["busy"], {j.get("id") for j in state.get("jobs") or () if isinstance(j, dict)})
+        blocked = _routing_lane_blocked(dbm, now)
+        # A blocked lane (Autopilot wait, down, not ready, hold, crash) counts like a busy one for the bounded wait.
+        waited = rm.track_busy(_ROUTING["busy"], job.get("id"), busy > 0 or blocked, now)
+        # The cold gate (a `darkbloom status` call, maybe a purge) is asked only where the base asks it: after the
+        # blocking checks pass, and never while the lane is busy; so shadow mode adds no call the base does not make.
+        cold = None if (busy or blocked) else darkbloom_cold_gate(dbm, now=now)
+        local = rm.local_facts(now, snap=_routing_local_snapshot(), loaded=darkbloom_loaded_models(), cold_gate=cold,
+                               load=busy if busy else (1 if blocked else 0), blocked=bool(blocked and not busy))
+        macs = rm.build_macs(local, doc, at, cfg, now)
+        _routing_persist(macs, at, now)
+        view = {"model": dbm, "host_pref": job.get("host_pref"), "waited_s": waited, "private": _routing_private(job)}
+        lane, reason = rm.route_darkbloom(view, macs, now, cfg["stale_s"], cfg["busy_wait_s"], BONSAI_MODEL)
+        url = cfg["lanes"].get(lane, {}).get("url") if lane in rm.REMOTE_LANES else None
+        return {"lane": lane, "reason": reason, "url": url or None, "shadow": lane in rm.REMOTE_LANES and not url,
+                "macs": macs}
+    except Exception as e:
+        print(f"[queue] route_resident {job.get('id')}: {e!r} (today's routing)", file=sys.stderr)
+        return None
+
+
+def _route_launch_lanes(job, state, lanes, now=None):
+    """The launch loop's use of the residency rule: (lanes_to_try, changed). `lanes` (the usual candidate list) comes back
+    exactly as given unless the rule sends the job to a Mac whose lane has a URL configured; then it is just that lane.
+    Shadow mode (no URL), a lane of None, this Mac, or any failure: the list is untouched. `changed` is True when the row's
+    route fields were stamped (the caller saves the state). Never raises."""
+    try:
+        rr = route_resident(job, state, now)
+        if rr is None:
+            return lanes, False
+        changed = bool(_routing_mod().record_route(job, rr["lane"], rr["reason"], rr["shadow"],
+                                                   time.time() if now is None else now))
+        if changed:
+            print(f"[queue] {job['id']} ({job.get('label')}) routing: {job['route_reason']}")
+        if rr["url"] and rr["lane"] and rr["lane"] != DARKBLOOM_LANE:
+            return [rr["url"]], changed          # a Mac with a configured URL where the rule sends it
+        return lanes, changed
+    except Exception:
+        return lanes, False
+
+
+def routing_status_lines(state=None, now=None):
+    """`status` header: how old each Mac's routing facts are, from the file the daemon persists (this process has no ledger
+    cache; unknown when the file is missing). [] when routing is off. Never raises."""
+    try:
+        cfg = _resident_cfg()
+        if not cfg or not cfg["enabled"]:
+            return []
+        rm = _routing_mod()
+        now = time.time() if now is None else now
+        macs = rm.facts_from_doc(load_wait_state(ROUTING_FACTS_PATH), now)
+        return rm.status_lines(macs, cfg, now)
+    except Exception:
+        return []
 
 
 def _route_lane(url):
@@ -10203,6 +10387,10 @@ def _xl_approve_model(job, lane_url):
     this (private) row. A prompt job takes whatever the lane has loaded. Cache-only."""
     ql = _ql()
     r = _extra_lane_route(lane_url)
+    if r and r.get("resident"):
+        if _resident_refuses_private(job):
+            return None
+        return _darkbloom_model(job.get("model"))       # the ledger said that Mac selects it; it loads it on demand
     if not r or not r["model"]:
         return None
     if ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
@@ -10213,12 +10401,28 @@ def _xl_approve_model(job, lane_url):
     return r["model"]
 
 
+def _resident_refuses_private(job):
+    """True when `job` is a private row (docsum, prompt) and the residency lanes are not cleared for private rows
+    (routing.private_ok in the config FILE), or when that cannot be told: fail closed."""
+    try:
+        ql = _ql()
+        if not ql.is_private_row(job):
+            return False
+        cfg = _resident_cfg()
+        return not (cfg and ql.peer_takes_row(job, {"private_ok": cfg["private_ok"]}))
+    except Exception:
+        return True
+
+
 def _xl_refusal_why(job, lane_url):
     """Why _xl_approve_model returned None for this job on this extra lane (for the lane-why note)."""
     try:
         ql = _ql()
         r = _extra_lane_route(lane_url)
-        if r and ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
+        if r and r.get("resident"):
+            if _resident_refuses_private(job):
+                return "private row, routing.private_ok is not set"
+        elif r and ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
             return "private row, peer needs private_ok"
     except Exception:
         pass
@@ -10433,7 +10637,7 @@ def extra_lane_launch_wait(lane_url, now=None):
     The paid-first rule is queue_lanes.remote_paid_wait: with no better signal on that Mac it waits unless Darkbloom
     there is warm and idle, and it yields for EXTRA_LANE_PAID_COOLDOWN_S after its served counter moved on its own."""
     r = _extra_lane_route(lane_url)
-    if not r:
+    if not r or r.get("resident"):
         return None
     now = time.time() if now is None else now
     o = _XL["obs"].get(r["peer"])
@@ -13512,6 +13716,8 @@ def cmd_status(_args):
         print(_hl)
     for _hl in wait_header_lines(_wv):
         print(_hl)
+    for _hl in routing_status_lines(state):
+        print(_hl)
     for j, _depth in status_display_order(state["jobs"]):
         indent = "  " * _depth
         loc = j.get("lane") or j.get("host_pref") or j.get("host") or "?"
@@ -13548,6 +13754,8 @@ def cmd_status(_args):
                 line += f"  :: {j['plan_note']}"
         if j.get("after") and j.get("status") == "pending":
             line += f"  after={j['after']}"
+        if j.get("route_reason") and j.get("status") in ("pending", "running", "paused"):
+            line += f"  <route: {j['route_reason'][:90]}>"
         _wj = (_wv.get("jobs") or {}).get(j.get("id")) if _wv.get("source") == "state" else None
         if _wj and j.get("status") in ("pending", HOLD_STATUS, "paused"):
             line += f"  <waiting: {_wj.get('short')}>"
@@ -18184,6 +18392,8 @@ def cmd_run(args):
                 _approved_model = None          # an extra lane's model, snapshotted at approval and passed to _build_cmd
                 _lane_why = []
                 _lanes_try = list(_candidate_lanes(job, w))
+                _lanes_try, _rt_changed = _route_launch_lanes(job, state, _lanes_try)
+                changed = changed or _rt_changed
                 if (_commit_key is not None and is_bundle_gate_job(job)
                         and gate_is_committed(job, _pk(job), _commit_key)):
                     # the committed bundle's gate may use ANY lane the model fits
