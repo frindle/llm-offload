@@ -1783,20 +1783,31 @@ class VmRun:
 
 
 # ----------------------------------------------------------------------------------------------- service
-def fair_order(cands, served, held=None):
-    """Round-robin the candidates (repo, run, job) across repos. Each repo's jobs stay oldest id first; the repos go by
-    the VMs they hold right now (`held` maps repo -> running VM count; fewest first), then least recently served (never
-    served first; `served` maps repo -> launch sequence number), then the id of the repo's oldest job. Round one is
-    every repo's oldest job in that order, round two every second job, and so on."""
+def fair_iter(cands, served, held=None):
+    """Water-fill the candidates (repo, run, job) across repos, lazily. Every pick takes the repo with the lowest (VMs it holds
+    right now + VMs picked for it earlier in this tick, least recently served (never served first; `served` maps repo ->
+    launch sequence number), id of its oldest job) and hands out that repo's oldest remaining job, so several slots freed in
+    one tick still end level. The caller sends back False when the pick did not gain the repo a VM (the job was already
+    taken): that repo's count stays what it was for the next pick."""
     held = held or {}
     by = {}
     for c in sorted(cands, key=lambda c: c[2]["id"]):
         by.setdefault(c[0], []).append(c)
-    repos = sorted(by, key=lambda r: (held.get(r, 0), served.get(r, 0), by[r][0][2]["id"]))
-    out = []
-    for i in range(max((len(v) for v in by.values()), default=0)):
-        out += [by[r][i] for r in repos if i < len(by[r])]
-    return out
+    nxt = dict.fromkeys(by, 0)           # repo -> index of its oldest unpicked job
+    gained = {}                          # repo -> VMs picked for it this tick
+    while by:
+        r = min(by, key=lambda r: (held.get(r, 0) + gained.get(r, 0), served.get(r, 0), by[r][nxt[r]][2]["id"]))
+        c = by[r][nxt[r]]
+        nxt[r] += 1
+        if nxt[r] >= len(by[r]):
+            del by[r]
+        if (yield c) is not False:
+            gained[r] = gained.get(r, 0) + 1
+
+
+def fair_order(cands, served, held=None):
+    """The whole water-fill order as a list (every pick counted as a launched VM): see fair_iter."""
+    return list(fair_iter(cands, served, held))
 
 
 class CiService:
@@ -2088,6 +2099,9 @@ class CiService:
         return out
 
     def poll(self):
+        return fair_order(*self._poll_state())
+
+    def _poll_state(self):
         cands = []
         now = self.clock()
         with self.lock:                   # a clock set back while running: no wait is ever longer than the window from now
@@ -2113,7 +2127,7 @@ class CiService:
             held = {}
             for vm in self.active.values():
                 held[vm.repo] = held.get(vm.repo, 0) + 1
-        return fair_order(cands, served, held)
+        return cands, served, held
 
     # ---- launching ---------------------------------------------------------------------------------------------
     def share_usable(self):
@@ -2483,8 +2497,15 @@ class CiService:
         with self.lock:
             if self._gate() == "image build":
                 return
-        for repo, run, job in self.poll():
-            if not self.launch(repo, run, job):
+        order = fair_iter(*self._poll_state())
+        pick = next(order, None)
+        while pick is not None:
+            seq = self.serve_seq
+            if not self.launch(*pick):
+                break
+            try:                                     # an already-taken job started no VM: its repo gained nothing
+                pick = order.send(self.serve_seq != seq)
+            except StopIteration:
                 break
 
     # ---- base image --------------------------------------------------------------------------------------------
