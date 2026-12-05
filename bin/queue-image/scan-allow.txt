@@ -7,3 +7,5 @@ infra_incidents.py : python@3\.x : Homebrew formula name, not an email
 mini_ext/mini_ctx.py : k-SECRET-SELFTEST : fake token inside a self-test assertion
 queue-image/scan-private-info.py : 100\.64\.0\.0/10 : the CGNAT network the scanner itself defines
 ts-mutator/package-lock.json : ^\s*"integrity": "sha(1|256|384|512)-[A-Za-z0-9+/]+={0,2}",?\s*$ : npm registry integrity hashes of public packages (lockfile pins), not secrets
+cpu_lane.py : sha1:fa0b6ff8ef73 : comment listing documentation-range examples (192.0.2.x) the CI-feed scrubber handles
+cpu_lane.py : ^\s*# (Plain MACs \(.*qemu default$|\(.*\); the feed sits behind Cloudflare Access\. An EUI-64 ) : comments naming the qemu default MAC the CI-feed scrubber keeps on purpose

@@ -142,7 +142,7 @@ def main():
                        ("::1", "::1"),
                        ("dead:beef::cafe", "dead:beef::cafe"),
                        # never an address: kept as they are
-                       ("00:00:5e:ef:10:89", "00:00:5e:ef:10:89"),            # a plain MAC (the qemu default) is kept on purpose
+                       ("52:54:00:12:34:56", "52:54:00:12:34:56"),            # a plain MAC (the qemu default) is kept on purpose
                        ("std::move and Foo::bar", "std::move and Foo::bar"),
                        ("192.0.2.300 v2.338.2", "192.0.2.300 v2.338.2")):
         check("feed: scrub %r" % text, cpu_lane.ci_reason_class(text), want)

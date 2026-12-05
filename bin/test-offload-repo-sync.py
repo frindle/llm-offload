@@ -226,6 +226,22 @@ def main():
     check((e.repo / "bin/excluded.py").exists(), False, "no image: bin-exclude still applies")
     e.close()
 
+    e = Env(image=False)
+    e.add("plain.py", 'NETS = [{"addr": "10.0.0.0", "len": 8}, {"addr": "172.16.0.0", "len": 12}, "192.168.0.0/16"]\n'
+                      'VM_MAC = "52:54:00:12:34:56"\nHOST = "203.0.113.148"\nNIC = "00:00:5e:ef:10:55"\nNET = "203.0.113.20/24"\n'
+                      'SUB = [{"addr": "203.0.113.20", "len": 24}, {"addr": "198.51.100.117", "len": 8}, {"addr": "192.0.2.169", "len": 24}]\n'
+                      'APART = "203.0.113.20 /24"\nROUTE = "-net 203.0.113.20 netmask 255.255.255.0"\n')
+    rc, o = e.sync("--no-push")
+    pub = (e.repo / "bin/plain.py").read_text() if rc == 0 else ""
+    check(rc, 0, "generic: a private range's network address and qemu's default MAC pass the scan", o)
+    check(all(x in pub for x in ('{"addr": "10.0.0.0", "len": 8}', '{"addr": "172.16.0.0", "len": 12}', '"192.168.0.0/16"',
+                                 '"52:54:00:12:34:56"')),
+          True, "generic: range network addresses and qemu's default MAC are published as written", pub)
+    check(any(x in pub for x in ("203.0.113.148", "00:00:5e:ef:10:55", "203.0.113.20/24", '"203.0.113.20", "len": 24', "198.51.100.117",
+                                 '"192.0.2.169", "len": 24', "203.0.113.20 /24", "-net 203.0.113.20")), False,
+          "generic: host addresses, other MACs and sub-ranges (a longer prefix, in any form) are still scrubbed", pub)
+    e.close()
+
     branch_tests()
     print("passed %d, failed %d" % (PASS, FAIL))
     return 1 if FAIL else 0

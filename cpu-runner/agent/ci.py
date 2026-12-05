@@ -44,7 +44,7 @@ IMG_NAME_RE = re.compile(r"base-\d{8}T\d{6}Z\.qcow2")
 SWEEP_NAME_RE = re.compile(r"(job|build)-[0-9A-Za-z]+(-[0-9a-f]{8})?")
 HANDLED_MAX = 2000
 RUNNER_NAME_PREFIX = "unraid-ci-"
-VM_MAC = "00:00:5e:ef:10:89"
+VM_MAC = "52:54:00:12:34:56"
 BASE_DISK_GB = 10                 # virtual size of the base image; each job's overlay is grown to ci_vm_disk_gb (>= this)
 DISK_SLACK = 256 << 20            # per VM on /run/ci beyond the guest disk: qcow2 metadata, seed, serial log, qemu.err
 SERIAL_CAP = 64 << 20             # a guest that writes more serial output than this is stopped

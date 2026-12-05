@@ -1225,7 +1225,7 @@ class TestNet(unittest.TestCase):
             for r in self.vm_drop_rules(items):
                 m = r["expr"][0]["match"]
                 if isinstance(m["right"], dict) and "set" in m["right"]:
-                    m["right"]["set"] = [e for e in m["right"]["set"] if not (isinstance(e, dict) and e.get("prefix", {}).get("addr") == "203.0.113.63")]
+                    m["right"]["set"] = [e for e in m["right"]["set"] if not (isinstance(e, dict) and e.get("prefix", {}).get("addr") == str(ipaddress.IPv4Network("172.16.0.0/12").network_address))]
         self.assertFalse(self.mutate(no172))
 
         def no_v6_ula(items):
@@ -2179,7 +2179,7 @@ class TestReadbackR2(unittest.TestCase):
                 {"accept": None}]),
             "counter-only rule": self.ins(base, "vm", [{"counter": {"packets": 0, "bytes": 0}}]),
             "accept after the drops": self.ins(base, "vm", [{"accept": None}], first=False),
-            "172.16/13": json.loads(json.dumps(base).replace('"203.0.113.63", "len": 12', '"203.0.113.63", "len": 13')),
+            "172.16/13": json.loads(json.dumps(base).replace('"172.16.0.0", "len": 12', '"172.16.0.0", "len": 13')),
             "v4 set in ip6": self.edit(base, isv4drop, lambda r: r["expr"][0]["match"]["left"]["payload"].update(
                 protocol="ip6")),
             "hook input": json.loads(json.dumps(base).replace('"hook": "output"', '"hook": "input"')),
