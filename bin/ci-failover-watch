@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""ci-failover-watch: flip repos to GitHub-hosted CI when the self-hosted runner is dead.
+
+Runs from launchd every few minutes; never runs CI itself. Python 3.9, stdlib + gh CLI.
+
+DEAD    = a job for the runner labels (runner_labels, default self-hosted + unraid) queued
+          longer than queued_min AND no such job started/completed/running within idle_min
+          (backlog alone is NOT dead; jobs of other self-hosted runners are ignored).
+Cost    = idle: one run list per repo. Only when a queued or in_progress run is old enough
+          (a needs-chain run can hold a queued job) are job lists read, and only a stale job
+          triggers the activity check (all bounded by max_job_calls).
+Action  = set repo variable CI_HOSTED=true on every repo, cancel + re-run stuck runs.
+Recover = with runner_health_url configured: healthy for recover_min -> CI_HOSTED=false.
+          Without a probe it never flips back; it alerts once instead.
+dry_run (default true) computes and prints only; it changes nothing (state included).
+
+Run modes
+  Local (launchd):  config from ~/.config/ci-failover/config.json (or $CI_FAILOVER_CONFIG),
+                    state in a file (state_backend "file", default).
+  Actions (off-site, survives a home-network outage): a scheduled workflow on a GitHub-hosted
+                    runner. Config JSON comes from env CI_FAILOVER_CONFIG_JSON; dry_run is on
+                    unless env CI_FAILOVER_DRY_RUN is exactly "false". Set state_backend
+                    "variable": state lives in repo variable CI_FAILOVER_STATE on control_repo
+                    (a missing variable is created as {}; unparsable state = no action).
+                    Actions mode refuses to run with any other state_backend.
+                    With GITHUB_ACTIONS=true repos are printed as repo00, repo01, ... (public logs).
+Recovery
+  "probe":  GET runner_health_url, healthy for recover_min.
+  "canary": while failed over, dispatch workflow canary_workflow on control_repo (one at a time, at
+            most every canary_every_min, cancelled after canary_timeout_min). Healthy = its job
+            started on a non-hosted self-hosted runner.
+Token (GH_TOKEN): fine-grained PAT, Variables read/write plus Actions read/write on every listed
+repo (and control_repo).
+"""
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+DEFAULTS = {
+    "repos": [],
+    "queued_min": 20,
+    "idle_min": 15,
+    "recover_min": 10,
+    "dry_run": True,
+    "state_path": "~/.local/state/ci-failover/state.json",
+    "runner_health_url": None,
+    "notify_cmd": None,
+    "max_job_calls": 150,
+    "max_queued_pages": 3,
+    "max_rescan": 25,
+    "runner_labels": ["self-hosted", "unraid"],
+    "state_backend": "file",
+    "control_repo": None,
+    "recovery": "probe",
+    "canary_workflow": "canary.yml",
+    "canary_every_min": 10,
+    "canary_timeout_min": 15,
+}
+STATE_VAR = "CI_FAILOVER_STATE"
+RERAN_CAP = 100     # (repo, run) pairs kept in state; the oldest are dropped
+CONFIG_JSON_ENV = "CI_FAILOVER_CONFIG_JSON"
+DRY_RUN_ENV = "CI_FAILOVER_DRY_RUN"
+VAR = "CI_HOSTED"
+CONFIG_ENV = "CI_FAILOVER_CONFIG"
+DEFAULT_CONFIG = "~/.config/ci-failover/config.json"
+
+
+class Unreadable(Exception):
+    """GitHub data could not be read completely; fail safe (change nothing)."""
+
+
+class NotFound(Unreadable):
+    """gh reported HTTP 404 (detected from stderr, which is never printed)."""
+
+
+class Budget(Unreadable):
+    """The per-run job read budget is used up."""
+
+
+class StateError(Unreadable):
+    """The state variable exists but is not a JSON object."""
+
+
+def load_config(path=None):
+    raw = os.environ.get(CONFIG_JSON_ENV)
+    if raw and not path:
+        user = json.loads(raw)
+        user["dry_run"] = os.environ.get(DRY_RUN_ENV) != "false"
+    else:
+        path = os.path.expanduser(path or os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG)
+        with open(path) as fh:
+            user = json.load(fh)
+    cfg = dict(DEFAULTS)
+    cfg.update(user)
+    cfg["state_path"] = os.path.expanduser(cfg["state_path"])
+    return cfg
+
+
+def gh_result(returncode, stdout, stderr):
+    """Turn a finished gh process into stdout or an exception (stderr is never echoed).
+
+    Only `gh api` prints "HTTP 404" for a missing resource (`gh variable get` says "was not
+    found" instead), so callers that need to tell a 404 apart must use `gh api`."""
+    if returncode != 0:
+        if "HTTP 404" in (stderr or ""):
+            raise NotFound("gh: not found")
+        raise Unreadable("gh exited %d" % returncode)
+    return stdout
+
+
+def real_gh(argv):
+    try:
+        p = subprocess.run(["gh"] + list(argv), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60, universal_newlines=True)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Unreadable("gh did not run")
+    return gh_result(p.returncode, p.stdout, p.stderr)
+
+
+def real_probe(url):
+    """True when HTTP 200 and JSON {"ok": true}."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            if r.status != 200:
+                return False
+            return json.loads(r.read().decode("utf-8")).get("ok") is True
+    except Exception:
+        return False
+
+
+def real_notify(argv, msg):
+    try:
+        subprocess.run(list(argv) + [msg], timeout=30, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def minutes_since(ts, now):
+    t = parse_ts(ts)
+    return None if t is None else (now - t).total_seconds() / 60.0
+
+
+class Reader(object):
+    """Bounded read-only gh api access."""
+
+    def __init__(self, gh, cfg):
+        self.gh = gh
+        self.cfg = cfg
+        self.job_calls = 0
+        self.calls = 0
+        self.cache = {}
+
+    def api(self, path):
+        self.calls += 1
+        try:
+            return json.loads(self.gh(["api", path]))
+        except Unreadable:
+            raise
+        except Exception:
+            raise Unreadable("bad gh output")
+
+    def runs(self, repo, query, pages=1):
+        out = []
+        for page in range(1, pages + 1):
+            d = self.api("repos/%s/actions/runs?%s&per_page=100&page=%d" % (repo, query, page))
+            batch = d.get("workflow_runs")
+            if not isinstance(batch, list):
+                raise Unreadable("bad runs payload")
+            out.extend(batch)
+            if len(batch) < 100:
+                break
+        return out
+
+    def queued_runs(self, repo):
+        """Queued runs of a repo from up to max_queued_pages pages of 100 (callers sort).
+
+        The API lists newest first: with total_count known, the OLDEST pages are read."""
+        pages = self.cfg["max_queued_pages"]
+
+        def page(n):
+            d = self.api("repos/%s/actions/runs?status=queued&per_page=100&page=%d" % (repo, n))
+            batch = d.get("workflow_runs")
+            if not isinstance(batch, list):
+                raise Unreadable("bad runs payload")
+            return d, list(batch)
+
+        d, out = page(1)
+        if len(out) >= 100:
+            total = d.get("total_count")
+            if isinstance(total, int) and total > 100:
+                last = (total + 99) // 100
+                want = list(range(last, 0, -1))[:pages]
+                if 1 not in want:
+                    out = []
+                for n in want:
+                    if n != 1:
+                        out.extend(page(n)[1])
+            else:
+                for n in range(2, pages + 1):
+                    batch = page(n)[1]
+                    out.extend(batch)
+                    if len(batch) < 100:
+                        break
+        return out
+
+    def open_runs(self, repo, now, deep=False):
+        """Queued and in_progress runs of a repo (callers sort and filter by age).
+
+        One unfiltered page of 100 (newest first): that is the whole cost of an idle repo.
+        A full page may hide older runs, so more is read only when needed:
+          - mostly queued (a backlog): the queued runs, oldest first;
+          - else when the page holds an open run older than queued_min, or does not even reach
+            back queued_min (100+ newer runs): the next unfiltered pages (max_queued_pages total).
+        deep (rescan only, while failed over): always read those pages when page 1 is full."""
+        d = self.api("repos/%s/actions/runs?per_page=100&page=1" % repo)
+        batch = d.get("workflow_runs")
+        if not isinstance(batch, list):
+            raise Unreadable("bad runs payload")
+        out = [r for r in batch if r.get("status") in ("queued", "in_progress")]
+        if len(batch) < 100:
+            return out
+        seen = set(r.get("id") for r in out)
+        limit = self.cfg["queued_min"]
+        mostly = 2 * sum(1 for r in batch if r.get("status") == "queued") > len(batch)
+        if mostly:
+            out.extend(r for r in self.queued_runs(repo) if r.get("id") not in seen)
+            if not deep:
+                return out
+            seen.update(r.get("id") for r in out)
+        ages = [minutes_since(r.get("created_at"), now) for r in out]
+        oldest = minutes_since(batch[-1].get("created_at"), now)
+        if deep or any(a is not None and a > limit for a in ages) or (oldest is not None and oldest <= limit):
+            for n in range(2, self.cfg["max_queued_pages"] + 1):
+                more = self.api("repos/%s/actions/runs?per_page=100&page=%d" % (repo, n)).get("workflow_runs")
+                if not isinstance(more, list):
+                    raise Unreadable("bad runs payload")
+                for r in more:
+                    if r.get("status") in ("queued", "in_progress") and r.get("id") not in seen:
+                        seen.add(r.get("id"))
+                        out.append(r)
+                if len(more) < 100:
+                    break
+        return out
+
+    def jobs(self, repo, run_id):
+        key = (repo, run_id)
+        if key in self.cache:
+            return self.cache[key]
+        if self.job_calls >= self.cfg["max_job_calls"]:
+            raise Budget("job call budget exhausted")
+        self.job_calls += 1
+        d = self.api("repos/%s/actions/runs/%s/jobs?filter=latest&per_page=100" % (repo, run_id))
+        js = d.get("jobs")
+        if not isinstance(js, list):
+            raise Unreadable("bad jobs payload")
+        self.cache[key] = js
+        return js
+
+
+def is_fork_run(repo, run):
+    if run.get("event") != "pull_request":
+        return False
+    head = run.get("head_repository") or {}
+    return head.get("full_name") != repo
+
+
+def wants_runner(job, cfg):
+    """True when the job's labels include every configured runner label (case-insensitive)."""
+    have = set(str(l).lower() for l in (job.get("labels") or []))
+    return all(str(l).lower() in have for l in cfg["runner_labels"])
+
+
+def ran_on_runner(job, cfg):
+    """The job was picked up by one of our runners (a queued job has runner_name "")."""
+    name = job.get("runner_name") or ""
+    return (wants_runner(job, cfg) and bool(name) and not name.startswith("GitHub Actions")
+            and job.get("status") in ("in_progress", "completed"))
+
+
+def job_is_alive(job, now, cfg):
+    # a queued job has started_at set in the live API: only the status and runner count
+    if not ran_on_runner(job, cfg):
+        return False
+    if job.get("status") == "in_progress":
+        return True
+    for k in ("started_at", "completed_at"):
+        m = minutes_since(job.get(k), now)
+        if m is not None and m <= cfg["idle_min"]:
+            return True
+    return False
+
+
+def queued_stuck(jobs, cfg):
+    return [j for j in jobs if j.get("status") == "queued" and wants_runner(j, cfg)]
+
+
+def assess(cfg, gh, now):
+    """Returns dict(dead, alive, reason, stuck=[(repo, run_id)], calls). Raises Unreadable.
+
+    Idle cost: one run list per repo. Only a queued or in_progress run old enough to hold a
+    stale job triggers job reads, and only a stale job triggers the activity check."""
+    rd = Reader(gh, cfg)
+    queued = []
+    for repo in cfg["repos"]:
+        queued.extend((repo, r) for r in rd.open_runs(repo, now) if not is_fork_run(repo, r))
+    queued.sort(key=lambda x: (x[1].get("created_at") or "", x[1].get("id") or 0))
+    # Phase A: oldest open runs first (queued, or in_progress with a later job still queued);
+    # stop at the first job queued longer than queued_min.
+    stuck, old = [], False
+    for repo, r in queued:
+        age = minutes_since(r.get("created_at"), now)
+        if age is not None and age <= cfg["queued_min"]:
+            continue    # runs are created before their jobs: this one cannot hold a stale job
+        found = queued_stuck(rd.jobs(repo, r["id"]), cfg)
+        if found:
+            stuck.append((repo, r["id"]))
+        for j in found:
+            m = minutes_since(j.get("created_at"), now)
+            if m is not None and m > cfg["queued_min"]:
+                old = True
+        if old:
+            break
+    if not old:
+        return {"dead": False, "alive": False, "reason": "no stale queued job for the runner labels",
+                "stuck": stuck, "calls": rd.calls}
+    # Phase B: something is stuck; look for any sign of life (own job budget: never starved by A).
+    rd.job_calls = 0
+    for repo in cfg["repos"]:
+        recent = rd.runs(repo, "status=in_progress")
+        done = [r for r in rd.runs(repo, "status=completed")
+                if (minutes_since(r.get("updated_at"), now) or 1e9) <= cfg["idle_min"]]
+        for r in recent + done:
+            if is_fork_run(repo, r):
+                continue
+            for j in rd.jobs(repo, r["id"]):
+                if job_is_alive(j, now, cfg):
+                    return {"dead": False, "alive": True, "reason": "runner active",
+                            "stuck": [], "calls": rd.calls}
+                if queued_stuck([j], cfg) and (repo, r["id"]) not in stuck:
+                    stuck.append((repo, r["id"]))
+    return {"dead": True, "alive": False, "reason": "queued > %dm and runner idle > %dm"
+            % (cfg["queued_min"], cfg["idle_min"]), "stuck": sorted(stuck), "calls": rd.calls}
+
+
+def load_state(cfg, gh=None):
+    """File backend: missing/corrupt file = empty state. Variable backend: unreadable = Unreadable."""
+    if cfg.get("state_backend") == "variable":
+        if not cfg.get("control_repo"):
+            raise Unreadable("control_repo missing")
+        try:    # gh api: a missing variable is "HTTP 404" (gh variable get is not)
+            out = gh(["api", "repos/%s/actions/variables/%s" % (cfg["control_repo"], STATE_VAR)])
+        except NotFound:    # first run: no variable yet = empty state; create it before acting
+            if not cfg["dry_run"]:
+                gh(["variable", "set", STATE_VAR, "--body", "{}", "-R", cfg["control_repo"]])
+            return {}
+        try:
+            s = json.loads(json.loads(out)["value"])
+        except (ValueError, KeyError, TypeError):
+            raise StateError("state variable unparsable")
+        if not isinstance(s, dict):
+            raise StateError("state variable not an object")
+        return s
+    try:
+        with open(cfg["state_path"]) as fh:
+            s = json.load(fh)
+        if isinstance(s, dict):
+            return s
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_state(cfg, state, gh=None):
+    if cfg.get("state_backend") == "variable":
+        gh(["variable", "set", STATE_VAR, "--body", json.dumps(state, sort_keys=True, separators=(",", ":")),
+            "-R", cfg["control_repo"]])
+        return
+    path = cfg["state_path"]
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+class Ctx(object):
+    def __init__(self, cfg, gh, probe, notify, now, out, anon=False):
+        self.cfg, self.gh, self.probe, self.notify, self.now, self.out = cfg, gh, probe, notify, now, out
+        self.anon = anon
+        self.snap = None
+        self.skip_persist = False
+
+    def n(self, repo):
+        """Display name: repoNN in public Actions logs, as configured otherwise."""
+        if self.anon:
+            repos = list(self.cfg["repos"])
+            if self.cfg.get("control_repo"):
+                repos = repos + [self.cfg["control_repo"]]
+            return "repo%02d" % repos.index(repo) if repo in repos else "repo??"
+        return repo
+
+    def say(self, msg):
+        self.out(msg)
+
+    def alert(self, msg):
+        self.out("ALERT: " + msg)
+        if self.cfg.get("notify_cmd") and not self.cfg["dry_run"]:
+            self.notify(self.cfg["notify_cmd"], msg)
+
+    def do(self, argv, what):
+        """Mutating gh call; dry-run prints only. Returns True on success."""
+        if self.cfg["dry_run"]:
+            self.say("dry-run: would %s" % what)
+            return True
+        try:
+            self.gh(argv)
+            return True
+        except Unreadable:
+            self.say("failed: %s" % what)
+            return False
+
+
+def persist(ctx, state):
+    """Save state when it changed since the last save. False when the save failed."""
+    snap = json.dumps(state, sort_keys=True)
+    if snap == ctx.snap:
+        return True
+    try:
+        save_state(ctx.cfg, state, ctx.gh)
+    except (Unreadable, OSError):
+        ctx.say("state not saved")
+        return False
+    ctx.snap = snap
+    return True
+
+
+def set_var(ctx, repo, value):
+    return ctx.do(["variable", "set", VAR, "--body", value, "-R", repo],
+                  "set %s=%s on %s" % (VAR, value, ctx.n(repo)))
+
+
+def process_pending(ctx, state):
+    """Cancel then re-run stuck runs; a failed step is retried next run (rerun needs the cancel to land)."""
+    left = []
+    for item in state.get("pending", []):
+        repo, rid = item["repo"], item["run"]
+        if item["stage"] == "cancel":
+            if not ctx.do(["run", "cancel", str(rid), "-R", repo], "cancel run %s on %s" % (rid, ctx.n(repo))):
+                left.append(item)
+                continue
+            item["stage"] = "rerun"
+        if not ctx.do(["run", "rerun", str(rid), "-R", repo], "re-run run %s on %s" % (rid, ctx.n(repo))):
+            left.append(item)
+    state["pending"] = left
+
+
+def fail_over(ctx, state, res):
+    """Save the failover (with its target list) FIRST; flip only when that save worked."""
+    cfg = ctx.cfg
+    ctx.say("DEAD: %s; stuck runs: %d" % (res["reason"], len(res["stuck"])))
+    pending = [{"repo": r, "run": i, "stage": "cancel"} for r, i in res["stuck"]]
+    if cfg["dry_run"]:
+        for r in cfg["repos"]:
+            set_var(ctx, r, "true")
+        process_pending(ctx, {"pending": pending})
+        return 0
+    state.update({"failed_over": True, "since": ctx.now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "targets": list(cfg["repos"]), "hosted_set": [], "hosted_at": {},
+                  "healthy_since": None, "noprobe_alerted": False, "pending": pending,
+                  "reran": [[r, i] for r, i in res["stuck"]][-RERAN_CAP:]})
+    # repos a flip-back could not reach are still on hosted: keep tracking them, saved BEFORE the flips
+    prev = [r for r in (state.pop("stuck_hosted", None) or []) if isinstance(r, str)]
+    state["hosted_set"] = list(prev)
+    state["hosted_at"] = dict((r, state["since"]) for r in prev)
+    if not persist(ctx, state):
+        ctx.say("failover not recorded; no flip")
+        ctx.skip_persist = True
+        return 1
+    done = [r for r in cfg["repos"] if set_var(ctx, r, "true")]
+    state["hosted_set"] = done + [r for r in prev if r not in done]
+    state["hosted_at"] = dict((r, state["since"]) for r in state["hosted_set"])
+    ctx.alert("self-hosted runner dead; CI failed over to GitHub-hosted on %d/%d repos"
+              % (len(done), len(cfg["repos"])))
+    process_pending(ctx, state)
+    if len(done) < len(cfg["repos"]):
+        ctx.say("flip incomplete; will retry next run")
+        return 1
+    return 0
+
+
+def rescan(ctx, state):
+    """While failed over: cancel + re-run runs still queued for the runner labels.
+
+    Only repos already flipped are scanned (a re-run there lands on hosted). Runs created after
+    that repo's flip are skipped (their workflow does not honour the variable, a re-run would
+    loop), and a run is re-run at most once per failover (state "reran")."""
+    cfg = ctx.cfg
+    since = parse_ts(state.get("since"))
+    flipped = state.get("hosted_at") or {}
+    reran = state.setdefault("reran", [])
+    known = set((p["repo"], p["run"]) for p in state.get("pending", []))
+    known.update((x[0], x[1]) for x in reran)
+    rd = Reader(ctx.gh, cfg)
+    cand = []
+    for repo in cfg["repos"]:
+        if not cfg["dry_run"] and repo not in state.get("hosted_set", []):
+            continue
+        try:
+            runs = rd.open_runs(repo, ctx.now, True)
+        except Unreadable:
+            ctx.say("rescan: runs unreadable for %s" % ctx.n(repo))
+            continue
+        cut = parse_ts(flipped.get(repo)) or since
+        for r in runs:
+            made = parse_ts(r.get("created_at"))
+            if is_fork_run(repo, r) or (repo, r["id"]) in known or (cut and made and made > cut):
+                continue
+            cand.append((repo, r))
+    cand.sort(key=lambda x: (x[1].get("created_at") or "", x[1].get("id") or 0))
+    todo, seen = [], set()
+    for repo, r in cand:
+        if len(todo) >= cfg["max_rescan"]:
+            break
+        if (repo, r["id"]) in seen:     # pages shift between reads: one run can show twice
+            continue
+        seen.add((repo, r["id"]))
+        try:
+            if queued_stuck(rd.jobs(repo, r["id"]), cfg):
+                todo.append({"repo": repo, "run": r["id"], "stage": "cancel"})
+        except Unreadable:
+            break
+    if not todo:
+        return
+    ctx.say("rescan: %d run(s) still queued for the runner" % len(todo))
+    if cfg["dry_run"]:
+        process_pending(ctx, {"pending": todo})
+        return
+    state["pending"] = list(state.get("pending", [])) + todo
+    reran.extend([t["repo"], t["run"]] for t in todo)
+    del reran[:-RERAN_CAP]
+    process_pending(ctx, state)
+
+
+def clear_failover(ctx, state):
+    for k in ("failed_over", "since", "targets", "hosted_set", "hosted_at", "reran", "healthy_since", "pending",
+              "noprobe_alerted", "canary", "canary_last"):
+        state.pop(k, None)
+
+
+def flip_back(ctx, state, why):
+    cfg = ctx.cfg
+    if cfg["dry_run"]:
+        for r in state.get("targets") or cfg["repos"]:
+            set_var(ctx, r, "false")
+        return 0
+    # only repos this failover really flipped need flipping back (never-flipped ones stay as they are)
+    left = [r for r in state.get("hosted_set") or [] if not set_var(ctx, r, "false")]
+    clear_failover(ctx, state)      # the failover is over, so assess runs again for every repo
+    if left:
+        state["stuck_hosted"] = left    # still on hosted: retried every run, which exits 1
+        ctx.say("recovery flip incomplete; will retry next run")
+        return 1
+    ctx.alert("self-hosted runner healthy again (%s); CI back on %s=false" % (why, VAR))
+    return 0
+
+
+def retry_stuck(ctx, state):
+    """Repos a flip-back could not reach (stuck_hosted): retry; 1 while any is left."""
+    left = state.get("stuck_hosted") or []
+    if not left or ctx.cfg["dry_run"]:
+        return 0
+    left = [r for r in left if not set_var(ctx, r, "false")]
+    if left:
+        state["stuck_hosted"] = left
+        ctx.say("flip-back still incomplete for %d repo(s); will retry next run" % len(left))
+        return 1
+    state.pop("stuck_hosted", None)
+    ctx.alert("last repos flipped back to %s=false" % VAR)
+    return 0
+
+
+def canary_job_started(jobs, cfg):
+    return any(ran_on_runner(j, cfg) for j in jobs)
+
+
+def canary_step(ctx, state):
+    cfg, now = ctx.cfg, ctx.now
+    ctl, wf = cfg.get("control_repo"), cfg["canary_workflow"]
+    if not ctl:
+        ctx.say("canary recovery needs control_repo")
+        return
+    stamp = lambda: now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    rd = Reader(ctx.gh, cfg)
+    try:
+        can = state.get("canary")
+        if can:
+            if can.get("run") is None:
+                d = rd.api("repos/%s/actions/workflows/%s/runs?event=workflow_dispatch&per_page=10" % (ctl, wf))
+                since = parse_ts(can["at"])
+                cands = [r for r in d.get("workflow_runs", [])
+                         if parse_ts(r.get("created_at")) >= since - timedelta(minutes=1)]
+                if cands:
+                    can["run"] = min(cands, key=lambda r: r["id"])["id"]
+            if can.get("run") is not None:
+                run = rd.api("repos/%s/actions/runs/%s" % (ctl, can["run"]))
+                jobs = rd.api("repos/%s/actions/runs/%s/jobs?per_page=20" % (ctl, can["run"])).get("jobs", [])
+                if canary_job_started(jobs, cfg):
+                    ctx.say("canary started on the self-hosted runner")
+                    return flip_back(ctx, state, "canary")
+                if run.get("status") == "completed":
+                    ctx.say("canary finished without a runner start")
+                    state["canary"] = None
+                    state["canary_last"] = can["at"]
+                    return
+            age = minutes_since(can["at"], now)
+            if age > cfg["canary_timeout_min"]:
+                if can.get("run") is not None:
+                    # keep it in state until the cancel works or it is seen completed
+                    cancelled = ctx.do(["run", "cancel", str(can["run"]), "-R", ctl],
+                                       "cancel stale canary on %s" % ctx.n(ctl))
+                else:
+                    ctx.say("stale canary never appeared; dropping it")
+                    cancelled = True
+                if cancelled and not cfg["dry_run"]:
+                    state["canary"] = None
+                    state["canary_last"] = can["at"]
+            else:
+                ctx.say("canary in flight (%.0fm)" % age)
+            return
+    except Unreadable as e:
+        ctx.say("canary check unreadable (%s); no change" % e)
+        return
+    last = state.get("canary_last")
+    if last and minutes_since(last, now) < cfg["canary_every_min"]:
+        ctx.say("canary dispatched recently; waiting")
+        return
+    if ctx.do(["workflow", "run", wf, "-R", ctl], "dispatch canary on %s" % ctx.n(ctl)):
+        if not cfg["dry_run"]:
+            state["canary"] = {"run": None, "at": stamp()}
+            state["canary_last"] = stamp()
+    else:
+        ctx.say("canary dispatch failed; no flip")
+
+
+def while_failed_over(ctx, state):
+    """Returns 1 while a repo is out of step (a flip or flip-back incomplete), else 0."""
+    cfg = ctx.cfg
+    rc = 0
+    if not cfg["dry_run"]:
+        hosted = state.setdefault("hosted_set", [])
+        at = state.setdefault("hosted_at", {})
+        for r in state.get("targets") or cfg["repos"]:
+            if r not in hosted:
+                if set_var(ctx, r, "true"):
+                    hosted.append(r)
+                    at[r] = ctx.now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                else:
+                    rc = 1
+        if rc:
+            ctx.say("flip incomplete; will retry next run")
+        process_pending(ctx, state)
+    rescan(ctx, state)
+    if cfg.get("recovery") == "canary":
+        return canary_step(ctx, state) or rc
+    return probe_step(ctx, state) or rc
+
+
+def probe_step(ctx, state):
+    cfg = ctx.cfg
+    url = cfg.get("runner_health_url")
+    if not url:
+        if not state.get("noprobe_alerted"):
+            ctx.alert("failed over and no runner_health_url configured; flip %s back manually" % VAR)
+            if not cfg["dry_run"]:
+                state["noprobe_alerted"] = True
+        else:
+            ctx.say("failed over; no probe configured")
+        return 0
+    if not ctx.probe(url):
+        ctx.say("probe unhealthy")
+        state["healthy_since"] = None
+        return 0
+    hs = state.get("healthy_since")
+    if hs is None:
+        hs = ctx.now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        state["healthy_since"] = hs
+    held = minutes_since(hs, ctx.now)
+    if held < cfg["recover_min"]:
+        ctx.say("probe healthy for %.0fm of %dm" % (held, cfg["recover_min"]))
+        return 0
+    return flip_back(ctx, state, "probe")
+
+
+def run_once(cfg, gh=real_gh, probe=real_probe, notify=real_notify, now=None, out=print, anon=None):
+    now = now or datetime.now(timezone.utc)
+    if anon is None:
+        anon = os.environ.get("GITHUB_ACTIONS") == "true"
+    if anon and cfg.get("state_backend") != "variable":
+        # a file in an ephemeral runner is lost after the run: the failover would be forgotten
+        out("::error::Actions mode needs state_backend variable; not running")
+        return 2
+    ctx = Ctx(cfg, gh, probe, notify, now, out, anon)
+    try:
+        state = load_state(cfg, gh)
+    except StateError:
+        out("::error::state variable is not a JSON object; not acting")
+        return 1
+    except Unreadable as e:
+        out("state unreadable (%s); no change" % e)
+        return 1
+    ctx.snap = json.dumps(state, sort_keys=True)
+    if not cfg["repos"]:
+        out("no repos configured")
+        return 0
+    rc = 0
+    if state.get("failed_over"):
+        rc = while_failed_over(ctx, state)
+    else:
+        rc = retry_stuck(ctx, state)    # never blocks assess: a new outage is still detected
+        try:
+            res = assess(cfg, gh, now)
+        except Unreadable as e:
+            out("unreadable (%s); no change" % e)
+            if not ctx.skip_persist and not cfg["dry_run"]:
+                persist(ctx, state)     # keep what retry_stuck changed (no repeat alert)
+            return 1
+        if res["dead"]:
+            rc = fail_over(ctx, state, res) or rc
+        else:
+            out("ok: %s" % res["reason"])
+    if not ctx.skip_persist and not cfg["dry_run"] and not persist(ctx, state):
+        return 1
+    return rc
+
+
+def main(argv=None):
+    try:
+        cfg = load_config()
+    except (OSError, ValueError) as e:
+        print("config unreadable: %s" % type(e).__name__)
+        return 2
+    return run_once(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
