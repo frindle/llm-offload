@@ -1,0 +1,10 @@
+name: ci-failover-canary
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  canary:
+    runs-on: [self-hosted, unraid]
+    timeout-minutes: 5
+    steps:
+      - run: echo "canary ran on the self-hosted runner"
