@@ -94,3 +94,6 @@ cashback-unwrap/
 !test-exo-cluster.py
 !escalation-sdk/*.ts
 !escalation-sdk/fixtures/*
+!ci-failover-watch
+!ci-failover-config.example.json
+!ci-failover-workflows/*.yml

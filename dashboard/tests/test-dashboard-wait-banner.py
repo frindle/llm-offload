@@ -25,7 +25,7 @@ MUTANTS = [
     ("no abort timeout", "setTimeout(() => ac.abort(), WAIT_BANNER_TIMEOUT_MS)", "setTimeout(() => {}, WAIT_BANNER_TIMEOUT_MS)"),
     ("empty payload does not clear", "el.hidden = !lines.length;", "if (lines.length) el.hidden = false;"),
     ("age frozen on payload clock", "+ (fetchedAt ? (Date.now() - fetchedAt) / 1000 : 0);", "+ 0;"),
-    ("banner back inside refresh() batch", "setInterval(refreshWaitBanner, 4000);", ""),
+    ("banner back inside refresh() batch", "setInterval(() => { if (!document.hidden) refreshWaitBanner(); }, 4000);", ""),
     ("unsat warnings not grouped", "const key = (u.kind === 'capacity' ? 'capacity' : 'unsat') + '|' + String(u.model || '') + '|'", "const key = String(u.id) + '|'"),
     ("group key keeps drifting numbers", "reason.replace(/\\d+(?:\\.\\d+)?\\s*(?:GB|s|m|h)\\b/g, '#')", "reason"),
     ("group count dropped", "const n = g.ids.length, jobs = n + (n === 1 ? ' job' : ' jobs');", "const n = 1, jobs = 'job';"),
@@ -164,7 +164,7 @@ def run(src):
         check(f"fetch {m}: stale lane chips cleared", o[m + "_chips_cleared"], True)
         check(f"fetch {m}: in-flight guard released", o[m + "_busy_cleared"], True)
     check("idle age advances with the client clock", o["age_advances"], True)
-    check("banner has its own 4s timer", "setInterval(refreshWaitBanner, 4000);" in html, True)
+    check("banner has its own 4s timer", "setInterval(() => { if (!document.hidden) refreshWaitBanner(); }, 4000);" in html, True)
     check("banner fetch no longer in refresh() batch", re.search(r"Promise\.all\(\[fetch\('/api/jobs'\)(?:(?!\]\);).)*queue-wait", html, re.S) is None, True)
     check("banner fetch aborts on a timeout", "setTimeout(() => ac.abort(), WAIT_BANNER_TIMEOUT_MS)" in html, True)
 

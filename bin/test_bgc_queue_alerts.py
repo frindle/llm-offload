@@ -88,9 +88,11 @@ def test_the_darkbloom_hint_names_no_command():
 
 def test_the_launch_wait_uses_the_hint():
     src = open(os.path.join(HERE, "ollama-queue.py")).read()
-    body = src[src.index("def darkbloom_launch_wait"):]
+    body = src[src.index("def darkbloom_blocked_wait"):]       # the not-serving check moved here from darkbloom_launch_wait
     body = body[:body.index("\ndef ")]
     assert "_dbfix = darkbloom_fix_hint({dbm})" in body and "darkbloom_fix_command" not in body
+    lw = src[src.index("def darkbloom_launch_wait"):]
+    assert "darkbloom_blocked_wait(dbm, now, ready=ready, url=url)" in lw[:lw.index("\ndef ")]
     assert "Run: darkbloom start" not in src and "darkbloom_fix_command(_miss)" not in src
     worker = open(os.path.join(HERE, "ollama-worker.py")).read()
     assert "darkbloom start --local-endpoint" not in worker

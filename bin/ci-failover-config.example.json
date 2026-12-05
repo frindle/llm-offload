@@ -1,0 +1,11 @@
+{
+  "repos": ["example-owner/repo-one", "example-owner/repo-two"],
+  "queued_min": 20,
+  "idle_min": 15,
+  "recover_min": 10,
+  "runner_labels": ["self-hosted", "unraid"],
+  "dry_run": true,
+  "state_path": "~/.local/state/ci-failover/state.json",
+  "runner_health_url": null,
+  "notify_cmd": null
+}

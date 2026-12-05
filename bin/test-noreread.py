@@ -25,7 +25,7 @@ from pathlib import Path
 
 NAMES = ("local.json", "provider.toml", "loaded-models.json", "daemon-state.json")
 SCANNED = ("ollama-queue.py", "ollama-worker.py", "darkbloom_chat.py",
-           "code-review-agent.py", "gate-on-complete.py")
+           "code-review-agent.py", "gate-on-complete.py", "darkbloom_routing.py")
 ALLOWED = ("lane_plan.py", "vendor_contract.py", "bloom_control.py")   # may hold the literals
 # Ratchet baseline measured 2026-10-14 (before the plan is wired). Counts only go down.
 BASELINE = {
@@ -34,6 +34,7 @@ BASELINE = {
     "darkbloom_chat.py": {"local.json": 2, "provider.toml": 1, "loaded-models.json": 1},
     "code-review-agent.py": {},
     "gate-on-complete.py": {"local.json": 1},
+    "darkbloom_routing.py": {},
 }
 
 FAILS: list[str] = []
