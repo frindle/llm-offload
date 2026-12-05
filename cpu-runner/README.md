@@ -108,8 +108,107 @@ bound the total; defaults are 5 concurrent jobs sharing 16 CPUs / 40 GiB (about 
 - Model keys never reach the runner: `spec.llm` calls are relayed to the queue host, which adds the key (see "Remote lane
   jobs"). `spec.setup` runs third-party build code WITH network (as the job user, like the dependency install).
 
+## CI jobs in a throwaway VM
+The runner can also run GitHub Actions jobs, each in its own KVM virtual machine that is deleted afterwards (for tests and
+image builds that outgrow GitHub's hosted runners). It is off until the queue lists repos: `cpu_lane.py config ci_repos=owner/name,owner/other`.
+
+How it works. The agent (root) polls each repo every 20 s (ETag / If-None-Match) for queued runs and jobs. A job is taken
+only if its labels include `ci_label` (default `unraid`) and are all within `self-hosted, linux, x64, <ci_label>`. A run
+from `pull_request_target`, or from a pull request / review / `workflow_run` whose head repository is not the repo itself
+(a fork), is refused before anything is minted, so fork code never reaches the runner. For each job the agent mints a
+downscoped installation token (one repo, only the permission the call needs, memory only), asks GitHub for a just-in-time
+runner config (`unraid-ci-<job id>`), puts it on a seed ISO in RAM, and boots the VM: qemu with KVM as an unprivileged
+user (`civm`) with only `/dev/kvm`'s group, virtio disk and net, no host shares, USB or display. The guest reads the seed,
+runs the one job as a non-root user in the docker group, and powers off. If no job starts within 10 minutes, or the job
+passes `ci_job_timeout_min`, the VM is killed and the runner registration deleted. The overlay, seed and serial log are
+removed in every case (and swept at startup).
+
+The App private key (a host file, root 0600) is mounted read-only; only the root agent reads it (through `openssl`, so
+python never holds it). The job user and the VM user cannot open it (`agent.py ci-check` tests that). Tokens, the key and
+JIT configs are never logged or reported; anything token-shaped is cut from the rows the queue stores.
+
+Network: qemu user-mode networking from the container's namespace, plus an nftables table (`inet ci_vm`) matching the VM
+user's uid that drops RFC 1918, 100.64/10, 169.254/16, 127/8, fc00::/7, fe80::/10 and multicast, except DNS to the
+container's resolvers. If the rules cannot be installed and read back (needs `NET_ADMIN`, already granted), no VM boots
+and the job keeps its attempts. The home WAN address is NOT blocked by default: the agent cannot learn it without asking a
+third party, and with hairpin NAT on the router a VM could reach your port-forwarded services through it. Name it in
+`CPU_RUNNER_CI_BLOCK_EXTRA` (comma-separated CIDRs or host names, e.g. your dynamic-DNS name; names are resolved at
+every rule install, and one that does not resolve stops VMs from booting rather than leaving the hole open).
+
+Queue tunables (`cpu_lane.py config ...`): `ci_repos` (default none), `ci_max_vms` (1), `ci_vm_cpus` (8), `ci_vm_mem_gb`
+(16), `ci_vm_disk_gb` (20: the guest's disk size and its per-VM allowance on the `/run/ci` RAM disk, reserved with the
+memory; a VM does not boot while `/run/ci`'s free space, minus what the running VMs may still grow into, is below it;
+`/run/ci` must be at least this big), `ci_job_timeout_min` (180), `ci_label` (unraid). A VM whose disk fills `/run/ci`,
+or that writes more than 64 MB of serial output, is stopped as failed at once. The image build waits until no job VM
+runs, and no VM launches while it builds. A VM takes its share of the agent's job slots (by CPUs or memory, whichever is
+larger) so queue jobs and VMs never oversubscribe the container. Progress is reported to `POST /api/cpu/ci` and the
+latest rows show in `GET /api/cpu-lane` under `ci`.
+
+Base images. The images live on `/ci-images`, an owner-set array share with no cache (it may be exported over SMB/NFS or
+hold other containers' data), and nothing on it is trusted. The image is built in a root-only folder on `/run/ci`, its
+sha256 is taken from the bytes written there and recorded in the agent's root-only state dir, and then it is copied into
+a folder on the share that the agent created itself (`dispatch-cpu-runner-ci/`; if something else sits at that name, or
+the folder is not root's or is group/other-writable, it is left alone and a fresh `dispatch-cpu-runner-ci-<hex>/` is made
+and recorded instead). Before every boot the image is opened without following symlinks, checked (regular file, root's,
+size) and hashed through that open file, and qemu is handed that same open file (`-add-fd`, the overlay's backing file is
+`/dev/fdset/1`): qemu never opens a path on the share, so swapping the file after the check changes nothing. The share
+root should be root's and not group- or other-writable (on the host: `chown root:root <folder> && chmod 0755 <folder>`);
+if it is, the agent logs one warning at startup and keeps going (another user could then only rename the folder away and
+stop CI until a new one is made). It never falls back to `/cache`.
+
+Out of scope: anyone with uid 0 on the host (or in the container) is trusted. A root writer can change the image file
+in place after it was checked, or the tmpfs, the state dir or the key; none of that is defended against. The checks
+above are for the other users of the share and of `/cache`, not for root. The verified images are not copied to
+tmpfs for the same reason (it would cost 3+ GB of RAM a VM and protect nothing against root).
+
+The CI side keeps its files where the job user cannot reach them. `/run/ci` must be root-owned with no group or other
+bits (`mode=0700` on the tmpfs): the agent checks that at startup and, if it is not, turns CI off for that run with one
+log line (`ci_disabled_tmp_not_private`) while the rest of the runner carries on. Per-job folders there are made with a
+plain mkdir (a name that is taken is never adopted: a fresh `-<hex>` name is used) and are only ever removed through the
+descriptor of the folder the agent made. The cache locks of the dependency cache live in the agent's state dir
+(`cache-locks/`), never under `/cache` (the job user owns it), and are waited for at most 60 s: a job that cannot get
+the lock in time installs its dependencies into its own work dir without the cache and leaves the cache alone (one
+`cache_lock_busy` line), so a long install of one job never fails another.
+
+Setup (owner, once):
+1. Compose installs: put the two ids, `CPU_RUNNER_CI_KEY_FILE` (the key's host path, root 0600) and
+   `CPU_RUNNER_CI_IMAGES_HOST` (the array share path) in `.env`, then start with the override file:
+   `docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d`. `docker-compose.ci.yml` adds `/dev/kvm`, the
+   key as a read-only long-syntax bind (`create_host_path: false`), the `/ci-images` share, a root-only RAM disk
+   (`/run/ci`, 24g, mode 0700) and a 64g memory limit (`CPU_RUNNER_CI_MEM`). Without the override the runner starts
+   exactly as before, on a host with no KVM or key file. Template installs: see `unraid/CI.md` (the template itself
+   stays CI-free). `docker compose pull && up -d` alone does not apply compose or template changes.
+2. `docker exec dispatch-cpu-runner python3 /opt/runner/agent.py ci-check` (PASS lines for the key, KVM, nft, tmpfs,
+   the share and the image).
+3. The base image builds itself on first use (a few GB; Ubuntu 24.04 cloud image verified against Canonical's
+   SHA256SUMS, Docker CE from Docker's apt repo, the Actions runner at a pinned version and sha256). Whenever no image
+   passes the check (none yet, or one changed on the share) a new one is built at once, retried at most every 30 min
+   after a failure; it is also rebuilt weekly, or when its runner is more than 21 days behind the latest release. The
+   newest two are kept. `agent.py ci-image` builds one by hand; while the agent runs, it asks the running agent (which
+   holds the CI lock) to build and waits for the answer. The guest has a job-started hook that refuses
+   `pull_request_target`, `workflow_run`, fork pull requests and any run of another repo than the one the VM was booted
+   for (the seed carries it), and the build fails if the hook is not installed and executable. A JIT runner is not
+   bound to one job: GitHub may hand it any queued job of that repo whose labels it covers, which the hook allows. After
+   each VM the agent re-checks the booted job and, if still queued, launches again (at most 3 failed VMs, 10 in all; a
+   VM that ran a job of another run or another repo is refunded and does not count, but at most 30 of those an hour per
+   repo are allowed: past that CI waits for that repo until the hour is up, one `ci_repo_bounce_paused` line; a VM that
+   ran a matrix sibling of the same run is refunded too (attempt and launch) and is no bounce, so a big matrix cannot
+   strand a job; those refunds are capped per job at the run's job count, past which a sibling counts as an ordinary
+   launch). The bounce counts and the
+   pause are kept in the state dir, so a restart does not clear them; a paused repo never holds up another repo.
+   A launch refused before boot (no verified image, no room on `/run/ci`, nft rules not in place, the agent draining,
+   or an image that could not be read just now: EMFILE, EIO, EACCES, the Unraid mover moving it) does not count and is
+   retried on the next tick. Only a failed integrity check (owner, mode, size, sha256, a link) drops an image at once.
+   An image that cannot be read is looked at again on every tick, launch due or not: if it stays unreadable for 3 ticks
+   in a row, VMs boot from the newest older image that still verifies (or, with none, a new one is built under the
+   30 min limit) until it reads again; a file that is missing for 3 ticks in a row is forgotten and rebuilt. One
+   `ci_image_unreadable` line when that starts and one `ci_image_unreadable_ended` when it ends; the tick counts are kept
+   in the state dir, so a restart neither clears nor adds to them. Leftover offline `unraid-ci-*` runners are deleted
+   at startup and hourly (never one a running VM is still waiting for).
+4. Private repos need the App's Actions: Read permission; without it the repo is skipped with one log line (`ci_repo_skipped`).
+
 ## Sizing
-Defaults: 5 concurrent jobs (raised from 2 on 2026-10-10; the host is 44 cores / 88 threads / 256 GiB), container limit 16 CPUs / 40 GiB, `NODE_OPTIONS=--max-old-space-size` per job, jobs `nice`d (5).
+Defaults: 5 concurrent jobs (raised from 2 on 2026-10-10; the host is 44 cores / 88 threads / 256 GiB), container limit 16 CPUs / 40 GiB (64 GiB with `docker-compose.ci.yml`: the CI virtual machines' RAM disks and memory count against it), `NODE_OPTIONS=--max-old-space-size` per job, jobs `nice`d (5).
 Scale by raising concurrency, `--cpus` and `--memory` together.
 At most `CPU_RUNNER_LANE_MAX` (2) of the concurrent jobs are lane jobs (`spec.setup` / `spec.llm`, the longer ones that
 need a prepared environment); the other slots take plain jobs. Disk: up to about 20 GB of caches in `/cache` plus the
@@ -353,6 +452,11 @@ CLI: `python3 cpu_job.py WORKTREE CMD [--setup CMD] [--llm] [--artifacts DEST] [
 [--no-fallback]`; SIGTERM cancels the job.
 
 ## Tests
+`tests/test_ci.py` covers the CI VM side with fake GitHub responses and a fake qemu (labels, fork refusal, ETags, token
+body, JIT payload, secrets, capacity, cleanup, nft rules and their readback, 403), the image trust (an image or folder
+swapped on the share before boot, during a build and after the copy; qemu handed the checked fd), refusals that keep
+attempts, the immediate rebuild, the disk reservation and a full RAM disk. `tests/live_kvm.py` (root, a machine with
+`/dev/kvm`) boots one real VM, swaps the image for junk before qemu starts and checks the guest still boots the verified one.
 `python3 -W ignore -m unittest discover -s tests -v` (needs git and python3 on Linux; no Docker). Covers bundle, dirty and
 untracked file shipping with the real index unchanged, archive mode and cwd, env allowlist and token non-leak, dep cache
 miss/hit, timeouts, lease expiry requeue, lease-lost handling, local fallback, isolation fail-closed, enrollment (single

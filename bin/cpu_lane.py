@@ -11,6 +11,9 @@ reference/queue_server.py:
             GET  /api/cpu/jobs/<id>   DELETE /api/cpu/jobs/<id> (cancel)
   runner:   POST /api/cpu/claim {runner_id,lease_s,caps,slots,accept,hold,lane_max,disk} -> 200 {job} | 204
             GET  jobs/<id>/payload|patch|tools   POST jobs/<id>/heartbeat|result|release
+  ci:       POST /api/cpu/ci {repo,run_id,job_id,state,started,ended,vm_seconds,reason,runner_id} (bearer) -> {ok}
+            one row per (repo, job_id) for a GitHub Actions job run in a throwaway VM by the runner (config ci_*);
+            the newest rows ride in GET /api/cpu-lane as `ci`. No secrets, no job logs: a reason is cut of token shapes.
   open:     GET  /api/cpu/health
   enroll:   POST /api/cpu/enroll {code,runner_id} -> {token,config} (single-use short-lived code, no bearer)
             GET  /api/cpu/config  (bearer) -> {config} runner tunables (concurrency, lease_s, ...)
@@ -121,7 +124,10 @@ HOLD_POLL_S = 10              # a model call waits out a hold, re-checking this 
 CANCEL_LEASE_S = 20           # a cancelled running job's lease is cut to this, so the reaper settles it soon
 HOLD_TEXT = "darkbloom sandbox hold: this Mac's models are unloaded until the hold is released"
 DEFAULT_RUNNER_CONFIG = {"concurrency": 5, "lease_s": 60, "max_job_timeout_s": 3600, "cache_max_entries": 24,
-                         "node_options": "--max-old-space-size=6144"}
+                         "node_options": "--max-old-space-size=6144",
+                         # CI-in-a-VM (runner README "CI jobs in a throwaway VM"): the poller is off while ci_repos is empty
+                         "ci_repos": [], "ci_max_vms": 1, "ci_vm_cpus": 8, "ci_vm_mem_gb": 16, "ci_vm_disk_gb": 20, "ci_job_timeout_min": 180,
+                         "ci_label": "unraid"}
 _enroll_fail = []              # monotonic timestamps of recent failed enrollments (global rate limit)
 _ENROLL_MAX_FAILS, _ENROLL_WINDOW_S = 5, 60
 
@@ -364,7 +370,137 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, seq);
 CREATE TABLE IF NOT EXISTS enroll(code_hash TEXT PRIMARY KEY, expires REAL NOT NULL, used REAL, created REAL);
 CREATE TABLE IF NOT EXISTS runners(runner_id TEXT PRIMARY KEY, last_seen REAL, claims INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ci_runs(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, run_id INTEGER, job_id INTEGER NOT NULL, state TEXT NOT NULL,
+  started REAL, ended REAL, vm_seconds REAL, reason TEXT, runner_id TEXT, updated REAL NOT NULL, UNIQUE(repo, job_id));
+CREATE INDEX IF NOT EXISTS ci_runs_updated ON ci_runs(updated);
 """
+
+# CI reports (POST /api/cpu/ci): one row per (repo, job id), updated as the VM moves through its states.
+CI_STATES = ("queued", "booting", "running", "done", "refused", "failed", "timeout")
+CI_KEEP = 500                  # rows kept (the newest by update time); older ones are deleted on each report
+CI_FEED = 20                   # rows in the dashboard feed
+CI_REASON_MAX = 4000
+_CI_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
+# Anything token-shaped is cut from a stored reason (the runner cuts it first; this is the second layer).
+_CI_SECRET_RE = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]*)?"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
+    r"|(?i:(token|secret|password|jitconfig|authorization|bearer)[\"'\s:=]+)[A-Za-z0-9+/=_.-]{16,}"
+    r"|[A-Za-z0-9+/_-]{60,}={0,2})")
+
+
+def ci_clean_reason(text):
+    t = _CI_SECRET_RE.sub("[cut]", str(text or ""))
+    return t[:CI_REASON_MAX]
+
+
+# IP addresses (with an optional prefix length) in what the unauthenticated feed shows: an nft or qemu error can echo the
+# LAN resolver or a blocked range. A candidate is checked before it is replaced, so times, MACs and versions stay.
+# IPv4: in each run of dotted numbers, any four consecutive parts of 0-255 (leading zeros too: 192.168.001.001), wherever
+# the run stands (x192.0.2.1, a.192.0.2.1, ...192.0.2.1, 198.51.100.7_eth0, a full stop after it). A run of five or more
+# parts is left alone only when it reads as a version: its first part is one digit and it is not glued to a word on its
+# left (1.2.3.4.5 stays; 192.0.2.1.53, eth0.192.0.2.1 and v1.192.0.2.1 do not, a digit that ends a word being part of
+# the word). An invalid prefix length (/40) is left after the replaced address.
+_CI_V4_RUN_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)+)(/\d{1,3}(?!\d))?")
+# IPv6: in each run of hex digits, colons and dots, the leftmost longest part that ipaddress takes as an address, starting
+# at the run, after a colon in it (addr:fd00:db8::35) or up to 4 hex digits before its first colon (inet6fd00::1). A part
+# needs two groups and a digit in one of them (so std::move, Foo::bar, abc::def and x[::2] stay); a zone (%eth0) is left
+# after it, and a v4 tail may have leading zeros (::ffff:192.168.001.001).
+# A run that holds an address and goes on with a colon is scrubbed whole (a::fd00::4667:4b28:1687:2f85).
+# Plain MACs (00:00:5e:ef:10:89) are kept on purpose: not an IPv6 form, and the only MAC that can appear is the qemu default
+# (00:00:5e:ef:10:89); the feed sits behind Cloudflare Access. An EUI-64 (52:54:00:ff:fe:12:34:56) is an IPv6 form and goes.
+# Accepted residuals: 1.192.168.1.5 and 5.6.7.8.443 stay as they are (the single-digit exemption: a 5+ part run starting
+# with one digit reads as a version), and ::1 and dead:beef::cafe are not scrubbed (no two groups with a digit / no digit).
+_CI_V6_RUN_RE = re.compile(r"[0-9A-Fa-f:.]+")
+_CI_V6_PLEN_RE = re.compile(r"/(\d{1,3})(?![0-9])")
+_CI_SCAN_MAX = 400             # of the first line: only its start can reach the 80 characters shown
+
+
+def _ci_octet(p):
+    return len(p) <= 3 and int(p) <= 255
+
+
+def _ci_v4(m):
+    run, plen = m.group(1), m.group(2)
+    parts = run.split(".")
+    if len(parts) < 4:
+        return m.group(0)
+    text, at = m.string, m.start()
+    glued = at > 0 and (text[at - 1].isalnum() or text[at - 1] == "_"
+                        or (text[at - 1] == "." and at > 1 and (text[at - 2].isalnum() or text[at - 2] == "_")))
+    if len(parts) >= 5 and len(parts[0]) == 1 and not glued:
+        return m.group(0)                                    # 1.2.3.4.5: a version string (residuals: see the note above)
+    cover = [False] * len(parts)
+    for i in range(len(parts) - 3):
+        if all(_ci_octet(x) for x in parts[i:i + 4]):
+            cover[i:i + 4] = [True] * 4
+    out = []
+    for i, x in enumerate(parts):
+        if not cover[i]:
+            out.append(x)
+        elif not (i and cover[i - 1]):
+            out.append("[addr]")
+    tail = plen or ""
+    if plen and cover[-1] and int(plen[1:]) <= 32:
+        tail = ""                                            # a valid prefix goes with the address; /40 is left after it
+    return ".".join(out) + tail
+
+
+def _ci_v6_ok(c):
+    groups = [g for g in c.split(":") if g]
+    if c.count(":") < 2 or len(groups) < 2 or not any(ch.isdigit() for ch in c):
+        return False
+    head, _, tail = c.rpartition(":")
+    if "." in tail and all(x.isdigit() for x in tail.split(".")):
+        c = head + ":" + ".".join(str(int(x)) for x in tail.split("."))   # ipaddress refuses leading zeros in the v4 tail
+    try:
+        ipaddress.IPv6Address(c)
+    except ValueError:
+        return False
+    return True
+
+
+def _ci_v6_sub(text):
+    out, done = [], 0
+    for m in _CI_V6_RUN_RE.finditer(text):
+        run, base = m.group(0), m.start()
+        if run.count(":") < 2:
+            continue
+        first = run.index(":")
+        starts = sorted(set(range(max(0, first - 4), first + 1)) | {k + 1 for k, ch in enumerate(run) if ch == ":"})
+        at, spans = 0, []                                    # how far into the run is replaced already; the replaced spans
+        for st in starts:
+            if st < at:
+                continue
+            for en in range(min(len(run), st + 45), st + 1, -1):
+                if _ci_v6_ok(run[st:en]):
+                    break
+            else:
+                continue
+            spans.append([st, en])
+            at = en
+        if spans and run[spans[-1][1]:spans[-1][1] + 1] == ":":
+            # the run holds an address and goes on with a colon (a::fd00::4667:4b28:1687:2f85): the rest of it is part of the
+            # same thing, so the whole run goes, up to its trailing colons and dots
+            spans[-1][1] = max(spans[-1][1], len(run.rstrip(":.")))
+        for st, en in spans:
+            end = base + en
+            p = _CI_V6_PLEN_RE.match(text, end)
+            if p and int(p.group(1)) <= 128:
+                end = p.end()
+            out.append(text[done:base + st] + "[addr]")
+            done = end
+    return "".join(out) + text[done:]
+
+
+def ci_reason_class(text):
+    """What the unauthenticated feed shows of a stored reason: its first line only (the runner appends serial/qemu tails after a
+    newline), short, with IP addresses replaced. The full text stays in the row for the authenticated side."""
+    first = ci_clean_reason((str(text or "").strip().splitlines() or [""])[0])
+    if len(first) > _CI_SCAN_MAX:                            # a piece of an address cut at the edge goes too
+        first = first[:_CI_SCAN_MAX].rstrip("0123456789abcdefABCDEF:.")
+    return _CI_V4_RUN_RE.sub(_ci_v4, _ci_v6_sub(first))[:80]
 
 
 def _spec_owner(spec):
@@ -1027,9 +1163,60 @@ class Store:
         waiting = self.outstanding_by_bundle()
         return {"enabled": True, "counts": counts, "queue_depth": counts.get("pending", 0),
                 "running": running, "pending": pending, "recent": done, "runners": runners,
-                "local_stages_active": local_active,
+                "local_stages_active": local_active, "ci": self.ci_rows(public=True),
                 "bundles_waiting": {k: len(v) for k, v in waiting.items()},
                 "model_hold": {"held": held, "cause": cause or None}}
+
+    def ci_report(self, runner_id, b):
+        """Store one CI row from POST /api/cpu/ci -> (ok, error). Validates every field; no secrets, no job logs."""
+        if not isinstance(b, dict):
+            return False, "json object required"
+        repo = b.get("repo")
+        if not isinstance(repo, str) or not _CI_REPO_RE.match(repo):
+            return False, "repo: owner/name"
+        ids = {}
+        for k in ("run_id", "job_id"):
+            v = b.get(k)
+            if v is None and k == "run_id":
+                ids[k] = None
+            elif _is_int(v) and 0 <= v < 1 << 63:
+                ids[k] = v
+            else:
+                return False, "%s: a non-negative integer" % k
+        if ids["job_id"] is None:
+            return False, "job_id required"
+        if b.get("state") not in CI_STATES:
+            return False, "state: one of " + "/".join(CI_STATES)
+        nums = {}
+        for k in ("started", "ended", "vm_seconds"):
+            v = b.get(k)
+            if v is None:
+                nums[k] = None
+            elif isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12 and v == v:
+                nums[k] = float(v)
+            else:
+                return False, "%s: a non-negative number" % k
+        reason = ci_clean_reason(b.get("reason"))
+        now = self.clock()
+        with self.lock, self._conn() as c:
+            c.execute("INSERT INTO ci_runs(repo,run_id,job_id,state,started,ended,vm_seconds,reason,runner_id,updated) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repo,job_id) DO UPDATE SET run_id=excluded.run_id, "
+                      "state=excluded.state, started=COALESCE(excluded.started, started), ended=excluded.ended, "
+                      "vm_seconds=excluded.vm_seconds, reason=excluded.reason, runner_id=excluded.runner_id, "
+                      "updated=excluded.updated",
+                      (repo, ids["run_id"], ids["job_id"], b["state"], nums["started"], nums["ended"], nums["vm_seconds"],
+                       reason, str(runner_id or "")[:100], now))
+            c.execute("DELETE FROM ci_runs WHERE seq NOT IN (SELECT seq FROM ci_runs ORDER BY updated DESC, seq DESC LIMIT ?)",
+                      (CI_KEEP,))
+        return True, ""
+
+    def ci_rows(self, limit=CI_FEED, public=False):
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM ci_runs ORDER BY updated DESC, seq DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(repo=r["repo"], run_id=r["run_id"], job_id=r["job_id"], state=r["state"], started=r["started"],
+                     ended=r["ended"], vm_seconds=r["vm_seconds"],
+                     reason=ci_reason_class(r["reason"]) if public else (r["reason"] or ""), runner=r["runner_id"],
+                     updated=r["updated"]) for r in rows]
 
     def prune(self):
         now = self.clock()
@@ -1608,6 +1795,10 @@ def handle(h, method, store=None, token=None):
             job = S.claim(str(b["runner_id"]), b.get("lease_s"), caps=b.get("caps"), slots=b.get("slots"),
                           accept=b.get("accept"), hold=b.get("hold"), lane_max=b.get("lane_max"), disk=b.get("disk"))
             return _send(h, 200, {"job": job}) if job else _send(h, 204)
+        if method == "POST" and path == "/api/cpu/ci":
+            b = _json_body(h)
+            ok, err = S.ci_report(b.get("runner_id") if isinstance(b, dict) else None, b)
+            return _send(h, 200, {"ok": True}) if ok else _send(h, 400, {"error": err})
         if method == "GET" and path == "/api/cpu/config":
             return _send(h, 200, {"config": S.runner_config()})
         if method == "GET" and path == "/api/cpu/runners":
@@ -1729,7 +1920,8 @@ if __name__ == "__main__":
         kv = {}
         for a in sys.argv[2:]:
             k, _, v = a.partition("=")
-            kv[k] = int(v) if v.isdigit() else v
+            kv[k] = ([x.strip() for x in v.split(",") if x.strip()] if k == "ci_repos"
+                     else int(v) if v.isdigit() else v)
         print(json.dumps(st.set_runner_config(**kv) if kv else st.runner_config(), indent=1))
     else:
         print(json.dumps(get_store().summary(), indent=1))

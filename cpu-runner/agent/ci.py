@@ -1,0 +1,2818 @@
+"""GitHub Actions jobs in throwaway KVM virtual machines (README "CI jobs in a throwaway VM").
+
+The agent (root) polls the configured repos for queued Actions jobs that ask for this runner's label, mints a
+just-in-time runner registration with the owner's GitHub App, boots one VM per job (a qcow2 overlay on tmpfs over a
+prebuilt Ubuntu base image), hands the registration to the guest on a seed ISO, waits for the guest to power off and
+deletes everything. Stdlib only. Design rules this file keeps:
+
+  * The App private key is read only by `openssl dgst -sign` run by the root agent; python never holds it, it is never
+    logged, copied, passed through env, put in a seed or shown to a job (the key file is root 0600; ci-check proves the
+    job user and the VM user cannot open it).
+  * Installation tokens are downscoped (`repositories` + `permissions` in the mint request), live in memory only and are
+    cut from every log line and report row.
+  * A job from a fork (or a pull_request_target run) is refused before anything is minted; the guest has a second layer.
+  * The VM reaches the internet but not the LAN: qemu user-mode networking from the agent's namespace plus nftables rules
+    matching the VM user's uid. If the rules cannot be installed the VM is not booted.
+"""
+import calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pwd, re, secrets, shlex, shutil, signal, socket, stat
+import subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+
+POLL_S = 20
+START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
+SAFE_BASE_LABELS = ("self-hosted", "linux", "x64")
+FORK_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_run")
+REFUSED_EVENTS = ("pull_request_target", "workflow_run")     # workflow_run: its head_repository is the base repo even
+                                                              # when a fork triggered it, so the poller cannot tell: never run
+ATTEMPTS_MAX = 3                  # failed VMs per job when GitHub still shows it queued after our VM ended
+LAUNCHES_MAX = 10                 # VMs per job in total; a VM refunded because it ran another job does not count
+SIBLING_REFUNDS_MAX = 256         # refunds per job for VMs that ran a matrix sibling when the run's job count is unknown
+BOUNCES_MAX = 30                  # such refunded VMs per repo per hour; past it CI pauses for that repo until the hour is up
+BOUNCE_WINDOW_S = 3600
+GONE_TICKS = 3                    # an image file missing on this many ticks in a row is treated as gone (rebuilt); one
+                                  # unreadable (EIO, EACCES, EMFILE) this many ticks in a row is passed over for an older one
+TROUBLE_FILE = "image-trouble.json"   # state dir: those streaks, so a restart neither resets nor inflates them
+BOUNCE_FILE = "bounces.json"          # state dir: the bounce times and pauses per repo
+RESTART_TICK_S = 0.9 * POLL_S     # after a restart a streak's first look counts as a new tick only this long after the
+                                  # last counted one (its stamp is kept in the state dir; one in the future counts as now)
+FLAP_WINDOW_S = 3600              # an image that starts being unreadable again this soon after it ended: no new line;
+                                  # one ci_image_flapping line per window with the count instead
+DELETE_BACKOFF_S = (2, 4, 8, 16, 30, 30, 30)    # runner DELETE answers 422 while GitHub thinks the job still runs (~2 min)
+RUNNER_SWEEP_S = 3600
+IMG_SUBDIR = "dispatch-cpu-runner-ci"           # the agent's own folder on the images share (a fresh -<hex> name if taken)
+IMG_DIR_RE = re.compile(r"dispatch-cpu-runner-ci(-[0-9a-f]{8})?")
+IMG_NAME_RE = re.compile(r"base-\d{8}T\d{6}Z\.qcow2")
+SWEEP_NAME_RE = re.compile(r"(job|build)-[0-9A-Za-z]+(-[0-9a-f]{8})?")
+HANDLED_MAX = 2000
+RUNNER_NAME_PREFIX = "unraid-ci-"
+VM_MAC = "00:00:5e:ef:10:89"
+BASE_DISK_GB = 10                 # virtual size of the base image; each job's overlay is grown to ci_vm_disk_gb (>= this)
+DISK_SLACK = 256 << 20            # per VM on /run/ci beyond the guest disk: qcow2 metadata, seed, serial log, qemu.err
+SERIAL_CAP = 64 << 20             # a guest that writes more serial output than this is stopped
+TMPFS_FLOOR = 16 << 20            # /run/ci this close to full: stop the VM as failed instead of letting it pause
+FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4}      # qemu -add-fd sets: qemu never opens an image by path
+IMAGE_KEEP = 2
+IMAGE_MAX_AGE_S = 7 * 86400
+RUNNER_STALE_S = 21 * 86400
+
+# Pinned inputs of the base image build. Bump together; the runner tarball and the Ubuntu image are sha256-checked.
+UBUNTU_RELEASE = "release-20261017"
+UBUNTU_BASE = "https://cloud-images.ubuntu.com/releases/noble/"
+UBUNTU_IMG = "ubuntu-24.04-server-cloudimg-amd64.img"
+RUNNER_VERSION = "2.338.2"
+RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+DOCKER_KEY_FPR = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+
+BLOCK_V4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+            "192.168.0.0/16", "224.0.0.0/3")
+BLOCK_V6 = ("::1/128", "::ffff:0.0.0.0/96", "64:ff9b::/96", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8")
+NFT_TABLE = "ci_vm"
+
+_SECRET_RE = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]*)?"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
+    r"|(?i:(token|secret|password|jitconfig|authorization|bearer)[\"'\s:=]+)[A-Za-z0-9+/=_.-]{16,}"
+    r"|[A-Za-z0-9+/_-]{60,}={0,2})")
+
+
+def scrub(text, cap=4000):
+    """Cut anything token-shaped (installation tokens, JWTs, PEM blocks, long base64 such as a JIT config)."""
+    return _SECRET_RE.sub("[cut]", str(text))[:cap]
+
+
+def scrub_kw(kw):
+    return {k: (scrub(v, 600) if isinstance(v, str) else v) for k, v in kw.items()}
+
+
+def b64u(data):
+    import base64
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def parse_iso(s):
+    try:
+        return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return None
+
+
+# ------------------------------------------------------------------------------------------------ configuration
+def _env(name, default=None):
+    v = os.environ.get(name)
+    return default if v is None or v == "" else v
+
+
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
+LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+REMOTE_KEYS = {"ci_max_vms": ("CPU_RUNNER_CI_MAX_VMS", int, 0, 8), "ci_vm_cpus": ("CPU_RUNNER_CI_VM_CPUS", int, 1, 64),
+               "ci_vm_mem_gb": ("CPU_RUNNER_CI_VM_MEM_GB", int, 1, 256),
+               "ci_vm_disk_gb": ("CPU_RUNNER_CI_VM_DISK_GB", int, BASE_DISK_GB, 500),
+               "ci_job_timeout_min": ("CPU_RUNNER_CI_JOB_TIMEOUT_MIN", int, 5, 720)}
+
+
+class CiCfg:
+    """CI settings: queue-served tunables (ci_*; an env var of the same name in caps wins) plus fixed env wiring."""
+
+    def __init__(self, cache_dir="/cache", state_dir="/state"):
+        self.repos = []
+        self.max_vms, self.vm_cpus, self.vm_mem_gb, self.timeout_min, self.label = 1, 8, 16, 180, "unraid"
+        self.vm_disk_gb = 20
+        self.key = _env("CPU_RUNNER_CI_KEY", "/run/ci-app/app.pem")
+        self.app_id = _env("CPU_RUNNER_CI_APP_ID", "")
+        self.installation_id = _env("CPU_RUNNER_CI_INSTALLATION_ID", "")
+        self.api = (_env("CPU_RUNNER_CI_API", "https://api.github.com")).rstrip("/")
+        self.tmp = _env("CPU_RUNNER_CI_TMP", "/run/ci")
+        # Base images live on their own mount (an owner-set array share), NEVER under the job user's cache. Nothing on it is
+        # trusted: the sha256 manifest is in the agent's root-only state dir, the image is verified through the fd that is
+        # then handed to qemu, and the agent only uses a folder there that it created itself (see open_img_dir).
+        self.img_root = _env("CPU_RUNNER_CI_IMAGES", "/ci-images")
+        self.state_dir = os.path.join(state_dir, "ci")
+        # Extra destinations the VM may not reach (CIDRs or host names resolved at every rule install, e.g. the owner's own
+        # dynamic-DNS name for the home WAN address: hairpin NAT would otherwise make the VM look local to forwarded services).
+        self.block_extra = [x.strip() for x in (_env("CPU_RUNNER_CI_BLOCK_EXTRA", "") or "").split(",") if x.strip()]
+        self.manifest = os.path.join(self.state_dir, "manifest.json")
+        self.delete_backoff = DELETE_BACKOFF_S
+        self.vm_user = _env("CPU_RUNNER_CI_USER", "civm")
+        self.job_user = _env("CPU_RUNNER_JOB_USER", "runner")
+        self.qemu = _env("CPU_RUNNER_CI_QEMU", "qemu-system-x86_64")
+        self.tick_s = float(_env("CPU_RUNNER_CI_TICK_S", 1.0))
+        self.runner_poll_s = float(_env("CPU_RUNNER_CI_RUNNER_POLL_S", 15.0))
+        self.start_deadline_s = float(_env("CPU_RUNNER_CI_START_DEADLINE_S", START_DEADLINE_S))
+        self.build_timeout_s = float(_env("CPU_RUNNER_CI_BUILD_TIMEOUT_S", 2400))
+        self.sandbox_flag = _env("CPU_RUNNER_CI_QEMU_SANDBOX", "on,obsolete=deny,elevateprivileges=deny,spawn=deny")
+        self.release = _env("CPU_RUNNER_CI_IMAGE_RELEASE", UBUNTU_RELEASE)
+        self.apply_remote({})
+
+    def apply_remote(self, conf):
+        """Take the queue's ci_* tunables; bad values are ignored, an env var of the same name wins. Returns what changed."""
+        applied = {}
+        if not isinstance(conf, dict):
+            return applied
+        env_repos, env_label = _env("CPU_RUNNER_CI_REPOS"), _env("CPU_RUNNER_CI_LABEL")
+        repos = [r.strip() for r in env_repos.split(",")] if env_repos is not None else conf.get("ci_repos")
+        if isinstance(repos, list):
+            good = [r.strip() for r in repos if isinstance(r, str) and REPO_RE.match(r.strip())]
+            if good != self.repos:
+                self.repos = good
+                applied["ci_repos"] = good
+        label = env_label if env_label is not None else conf.get("ci_label")
+        if isinstance(label, str) and LABEL_RE.match(label.strip().lower()) and label.strip().lower() != self.label:
+            self.label = label.strip().lower()
+            applied["ci_label"] = self.label
+        attr = {"ci_max_vms": "max_vms", "ci_vm_cpus": "vm_cpus", "ci_vm_mem_gb": "vm_mem_gb",
+                "ci_job_timeout_min": "timeout_min", "ci_vm_disk_gb": "vm_disk_gb"}
+        for key, (envname, cast, lo, hi) in REMOTE_KEYS.items():
+            if _env(envname) is not None:
+                try:
+                    setattr(self, attr[key], min(hi, max(lo, cast(_env(envname)))))
+                except ValueError:
+                    pass
+                continue
+            if key in conf:
+                try:
+                    v = min(hi, max(lo, cast(conf[key])))
+                except (TypeError, ValueError):
+                    continue
+                if v != getattr(self, attr[key]):
+                    setattr(self, attr[key], v)
+                    applied[key] = v
+        return applied
+
+    @property
+    def img_dir(self):
+        """Path of the agent's own images folder (for messages; every access goes through open_img_dir's fd)."""
+        return os.path.join(self.img_root, manifest_dir(self))
+
+    @property
+    def wired(self):
+        return bool(self.app_id and self.installation_id and os.path.exists(self.key))
+
+    @property
+    def labels(self):
+        return list(SAFE_BASE_LABELS) + [self.label]
+
+
+# ------------------------------------------------------------------------------------------ job classification
+def labels_ours(labels, label):
+    """A job is ours only if it asks for `label` and every label is one of self-hosted/linux/x64/<label>."""
+    ls = {str(x).lower() for x in (labels or [])}
+    return label in ls and ls <= set(SAFE_BASE_LABELS) | {label}
+
+
+def run_refusal(repo, run):
+    """Why a run must never reach this runner (None = fine): pull_request_target, or any code from a fork."""
+    ev = str(run.get("event") or "")
+    if ev in REFUSED_EVENTS:
+        return "event %s is never run here" % ev
+    hr = (run.get("head_repository") or {}).get("full_name") or ""
+    if hr:
+        if hr.lower() != repo.lower():
+            return "head repository %s is not %s (fork)" % (hr, repo)
+    elif ev in FORK_EVENTS:
+        return "event %s without a head repository (fork or deleted)" % ev
+    for pr in run.get("pull_requests") or []:
+        try:
+            if pr["head"]["repo"]["id"] != pr["base"]["repo"]["id"]:
+                return "pull request head repository differs from its base (fork)"
+        except (KeyError, TypeError):
+            return "pull request with an unreadable head repository"
+    return None
+
+
+# --------------------------------------------------------------------------------------------- GitHub client
+class GhError(Exception):
+    def __init__(self, status, msg):
+        Exception.__init__(self, "HTTP %s: %s" % (status, msg))
+        self.status, self.msg = status, msg
+
+
+def default_http(method, url, headers, data, timeout=30):
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def openssl_signer(key_path):
+    """RS256 signer: only openssl (run by the root agent) reads the key; python never sees it."""
+    def sign(data):
+        r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path], input=data, capture_output=True, timeout=20)
+        if r.returncode != 0 or not r.stdout:
+            raise GhError(0, "cannot sign with the App key (openssl exit %d)" % r.returncode)
+        return r.stdout
+    return sign
+
+
+class GitHub:
+    def __init__(self, cfg, http=None, signer=None, clock=time.time):
+        self.cfg, self.clock = cfg, clock
+        self.http = http or default_http
+        self.signer = signer or openssl_signer(cfg.key)
+        self._tok = {}                    # (repo, permissions) -> (token, expires_epoch): memory only
+        self._lock = threading.Lock()
+
+    def jwt(self):
+        now = int(self.clock())
+        head = b64u(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        body = b64u(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(self.cfg.app_id)}, separators=(",", ":")).encode())
+        signing = ("%s.%s" % (head, body)).encode()
+        return "%s.%s" % (signing.decode(), b64u(self.signer(signing)))
+
+    def _do(self, method, path, bearer, body=None, etag=None):
+        url = path if path.startswith("http") else self.cfg.api + path
+        h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+             "User-Agent": "dispatch-cpu-runner-ci"}
+        if bearer:
+            h["Authorization"] = "Bearer " + bearer
+        if etag:
+            h["If-None-Match"] = etag
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            h["Content-Type"] = "application/json"
+        try:
+            st, hd, raw = self.http(method, url, h, data)
+        except GhError:
+            raise
+        except Exception as e:                     # network error
+            raise GhError(0, "request failed (%s)" % type(e).__name__)
+        parsed = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        return st, hd, parsed
+
+    def token(self, repo, perms):
+        """An installation token for ONE repo with ONLY `perms` (cached in memory until shortly before it expires)."""
+        key = (repo, json.dumps(perms, sort_keys=True))
+        with self._lock:
+            hit = self._tok.get(key)
+            if hit and hit[1] - self.clock() > 120:
+                return hit[0]
+        st, _, d = self._do("POST", "/app/installations/%s/access_tokens" % self.cfg.installation_id, self.jwt(),
+                            {"repositories": [repo.split("/", 1)[1]], "permissions": perms})
+        if st != 201 or not isinstance(d, dict) or not d.get("token"):
+            raise GhError(st, ((d or {}).get("message") if isinstance(d, dict) else "") or "token request refused")
+        exp = parse_iso(d.get("expires_at")) or (self.clock() + 3000)
+        with self._lock:
+            self._tok[key] = (d["token"], exp)
+        return d["token"]
+
+    def forget(self, repo=None):
+        with self._lock:
+            for k in [k for k in self._tok if repo is None or k[0] == repo]:
+                del self._tok[k]
+
+    def get(self, repo, perms, path, etag=None):
+        """GET with a downscoped token -> (status, headers, json). One retry with a fresh token on 401."""
+        for attempt in (0, 1):
+            tok = self.token(repo, perms)
+            st, hd, d = self._do("GET", path, tok, etag=etag)
+            if st == 401 and attempt == 0:
+                self.forget(repo)
+                continue
+            return st, hd, d
+
+    def call(self, repo, perms, method, path, body=None):
+        for attempt in (0, 1):
+            tok = self.token(repo, perms)
+            st, hd, d = self._do(method, path, tok, body)
+            if st == 401 and attempt == 0:
+                self.forget(repo)
+                continue
+            return st, hd, d
+
+    def jit(self, repo, name, labels):
+        """generate-jitconfig -> (runner_id, encoded_jit_config). The config is returned to the caller only."""
+        st, _, d = self.call(repo, {"administration": "write"}, "POST", "/repos/%s/actions/runners/generate-jitconfig" % repo,
+                             {"name": name, "runner_group_id": 1, "labels": list(labels), "work_folder": "_work"})
+        if st != 201 or not isinstance(d, dict) or not d.get("encoded_jit_config"):
+            raise GhError(st, ((d or {}).get("message") if isinstance(d, dict) else "") or "jit config refused")
+        return int((d.get("runner") or {}).get("id")), d["encoded_jit_config"]
+
+    def runner(self, repo, rid):
+        """-> runner dict, or None when it no longer exists (an ephemeral runner leaves after its job)."""
+        st, _, d = self.call(repo, {"administration": "write"}, "GET", "/repos/%s/actions/runners/%d" % (repo, rid))
+        if st == 404:
+            return None
+        if st != 200 or not isinstance(d, dict):
+            raise GhError(st, "runner lookup refused")
+        return d
+
+    def delete_runner(self, repo, rid):
+        st, _, _ = self.call(repo, {"administration": "write"}, "DELETE", "/repos/%s/actions/runners/%d" % (repo, rid))
+        if st not in (204, 404):
+            raise GhError(st, "runner delete refused")
+
+    def list_runners(self, repo):
+        st, _, d = self.call(repo, {"administration": "write"}, "GET", "/repos/%s/actions/runners?per_page=100" % repo)
+        if st != 200 or not isinstance(d, dict):
+            raise GhError(st, "runner list refused")
+        return d.get("runners") or []
+
+    def job(self, repo, job_id):
+        st, _, d = self.get(repo, {"metadata": "read"}, "/repos/%s/actions/jobs/%d" % (repo, job_id))
+        if st != 200 or not isinstance(d, dict):
+            raise GhError(st, "job lookup refused")
+        return d
+
+    def public(self, path):
+        """Unauthenticated read of public data (latest runner release)."""
+        st, _, d = self._do("GET", path, None)
+        if st != 200:
+            raise GhError(st, "public lookup refused")
+        return d
+
+
+# ------------------------------------------------------------------------------------------------- state
+class Handled:
+    """Job ids already handled (started, refused or failed): a bounded list persisted in the state dir."""
+
+    def __init__(self, state_dir, clock=time.time, log=None):
+        self.path = os.path.join(state_dir, "handled.json")
+        self.clock = clock
+        self.ids = {}
+        try:
+            with open(self.path) as f:
+                self.ids = {int(k): float(v) for k, v in json.load(f).items()}
+        except Exception as e:                  # missing, or junk of any kind: start empty, never stop the runner
+            self.ids = {}
+            if log is not None and not (isinstance(e, OSError) and e.errno == errno.ENOENT):
+                log("ci_state_unreadable", file="handled.json", error=type(e).__name__, hint="treated as empty")
+        self.mem = set()
+        self.lock = threading.Lock()
+
+    def has(self, job_id):
+        return job_id in self.ids or job_id in self.mem
+
+    def add(self, job_id, persist=True):
+        """persist=False: remembered until a restart only (a launched job: after a restart it is relaunched if GitHub
+        still shows it queued; refusals are persisted)."""
+        if not persist:
+            with self.lock:
+                self.mem.add(job_id)
+                if len(self.mem) > HANDLED_MAX:
+                    self.mem.clear()
+                    self.mem.add(job_id)
+            return
+        with self.lock:
+            self.ids[job_id] = self.clock()
+            if len(self.ids) > HANDLED_MAX:
+                for k, _ in sorted(self.ids.items(), key=lambda kv: kv[1])[:len(self.ids) - HANDLED_MAX]:
+                    del self.ids[k]
+            self._save()
+
+    def discard(self, job_id):
+        with self.lock:
+            self.mem.discard(job_id)
+            if self.ids.pop(job_id, None) is not None:
+                self._save()
+
+    def _save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({str(k): v for k, v in self.ids.items()}, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------------------------------ pure builders
+def block_sets(extra=()):
+    """(v4, v6) destination lists the VM may not reach: the fixed private/special ranges plus `extra` (ip_network objects,
+    e.g. the owner's WAN address), merged so nft never sees overlapping elements."""
+    v4, v6 = list(BLOCK_V4), list(BLOCK_V6)
+    ex4 = [n for n in extra if n.version == 4]
+    ex6 = [n for n in extra if n.version == 6]
+    if ex4:
+        v4 = [str(n) for n in ipaddress.collapse_addresses([ipaddress.ip_network(x) for x in BLOCK_V4] + ex4)]
+    if ex6:
+        v6 = [str(n) for n in ipaddress.collapse_addresses([ipaddress.ip_network(x) for x in BLOCK_V6] + ex6)]
+    return v4, v6
+
+
+def nft_ruleset(vm_uid, resolvers, extra=()):
+    """nftables script (one atomic transaction): packets created by the VM user's uid may not reach private, shared,
+    link-local, loopback or multicast space (nor `extra`), except DNS (port 53, udp and tcp) to the container's own
+    resolvers. Everything else passes. A loopback resolver (Docker's embedded 127.0.0.11) is DNATed to a random port before
+    this hook, so it is matched on the port the guest asked for (`ct original proto-dst`), still port 53 only."""
+    v4 = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv4Address) and not r.is_loopback]
+    v6 = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv6Address)]
+    lo = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv4Address) and r.is_loopback]
+    b4, b6 = block_sets(extra)
+    rules = []
+    if v4:
+        rules.append("ip daddr { %s } udp dport 53 accept" % ", ".join(v4))
+        rules.append("ip daddr { %s } tcp dport 53 accept" % ", ".join(v4))
+    if v6:
+        rules.append("ip6 daddr { %s } udp dport 53 accept" % ", ".join(v6))
+        rules.append("ip6 daddr { %s } tcp dport 53 accept" % ", ".join(v6))
+    if lo:
+        rules.append("ip daddr { %s } meta l4proto { tcp, udp } ct original proto-dst 53 accept" % ", ".join(lo))
+    rules.append("ip daddr { %s } drop" % ", ".join(b4))
+    rules.append("ip6 daddr { %s } drop" % ", ".join(b6))
+    body = "\n    ".join(rules)
+    return ("add table inet %(t)s\ndelete table inet %(t)s\n"
+            "table inet %(t)s {\n  chain out {\n    type filter hook output priority 0; policy accept;\n"
+            "    meta skuid %(uid)d jump vm\n  }\n  chain vm {\n    %(body)s\n  }\n}\n"
+            % {"t": NFT_TABLE, "uid": int(vm_uid), "body": body})
+
+
+def _nft_elems(right, version):
+    """Address intervals [(lo, hi)] of one nft JSON right-hand side (a set, a single address, a prefix or a range); every
+    element must be of IP `version`."""
+    items = right["set"] if isinstance(right, dict) and "set" in right else [right]
+    out = []
+    for e in items:
+        if isinstance(e, str):
+            a = ipaddress.ip_address(e)
+            lo, hi = a, a
+        elif isinstance(e, dict) and set(e) == {"prefix"}:
+            n = ipaddress.ip_network("%s/%d" % (e["prefix"]["addr"], e["prefix"]["len"]), strict=False)
+            lo, hi = n.network_address, n.broadcast_address
+        elif isinstance(e, dict) and set(e) == {"range"}:
+            lo, hi = ipaddress.ip_address(e["range"][0]), ipaddress.ip_address(e["range"][1])
+        else:
+            raise ValueError("unknown set element")
+        if lo.version != version or hi.version != version:
+            raise ValueError("address family mismatch")
+        out.append((int(lo), int(hi)))
+    return out
+
+
+def _covered(intervals, net):
+    """True when every address of `net` lies inside the union of `intervals` (nft merges adjacent prefixes into ranges)."""
+    n = ipaddress.ip_network(net)
+    need_lo, need_hi = int(n.network_address), int(n.broadcast_address)
+    pos = need_lo
+    for lo, hi in sorted(intervals):
+        if lo > pos:
+            break
+        pos = max(pos, hi + 1)
+        if pos > need_hi:
+            return True
+    return pos > need_hi
+
+
+def _eq(e):
+    """(left, right) of a bare `==` match expression, else None."""
+    if not isinstance(e, dict) or set(e) != {"match"} or not isinstance(e["match"], dict) or e["match"].get("op") != "==":
+        return None
+    return e["match"].get("left"), e["match"].get("right")
+
+
+def _payload(left, proto, field):
+    return left == {"payload": {"protocol": proto, "field": field}}
+
+
+def _is53(v):
+    return (v == 53 and not isinstance(v, bool)) or bool(re.fullmatch(r"0x0*35( \[invalid type\])?", str(v)))
+
+
+def _dns_accept_ok(ex, resolvers):
+    """One accept rule of chain vm, without its verdict: `ip|ip6 daddr <resolvers> udp|tcp dport 53`, or (a loopback
+    resolver) `ip daddr <resolvers> meta l4proto {tcp, udp} ct original proto-dst 53`. Nothing else may be accepted."""
+    lr = _eq(ex[0]) if ex else None
+    if not lr:
+        return False
+    proto = "ip" if _payload(lr[0], "ip", "daddr") else "ip6" if _payload(lr[0], "ip6", "daddr") else None
+    if proto is None:
+        return False
+    cls = ipaddress.IPv4Address if proto == "ip" else ipaddress.IPv6Address
+    for lo, hi in _nft_elems(lr[1], 4 if proto == "ip" else 6):
+        if lo != hi or cls(lo) not in resolvers:
+            return False
+    if len(ex) == 2:
+        m = _eq(ex[1])
+        return bool(m) and (_payload(m[0], "udp", "dport") or _payload(m[0], "tcp", "dport")) and _is53(m[1])
+    if len(ex) == 3:
+        m1, m2 = _eq(ex[1]), _eq(ex[2])
+        if not m1 or not m2 or m1[0] != {"meta": {"key": "l4proto"}}:
+            return False
+        protos = m1[1]["set"] if isinstance(m1[1], dict) and set(m1[1]) == {"set"} else [m1[1]]
+        return (bool(protos) and all(p in ("tcp", "udp", 6, 17) for p in protos)
+                and m2[0] == {"ct": {"key": "proto-dst", "dir": "original"}} and _is53(m2[1]))
+    return False
+
+
+def nft_listing_ok(text, vm_uid, resolvers=(), extra=()):
+    """Check `nft -j list table inet ci_vm` for EXACTLY the shape nft_ruleset writes (nft may rewrite set elements, e.g.
+    merge fe80::/10 + fec0::/10 + ff00::/8 into one range, so addresses are compared as intervals):
+      * chains `out` (filter, hook output) and `vm` (no hook), nothing else;
+      * `out` has one rule: `meta skuid == uid` then `jump vm`;
+      * `vm` is: accepts of DNS to the given resolvers only, then `ip daddr {...} drop`, then `ip6 daddr {...} drop`, whose
+        sets cover every blocked range. Any other match, verdict, statement or order is refused."""
+    try:
+        res = {ipaddress.ip_address(str(r)) for r in resolvers}
+        items = json.loads(text)["nftables"]
+        chains = {c["chain"]["name"]: c["chain"] for c in items if "chain" in c}
+        if sorted(chains) != ["out", "vm"]:
+            return False
+        out = chains["out"]
+        if out.get("type") != "filter" or out.get("hook") != "output" or "hook" in chains["vm"]:
+            return False
+        rules = [r["rule"] for r in items if "rule" in r]
+        out_rules = [r.get("expr") or [] for r in rules if r.get("chain") == "out"]
+        vm_rules = [r.get("expr") or [] for r in rules if r.get("chain") == "vm"]
+        if len(out_rules) + len(vm_rules) != len(rules) or len(out_rules) != 1:
+            return False
+        ex = out_rules[0]
+        if (len(ex) != 2 or _eq(ex[0]) != ({"meta": {"key": "skuid"}}, int(vm_uid)) or isinstance(_eq(ex[0])[1], bool)
+                or ex[1] != {"jump": {"target": "vm"}}):
+            return False
+        i = 0
+        while i < len(vm_rules) and vm_rules[i] and vm_rules[i][-1] == {"accept": None}:
+            if not _dns_accept_ok(vm_rules[i][:-1], res):
+                return False
+            i += 1
+        drops = vm_rules[i:]
+        if len(drops) != 2:
+            return False
+        cov = {}
+        for proto, version, ex in (("ip", 4, drops[0]), ("ip6", 6, drops[1])):
+            lr = _eq(ex[0]) if len(ex) == 2 else None
+            if not lr or ex[1] != {"drop": None} or not _payload(lr[0], proto, "daddr"):
+                return False
+            cov[proto] = _nft_elems(lr[1], version)
+        b4, b6 = block_sets(extra)
+        return all(_covered(cov["ip"], n) for n in b4) and all(_covered(cov["ip6"], n) for n in b6)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return False
+
+
+def drop_prefix(ids, kvm_gid=None):
+    """setpriv argv that becomes the VM user with only /dev/kvm's group and no capabilities (also used by the key check)."""
+    uid, gid = ids
+    return ["setpriv", "--reuid=%d" % uid, "--regid=%d" % gid, "--groups=%d" % (kvm_gid if kvm_gid is not None else gid),
+            "--bounding-set=-all", "--inh-caps=-all", "--no-new-privs"]
+
+
+def _blockdev(node):
+    return ["-blockdev", json.dumps(node, separators=(",", ":"))]
+
+
+def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MAC):
+    """qemu argv for one VM, wrapped by setpriv when root: the VM user with the /dev/kvm group, no capabilities.
+
+    Every file reaches qemu as an fd the root agent opened (`-add-fd`, /dev/fdset/N), never as a path: fds = {"base": the
+    verified base image (read-only; None for an image build), "disk": the overlay (or the image being built), "seed": the
+    seed ISO, "serial": the serial log}. The overlay's backing is the explicit "base" node, so the backing name written in
+    the overlay is never opened either. Disk errors (a full tmpfs) are reported to the guest instead of pausing the VM.
+    No host shares (no virtfs/9p), no USB, no display; user-mode networking only."""
+    cmd = drop_prefix(ids, kvm_gid) if ids is not None else []
+    cmd += [cfg.qemu, "-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host",
+            "-smp", str(cpus or cfg.vm_cpus), "-m", "%dG" % (mem_gb or cfg.vm_mem_gb),
+            "-nodefaults", "-no-user-config", "-display", "none", "-monitor", "none", "-no-reboot"]
+    for name in ("base", "disk", "seed", "serial"):
+        if fds.get(name) is not None:
+            cmd += ["-add-fd", "fd=%d,set=%d,opaque=%s" % (fds[name], FDSET[name], name)]
+    backing = None
+    if fds.get("base") is not None:
+        cmd += _blockdev({"driver": "file", "node-name": "basefile", "filename": "/dev/fdset/%d" % FDSET["base"],
+                          "read-only": True})
+        cmd += _blockdev({"driver": "qcow2", "node-name": "base", "file": "basefile", "read-only": True, "backing": None})
+        backing = "base"
+    cmd += _blockdev({"driver": "file", "node-name": "rootfile", "filename": "/dev/fdset/%d" % FDSET["disk"],
+                      "discard": "unmap"})
+    cmd += _blockdev({"driver": "qcow2", "node-name": "root", "file": "rootfile", "backing": backing, "discard": "unmap"})
+    cmd += ["-device", "virtio-blk-pci,drive=root,bootindex=0,werror=report,rerror=report"]
+    cmd += _blockdev({"driver": "file", "node-name": "seedfile", "filename": "/dev/fdset/%d" % FDSET["seed"],
+                      "read-only": True})
+    cmd += _blockdev({"driver": "raw", "node-name": "seed", "file": "seedfile", "read-only": True})
+    cmd += ["-device", "virtio-blk-pci,drive=seed,serial=cijob",
+            "-chardev", "file,id=ser0,path=/dev/fdset/%d" % FDSET["serial"], "-serial", "chardev:ser0",
+            "-netdev", "user,id=n0,ipv6=off", "-device", "virtio-net-pci,netdev=n0,mac=%s" % mac,
+            "-object", "rng-random,id=rng0,filename=/dev/urandom", "-device", "virtio-rng-pci,rng=rng0"]
+    if cfg.sandbox_flag and cfg.sandbox_flag != "off":
+        cmd += ["-sandbox", cfg.sandbox_flag]
+    return cmd
+
+
+def seed_files(jit, instance, repo=""):
+    """Files of the NoCloud seed ISO. The JIT config is in `jit` only; `expect` names the repo the VM was booted for (not
+    secret; the guest's job-started hook refuses any other repo, a fork's code and pull_request_target). user-data is empty
+    (the base image's own unit reads `jit`, cloud-init is disabled in the base image)."""
+    return {"meta-data": "instance-id: %s\nlocal-hostname: ci\n" % instance, "user-data": "#cloud-config\n{}\n",
+            "jit": jit, "expect": json.dumps({"repo": repo})}
+
+
+def container_cpus(read=None):
+    """CPUs the container may use (cgroup v2 cpu.max), else the host count."""
+    read = read or (lambda p: open(p).read())
+    try:
+        quota, period = read("/sys/fs/cgroup/cpu.max").split()[:2]
+        if quota != "max":
+            return max(1.0, int(quota) / int(period))
+    except (OSError, ValueError, IndexError):
+        pass
+    return float(os.cpu_count() or 1)
+
+
+def container_mem_gb(read=None):
+    read = read or (lambda p: open(p).read())
+    try:
+        v = read("/sys/fs/cgroup/memory.max").strip()
+        if v != "max":
+            return int(v) / (1 << 30)
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1 << 30)
+    except (ValueError, OSError):
+        return 16.0
+
+
+def slots_for(concurrency, cpus, mem_gb, vm_cpus, vm_mem_gb):
+    """How many of the agent's job slots one VM occupies: its share of the container's CPUs or memory, whichever is
+    larger, rounded up (a slot is 1/concurrency of the container). 0 slots is never returned."""
+    by_cpu = math.ceil(vm_cpus * concurrency / max(cpus, 1e-9))
+    by_mem = math.ceil(vm_mem_gb * concurrency / max(mem_gb, 1e-9))
+    return max(1, by_cpu, by_mem)
+
+
+# ---------------------------------------------------------------------------------------------- guest files
+HOOK_JOB_STARTED = r'''#!/bin/bash
+# Second layer behind the host poller. This VM was booted for one repo (/opt/ci/expect, from the seed). GitHub may hand the
+# runner ANY queued job of that repo whose labels it covers (a JIT runner is not bound to one job), which is fine; but a
+# workflow_run, a pull_request_target run or a pull request from a fork never executes here. Fails closed: no expect = refuse.
+python3 - <<'PY'
+import json, os, sys
+ev = os.environ.get("GITHUB_EVENT_NAME", "")
+repo = (os.environ.get("GITHUB_REPOSITORY") or "").lower()
+if ev in ("pull_request_target", "workflow_run"):
+    sys.exit("refused: event %s is never run here" % ev)
+try:
+    want = json.load(open(os.environ.get("CI_EXPECT_FILE") or "/opt/ci/expect"))
+except Exception:
+    sys.exit("refused: no expected run recorded for this VM")
+if not repo or (want.get("repo") or "").lower() != repo:
+    sys.exit("refused: this VM was booted for another repository")
+try:
+    d = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+except Exception:
+    d = {}
+head = None
+if ev in ("pull_request", "pull_request_review", "pull_request_review_comment"):
+    head = ((d.get("pull_request") or {}).get("head") or {}).get("repo") or {}
+if head is not None and (head.get("full_name") or "").lower() != repo:
+    sys.exit("refused: head repository is not %s" % repo)
+PY
+'''
+
+GUEST_RUN_JOB = r'''#!/bin/bash
+# Runs once per VM: grow the root file system to the overlay's size, read the JIT config from the seed disk, run the one
+# job, power off.
+ROOT=$(findmnt -n -o SOURCE /)
+PART=$(cat "/sys/class/block/$(basename "$ROOT")/partition" 2>/dev/null)
+DISK=$(lsblk -no PKNAME "$ROOT" 2>/dev/null | head -n1)
+if [ -n "$PART" ] && [ -n "$DISK" ]; then
+  growpart "/dev/$DISK" "$PART" >/dev/null 2>&1
+  resize2fs "$ROOT" >/dev/null 2>&1
+fi
+mkdir -p /mnt/seed
+if ! mount -o ro -L cidata /mnt/seed 2>/dev/null; then mount -o ro /dev/vdb /mnt/seed 2>/dev/null; fi
+if [ -r /mnt/seed/jit ]; then
+  JIT=$(cat /mnt/seed/jit)
+  [ -r /mnt/seed/expect ] && install -m 0444 -o root /mnt/seed/expect /opt/ci/expect
+  # A host-made seed may carry selftest.sh (agent.py ci-check, live tests): it runs instead of the runner. Real job seeds never do.
+  [ -r /mnt/seed/selftest.sh ] && cp /mnt/seed/selftest.sh /tmp/selftest.sh
+  umount /mnt/seed 2>/dev/null
+  echo "CI-JOB-START" > /dev/ttyS0
+  if [ -r /tmp/selftest.sh ]; then
+    runuser -u runner -- bash /tmp/selftest.sh > /dev/ttyS0 2>&1
+    echo "CI-JOB-END rc=$?" > /dev/ttyS0
+    systemctl poweroff --no-block
+    exit 0
+  fi
+  cd /opt/actions-runner && runuser -u runner -- env HOME=/home/runner USER=runner ./run.sh --jitconfig "$JIT"
+  echo "CI-JOB-END rc=$?" > /dev/ttyS0
+else
+  echo "CI-NO-SEED" > /dev/ttyS0
+fi
+systemctl poweroff --no-block
+'''
+
+GUEST_UNIT = '''[Unit]
+Description=CI job runner (one job, then power off)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/ci/run-job.sh
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+GUEST_BUILD = '''#!/bin/bash
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+fpr=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '/^fpr:/ {print $10; exit}')
+[ "$fpr" = "%(docker_fpr)s" ] || { echo "docker key fingerprint mismatch: $fpr"; exit 1; }
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \\
+  > /etc/apt/sources.list.d/docker.list
+apt-get update
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+id runner >/dev/null 2>&1 || useradd -m -s /bin/bash -G docker runner
+usermod -aG docker runner
+echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-runner
+mkdir -p /opt/actions-runner
+cd /opt/actions-runner
+curl -fsSL -o runner.tgz "https://github.com/actions/runner/releases/download/v%(rver)s/actions-runner-linux-x64-%(rver)s.tar.gz"
+echo "%(rsha)s  runner.tgz" | sha256sum -c -
+tar xzf runner.tgz && rm runner.tgz
+./bin/installdependencies.sh
+chown -R runner:runner /opt/actions-runner
+%(hook_step)ssystemctl enable docker ci-job.service
+systemctl mask apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service snapd.service snapd.socket || true
+rm -f /etc/netplan/50-cloud-init.yaml
+touch /etc/cloud/cloud-init.disabled
+echo "%(marker)s" > /dev/ttyS0
+'''
+# Installs the job-started hook and checks it (CI_ROOT is a test-only prefix). The build prints its OK marker only after this
+# passes, so an image without an executable hook that the runner is told to run is never published.
+GUEST_HOOK_STEP = r'''R="${CI_ROOT:-}"
+mkdir -p "$R/opt/actions-runner"
+echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/ci/job-started.sh" > "$R/opt/actions-runner/.env"
+chmod 0755 "$R/opt/ci/job-started.sh" "$R/opt/ci/run-job.sh"
+[ -x "$R/opt/ci/job-started.sh" ] || { echo "hook missing or not executable"; exit 1; }
+grep -qx "ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/ci/job-started.sh" "$R/opt/actions-runner/.env" || { echo "hook not wired"; exit 1; }
+'''
+BUILD_MARKER = "CI-BUILD-OK"
+NETPLAN = 'network:\n  version: 2\n  ethernets:\n    nic:\n      match:\n        name: "en*"\n      dhcp4: true\n'
+
+
+def build_user_data(rver, rsha):
+    def indent(text):
+        return "\n".join("      " + ln if ln else "" for ln in text.splitlines())
+    script = GUEST_BUILD % {"docker_fpr": DOCKER_KEY_FPR, "rver": rver, "rsha": rsha, "marker": BUILD_MARKER,
+                            "hook_step": GUEST_HOOK_STEP}
+    files = [("/opt/ci/build.sh", "0755", script), ("/opt/ci/job-started.sh", "0755", HOOK_JOB_STARTED),
+             ("/opt/ci/run-job.sh", "0755", GUEST_RUN_JOB), ("/etc/systemd/system/ci-job.service", "0644", GUEST_UNIT),
+             ("/etc/netplan/60-ci.yaml", "0600", NETPLAN)]
+    out = ["#cloud-config", "package_update: true", "packages: [ca-certificates, curl, gnupg, python3, git, jq, unzip]",
+           "write_files:"]
+    for path, mode, content in files:
+        out += ["  - path: %s" % path, "    permissions: '%s'" % mode, "    content: |", indent(content)]
+    out += ["runcmd:", "  - [bash, /opt/ci/build.sh]", "power_state:", "  mode: poweroff", "  timeout: 30", "  condition: true"]
+    return "\n".join(out) + "\n"
+
+
+def image_stale(meta, now, runner_age_s=None):
+    """meta: the sidecar of the newest image. Stale when built over a week ago, or its runner version trails the
+    latest release by more than 21 days (runner_age_s: how much older it is, or None when unknown)."""
+    if not meta:
+        return True
+    if now - float(meta.get("built") or 0) > IMAGE_MAX_AGE_S:
+        return True
+    return runner_age_s is not None and runner_age_s > RUNNER_STALE_S
+
+
+# ------------------------------------------------------------------------------------------------- host ops
+class NetRulesError(Exception):
+    """str() is a fixed first line (it may reach the public feed); the detail (nft's own words, which can name the
+    resolver addresses) is on the following line only."""
+
+    def __init__(self, what, detail=""):
+        Exception.__init__(self, what + ("\n" + detail if detail else ""))
+        self.what, self.detail = what, detail
+
+
+class Host:
+    """Everything that touches the machine (processes, nft, files); tests replace it."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.root = os.geteuid() == 0
+
+    def ids(self):
+        pw = pwd.getpwnam(self.cfg.vm_user)
+        return pw.pw_uid, pw.pw_gid
+
+    def run(self, argv, **kw):
+        return subprocess.run(argv, capture_output=True, text=True, **kw)
+
+    def popen(self, argv, stderr_path, env=None, pass_fds=()):
+        """Start argv in its own session; only `pass_fds` (the VM's disk, seed and serial fds) are inherited."""
+        err = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                    env=env if env is not None else {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"},
+                                    start_new_session=True, close_fds=True, pass_fds=tuple(pass_fds))
+        finally:
+            os.close(err)
+
+    def kvm_gid(self):
+        try:
+            return os.stat("/dev/kvm").st_gid
+        except OSError:
+            return None
+
+    def resolvers(self):
+        out = []
+        try:
+            for ln in open("/etc/resolv.conf"):
+                p = ln.split()
+                if len(p) >= 2 and p[0] == "nameserver":
+                    try:
+                        out.append(ipaddress.ip_address(p[1].split("%")[0]))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        return out
+
+    def free_bytes(self, path):
+        try:
+            st = os.statvfs(path)
+            return st.f_bavail * st.f_frsize
+        except OSError:
+            return 0
+
+    def used_bytes(self, path):
+        """Bytes a file really occupies (a qcow2 overlay is sparse until the guest writes)."""
+        try:
+            return os.lstat(path).st_blocks * 512
+        except OSError:
+            return 0
+
+    def block_extra(self):
+        """CPU_RUNNER_CI_BLOCK_EXTRA as networks; host names are resolved now (fail closed: NetRulesError)."""
+        out = []
+        for item in self.cfg.block_extra:
+            try:
+                out.append(ipaddress.ip_network(item, strict=False))
+                continue
+            except ValueError:
+                pass
+            try:
+                infos = socket.getaddrinfo(item, None, proto=socket.IPPROTO_TCP)
+            except (OSError, UnicodeError) as e:
+                raise NetRulesError("an extra blocked host does not resolve", "%s: %s" % (item, type(e).__name__))
+            addrs = {ipaddress.ip_address(i[4][0].split("%")[0]) for i in infos}
+            if not addrs:
+                raise NetRulesError("an extra blocked host does not resolve", item)
+            out += [ipaddress.ip_network(a) for a in sorted(addrs, key=lambda a: (a.version, int(a)))]
+        return out
+
+    def iso_tool(self):
+        for t in ("genisoimage", "mkisofs"):
+            if shutil.which(t):
+                return [t, "-quiet", "-output", "{out}", "-volid", "cidata", "-joliet", "-rock", "{src}"]
+        if shutil.which("xorriso"):
+            return ["xorriso", "-as", "mkisofs", "-quiet", "-o", "{out}", "-V", "cidata", "-J", "-r", "{src}"]
+        return None
+
+    def build_iso(self, src_dir, out):
+        tool = self.iso_tool()
+        if not tool:
+            raise RuntimeError("no ISO tool (genisoimage, mkisofs or xorriso) in the image")
+        argv = [a.replace("{out}", out).replace("{src}", src_dir) for a in tool]
+        r = self.run(argv, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("seed ISO build failed: " + scrub(r.stderr[-200:]))
+
+    def install_rules(self, vm_uid):
+        """Install and read back the LAN block for the VM user's uid; NetRulesError when anything is off (fail closed)."""
+        if not shutil.which("nft"):
+            raise NetRulesError("nft is not installed")
+        resolvers, extra = self.resolvers(), self.block_extra()
+        script = nft_ruleset(vm_uid, resolvers, extra)
+        try:
+            r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                raise NetRulesError("nft refused the rules", scrub(r.stderr.strip()[-200:], 200))
+            v = subprocess.run(["nft", "-j", "list", "table", "inet", NFT_TABLE], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise NetRulesError("nft could not run", type(e).__name__)
+        if v.returncode != 0 or not nft_listing_ok(v.stdout, vm_uid, resolvers, extra):
+            raise NetRulesError("the installed rules do not read back as expected")
+
+    def stray_vm_pids(self, uid):
+        out = []
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            try:
+                with open("/proc/%s/status" % p) as f:
+                    st = f.read()
+                m = re.search(r"^Uid:\s+(\d+)", st, re.M)
+                with open("/proc/%s/comm" % p) as f:
+                    comm = f.read().strip()
+            except OSError:
+                continue
+            if m and int(m.group(1)) == uid and comm.startswith("qemu-system"):
+                out.append(int(p))
+        return out
+
+
+# ----------------------------------------------------------------------------------------------- images
+# The images sit on an owner-set array share (possibly exported over SMB/NFS) that other users may be able to write: its
+# integrity must not depend on who can write it. So:
+#   * the agent only uses a folder there that it created itself (root-owned, 0700); a folder at that name that is not
+#     root-owned or that others may write is never chowned into shape: it is left alone and a fresh folder is made under a
+#     new name (recorded in the root-only manifest);
+#   * every file is opened relative to that folder's fd, without following symlinks;
+#   * the sha256 manifest lives in the agent's root-only state dir; an image is hashed through an fd and THAT fd is handed to
+#     qemu (-add-fd), so qemu never opens the image by path and a file swapped in after the check is never read;
+#   * a build happens in a root-only staging folder on /run/ci; its hash is taken from the fd it was written to, then it is
+#     copied into the folder by fd and renamed into place there.
+class ImageError(Exception):
+    pass
+
+
+def trusted_uids():
+    return {0} if os.geteuid() == 0 else {0, os.geteuid()}
+
+
+def open_nofollow(path, want_dir, owner_ok=None, mode_forbid=0o022):
+    """Open `path` component by component with O_NOFOLLOW (a symlink anywhere on the way is an error). The LAST component
+    must be owned by a trusted uid and not have `mode_forbid` bits set. Returns an fd."""
+    if not os.path.isabs(path):
+        raise ImageError("not an absolute path: %s" % path)
+    parts = [p for p in path.split("/") if p]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for n, name in enumerate(parts):
+            last = n == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_DIRECTORY if (not last or want_dir) else 0)
+            try:
+                nfd = os.open(name, flags, dir_fd=fd)
+            except OSError as e:
+                raise ImageError("%s: %s" % (path, os.strerror(e.errno or 0)))
+            os.close(fd)
+            fd = nfd
+        st = os.fstat(fd)
+        if want_dir != stat_isdir(st):
+            raise ImageError("%s: not a %s" % (path, "directory" if want_dir else "regular file"))
+        if not want_dir and not stat_isreg(st):
+            raise ImageError("%s: not a regular file" % path)
+        if owner_ok != "any" and st.st_uid not in (owner_ok or trusted_uids()):
+            raise ImageError("%s: owned by uid %d" % (path, st.st_uid))
+        if st.st_mode & mode_forbid:
+            raise ImageError("%s: mode %o lets group/other write" % (path, st.st_mode & 0o7777))
+        out, fd = fd, None
+        return out
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def stat_isdir(st):
+    return stat.S_ISDIR(st.st_mode)
+
+
+def stat_isreg(st):
+    return stat.S_ISREG(st.st_mode)
+
+
+_MANIFEST_LOCK = threading.RLock()        # one writer of manifest.json per process (ci.lock covers other processes)
+
+
+def _state_json(cfg, name, log=None):
+    """The JSON object in state file `name`, or {} when it is missing, not an object or cannot be read or parsed at all
+    (junk such as 1e999, a 400-digit number or nesting 100k deep included: CI must never stop the runner over its own
+    state). `log`: one line (file and error type only) for anything but a missing file."""
+    try:
+        fd = open_nofollow(os.path.join(cfg.state_dir, name), False, mode_forbid=0o077)
+        with os.fdopen(fd) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception as e:
+        cause = e if isinstance(e, OSError) else e.__context__      # open_nofollow wraps the OSError in an ImageError
+        if log is not None and not (isinstance(cause, OSError) and cause.errno == errno.ENOENT):
+            log("ci_state_unreadable", file=name, error=type(e).__name__, hint="treated as empty")
+        return {}
+
+
+def _write_state_json(cfg, name, doc):
+    """Write state file `name` atomically: a fresh temp file (O_EXCL|O_NOFOLLOW, so a link or file planted at the temp
+    name is never written through) renamed over the old one, which stays whole if anything fails before the rename."""
+    os.makedirs(cfg.state_dir, mode=0o700, exist_ok=True)
+    if os.geteuid() == 0:
+        os.chmod(cfg.state_dir, 0o700)
+    path = os.path.join(cfg.state_dir, name)
+    tmp = path + ".tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except FileExistsError:                     # left by a crash, or planted: removed (a link itself, never its target)
+        os.unlink(tmp)
+        fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def manifest_dir(cfg):
+    """Name of the agent's own folder on the images share (recorded in the root-only manifest)."""
+    n = _state_json(cfg, os.path.basename(cfg.manifest)).get("dir")
+    return n if isinstance(n, str) and IMG_DIR_RE.fullmatch(n) else IMG_SUBDIR
+
+
+def read_manifest(cfg):
+    """{image file name: {sha256, size, stamp, built, ...}} from the root-only state dir; {} when absent or unreadable."""
+    d = _state_json(cfg, os.path.basename(cfg.manifest)).get("images")
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(v, dict) and IMG_NAME_RE.fullmatch(k)}
+
+
+def write_manifest(cfg, images, dirname=None):
+    with _MANIFEST_LOCK:
+        _write_state_json(cfg, os.path.basename(cfg.manifest),
+                          {"dir": dirname if dirname is not None else manifest_dir(cfg), "images": images})
+
+
+def share_root_warning(cfg):
+    """One line of advice when the images share root lets group/other write (fd passing makes that a denial-of-service
+    risk only: another user can rename the agent's folder away, never swap an image under a check)."""
+    try:
+        st = os.stat(cfg.img_root)
+    except OSError:
+        return None
+    if st.st_mode & 0o022:
+        return ("the images share %s is writable by group/other (mode %o, owner uid %d): another user could rename the "
+                "agent's folder away and stop CI until a new one is made. The owner should run, on the host folder mounted at "
+                "%s: chown root:root <folder> && chmod 0755 <folder>" % (cfg.img_root, st.st_mode & 0o7777, st.st_uid,
+                                                                          cfg.img_root))
+    return None
+
+
+def _trusted_dir(st):
+    return stat_isdir(st) and st.st_uid in trusted_uids() and not st.st_mode & 0o022
+
+
+def _openat_dir(dfd, name):
+    """fd of directory `name` inside dfd (no symlink followed), None when nothing is there; ImageError for anything else."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ImageError("%s is not a directory (%s)" % (name, os.strerror(e.errno or 0)))
+
+
+def _make_own_dir(rfd, name):
+    """mkdir `name` (0700) in the share root and open it; it must then be ours (a swap in between is refused)."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=rfd)
+    except OSError as e:
+        raise ImageError("cannot create %s on the images share: %s" % (name, os.strerror(e.errno or 0)))
+    fd = _openat_dir(rfd, name)
+    if fd is None:
+        raise ImageError("%s vanished right after it was created" % name)
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or not _trusted_dir(st):
+        os.close(fd)
+        raise ImageError("%s was replaced right after it was created" % name)
+    return fd
+
+
+def _forget_old_dir(rfd, name, images):
+    """Best effort: delete the images this agent recorded in a folder it no longer trusts (by fd, no symlink followed; the
+    folder itself and anything else in it are left to the owner)."""
+    try:
+        fd = _openat_dir(rfd, name)
+    except ImageError:
+        return
+    if fd is None:
+        return
+    try:
+        for n in images:
+            try:
+                os.unlink(n, dir_fd=fd)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def open_img_dir(cfg, log=None, create=True):
+    """fd of the agent's own folder on the images share, which it created itself and nobody else may write.
+
+    Missing: made (when `create`). Present but not trusted (not root-owned, group/other writable, a symlink or not a folder,
+    e.g. after the array's permission reset or a swap by another share user): never chowned into shape; with `create` a
+    fresh folder is made under a new name and recorded in the manifest (the old images are dropped), else ImageError.
+    ImageError also when the share is missing or nothing safe can be made (the CI lane is then refused)."""
+    root = cfg.img_root
+    try:
+        rfd = open_nofollow(root, True, owner_ok="any", mode_forbid=0)
+    except ImageError as e:
+        raise ImageError("images share %s is not mounted (%s)" % (root, e))
+    try:
+        with _MANIFEST_LOCK:
+            name = manifest_dir(cfg)
+            why = None
+            try:
+                fd = _openat_dir(rfd, name)
+            except ImageError as e:
+                fd, why = None, str(e)
+            if fd is not None:
+                st = os.fstat(fd)
+                if _trusted_dir(st):
+                    return fd
+                os.close(fd)
+                why = "owned by uid %d, mode %o" % (st.st_uid, st.st_mode & 0o7777)
+            if why is None:                                   # nothing there yet: make it under the recorded name
+                if not create:
+                    raise ImageError("%s does not exist yet" % os.path.join(root, name))
+                fd = _make_own_dir(rfd, name)
+                if read_manifest(cfg):
+                    write_manifest(cfg, {}, name)             # its images went with the old folder
+                return fd
+            if not create:
+                raise ImageError("%s is not trusted (%s)" % (os.path.join(root, name), why))
+            new = "%s-%s" % (IMG_SUBDIR, secrets.token_hex(4))
+            fd = _make_own_dir(rfd, new)
+            old = read_manifest(cfg)
+            write_manifest(cfg, {}, new)
+            _forget_old_dir(rfd, name, old)
+            if log:
+                log("ci_image_dir_replaced", old=name, new=new, reason=why,
+                    hint="the agent's images folder was changed by someone else; it is left alone (the owner may delete it) "
+                         "and the images are rebuilt in the new folder")
+            return fd
+    finally:
+        os.close(rfd)
+
+
+def _images_at(cfg, dfd, all_entries=False):
+    """[(stamp, name, meta)] newest first: the images the manifest names that exist in the folder (nothing is believed yet).
+    all_entries: every manifest entry, present or not (the caller's open tells a missing file from a broken one)."""
+    out = []
+    for name, meta in read_manifest(cfg).items():
+        if not all_entries:
+            try:
+                os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                continue
+        out.append((str(meta.get("stamp") or name[5:21]), name, meta))
+    return sorted(out, key=lambda x: x[0], reverse=True)
+
+
+def list_images(cfg):
+    """[(stamp, path, meta)] newest first (the path is for messages only; nothing is opened by it)."""
+    try:
+        dfd = open_img_dir(cfg, create=False)
+    except ImageError:
+        return []
+    try:
+        base = os.path.join(cfg.img_root, manifest_dir(cfg))
+        return [(st, os.path.join(base, n), m) for st, n, m in _images_at(cfg, dfd)]
+    finally:
+        os.close(dfd)
+
+
+def drop_image(cfg, dfd, name):
+    """Forget an image (manifest entry) and delete it from the folder (by fd)."""
+    with _MANIFEST_LOCK:
+        man = read_manifest(cfg)
+        if man.pop(name, None) is not None:
+            write_manifest(cfg, man)
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except OSError:
+        pass
+
+
+def prune_images(cfg, keep=IMAGE_KEEP):
+    """Keep the newest `keep` manifest entries; delete the rest by fd and forget them. An entry among the newest whose file
+    is missing just now (the Unraid mover) is kept: only the GONE_TICKS rule of the service forgets a missing file."""
+    with _MANIFEST_LOCK:
+        dfd = open_img_dir(cfg, create=False)
+        try:
+            man = read_manifest(cfg)
+            entries = _images_at(cfg, dfd, all_entries=True)
+            keep_names = {n for _, n, _ in entries[:keep]}
+            for name in list(man):
+                if name not in keep_names:
+                    man.pop(name)
+                    try:
+                        os.unlink(name, dir_fd=dfd)
+                    except OSError:
+                        pass
+            write_manifest(cfg, man)
+        finally:
+            os.close(dfd)
+
+
+def hash_fd(fd):
+    h = hashlib.sha256()
+    off = 0
+    while True:
+        chunk = os.pread(fd, 8 << 20, off)
+        if not chunk:
+            return h.hexdigest()
+        h.update(chunk)
+        off += len(chunk)
+
+
+def qcow2_vsize(fd):
+    head = os.pread(fd, 32, 0)
+    if len(head) < 32 or head[:4] != b"QFI\xfb":
+        raise ImageError("not a qcow2 image")
+    return int.from_bytes(head[24:32], "big")
+
+
+class ImageTransient(ImageError):
+    """The image could not be checked right now (EMFILE, EIO, ENOENT while the Unraid mover relocates it ...). That says
+    nothing about its integrity: the image and its manifest entry stay, the launch is refused uncounted and retried.
+    `gone`: the file was not there (ENOENT)."""
+
+    def __init__(self, msg, gone=False):
+        super().__init__(msg)
+        self.gone = gone
+
+
+class ImageHandle:
+    """A verified base image: the open read-only fd that was hashed (and is handed to qemu), its name, manifest entry and
+    virtual size. close() is idempotent."""
+
+    def __init__(self, fd, name, meta, vsize):
+        self.fd, self.name, self.meta, self.vsize = fd, name, meta, vsize
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+_HASH_CACHE = {}
+_HASH_LOCK = threading.Lock()
+
+
+def verify_image(dfd, name, meta):
+    """Open image `name` in the agent's folder (fd `dfd`) without following links, require a root-owned regular file nobody
+    else may write, and check its sha256 against the manifest entry `meta` (cached while device, inode, size, mtime and
+    ctime are unchanged). -> ImageHandle holding that fd. ImageError (one line) when an integrity check fails (not a
+    regular file, wrong owner, writable by others, wrong size, hash differs); ImageTransient (an ImageError) for any
+    other OSError on the open or the read: that says nothing about the image."""
+    if not IMG_NAME_RE.fullmatch(str(name)):
+        raise ImageError("%r is not an image name" % (name,))
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):            # a link or something else planted at the name
+            raise ImageError("%s: %s" % (name, os.strerror(e.errno)))
+        raise ImageTransient("%s: %s" % (name, os.strerror(e.errno or 0)), gone=e.errno == errno.ENOENT)
+    try:
+        st = os.fstat(fd)
+        if not stat_isreg(st):
+            raise ImageError("%s: not a regular file" % name)
+        if st.st_uid not in trusted_uids():
+            raise ImageError("%s: owned by uid %d" % (name, st.st_uid))
+        if st.st_mode & 0o022:
+            raise ImageError("%s: mode %o lets group/other write" % (name, st.st_mode & 0o7777))
+        want = meta.get("sha256")
+        if not want or st.st_size != meta.get("size"):
+            raise ImageError("%s: size or hash not in the manifest" % name)
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        with _HASH_LOCK:
+            hit = _HASH_CACHE.get(name) == (key, want)
+        if not hit:
+            got = hash_fd(fd)
+            if got != want:
+                with _HASH_LOCK:
+                    _HASH_CACHE.pop(name, None)
+                raise ImageError("%s: sha256 differs from the manifest" % name)
+            st2 = os.fstat(fd)
+            if (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns) == key:
+                with _HASH_LOCK:
+                    _HASH_CACHE[name] = (key, want)
+        out = ImageHandle(fd, name, meta, qcow2_vsize(fd))
+        fd = None
+        return out
+    except OSError as e:                                       # EIO and the like while reading: not an integrity failure
+        raise ImageTransient("%s: %s" % (name, os.strerror(e.errno or 0)))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def publish_image(cfg, src_fd, name, log=None):
+    """Copy a finished image (src_fd, in the root-only staging folder) into the agent's folder on the share: a fresh
+    O_EXCL temp file there (by dir fd, no symlink followed), fsync, rename into place by dir fd. -> (sha256, size, folder
+    name) of the bytes written (hashed as they were read from src_fd: the manifest is recorded from this)."""
+    with _MANIFEST_LOCK:
+        dfd = open_img_dir(cfg, log)
+        dirname = manifest_dir(cfg)
+    tmp = ".tmp-%s-%s" % (name, secrets.token_hex(4))
+    try:
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        h, size = hashlib.sha256(), 0
+        try:
+            while True:
+                chunk = os.pread(src_fd, 8 << 20, size)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(out, view):]
+                size += len(chunk)
+            os.fsync(out)
+        finally:
+            os.close(out)
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp = None
+        try:
+            os.fsync(dfd)
+        except OSError:
+            pass
+        return h.hexdigest(), size, dirname
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+        os.close(dfd)
+
+
+def sweep_img_dir(cfg):
+    """Remove the agent's own half-copied temp files from its images folder (by fd). -> names removed."""
+    try:
+        dfd = open_img_dir(cfg, create=False)
+    except ImageError:
+        return []
+    gone = []
+    try:
+        for n in os.listdir(dfd):
+            if n.startswith(".tmp-base-"):
+                try:
+                    os.unlink(n, dir_fd=dfd)
+                    gone.append(n)
+                except OSError:
+                    pass
+    finally:
+        os.close(dfd)
+    return gone
+
+
+# ---- the CI lock and the build request of `agent.py ci-image` ------------------------------------------------------
+def take_lock(cfg):
+    """The CI lock (state dir, flock): one holder at a time boots VMs, builds images and rewrites the manifest. -> fd (keep
+    it open while holding the lock) or None when another process holds it."""
+    os.makedirs(cfg.state_dir, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(cfg.state_dir, "ci.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def request_build(cfg):
+    """Ask the running agent (the lock holder) to build an image now. -> request id (watch build_status)."""
+    rid = secrets.token_hex(8)
+    _write_state_json(cfg, "build-request.json", {"id": rid})
+    return rid
+
+
+def take_build_request(cfg):
+    d = _state_json(cfg, "build-request.json")
+    if not d:
+        return None
+    try:
+        os.unlink(os.path.join(cfg.state_dir, "build-request.json"))
+    except OSError:
+        pass
+    rid = d.get("id")
+    return rid if isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{16}", rid) else None
+
+
+def build_status(cfg):
+    return _state_json(cfg, "build-status.json")
+
+
+def set_build_status(cfg, rid, state, **kw):
+    try:
+        _write_state_json(cfg, "build-status.json", dict(id=rid, state=state, **kw))
+    except OSError:
+        pass
+
+
+def tail_lines(path, n=40):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 16384))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return "\n".join(data.splitlines()[-n:])
+
+
+class Once:
+    """Calls fn on the first call only (thread-safe): a launch's slots are released exactly once, by its VM thread or by
+    the launch undo, whichever gets there first. -> True when this call ran fn."""
+
+    def __init__(self, fn):
+        self._fn, self._lock, self.done = fn, threading.Lock(), False
+
+    def __call__(self):
+        with self._lock:
+            if self.done:
+                return False
+            self.done = True
+        self._fn()
+        return True
+
+
+class CiBusy(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------------------------- one VM run
+def _open_for_qemu(path, write=False):
+    """Open a file the root agent just made in its own root-only job folder, for handing to qemu as an fd; 0600 root."""
+    fd = os.open(path, (os.O_RDWR if write else os.O_RDONLY) | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_serial(path):
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+
+
+def _close_all(fds):
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def tmp_problem(cfg):
+    """None when cfg.tmp (/run/ci) is a directory owned by a trusted uid that nobody else can enter, else one line saying
+    why not. The job user must not be able to create or swap names there: the tmpfs needs mode=0700 (see CI.md)."""
+    try:
+        fd = os.open(cfg.tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        return "%s: %s" % (cfg.tmp, os.strerror(e.errno or 0))
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if st.st_uid not in trusted_uids():
+        return "%s is owned by uid %d" % (cfg.tmp, st.st_uid)
+    if st.st_mode & 0o077:
+        return "%s has mode %o: group/other bits are set" % (cfg.tmp, st.st_mode & 0o7777)
+    return None
+
+
+def make_private_dir(root, base, log=None):
+    """Create folder `base` (0700) in `root` with mkdir and no exist_ok: a name that is already taken is refused (never
+    adopted) and a fresh `base-<hex8>` is used. -> (path, fd): the fd of the folder made here, checked by fstat, with which
+    (and only which) it is removed again."""
+    for i in range(8):
+        name = base if i == 0 else "%s-%s" % (base, secrets.token_hex(4))
+        path = os.path.join(root, name)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            if log:
+                log("ci_dir_name_taken", name=name, hint="not made by this run: left alone, a fresh name is used")
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        st = os.fstat(fd)
+        if st.st_uid not in trusted_uids() or st.st_mode & 0o077:
+            os.close(fd)
+            raise RuntimeError("%s was replaced right after it was made" % path)
+        return path, fd
+    raise RuntimeError("no free folder name %s-* under %s" % (base, root))
+
+
+def write_seed_dir(dfd, name, files):
+    """Make folder `name` (0700, never adopted) in the folder open as dfd and write `files` ({name: text}) into it, all by
+    fd: nothing is created by path."""
+    os.mkdir(name, 0o700, dir_fd=dfd)
+    sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    try:
+        for fname, content in files.items():
+            fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sfd)
+            with os.fdopen(fd, "w") as f:
+                f.write(content)
+    finally:
+        os.close(sfd)
+
+
+def _rm_at(dfd, name):
+    """Delete entry `name` of the folder open as dfd: a link is unlinked, never followed."""
+    try:
+        if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, dir_fd=dfd)
+        else:
+            os.unlink(name, dir_fd=dfd)
+    except OSError:
+        pass
+
+
+def remove_made_dir(path, fd, log=None):
+    """Remove a folder this process made with make_private_dir, through its fd: emptied through `fd`, then removed by
+    name from its parent's fd (opened first), never by path. Skipped (and logged) when `fd` is None or the name no
+    longer names that folder."""
+    if fd is None:
+        if log and os.path.lexists(path):
+            log("ci_dir_not_removed", path=path, hint="not made by this run: left alone")
+        return False
+    pfd = None
+    try:
+        try:
+            parent, base = os.path.split(path)
+            pfd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            cur, mine = os.stat(base, dir_fd=pfd, follow_symlinks=False), os.fstat(fd)
+            if (cur.st_dev, cur.st_ino) != (mine.st_dev, mine.st_ino):
+                if log:
+                    log("ci_dir_not_removed", path=path, hint="the name no longer points at the folder this run made")
+                return False
+            lfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)   # a fresh fd: listing `fd` itself can be stale
+            try:
+                names = os.listdir(lfd)
+            finally:
+                os.close(lfd)
+            for n in names:
+                _rm_at(fd, n)
+            os.rmdir(base, dir_fd=pfd)
+        finally:
+            os.close(fd)
+            if pfd is not None:
+                os.close(pfd)
+    except OSError:
+        return False
+    return True
+
+
+class VmRun:
+    """One CI job: JIT registration -> VM -> wait -> cleanup. Always cleans up (finally) and always reports.
+
+    launch() has already checked the image (`image`, an ImageHandle whose fd qemu gets), the nft rules and the room on
+    /run/ci (`allow` bytes are this VM's share: the guest disk is ci_vm_disk_gb, plus metadata, seed and logs)."""
+
+    FILES = ("disk.qcow2", "seed.iso", "serial.log", "qemu.err")
+
+    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0):
+        self.svc, self.repo, self.run_id, self.job_id = svc, repo, run_id, job_id
+        self.image, self.allow = image, allow
+        self.abort = threading.Event()
+        self.proc = None
+        self.runner_id = None
+        self.state = None
+        self.dir = os.path.join(svc.cfg.tmp, "job-%d" % job_id)
+        self.dir_fd = None                 # set once this run has made its own folder
+
+    def report(self, state, **kw):
+        self.svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state=state, **kw))
+
+    def used(self):
+        return sum(self.svc.host.used_bytes(os.path.join(self.dir, n)) for n in self.FILES)
+
+    def unused(self):
+        """Bytes of this VM's allowance on /run/ci it has not written yet (still reserved for it)."""
+        return max(0, self.allow - self.used())
+
+    def kill(self):
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return
+        for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 10)):
+            try:
+                os.killpg(p.pid, sig)
+            except (OSError, AttributeError):
+                try:
+                    p.send_signal(sig)
+                except Exception:
+                    pass
+            end = time.time() + wait
+            while time.time() < end:
+                if p.poll() is not None:
+                    return
+                time.sleep(0.05)
+
+    def _limits(self):
+        """Why the running VM must be stopped now (None = fine): its disk allowance, the serial cap, a full /run/ci."""
+        host, cfg = self.svc.host, self.svc.cfg
+        if self.used() > self.allow:
+            return "the VM outgrew its disk allowance (%d GB) on %s" % (cfg.vm_disk_gb, cfg.tmp)
+        if host.used_bytes(os.path.join(self.dir, "serial.log")) > SERIAL_CAP:
+            return "the guest wrote more than %d MB of serial output" % (SERIAL_CAP >> 20)
+        if host.free_bytes(cfg.tmp) < TMPFS_FLOOR:
+            return "%s is full" % cfg.tmp
+        return None
+
+    def run(self):
+        svc, cfg, host = self.svc, self.svc.cfg, self.svc.host
+        t0 = svc.clock()
+        state, reason, vm_t0, started = "failed", "", None, False
+        fds = []
+        try:
+            self.report("booting", started=t0)
+            if self.image is None or self.image.fd is None:
+                raise RuntimeError("no verified base image handed over")
+            ids = host.ids() if host.root else None
+            self.runner_id, jit = svc.gh.jit(self.repo, "%s%d" % (RUNNER_NAME_PREFIX, self.job_id), cfg.labels)
+            svc.log("ci_jit", job=self.job_id, repo=self.repo, runner=self.runner_id)
+            # root-only: qemu reaches its files through fds, never by path. A name already taken is never adopted.
+            self.dir, self.dir_fd = make_private_dir(cfg.tmp, "job-%d" % self.job_id, svc.log)
+            disk, seed = os.path.join(self.dir, "disk.qcow2"), os.path.join(self.dir, "seed.iso")
+            # -u: the backing (the verified fd, set 1) is not opened here; the overlay is the guest disk, ci_vm_disk_gb.
+            r = host.run(["qemu-img", "create", "-q", "-f", "qcow2", "-u", "-F", "qcow2", "-b",
+                          "/dev/fdset/%d" % FDSET["base"], disk, str(cfg.vm_disk_gb << 30)], timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError("qemu-img failed: " + scrub(r.stderr[-200:]))
+            src = os.path.join(self.dir, "seed")
+            write_seed_dir(self.dir_fd, "seed", seed_files(jit, "ci-%d" % self.job_id, self.repo))
+            host.build_iso(src, seed)
+            jit = None
+            _rm_at(self.dir_fd, "seed")            # through the job folder's fd, never by path
+            fds = [_open_for_qemu(disk, write=True), _open_for_qemu(seed), _open_serial(os.path.join(self.dir, "serial.log"))]
+            vmfds = {"base": self.image.fd, "disk": fds[0], "seed": fds[1], "serial": fds[2]}
+            cmd = qemu_cmd(cfg, vmfds, ids, kvm_gid=host.kvm_gid())
+            self.proc = host.popen(cmd, os.path.join(self.dir, "qemu.err"), pass_fds=list(vmfds.values()))
+            _close_all(fds)
+            fds = []
+            vm_t0 = svc.clock()
+            svc.log("ci_vm_started", job=self.job_id, repo=self.repo, cpus=cfg.vm_cpus, mem_gb=cfg.vm_mem_gb,
+                    disk_gb=cfg.vm_disk_gb)
+            next_poll, deadline = vm_t0 + cfg.runner_poll_s, vm_t0 + cfg.timeout_min * 60
+            stopped = False
+            while self.proc.poll() is None:
+                now = svc.clock()
+                why = None
+                if self.abort.is_set():
+                    why = ("failed", "agent stopping")
+                elif now >= deadline:
+                    why = ("timeout", "job timeout (%d min)" % cfg.timeout_min)
+                elif not started and now - vm_t0 >= cfg.start_deadline_s:
+                    why = ("timeout", "no job started within %d s" % cfg.start_deadline_s)
+                else:
+                    lim = self._limits()
+                    if lim:
+                        why = ("failed", lim)
+                if why:
+                    state, reason = why
+                    stopped = True
+                    break
+                if now >= next_poll:
+                    next_poll = now + cfg.runner_poll_s
+                    try:
+                        rn = svc.gh.runner(self.repo, self.runner_id)
+                        if rn is not None and rn.get("busy") and not started:
+                            started = True
+                            self.report("running", started=t0)
+                    except GhError as e:
+                        svc.log("ci_runner_poll_error", job=self.job_id, error=str(e))
+                svc.sleep(cfg.tick_s)
+            if not stopped:                        # a stopped VM is killed in the finally below
+                rc = self.proc.poll()
+                gone = False
+                try:
+                    gone = svc.gh.runner(self.repo, self.runner_id) is None
+                except GhError:
+                    pass
+                if rc == 0 and (started or gone):
+                    state, reason = "done", ""
+                else:
+                    state = "failed"
+                    reason = ("guest powered off before the runner took a job" if rc == 0 else "qemu exited %s" % rc)
+                    reason += "\n" + self._tail()
+        except Exception as e:
+            state, reason = "failed", "%s: %s" % (type(e).__name__, e)
+            if os.path.exists(os.path.join(self.dir, "serial.log")):
+                reason += "\n" + self._tail()
+        finally:
+            _close_all(fds)
+            self.kill()
+            if state in ("timeout", "failed"):
+                reason = (reason + ("\n" + self._tail() if "\n" not in reason and self.proc is not None else "")).strip()
+            ended = svc.clock()
+            self._cleanup()
+            vm_s = round(ended - vm_t0, 1) if vm_t0 else 0.0
+            self.state = state
+            svc.log("ci_vm_end", job=self.job_id, repo=self.repo, state=state, vm_seconds=vm_s, reason=scrub(reason, 200))
+            self.report(state, started=t0, ended=ended, vm_seconds=vm_s, reason=reason)    # svc.report scrubs every row
+
+    def _tail(self):
+        out = tail_lines(os.path.join(self.dir, "serial.log"), 40)
+        err = tail_lines(os.path.join(self.dir, "qemu.err"), 10)
+        return scrub((err + "\n" + out).strip(), 3000)
+
+    def _cleanup(self):
+        svc = self.svc
+        if self.runner_id is not None:
+            # GitHub answers 422 while it still thinks the runner is running a job: retry with backoff (about 2 minutes);
+            # whatever is left is removed by the hourly offline-runner sweep.
+            for wait in list(svc.cfg.delete_backoff) + [None]:
+                try:
+                    svc.gh.delete_runner(self.repo, self.runner_id)
+                    break
+                except GhError as e:
+                    if e.status != 422 or wait is None:
+                        svc.log("ci_runner_delete_error", job=self.job_id, repo=self.repo, error=str(e))
+                        break
+                    svc.sleep(wait)
+        fd, self.dir_fd = self.dir_fd, None
+        remove_made_dir(self.dir, fd, svc.log)
+
+
+# ----------------------------------------------------------------------------------------------- service
+class CiService:
+    """The poller + launcher. cap: object with reserve(slots)->bool, release(slots), slots(cpus, mem_gb)->int.
+
+    Shared state and its lock: `active` (job id -> VmRun), `attempts`/`launches`, `building`/`build_wanted` are guarded by
+    self.lock; launches, sweeps and build starts happen on the loop thread only; the manifest by _MANIFEST_LOCK (and,
+    across processes, the CI flock that loop() holds); the slots by the agent's own gate (cap)."""
+
+    def __init__(self, cfg, gh, host, report, cap, log, fetch_conf=None, clock=time.time, sleep=time.sleep):
+        self.cfg, self.gh, self.host, self.cap = cfg, gh, host, cap
+        self._report, self._log, self.fetch_conf = report, log, fetch_conf
+        self.clock, self.sleep = clock, sleep
+        self.handled = Handled(cfg.state_dir, clock, self._log)
+        self.active = {}                  # job id -> VmRun
+        self.lock = threading.Lock()
+        self.draining = False
+        self.etags = {}                   # url -> (etag, json)
+        self.skip_until, self.logged = {}, {}
+        self.reported_queued = set()
+        self.building = None
+        self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
+        self.build_request = None         # id of an `agent.py ci-image` request being served
+        self.build_after = 0.0
+        self.latest_check = 0.0
+        self.threads = []
+        self.attempts = {}                # job id -> failed VMs so far (a VM that ran some other job is refunded)
+        self.launches = {}                # job id -> VMs booted in total (a refunded VM is taken off again)
+        self.sibling_refunds = {}         # job id -> VMs refunded because they ran a matrix sibling (capped per job)
+        self.bounces = {}                 # repo -> times of VMs refunded because they ran a job of another run
+        self.bounce_paused = {}           # repo -> until when CI waits for it (too many bounces); both kept in the state dir
+        self._load_bounces()
+        self.tick_n = 0                   # ticks so far (an image's streaks count ticks in a row)
+        self.img_lock = threading.RLock()     # guards `trouble` (the loop thread and a build thread both check images)
+        self.trouble = self._load_trouble()   # image name -> {"gone", "stuck", "tick", "at"}: ticks in a row missing /
+                                              # unreadable (kept in the state dir)
+        self.flaps = {}                   # image name -> {"at": window start, "n": quiet restarts}: see _flap_summaries
+        self.tmp_ok = True               # False: the /run/ci mount is not root-only, CI is off for this run
+        self.runner_sweep_at = 0.0
+        self.runners_swept = False
+        self.lock_fd = None
+
+    # logging and reporting never carry secrets
+    def log(self, event, **kw):
+        self._log(event, **scrub_kw(kw))
+
+    def report(self, row):
+        row = dict(row)
+        row["reason"] = scrub(row.get("reason") or "", 2000)
+        try:
+            self._report(row)
+        except Exception as e:
+            self._log("ci_report_error", error=scrub(str(e), 200))
+
+    def once(self, key, event, every=3600, **kw):
+        now = self.clock()
+        if now - self.logged.get(key, -1e18) >= every:
+            self.logged[key] = now
+            self.log(event, **kw)
+
+    # ---- startup sweep (after a crash or a reload), run once the CI lock is held --------------------------------
+    def sweep(self):
+        if self.host.root:
+            try:
+                for pid in self.host.stray_vm_pids(self.host.ids()[0]):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        self.log("ci_sweep_killed_vm", pid=pid)
+                    except OSError:
+                        pass
+            except (KeyError, OSError):
+                pass
+        try:                                          # leftovers of a crashed run: removed through the folder's fd,
+            tfd = os.open(self.cfg.tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            tfd = None
+        if tfd is not None:
+            try:
+                for n in os.listdir(tfd):
+                    try:
+                        st = os.stat(n, dir_fd=tfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not SWEEP_NAME_RE.fullmatch(n) or st.st_uid not in trusted_uids():
+                        self.log("ci_sweep_skipped", name=n, hint="not a folder of this agent: left alone")
+                        continue
+                    _rm_at(tfd, n)
+                    self.log("ci_sweep_removed", name=n)
+            except OSError:
+                pass
+            finally:
+                os.close(tfd)
+        for n in sweep_img_dir(self.cfg):
+            self.log("ci_sweep_removed", name=n)
+        warn = share_root_warning(self.cfg)
+        if warn:
+            self.log("ci_images_share_writable", advice=warn)
+
+    def sweep_runners(self, everything=False):
+        """Delete leftover unraid-ci-* runners: all of them at startup, only offline ones later; never one of a VM in
+        `active` (checked per runner under the lock: a VM is in `active` before its runner is minted)."""
+        self.runner_sweep_at = self.clock()
+        for repo in list(self.cfg.repos):
+            try:
+                for rn in self.gh.list_runners(repo):
+                    name = str(rn.get("name", ""))
+                    if not name.startswith(RUNNER_NAME_PREFIX) or not (everything or rn.get("status") == "offline"):
+                        continue
+                    with self.lock:
+                        live = {vm.runner_id for vm in self.active.values()}
+                        live_names = {"%s%d" % (RUNNER_NAME_PREFIX, j) for j in self.active}
+                    if rn.get("id") in live or name in live_names:
+                        continue
+                    self.gh.delete_runner(repo, rn["id"])
+                    self.log("ci_sweep_runner_deleted", repo=repo, runner=rn.get("id"))
+            except GhError as e:
+                self.log("ci_sweep_runners_skipped", repo=repo, error=str(e))
+
+    def after_vm(self, repo, job_id, ran_job=False, run_id=None, runner_id=None):
+        """A VM we booted for `job_id` has ended (and is out of `active`). GitHub gives a job to ANY runner whose labels
+        cover it (the guest hook does not pin the run: see the README), so our VM may have run some other job and left
+        this one queued. A matrix sibling (a job of the same run) is that run's own work, done by a VM we booted: the
+        attempt AND the launch are refunded, so no number of siblings can use up this job's budget; no bounce. The refunds
+        per job are capped (SIBLING_REFUNDS_MAX when the run's job count is unknown, else that count, from the jobs API
+        total_count): past the cap a sibling counts as an ordinary launch, so LAUNCHES_MAX still bounds a job whose VMs keep
+        landing elsewhere. A job of another run (or repo) is a bounce: the attempt and launch are refunded and the bounce
+        counts towards BOUNCES_MAX. When the lookup fails the job is treated as foreign but nothing is refunded: a bounce,
+        and the attempt stands. Forget the job (the next poll launches again if it is still queued) unless it failed
+        ATTEMPTS_MAX times or had LAUNCHES_MAX VMs; such a give-up is kept in memory only (a restart tries again)."""
+        try:
+            status = self.gh.job(repo, job_id).get("status")
+        except GhError:
+            status = None                 # unknown: the poller only picks it up again if it is still queued
+        if status not in ("queued", None):
+            return
+        other = ran_job and status == "queued"          # our VM ran a job and ours is still queued: it ran another one
+        sibling, total = self._sibling_lookup(repo, run_id, job_id, runner_id) if other else (False, None)
+        cap = total if isinstance(total, int) and not isinstance(total, bool) and total > 0 else SIBLING_REFUNDS_MAX
+        refunded = False
+        with self.lock:
+            if other and sibling is not None and self.attempts.get(job_id, 0) > 0:
+                if sibling is False:
+                    refunded = True
+                elif self.sibling_refunds.get(job_id, 0) < cap:
+                    self.sibling_refunds[job_id] = self.sibling_refunds.get(job_id, 0) + 1
+                    refunded = True
+                if refunded:
+                    self.attempts[job_id] -= 1          # a sibling or a foreign job: not a failure of ours
+                    if self.launches.get(job_id, 0) > 0:
+                        self.launches[job_id] -= 1      # and the VM that ran it does not use up this job's launches
+            a, n = self.attempts.get(job_id, 0), self.launches.get(job_id, 0)
+        bounced = other and sibling is not True
+        if bounced:
+            self._note_bounce(repo)
+        if a < ATTEMPTS_MAX and n < LAUNCHES_MAX:
+            self.handled.discard(job_id)
+            if status == "queued":
+                self.log("ci_job_still_queued", repo=repo, job=job_id, failed=a, launches=n,
+                         **({"ran_sibling": True} if sibling else {"sibling_unknown": True} if other and sibling is None
+                            else {}))
+        elif status == "queued":
+            self.log("ci_job_gave_up", repo=repo, job=job_id, failed=a, launches=n)
+
+    def _ran_sibling(self, repo, run_id, job_id, runner_id):
+        """True / False / None, see _sibling_lookup."""
+        return self._sibling_lookup(repo, run_id, job_id, runner_id)[0]
+
+    def _sibling_lookup(self, repo, run_id, job_id, runner_id):
+        """Did our VM (runner `runner_id`, booted for `job_id`) run another job of the SAME run, a matrix sibling? Looked up
+        in the run's job list (a job keeps the id of the runner that ran it; the runner id cannot be forged, so a hit ran a
+        real job of this run). -> (True (a sibling), False (not in this run: a job of another run or repo) or None
+        (unknown: no run or runner id, or the lookup failed), the run's job count from the API or None)."""
+        if run_id is None or runner_id is None:
+            return None, None
+        total = None
+        for page in (1, 2, 3):                                  # a matrix has at most 256 jobs
+            try:
+                st, _, d = self.gh.get(repo, {"metadata": "read"}, "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100"
+                                       "&page=%d" % (repo, int(run_id), page))
+            except Exception:
+                return None, None
+            if st != 200 or not isinstance(d, dict):
+                return None, None
+            if page == 1:
+                total = d.get("total_count")
+            jobs = d.get("jobs") or []
+            if any(isinstance(j, dict) and j.get("id") != job_id and j.get("runner_id") == runner_id for j in jobs):
+                return True, total
+            if len(jobs) < 100:
+                return False, total
+        return False, total
+
+    def _load_bounces(self):
+        """Read back the bounce times and pauses (state dir): a restart does not reset the guard. At most BOUNCES_MAX
+        times per repo (the newest), finite ones only, and no pause longer than BOUNCE_WINDOW_S from now; anything the
+        file holds that cannot be read so (junk of any kind) leaves the guard empty, with one line."""
+        d = _state_json(self.cfg, BOUNCE_FILE, self._log)
+        now = self.clock()
+        try:
+            for repo, ts in (d.get("bounces") or {}).items():
+                if isinstance(repo, str) and isinstance(ts, list):
+                    ok = (float(t) for t in ts if isinstance(t, (int, float)) and not isinstance(t, bool))
+                    self.bounces[repo] = sorted(t for t in ok if math.isfinite(t))[-BOUNCES_MAX:]
+            for repo, until in (d.get("paused") or {}).items():
+                if isinstance(repo, str) and isinstance(until, (int, float)) and math.isfinite(float(until)):
+                    until = min(float(until), now + BOUNCE_WINDOW_S)
+                    self.bounce_paused[repo] = until
+                    self.skip_until[repo] = max(self.skip_until.get(repo, 0), until)
+        except Exception as e:
+            self.bounces, self.bounce_paused, self.skip_until = {}, {}, {}
+            self._log("ci_state_unreadable", file=BOUNCE_FILE, error=type(e).__name__, hint="treated as empty")
+
+    def _save_bounces(self, now):
+        """Write the bounce times still in the window and the pauses still running. Call with self.lock held."""
+        doc = {"bounces": {r: [t for t in b if 0 <= now - t < BOUNCE_WINDOW_S] for r, b in self.bounces.items()},
+               "paused": {r: u for r, u in self.bounce_paused.items() if u > now}}
+        doc["bounces"] = {r: b for r, b in doc["bounces"].items() if b}
+        try:
+            _write_state_json(self.cfg, BOUNCE_FILE, doc)
+        except OSError as e:
+            self._log("ci_state_write_error", file=BOUNCE_FILE, error=scrub(str(e), 200))
+
+    def _note_bounce(self, repo):
+        """A VM of ours ran a job of another run of `repo`. At most BOUNCES_MAX of those per hour per repo, else CI pauses
+        for that repo (only that one) until the hour is up (one log line). Kept in the state dir across restarts."""
+        now = self.clock()
+        with self.lock:
+            b = [t for t in self.bounces.get(repo, []) if 0 <= now - t < BOUNCE_WINDOW_S] + [now]   # a stamp from the future (clock set back) goes
+            self.bounces[repo] = b
+            over = len(b) >= BOUNCES_MAX
+            if over:
+                self.skip_until[repo] = max(self.skip_until.get(repo, 0), b[0] + BOUNCE_WINDOW_S)
+                self.bounce_paused[repo] = self.skip_until[repo]
+            self._save_bounces(now)
+        if over:
+            self.once(("bounce", repo), "ci_repo_bounce_paused", every=BOUNCE_WINDOW_S, repo=repo, bounces=len(b),
+                      resume_s=int(b[0] + BOUNCE_WINDOW_S - now),
+                      hint="%d VMs in an hour ran another job of this repo: CI waits for this repo until the hour is up" % len(b))
+
+    # ---- polling -----------------------------------------------------------------------------------------------
+    def _get_etagged(self, repo, path):
+        et, cached = self.etags.get(path, (None, None))
+        st, hd, d = self.gh.get(repo, {"metadata": "read"}, path, etag=et)
+        if st == 304 and cached is not None:
+            return cached
+        if st != 200 or not isinstance(d, dict):
+            msg = (d or {}).get("message", "") if isinstance(d, dict) else "refused"
+            raise GhError(429 if "rate limit" in msg.lower() else st, msg)
+        if hd.get("etag"):
+            self.etags[path] = (hd["etag"], d)
+        return d
+
+    def scan_repo(self, repo):
+        """-> list of (run, job) candidates ours to run; refusals are handled here (logged, reported, remembered)."""
+        out = []
+        keep, seen, listed = set(), set(), []
+        for status in ("queued", "in_progress"):         # a run turns in_progress as soon as ANY of its jobs starts
+            lp = "/repos/%s/actions/runs?status=%s&per_page=30" % (repo, status)
+            keep.add(lp)
+            for run in (self._get_etagged(repo, lp).get("workflow_runs") or []):
+                if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
+                    seen.add(run["id"])
+                    listed.append(run)
+        for run in listed:
+            path = "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100" % (repo, run["id"])
+            keep.add(path)
+            jobs = self._get_etagged(repo, path)
+            for job in (jobs.get("jobs") or []):
+                if job.get("status") != "queued" or self.handled.has(job["id"]):
+                    continue
+                if not labels_ours(job.get("labels"), self.cfg.label):
+                    continue
+                why = run_refusal(repo, run)
+                if why:
+                    self.handled.add(job["id"])
+                    self.log("ci_refused", repo=repo, run=run["id"], job=job["id"], run_event=run.get("event"), reason=why)
+                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="refused", reason=why))
+                    continue
+                if job["id"] not in self.reported_queued:
+                    self.reported_queued.add(job["id"])
+                    if len(self.reported_queued) > 2000:
+                        self.reported_queued.clear()
+                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="queued"))
+                out.append((run, job))
+        for p in [p for p in self.etags if "/repos/%s/" % repo in p and p not in keep]:
+            del self.etags[p]
+        return out
+
+    def poll(self):
+        cands = []
+        now = self.clock()
+        with self.lock:                   # a clock set back while running: no wait is ever longer than the window from now
+            cap = now + BOUNCE_WINDOW_S
+            for d in (self.skip_until, self.bounce_paused):
+                for r in [r for r, u in d.items() if u > cap]:
+                    d[r] = cap
+        for repo in list(self.cfg.repos):
+            if self.skip_until.get(repo, 0) > now:
+                continue
+            try:
+                cands += [(repo, r, j) for r, j in self.scan_repo(repo)]
+            except GhError as e:
+                if e.status in (401, 403, 404, 422):
+                    self.skip_until[repo] = now + 600
+                    self.once(("skip", repo), "ci_repo_skipped", repo=repo, http=e.status,
+                              reason="cannot read this repo's Actions (a private repo needs the App's Actions: Read permission, "
+                                     "or the App is not installed on it); skipped for 10 minutes")
+                else:
+                    self.once(("err", repo), "ci_poll_error", every=60, repo=repo, error=str(e))
+        return sorted(cands, key=lambda c: c[2]["id"])
+
+    # ---- launching ---------------------------------------------------------------------------------------------
+    def share_usable(self):
+        """The agent's images folder can be opened (made if missing); else one line every 5 minutes and the lane waits."""
+        try:
+            os.close(open_img_dir(self.cfg, self.log))
+            return True
+        except ImageError as e:
+            self.once("imgdir", "ci_lane_refused", every=300, error=str(e),
+                      hint="the CI images folder is not usable: mount the owner-set array path at %s (see README); "
+                           "never /cache" % self.cfg.img_root)
+            return False
+
+    def current_image(self):
+        """The newest base image that passes the integrity check, as an ImageHandle holding the verified fd (the caller
+        closes it), else None. See _check_images for what an unusable image means."""
+        return self._check_images()[0]
+
+    def _check_images(self):
+        """-> (ImageHandle or None, transient). Newest first. An image that FAILS the integrity check (wrong owner, mode or
+        size, hash mismatch, not a plain file, a link at its name) is dropped (manifest entry and file); one larger than
+        the guest disk (ci_vm_disk_gb) is skipped. Any other trouble opening or reading it (EMFILE, EIO, EACCES, ENOENT
+        while the Unraid mover relocates the file) is transient: nothing is dropped and, for the first GONE_TICKS - 1
+        ticks of it, `transient` is True and the caller refuses this launch (no attempt counted) and looks again next
+        tick. On GONE_TICKS ticks in a row such an image is passed over for the newest older one that checks out (none:
+        (None, False), so ensure_image builds one under its usual rate limit); a file MISSING on GONE_TICKS ticks in a row
+        is forgotten. The streaks are kept by _trouble_seen and re-checked every tick by recheck_images."""
+        with self.img_lock:                     # the loop thread and a build thread both look
+            return self._check_images_locked()
+
+    def _check_images_locked(self):
+        try:
+            dfd = open_img_dir(self.cfg, self.log)
+        except ImageError as e:
+            self.once("imgdir", "ci_lane_refused", every=300, error=str(e),
+                      hint="the CI images folder is not usable: mount the owner-set array path at %s (see README); "
+                           "never /cache" % self.cfg.img_root)
+            return None, False
+        try:
+            for _, name, meta in _images_at(self.cfg, dfd, all_entries=True):
+                rec = self.trouble.get(name)
+                if rec is not None and rec["tick"] == self.tick_n:     # found in trouble this tick already: not read again
+                    if rec["stuck"] >= GONE_TICKS:
+                        continue
+                    return None, True
+                try:
+                    h = verify_image(dfd, name, meta)
+                except ImageTransient as e:
+                    if self._on_transient(dfd, name, e) == "wait":
+                        return None, True
+                    continue                            # dropped, or unreadable for GONE_TICKS ticks: try an older one
+                except ImageError as e:
+                    self._drop_bad(dfd, name, e)
+                    continue
+                self._trouble_seen(name)                # it checks out: any streak ends here
+                if h.vsize > self.cfg.vm_disk_gb << 30:
+                    h.close()
+                    self.once(("big", name), "ci_image_too_large", image=name, size_gb=h.vsize >> 30,
+                              disk_gb=self.cfg.vm_disk_gb)
+                    continue
+                return h, False
+            return None, False
+        finally:
+            os.close(dfd)
+
+    def recheck_images(self):
+        """Once per tick, whether or not a launch is due: check again every image that has a streak, so that a streak
+        only ever counts ticks in a row (a tick with another outcome resets or ends it)."""
+        with self.img_lock:
+            self._flap_summaries()
+            if not self.trouble:
+                return
+            try:
+                dfd = open_img_dir(self.cfg, create=False)
+            except ImageError:
+                return                                  # nothing seen this tick: the streaks neither grow nor reset
+            try:
+                man = read_manifest(self.cfg)
+                for name in list(self.trouble):
+                    if name not in man:
+                        self._trouble_end(name, "no longer in the manifest")
+                        continue
+                    try:
+                        verify_image(dfd, name, man[name]).close()
+                    except ImageTransient as e:
+                        self._on_transient(dfd, name, e)
+                        continue
+                    except ImageError as e:
+                        self._drop_bad(dfd, name, e)
+                        continue
+                    self._trouble_seen(name)
+            finally:
+                os.close(dfd)
+
+    def _on_transient(self, dfd, name, e):
+        """Count this tick's transient error of image `name`. -> "dropped" (missing GONE_TICKS ticks in a row: forgotten,
+        so one is built), "skip" (unreadable GONE_TICKS ticks in a row: an older image is used) or "wait"."""
+        gone, stuck = self._trouble_seen(name, e)
+        if e.gone and gone >= GONE_TICKS:
+            self._trouble_end(name, "dropped: missing %d ticks in a row" % GONE_TICKS)
+            self.log("ci_image_dropped", error=str(e), ticks=GONE_TICKS,
+                     hint="the file has been missing for %d ticks in a row: forgotten, a new one is built" % GONE_TICKS)
+            drop_image(self.cfg, dfd, name)
+            return "dropped"
+        return "skip" if stuck >= GONE_TICKS else "wait"
+
+    def _drop_bad(self, dfd, name, e):
+        self._trouble_end(name, "dropped: integrity check failed")
+        self.log("ci_image_dropped", error=str(e), hint="failed the integrity check: deleted, a new one is built")
+        drop_image(self.cfg, dfd, name)
+
+    def _trouble_seen(self, name, e=None):
+        """Record this tick's outcome for image `name`: e None = it checked out, else its ImageTransient (e.gone: ENOENT).
+        A tick counts once however often the image is checked in it; a tick whose outcome is not ENOENT resets the
+        missing streak; a clean check ends both streaks. One line when the trouble starts (ci_image_unreadable) and one
+        when it ends (ci_image_unreadable_ended), never one every few minutes. A streak read back after a restart goes on
+        (an observation within half a poll interval of the last one counted is the same tick, so a restart loop cannot
+        inflate it). -> (ticks missing in a row, ticks unreadable in a row).
+        After a restart the first look counts as a new tick only RESTART_TICK_S (0.9 x POLL_S) or more after the last
+        counted one, by the stamp kept in the state dir (a stamp in the future, from a clock set back, is taken as now),
+        so a restart loop cannot inflate it. Trouble that starts again within FLAP_WINDOW_S of a logged end is quiet:
+        no start or end line, counted for the hourly ci_image_flapping line instead."""
+        rec = self.trouble.get(name)
+        if e is None:
+            if rec is not None:
+                self._trouble_end(name, "it checks out again")
+            return 0, 0
+        now = self.clock()
+        changed = False
+        if rec is None:
+            rec = self.trouble[name] = {"gone": 0, "stuck": 0, "tick": None, "at": now}
+            f = self.flaps.get(name)
+            if f is not None and 0 <= now - f["at"] < FLAP_WINDOW_S:
+                rec["quiet"] = True                     # flapping: counted, no line (see _flap_summaries)
+                f["n"] += 1
+            else:
+                self.log("ci_image_unreadable", image=name, error=str(e),
+                         hint="not an integrity failure: kept, no launch from it for now; after %d ticks in a row an "
+                              "older verified image is used (none: one is built)%s"
+                              % (GONE_TICKS, ", and a file still missing then is forgotten" if e.gone else ""))
+        elif rec.pop("restored", False):
+            if not rec["at"] <= now:
+                rec["at"], changed = now, True          # a stamp in the future (the clock was set back): taken as now
+            if now - rec["at"] < RESTART_TICK_S:
+                rec["tick"] = self.tick_n               # counted just before a restart: this is still that tick
+        if rec["tick"] != self.tick_n:
+            rec["stuck"] += 1
+            rec["gone"] = rec["gone"] + 1 if e.gone else 0
+            rec["tick"], rec["at"] = self.tick_n, now
+            changed = True
+        elif not e.gone and rec["gone"]:
+            rec["gone"] = 0                             # the same tick saw another error too: not missing in a row
+            changed = True
+        if changed:
+            self._save_trouble()
+        return rec["gone"], rec["stuck"]
+
+    def _trouble_end(self, name, how):
+        rec = self.trouble.pop(name, None)
+        if rec is not None:
+            self._save_trouble()
+            if not rec.get("quiet"):
+                self.log("ci_image_unreadable_ended", image=name, ticks=rec["stuck"], how=how)
+                self.flaps[name] = {"at": self.clock(), "n": 0}
+
+    def _flap_summaries(self):
+        """Once per tick: for each image whose trouble ended less than FLAP_WINDOW_S ago (and so starts again quietly),
+        at the end of the window one ci_image_flapping line with how often it started again, and a new window; a window
+        with none ends the quiet (the next start and end are logged again). Call with img_lock held."""
+        now = self.clock()
+        for name, f in list(self.flaps.items()):
+            if 0 <= now - f["at"] < FLAP_WINDOW_S:
+                continue
+            if f["n"]:
+                self.log("ci_image_flapping", image=name, flaps=f["n"], unreadable_now=name in self.trouble,
+                         hint="it keeps becoming unreadable and readable again: one line per hour while it does")
+                f["at"], f["n"] = now, 0
+            else:
+                del self.flaps[name]
+                rec = self.trouble.get(name)
+                if rec is not None:
+                    rec.pop("quiet", None)              # still unreadable: its end is logged again
+
+    def _load_trouble(self):
+        """The streaks kept in the state dir. A file that cannot be read whole (junk of any kind, such as 1e999 where a
+        count belongs) is treated as empty, with one line."""
+        out = {}
+        try:
+            for name, r in _state_json(self.cfg, TROUBLE_FILE, self._log).items():
+                if not (IMG_NAME_RE.fullmatch(str(name)) and isinstance(r, dict)):
+                    continue
+                at = float(r.get("at", 0))
+                out[name] = {"gone": max(0, int(r.get("gone", 0))), "stuck": max(0, int(r.get("stuck", 0))),
+                             "at": at if math.isfinite(at) else 0.0, "tick": None, "restored": True}
+        except Exception as e:
+            self._log("ci_state_unreadable", file=TROUBLE_FILE, error=type(e).__name__, hint="treated as empty")
+            return {}
+        return out
+
+    def _save_trouble(self):
+        try:
+            _write_state_json(self.cfg, TROUBLE_FILE, {n: {"gone": r["gone"], "stuck": r["stuck"], "at": r["at"]}
+                                                       for n, r in self.trouble.items()})
+        except OSError as e:
+            self.once("trouble-save", "ci_state_write_error", every=600, file=TROUBLE_FILE, error=scrub(str(e), 200))
+
+    def _gate(self):
+        """Why no VM may start now (None = may start). Call with self.lock held."""
+        if self.draining:
+            return "draining"
+        if self.building is not None or self.build_wanted:
+            return "image build"                 # never a job VM beside a build (LOW-13)
+        if len(self.active) >= self.cfg.max_vms:
+            return "max VMs"
+        return None
+
+    def launch(self, repo, run, job):
+        """Start one VM for the job if everything it needs is in place. -> True when the job is dealt with (started or
+        already taken), False to stop this tick. Image, rules, disk room and slots are checked BEFORE the job is counted:
+        a local shortage never uses up one of its attempts, it is simply tried again next tick."""
+        cfg, jid = self.cfg, job["id"]
+        with self.lock:
+            if self._gate():
+                return False
+        try:                                     # the runner of an earlier VM may already have taken this job
+            if self.gh.job(repo, jid).get("status") != "queued":
+                self.handled.add(jid, persist=False)
+                self.log("ci_job_already_taken", repo=repo, job=jid)
+                return True
+        except GhError:
+            pass
+        image, transient = self._check_images()
+        if image is None:
+            if not transient:                            # (a transient trouble has logged its own line)
+                self.once("noimg", "ci_waiting_for_image", every=300)
+            return False
+        try:
+            try:
+                uid = self.host.ids()[0] if self.host.root else os.geteuid()
+                self.host.install_rules(uid)
+            except (NetRulesError, KeyError) as e:
+                self.once("netrules", "ci_no_netrules", every=300, error=getattr(e, "what", str(e)),
+                          detail=getattr(e, "detail", ""),
+                          hint="no VM is booted: the LAN-block rules could not be installed (needs NET_ADMIN and nft)")
+                return False
+            allow = (cfg.vm_disk_gb << 30) + DISK_SLACK
+            with self.lock:
+                if self._gate():
+                    return False
+                room = self.host.free_bytes(cfg.tmp) - sum(vm.unused() for vm in self.active.values())
+                if room < allow:
+                    self.once("disk", "ci_waiting_for_disk", every=300, path=cfg.tmp, room_gb=round(room / (1 << 30), 1),
+                              need_gb=round(allow / (1 << 30), 1), running=len(self.active))
+                    return False
+                slots = self.cap.slots(cfg.vm_cpus, cfg.vm_mem_gb + cfg.vm_disk_gb)    # the overlay is tmpfs: RAM
+                if not self.cap.reserve(slots):
+                    self.once(("cap", jid), "ci_waiting_for_slots", every=300, job=jid, slots=slots)
+                    return False
+                free = Once(lambda: self.cap.release(slots))     # the slots go back exactly once, whoever gets there first
+                vm = None
+                try:                                             # from here a failure must give everything back
+                    vm = VmRun(self, repo, run["id"], jid, image, allow)
+                    image = None                                 # the VM owns it now
+                    self.active[jid] = vm
+                    self.attempts[jid] = self.attempts.get(jid, 0) + 1
+                    self.launches[jid] = self.launches.get(jid, 0) + 1
+                    if len(self.launches) > 2000:
+                        for d in (self.attempts, self.launches, self.sibling_refunds):
+                            for k in [k for k in d if k not in self.active]:
+                                del d[k]
+                except Exception as e:
+                    self._undo_launch(jid, vm, free, image, locked=True)
+                    self.log("ci_launch_failed", repo=repo, job=jid, error=scrub(str(e) or type(e).__name__, 300),
+                             hint="no attempt counted: tried again next tick")
+                    return False
+        finally:
+            if image is not None:
+                image.close()
+        started = False
+        try:
+            self.handled.add(jid, persist=False)
+
+            def body():
+                try:
+                    vm.run()
+                except Exception as e:
+                    self.log("ci_vm_thread_error", job=jid, error=scrub(str(e), 300))
+                finally:
+                    with self.lock:
+                        if self.active.get(jid) is vm:
+                            del self.active[jid]
+                    free()
+                    vm.image.close()
+                try:
+                    self.after_vm(repo, jid, ran_job=vm.state == "done", run_id=run.get("id"), runner_id=vm.runner_id)
+                except Exception as e:
+                    self.log("ci_recheck_error", job=jid, error=scrub(str(e), 200))
+
+            t = threading.Thread(target=body, name="ci-%d" % jid, daemon=True)
+            t.start()
+            started = True                       # from here the thread owns the VM, its slots and its counts
+            self.threads = [x for x in self.threads if x.is_alive()] + [t]
+        except Exception as e:
+            if started:
+                self.log("ci_launch_bookkeeping_error", job=jid, error=scrub(str(e) or type(e).__name__, 300),
+                         hint="the VM runs; its thread gives everything back when it ends")
+                return True
+            self._undo_launch(jid, vm, free, None)
+            self.handled.discard(jid)
+            self.log("ci_launch_failed", repo=repo, job=jid, error=scrub(str(e) or type(e).__name__, 300),
+                     hint="no attempt counted: tried again next tick")
+            return False
+        return True
+
+    def _undo_launch(self, jid, vm, free, image, locked=False):
+        """A launch failed after the slots were reserved and before the VM's thread started: give the slots back (`free`,
+        a Once: never twice), take the VM out of `active`, close the image fd and take back the attempt and launch this
+        launch counted, never the counts of earlier VMs (the job is retried next tick as if nothing had happened).
+        `locked`: the caller already holds self.lock."""
+        def undo():
+            if vm is not None and self.active.get(jid) is vm:
+                del self.active[jid]
+                for d in (self.attempts, self.launches):
+                    if d.get(jid, 0) > 1:
+                        d[jid] -= 1
+                    else:
+                        d.pop(jid, None)
+        if locked:
+            undo()
+        else:
+            with self.lock:
+                undo()
+        free()
+        if vm is not None and vm.image is not None:
+            vm.image.close()
+        if image is not None:
+            image.close()
+
+    def tick(self):
+        cfg = self.cfg
+        if not self.tmp_ok:
+            return
+        self.tick_n += 1
+        try:
+            self.recheck_images()                    # every tick, whether or not a launch is due
+        except Exception as e:
+            self.once("recheck", "ci_error", every=60, error=scrub(str(e), 300))
+        rid = take_build_request(cfg)
+        if rid:
+            self.build_request = rid
+            set_build_status(cfg, rid, "waiting")
+            self.log("ci_image_build_requested", request=rid)
+        if self.build_request:
+            self.ensure_image(force=True)
+        if not cfg.repos or cfg.max_vms < 1:
+            return
+        if not cfg.wired:
+            self.once("unwired", "ci_not_configured", repos=cfg.repos,
+                      hint="CI repos are set on the queue but the App id / installation id / key file are missing on this runner")
+            return
+        if not self.share_usable():
+            return                                   # no polling while the images share is missing
+        self.ensure_image()
+        with self.lock:
+            if self._gate() == "image build":
+                return
+        for repo, run, job in self.poll():
+            if not self.launch(repo, run, job):
+                break
+
+    # ---- base image --------------------------------------------------------------------------------------------
+    def ensure_image(self, force=False):
+        """Build a base image when there is no verifiable one (now, at most every 30 min after a failure), when the newest is
+        a week old or its runner trails the latest release by 21 days, or on request. A build never runs beside a job VM:
+        it waits (and launches stop) until they end."""
+        if self.building is not None or self.draining:
+            return
+        now = self.clock()
+        force = force or bool(self.build_request)
+        if not force and now < self.build_after:
+            return
+        need = force or self.build_wanted
+        if not need:
+            cur, transient = self._check_images()
+            if cur is None and transient:
+                return                                        # could not be read just now: no rebuild over a good image
+            if cur is None:
+                need = True
+                self.once("rebuild", "ci_image_missing", every=1800, hint="no image passes the integrity check: building one")
+            else:
+                meta = cur.meta
+                cur.close()
+                need = image_stale(meta, now)
+                if not need and now - self.latest_check >= 86400:
+                    self.latest_check = now
+                    need = image_stale(meta, now, self.runner_age(meta))
+        if not need:
+            return
+        with self.lock:
+            if self.active:
+                self.build_wanted = True
+                self.once("build-deferred", "ci_image_build_deferred", every=600, active=len(self.active))
+                return
+            self.build_wanted = False
+            t = threading.Thread(target=self._build_thread, args=(self.build_request,), name="ci-image", daemon=True)
+            self.building = t
+            self.threads = [x for x in self.threads if x.is_alive()] + [t]
+        t.start()
+
+    def runner_age(self, meta):
+        """Seconds the image's runner version trails the latest release (None when unknown)."""
+        if self.gh is None:
+            return None
+        try:
+            latest = self.gh.public("/repos/actions/runner/releases/latest")
+            mine = self.gh.public("/repos/actions/runner/releases/tags/v%s" % meta.get("runner_version"))
+            a, b = parse_iso(latest.get("published_at")), parse_iso(mine.get("published_at"))
+            if a is None or b is None:
+                return None
+            if str(latest.get("tag_name", "")).lstrip("v") != str(meta.get("runner_version")):
+                return a - b
+            return 0
+        except GhError:
+            return None
+
+    def latest_runner(self):
+        """(version, sha256) of the newest runner release from its release notes, else the pinned pair."""
+        if self.gh is None:
+            return RUNNER_VERSION, RUNNER_SHA256
+        try:
+            d = self.gh.public("/repos/actions/runner/releases/latest")
+            ver = str(d.get("tag_name", "")).lstrip("v")
+            m = re.search(r"BEGIN SHA linux-x64 -->([0-9a-f]{64})<!--", d.get("body") or "")
+            if re.fullmatch(r"\d+\.\d+\.\d+", ver) and m:
+                return ver, m.group(1)
+        except GhError:
+            pass
+        return RUNNER_VERSION, RUNNER_SHA256
+
+    def _build_thread(self, rid=None):
+        cfg = self.cfg
+        slots = self.cap.slots(cfg.vm_cpus, cfg.vm_mem_gb + BASE_DISK_GB)
+        reserved = False
+        try:
+            if not self.cap.reserve(slots):
+                self.once("buildcap", "ci_image_build_waiting", every=600, slots=slots)
+                return                                    # tried again next tick
+            reserved = True
+            if rid:
+                set_build_status(cfg, rid, "building")
+            cur = self.current_image()
+            if cur is not None:
+                cur.close()
+            ver, sha = self.latest_runner() if cur is not None else (RUNNER_VERSION, RUNNER_SHA256)
+            name = build_image(self, ver, sha)
+            self.build_after = self.clock() + 3600
+            if rid:
+                set_build_status(cfg, rid, "done", image=name)
+        except Exception as e:
+            self.build_after = self.clock() + 1800
+            self.log("ci_image_build_failed", error=scrub(str(e), 600), retry_s=1800)
+            if rid:
+                set_build_status(cfg, rid, "failed", error=scrub((str(e) or type(e).__name__).splitlines()[0], 300))
+        finally:
+            if reserved:
+                self.cap.release(slots)
+                if rid and self.build_request == rid:
+                    self.build_request = None
+            with self.lock:
+                self.building = None
+
+    # ---- run loop / shutdown -----------------------------------------------------------------------------------
+    def loop(self, stop):
+        conf_at = 0.0
+        while not stop.is_set():
+            if self.lock_fd is None:
+                try:
+                    self.lock_fd = take_lock(self.cfg)
+                except OSError as e:
+                    self.once("lockerr", "ci_lock_error", every=600, error=str(e))
+                if self.lock_fd is None:
+                    self.once("lock", "ci_lock_busy", every=600,
+                              hint="another agent.py process (a manual ci-image build) holds the CI lock; waiting")
+                    stop.wait(POLL_S)
+                    continue
+                why = tmp_problem(self.cfg)
+                if why:
+                    self.tmp_ok = False
+                    self.log("ci_disabled_tmp_not_private", error=why,
+                             hint="CI is off for this run: the %s tmpfs must be root-owned with mode=0700 "
+                                  "(docker-compose.ci.yml, unraid/CI.md); other work is not affected" % self.cfg.tmp)
+                else:
+                    try:
+                        self.sweep()
+                    except Exception as e:
+                        self.once("sweep", "ci_error", every=60, error=scrub(str(e), 300))
+            if self.fetch_conf and self.clock() - conf_at >= 60:
+                conf_at = self.clock()
+                try:
+                    changed = self.cfg.apply_remote(self.fetch_conf() or {})
+                    if changed:
+                        self.log("ci_config", **{k: v for k, v in changed.items()})
+                except Exception as e:
+                    self.once("conf", "ci_config_error", every=300, error=str(e))
+            if not self.tmp_ok:
+                stop.wait(POLL_S)
+                continue
+            try:
+                if self.cfg.repos and self.cfg.wired and self.cfg.max_vms >= 1:
+                    if not self.runners_swept:
+                        self.runners_swept = True
+                        self.sweep_runners(everything=True)
+                    elif self.clock() - self.runner_sweep_at >= RUNNER_SWEEP_S:
+                        self.sweep_runners()
+                self.tick()
+            except Exception as e:
+                self.once("tick", "ci_error", every=60, error=scrub(str(e), 300))
+            stop.wait(POLL_S)
+
+    def drain(self):
+        self.draining = True
+
+    def idle(self):
+        with self.lock:
+            return not self.active and self.building is None
+
+    def stop(self):
+        self.draining = True
+        with self.lock:
+            vms = list(self.active.values())
+        for vm in vms:
+            vm.abort.set()
+        for t in list(self.threads):
+            t.join(30)
+        fd, self.lock_fd = self.lock_fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+# -------------------------------------------------------------------------------------------------- image build
+def build_image(svc, rver, rsha):
+    """Build a base image: Ubuntu cloud image -> boot once with a cloud-config that installs Docker CE, the pinned Actions
+    runner and the job unit -> power off; the marker must appear on the serial log. All of it happens in a root-only
+    staging folder on /run/ci (qemu gets fds only); the finished image is then copied into the agent's folder on the
+    images share by dir fd, and the manifest records the sha256 of the bytes copied. -> the image's file name."""
+    cfg, host = svc.cfg, svc.host
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(svc.clock()))
+    name = "base-%s.qcow2" % stamp
+    os.close(open_img_dir(cfg, svc.log))                 # ImageError: the share is unusable, nothing is built
+    if not os.path.isdir(cfg.tmp):
+        raise RuntimeError("%s is missing (the compose tmpfs mount of docker-compose.ci.yml)" % cfg.tmp)
+    need = (BASE_DISK_GB + 2) << 30
+    if host.free_bytes(cfg.tmp) < need:
+        raise RuntimeError("less than %d GB free on %s for the build" % (need >> 30, cfg.tmp))
+    why = tmp_problem(cfg)
+    if why:
+        raise RuntimeError("%s: the tmpfs needs mode=0700 and root as owner (docker-compose.ci.yml), nothing is built" % why)
+    work, wfd = make_private_dir(cfg.tmp, "build-%s" % stamp, svc.log)         # a planted name is never adopted
+    ids = host.ids() if host.root else None
+    svc.log("ci_image_build_start", stamp=stamp, runner=rver, release=cfg.release)
+    fds = []
+    try:
+        base_url = "%s%s/" % (UBUNTU_BASE, cfg.release)
+        sums = urllib.request.urlopen(base_url + "SHA256SUMS", timeout=60).read().decode()
+        want = None
+        for ln in sums.splitlines():
+            h, _, fname = ln.partition(" ")
+            if fname.strip().lstrip("*") == UBUNTU_IMG:
+                want = h
+        if not want or not re.fullmatch(r"[0-9a-f]{64}", want):
+            raise RuntimeError("no checksum for %s in Canonical's SHA256SUMS" % UBUNTU_IMG)
+        src = os.path.join(work, "src.img")
+        h = hashlib.sha256()
+        out = os.open("src.img", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=wfd)
+        with urllib.request.urlopen(base_url + UBUNTU_IMG, timeout=120) as r, os.fdopen(out, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != want:
+            raise RuntimeError("Ubuntu image checksum mismatch")
+        disk = os.path.join(work, "base.qcow2")
+        for argv in (["qemu-img", "convert", "-f", "qcow2", "-O", "qcow2", src, disk],
+                     ["qemu-img", "resize", "-f", "qcow2", "-q", disk, "%dG" % BASE_DISK_GB]):
+            r = host.run(argv, timeout=900)
+            if r.returncode != 0:
+                raise RuntimeError("qemu-img failed: " + scrub(r.stderr[-200:]))
+        os.unlink("src.img", dir_fd=wfd)                  # through the staging folder's fd, never by path
+        seed_src = os.path.join(work, "seed")
+        write_seed_dir(wfd, "seed", {"user-data": build_user_data(rver, rsha),
+                                     "meta-data": "instance-id: build-%s\nlocal-hostname: ci-build\n" % stamp})
+        seed = os.path.join(work, "seed.iso")
+        host.build_iso(seed_src, seed)
+        host.install_rules(ids[0] if ids else os.geteuid())
+        serial = os.path.join(work, "serial.log")
+        fds = [_open_for_qemu(disk, write=True), _open_for_qemu(seed), _open_serial(serial)]
+        cmd = qemu_cmd(cfg, {"disk": fds[0], "seed": fds[1], "serial": fds[2]}, ids, kvm_gid=host.kvm_gid(),
+                       cpus=min(cfg.vm_cpus, 8))
+        proc = host.popen(cmd, os.path.join(work, "qemu.err"), pass_fds=fds)
+        _close_all(fds)
+        fds = []
+        t_end = svc.clock() + cfg.build_timeout_s
+        while proc.poll() is None and svc.clock() < t_end and not svc.draining:
+            if host.free_bytes(cfg.tmp) < TMPFS_FLOOR or host.used_bytes(serial) > SERIAL_CAP:
+                break
+            svc.sleep(cfg.tick_s)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            raise RuntimeError("image build stopped (timeout, agent stopping or %s full)" % cfg.tmp)
+        tail = tail_lines(serial, 400)
+        if proc.returncode != 0 or BUILD_MARKER not in tail:
+            raise RuntimeError("image build did not finish (qemu %s); serial tail: %s" % (proc.returncode, scrub(tail[-1500:])))
+        # qemu is gone and only root can reach the staging folder: copy the image to the share through this one fd and
+        # record the hash of exactly the bytes copied.
+        fds = [os.open(disk, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)]
+        vsize = qcow2_vsize(fds[0])
+        digest, size, dirname = publish_image(cfg, fds[0], name, svc.log)
+        meta = {"stamp": stamp, "built": svc.clock(), "runner_version": rver, "runner_sha256": rsha,
+                "image_release": cfg.release, "image_sha256": want, "sha256": digest, "size": size, "vsize": vsize}
+        with _MANIFEST_LOCK:
+            if manifest_dir(cfg) != dirname:
+                raise RuntimeError("the images folder was replaced during the copy")
+            man = read_manifest(cfg)
+            man[name] = meta
+            write_manifest(cfg, man, dirname)
+        prune_images(cfg)
+        svc.log("ci_image_built", stamp=stamp, runner=rver)
+        return name
+    finally:
+        _close_all(fds)
+        remove_made_dir(work, wfd, svc.log)
+
+
+# ----------------------------------------------------------------------------------------------- self checks
+def key_checks(cfg, run=subprocess.run):
+    """-> list of problems (empty = ok): the App key must exist and neither the job user nor the VM user may open it."""
+    bad = []
+    if not os.path.exists(cfg.key):
+        return ["App key file %s not found" % cfg.key]
+    if not os.path.isfile(cfg.key):
+        return ["App key %s is not a regular file (docker makes a directory for a missing host path)" % cfg.key]
+    if os.geteuid() != 0:
+        return bad
+    for user in (cfg.job_user, cfg.vm_user):
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            continue
+        # exactly the groups the VM gets at boot (drop_prefix): the vm user is tested WITH its kvm group, not with none
+        if user == cfg.vm_user:
+            kvm = None
+            try:
+                kvm = os.stat("/dev/kvm").st_gid
+            except OSError:
+                pass
+            argv = drop_prefix((pw.pw_uid, pw.pw_gid), kvm)
+        else:
+            argv = ["setpriv", "--reuid=%d" % pw.pw_uid, "--regid=%d" % pw.pw_gid, "--clear-groups", "--no-new-privs"]
+        r = run(argv + ["sh", "-c", 'head -c1 "$1" >/dev/null 2>&1', "sh", cfg.key], capture_output=True)
+        if r.returncode == 0:
+            bad.append("user %s can read the App key file" % user)
+    return bad
+
+
+def svc_current_image(cfg):
+    """Name of the newest image that passes the integrity check (read-only: nothing is created, dropped or renamed)."""
+    try:
+        dfd = open_img_dir(cfg, create=False)
+    except ImageError:
+        return None
+    try:
+        for _, name, meta in _images_at(cfg, dfd):
+            try:
+                verify_image(dfd, name, meta).close()
+                return name
+            except ImageError:
+                continue
+        return None
+    finally:
+        os.close(dfd)
+
+
+def ci_check(cfg, host=None):
+    """`agent.py ci-check`: print what the CI side needs and whether it is in place. Exit 0 = all pass."""
+    host = host or Host(cfg)
+    ok = True
+
+    def line(name, good, detail=""):
+        nonlocal ok
+        ok = ok and good
+        print("%s %s%s" % ("PASS" if good else "FAIL", name, (": " + detail) if detail else ""))
+    probs = key_checks(cfg)
+    line("App key present and unreadable by the job and VM users", not probs, "; ".join(probs))
+    line("App id and installation id set", bool(cfg.app_id and cfg.installation_id))
+    line("/dev/kvm usable", os.access("/dev/kvm", os.R_OK | os.W_OK) or host.kvm_gid() is not None, "gid %s" % host.kvm_gid())
+    line("qemu present", bool(shutil.which(cfg.qemu)))
+    line("seed ISO tool present", host.iso_tool() is not None)
+    try:
+        uid = host.ids()[0] if host.root else os.geteuid()
+        host.install_rules(uid)
+        line("LAN-block nft rules install and read back", True)
+    except (NetRulesError, KeyError) as e:
+        line("LAN-block nft rules install and read back", False, str(e).splitlines()[0] if str(e) else "")
+    why = tmp_problem(cfg)
+    line("%s is root-owned with no group/other access (tmpfs mode=0700)" % cfg.tmp, not why, why or "")
+    line("tmpfs for VM disks", os.path.isdir(cfg.tmp) and host.free_bytes(cfg.tmp) >= (cfg.vm_disk_gb << 30) + DISK_SLACK,
+         cfg.tmp)
+    try:
+        os.close(open_nofollow(cfg.img_root, True, owner_ok="any", mode_forbid=0))
+        line("images share %s mounted" % cfg.img_root, True)
+    except ImageError as e:
+        line("images share %s mounted" % cfg.img_root, False, str(e))
+    warn = share_root_warning(cfg)
+    if warn:
+        print("WARN " + warn)
+    good = svc_current_image(cfg)
+    line("base image (hash matches the manifest)", bool(good), good or "run: agent.py ci-image")
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1

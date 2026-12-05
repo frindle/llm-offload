@@ -4,7 +4,7 @@ Units drive the Agent's gate, holds, disk thread and cache cleanup directly (fre
 in a temp dir); the end-to-end classes run the agent against the reference queue (and, where ~/bin has it, the real one).
 Run: python3 -W ignore -m unittest discover -s tests -v
 """
-import importlib.util, json, os, shlex, shutil, subprocess, sys, tempfile, threading, time, types, unittest
+import errno, importlib.util, json, os, shlex, shutil, subprocess, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -664,6 +664,52 @@ class TestDiskHelpers(unittest.TestCase):
         os.symlink(os.path.join(big, "f"), os.path.join(t, "filelink"))
         self.assertLess(self.du(t), 64 << 10)
 
+    def test_a_symlink_at_the_top_is_not_followed_either(self):
+        big = os.path.join(self.td, "elsewhere")
+        blob(os.path.join(big, "f"), 2 * self.MB)
+        os.symlink(big, os.path.join(self.td, "npm"))
+        self.assertEqual(self.du(os.path.join(self.td, "npm")), 0)
+        os.symlink("/", os.path.join(self.td, "root"))          # a planted /cache/npm -> / measures 0, not the whole disk
+        self.assertEqual(self.du(os.path.join(self.td, "root")), 0)
+
+    def test_a_folder_swapped_for_a_link_mid_walk_is_not_followed(self):
+        big = os.path.join(self.td, "elsewhere")
+        blob(os.path.join(big, "f"), 2 * self.MB)
+        t = os.path.join(self.td, "t")
+        sub = os.path.join(t, "sub")
+        os.makedirs(sub)
+        real_open = os.open
+
+        def swap_then_open(name, *a, **kw):        # the race: sub was listed as a folder, then became a link to `big`
+            if name == "sub" and kw.get("dir_fd") is not None and not os.path.islink(sub):
+                os.rmdir(sub)
+                os.symlink(big, sub)
+            return real_open(name, *a, **kw)
+        with mock.patch.object(agent_mod.os, "open", swap_then_open):
+            got = self.du(t)
+        self.assertTrue(os.path.islink(sub))
+        self.assertLess(got, 64 << 10)
+
+    def test_the_walk_holds_one_fd_per_level_not_per_folder(self):
+        t = os.path.join(self.td, "t")
+        for i in range(300):
+            os.makedirs(os.path.join(t, "d%03d" % i, "x"))
+        opened, real_open, real_close, live = [], os.open, os.close, set()
+
+        def o(*a, **kw):
+            fd = real_open(*a, **kw)
+            live.add(fd)
+            opened.append(len(live))
+            return fd
+
+        def c(fd):
+            live.discard(fd)
+            return real_close(fd)
+        with mock.patch.object(agent_mod.os, "open", o), mock.patch.object(agent_mod.os, "close", c):
+            self.du(t)
+        self.assertLessEqual(max(opened), 4)
+        self.assertEqual(live, set())
+
     def test_a_sparse_file_counts_what_is_allocated_not_its_length(self):
         p = os.path.join(self.td, "sparse")
         with open(p, "wb") as f:
@@ -677,10 +723,11 @@ class TestDiskHelpers(unittest.TestCase):
         blob(os.path.join(t, "ok", "f"), self.MB)
         blob(os.path.join(t, "locked", "f"), self.MB)
         real = os.scandir
+        locked = os.stat(os.path.join(t, "locked")).st_ino
 
-        def scandir(p):
-            if os.path.basename(p) == "locked":
-                raise PermissionError(13, "denied", p)
+        def scandir(p):                     # du_bytes walks by fd (round 5): the folder is known by its inode
+            if (os.fstat(p).st_ino if isinstance(p, int) else os.stat(p).st_ino) == locked:
+                raise PermissionError(13, "denied")
             return real(p)
         with mock.patch.object(os, "scandir", scandir):
             got = self.du(t)
@@ -811,9 +858,10 @@ class TestMeasure(UnitBase):
         self.du_by = {c.work_dir: 1.5e9, os.path.join(c.cache_dir, "uv"): 2.5e9,
                       os.path.join(c.cache_dir, "npm"): 4.25e9, os.path.join(c.cache_dir, "nm"): 0.999e9}
         self.walked = []
-        p = mock.patch.object(agent_mod, "du_bytes", self._du)
-        p.start()
-        self.addCleanup(p.stop)
+        for name, fake in (("du_bytes", self._du), ("du_walk", lambda path: (self._du(path), False))):
+            p = mock.patch.object(agent_mod, name, fake)      # r6: the caches are walked with du_walk (depth flag)
+            p.start()
+            self.addCleanup(p.stop)
 
     def _du(self, path):
         self.walked.append(path)
@@ -903,12 +951,12 @@ class TestCleanCaches(UnitBase):
         self.cache("uv", 2 << 20)
         self.cache("npm", 2 << 20)
         self.a.measure()
-        seen, real = [], shutil.rmtree
+        seen, real = [], agent_mod.rmtree_at                  # r6: the cleanup removes through an fd of the cache root
 
-        def spy(p, *args, **kw):
+        def spy(dfd, name):
             seen.append(self.a.cleanup)
-            return real(p, *args, **kw)
-        with mock.patch.object(shutil, "rmtree", spy):
+            return real(dfd, name)
+        with mock.patch.object(agent_mod, "rmtree_at", spy):
             self.a.clean_caches()
         self.assertEqual(seen, ["clearing the uv and npm cache (over its cap)"] * 2)
         self.assertEqual(sorted(os.listdir(self.cfg.cache_dir)), [])
@@ -962,7 +1010,7 @@ class TestCleanCaches(UnitBase):
     def test_a_cache_that_stays_over_its_cap_is_retried_only_after_an_hour(self):
         self.cache("npm", 2 << 20)
         self.a.measure()
-        with mock.patch.object(shutil, "rmtree", lambda *args, **kw: None):       # the delete does not work
+        with mock.patch.object(agent_mod, "rmtree_at", lambda *args, **kw: None):  # the delete does not work
             self.a.clean_caches()
             self.assertEqual(self.events("cache_cleanup_incomplete"), [{"caches": ["npm"], "retry_s": 3600}])
             self.assertGreater(self.a._clean_after - time.time(), 3000)
@@ -972,15 +1020,255 @@ class TestCleanCaches(UnitBase):
             self.a.clean_caches()
             self.assertEqual(len(self.events("cache_cleanup_wait")), 2)
 
+    def test_a_cache_nested_1500_deep_is_cleared_within_256_fds_and_never_follows_a_link(self):
+        # r6 item 2: du_walk stops at WALK_DEPTH_MAX (one line, no path) and the cache counts as over its cap; the removal
+        # goes through fds only, holds about WALK_DEPTH_MAX of them however deep it goes, and leaves link targets alone
+        import errno, resource
+        outside = os.path.join(self.td, "outside")
+        keep = blob(os.path.join(outside, "blob"), 4096)
+        root = os.path.join(self.cfg.cache_dir, "npm")
+        os.makedirs(root)
+        self.addCleanup(subprocess.run, ["rm", "-rf", "--", root])      # if the test fails: shutil.rmtree recurses too deep
+        os.symlink(outside, os.path.join(root, "link-top"))
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        for i in range(1500):
+            os.mkdir("d", dir_fd=fd)
+            nfd = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+            if i in (100, 127, 128, 700, 1499):
+                os.symlink(outside, "link", dir_fd=fd)                      # planted links, deep down
+                os.close(os.open("f", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+        os.close(fd)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+        emfile, peak, real_open, real_scan = [], [0], os.open, agent_mod._scan_at
+        procfd = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else None
+        base = len(os.listdir(procfd)) if procfd else 0
+
+        def watch_open(*a, **kw):
+            try:
+                return real_open(*a, **kw)
+            except OSError as e:
+                if e.errno == errno.EMFILE:
+                    emfile.append(a[0])
+                raise
+
+        def watch_scan(fd):
+            if procfd:
+                peak[0] = max(peak[0], len(os.listdir(procfd)) - base)
+            return real_scan(fd)
+        with mock.patch.object(os, "open", watch_open), mock.patch.object(agent_mod, "_scan_at", watch_scan):
+            self.a.measure()
+            self.assertIn("npm", self.a._deep)
+            self.a._dirty.add("npm")
+            self.a.measure()                                                # measured again: still one line
+            self.a.clean_caches()
+        self.assertEqual(emfile, [])
+        deep = self.events("cache_too_deep")
+        self.assertEqual([e["cache"] for e in deep], ["npm"])
+        self.assertNotIn(self.td, json.dumps(deep))                         # no path in the line
+        self.assertEqual([e["cache"] for e in self.events("cache_cleared")], ["npm"])
+        self.assertFalse(os.path.lexists(root))                             # removed, all 1500 levels
+        self.assertEqual(os.listdir(outside), ["blob"])                     # the links' target is untouched
+        self.assertEqual(os.path.getsize(keep), 4096)
+        self.assertEqual(self.events("cache_cleanup_incomplete"), [])
+        self.assertNotIn("npm", self.a._deep)
+        if procfd:
+            self.assertGreater(peak[0], 100)                                # it did go deep ...
+            self.assertLessEqual(peak[0], agent_mod.WALK_DEPTH_MAX + 4)     # ... with about 130 fds at most
+
+    def test_R7_a_planted_folder_at_the_next_rename_name_is_never_a_target_and_the_cache_is_still_removed(self):
+        # r7 item 2: the hoist name .rm-<pid>-<seq> is predictable; if something non-empty already holds it the rename
+        # fails, and a random name is tried instead. The planted folder is not touched by the rename.
+        import itertools
+        root = os.path.join(self.cfg.cache_dir, "npm")
+        planted = os.path.join(root, ".rm-%d-7777" % os.getpid())
+        os.makedirs(planted)
+        keep = blob(os.path.join(planted, "keep"), 10)
+        deep = os.path.join(root, *(["d"] * (agent_mod.WALK_DEPTH_MAX + 3)))
+        os.makedirs(deep)
+        self.addCleanup(subprocess.run, ["rm", "-rf", "--", root])
+        real_rename, real_scan, calls = os.rename, agent_mod._scan_at, []
+
+        def spy_rename(src, dst, **kw):
+            try:
+                real_rename(src, dst, **kw)
+            except OSError as e:
+                calls.append((dst, e.errno))
+                self.assertEqual(os.listdir(planted), ["keep"])             # the failed rename left it whole
+                raise
+            calls.append((dst, 0))
+
+        def listed(fd):                                                     # the planted entry is listed before the deep one
+            return sorted(real_scan(fd))
+        with mock.patch.object(agent_mod, "_RM_SEQ", itertools.count(7777)), mock.patch.object(os, "rename", spy_rename), \
+                mock.patch.object(agent_mod, "_scan_at", listed):
+            self.a.measure()
+            self.a._dirty.add("npm")
+            self.a.clean_caches()
+        names = [c[0] for c in calls]
+        self.assertEqual(names[0], ".rm-%d-7777" % os.getpid())
+        self.assertIn(calls[0][1], (errno.EEXIST, errno.ENOTEMPTY))        # refused: the name was taken
+        self.assertRegex(names[1], r"^\.rm-[0-9a-f]{16}$")                   # a random name instead
+        self.assertEqual(calls[1][1], 0)
+        self.assertFalse(os.path.lexists(root))                             # the cache entry is gone in the same pass
+        self.assertEqual([e["cache"] for e in self.events("cache_cleared")], ["npm"])
+        self.assertEqual(self.events("cache_cleanup_incomplete"), [])
+
+    def test_R7_hoist_gives_up_after_8_tries_and_reports_no_progress(self):
+        top = os.path.join(self.td, "hoist")
+        os.makedirs(os.path.join(top, "x"))
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        tries = []
+
+        def refuse(src, dst, **kw):
+            tries.append(dst)
+            raise OSError(errno.ENOTEMPTY, "taken")
+        with mock.patch.object(os, "rename", refuse):
+            self.assertFalse(agent_mod._hoist("x", fd, fd))
+        self.assertEqual(len(tries), 8)
+        self.assertEqual(len(set(tries)), 8)
+        self.assertTrue(os.path.isdir(os.path.join(top, "x")))
+
+    def test_R8_a_file_or_a_link_planted_at_the_hoist_name_does_not_stop_the_hoist(self):
+        # r8 item 1: rename of a folder onto a file or a link fails with ENOTDIR (or EISDIR): retry under a random name.
+        import itertools
+        for kind in ("file", "link"):
+            with self.subTest(kind=kind):
+                top = os.path.join(self.td, "h-" + kind)
+                outside = os.path.join(self.td, "out-" + kind)
+                keep = blob(os.path.join(outside, "keep"), 10)
+                os.makedirs(os.path.join(top, "x"))
+                os.makedirs(os.path.join(top, "x", "inner"))
+                planted = os.path.join(top, ".rm-%d-4242" % os.getpid())
+                if kind == "file":
+                    blob(planted, 10)
+                else:
+                    os.symlink(outside, planted)
+                fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, fd)
+                with mock.patch.object(agent_mod, "_RM_SEQ", itertools.count(4242)):
+                    self.assertTrue(agent_mod._hoist("x", fd, fd))
+                self.assertFalse(os.path.lexists(os.path.join(top, "x")))
+                moved = [n for n in os.listdir(top) if n.startswith(".rm-") and n != os.path.basename(planted)]
+                self.assertEqual(len(moved), 1)
+                self.assertTrue(os.path.isdir(os.path.join(top, moved[0], "inner")))
+                self.assertEqual(os.path.islink(planted), kind == "link")    # the planted entry is as it was
+                self.assertEqual(os.path.isfile(planted), kind == "file")
+                self.assertEqual(os.listdir(outside), ["keep"])              # nothing outside was renamed or touched
+                self.assertEqual(os.path.getsize(keep), 10)
+
+    def test_R8_no_progress_stays_correct_when_every_name_is_a_file_or_link(self):
+        for err in (errno.ENOTDIR, errno.EISDIR):
+            with self.subTest(errno=err):
+                top = os.path.join(self.td, "np%d" % err)
+                os.makedirs(os.path.join(top, "x"))
+                fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, fd)
+                tries = []
+
+                def refuse(src, dst, **kw):
+                    tries.append(dst)
+                    raise OSError(err, "taken")
+                with mock.patch.object(os, "rename", refuse):
+                    self.assertFalse(agent_mod._hoist("x", fd, fd))
+                self.assertEqual(len(tries), 8)
+                self.assertTrue(os.path.isdir(os.path.join(top, "x")))
+
+    def test_R8_a_cache_with_a_planted_link_at_the_hoist_name_is_still_removed(self):
+        import itertools
+        root = os.path.join(self.cfg.cache_dir, "npm")
+        outside = os.path.join(self.td, "outside8")
+        keep = blob(os.path.join(outside, "keep"), 10)
+        deep = os.path.join(root, *(["d"] * (agent_mod.WALK_DEPTH_MAX + 3)))
+        os.makedirs(deep)
+        os.symlink(outside, os.path.join(root, ".rm-%d-8888" % os.getpid()))
+        self.addCleanup(subprocess.run, ["rm", "-rf", "--", root])
+        with mock.patch.object(agent_mod, "_RM_SEQ", itertools.count(8888)):
+            self.a.measure()
+            self.a._dirty.add("npm")
+            self.a.clean_caches()
+        self.assertFalse(os.path.lexists(root))
+        self.assertEqual(os.listdir(outside), ["keep"])
+        self.assertEqual(os.path.getsize(keep), 10)
+        self.assertEqual(self.events("cache_cleanup_incomplete"), [])
+
+    def test_R8_an_earlier_move_is_not_forgotten_by_a_later_no_op_hoist(self):
+        # r8 gap H4: `moved = _hoist(...) or moved`. Two folders at the depth limit: the first hoist moves, the second fails.
+        top = os.path.join(self.td, "two")
+        os.makedirs(os.path.join(top, *(["d"] * (agent_mod.WALK_DEPTH_MAX - 1)), "a"))
+        os.makedirs(os.path.join(top, *(["d"] * (agent_mod.WALK_DEPTH_MAX - 1)), "b"))
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        real, calls = os.rename, []
+
+        def first_only(src, dst, **kw):
+            calls.append(src)
+            if len(calls) > 1:
+                raise OSError(errno.ENOTEMPTY, "taken")
+            return real(src, dst, **kw)
+        with mock.patch.object(os, "rename", first_only):
+            self.assertTrue(agent_mod._empty_pass(fd))
+        self.assertGreaterEqual(len(calls), 9)                               # one move, then the second hoist's 8 failed tries
+
+    def test_R7_a_pass_whose_hoist_fails_reports_no_progress(self):
+        top = os.path.join(self.td, "stuck")
+        os.makedirs(os.path.join(top, *(["d"] * (agent_mod.WALK_DEPTH_MAX + 3))))
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(os, "rename", side_effect=OSError(errno.ENOTEMPTY, "taken")):
+            self.assertFalse(agent_mod._empty_pass(fd))                      # nothing moved: the caller stops, no endless loop
+
+    def test_the_removal_scan_never_counts_a_link_to_a_folder_as_a_folder(self):
+        outside = os.path.join(self.td, "outside")
+        os.makedirs(outside)
+        top = os.path.join(self.td, "scan")
+        os.makedirs(os.path.join(top, "sub"))
+        os.symlink(outside, os.path.join(top, "link"))
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        self.assertEqual(sorted(agent_mod._scan_at(fd)), [("link", False), ("sub", True)])
+
+    def test_a_folder_swapped_for_a_link_during_the_removal_loses_the_link_not_the_target(self):
+        # the scan saw a folder; by the time it is opened it is a link to elsewhere: it is unlinked, the target untouched
+        outside = os.path.join(self.td, "outside")
+        keep = blob(os.path.join(outside, "blob"), 4096)
+        root = os.path.join(self.cfg.cache_dir, "npm")
+        os.makedirs(os.path.join(root, "a"))
+        os.symlink(outside, os.path.join(root, "a", "swapped"))
+        real_scan = agent_mod._scan_at
+
+        def raced_scan(fd):
+            return [(n, True if n == "swapped" else d) for n, d in real_scan(fd)]
+        dfd = os.open(self.cfg.cache_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, dfd)
+        with mock.patch.object(agent_mod, "_scan_at", raced_scan):
+            agent_mod.rmtree_at(dfd, "npm")
+        self.assertFalse(os.path.lexists(root))
+        self.assertEqual(os.listdir(outside), ["blob"])
+        self.assertEqual(os.path.getsize(keep), 4096)
+
+    def test_du_walk_stops_at_the_depth_cap(self):
+        root = os.path.join(self.td, "deep")
+        os.makedirs(os.path.join(root, *(["d"] * (agent_mod.WALK_DEPTH_MAX - 1))))
+        self.assertEqual(agent_mod.du_walk(root)[1], False)                 # exactly WALK_DEPTH_MAX levels: walked
+        os.mkdir(os.path.join(root, *(["d"] * agent_mod.WALK_DEPTH_MAX)))
+        self.assertEqual(agent_mod.du_walk(root)[1], True)
+
     def test_a_symlinked_cache_dir_loses_the_link_not_the_target(self):
         target = os.path.join(self.td, "elsewhere")
         keep = blob(os.path.join(target, "blob"), 2 << 20)
         os.symlink(target, os.path.join(self.cfg.cache_dir, "npm"))
         self.a.measure()
-        self.assertGreater(self.a._sizes["npm"], 1e6)
+        self.assertEqual(self.a._sizes["npm"], 0)                  # round 5: a link is never followed, so it measures 0 ...
         self.a.clean_caches()
-        self.assertFalse(os.path.lexists(os.path.join(self.cfg.cache_dir, "npm")))
+        self.assertFalse(os.path.lexists(os.path.join(self.cfg.cache_dir, "npm")))   # ... and is still unlinked
         self.assertTrue(os.path.exists(keep))
+        self.assertEqual(os.path.getsize(keep), 2 << 20)
+        self.assertEqual(self.events("cache_link_removed"), [{"cache": "npm"}])
 
 
 class TestDiskLoop(UnitBase):
@@ -1308,6 +1596,265 @@ class TestInstallTouch(UnitBase):
         self.assertEqual(sorted(os.listdir(nm)), sorted(["old2", info1["key"]]))     # the fill pruned the oldest copy
 
 
+class TestCacheSymlinks(UnitBase):
+    """The job user can write the cache root. A symlink it plants there (nm -> some folder, locks/<key>.lock -> some file)
+    must never turn the root agent's chown, prune or lock open onto another path (same bug class as the CI images share:
+    never act by name on something another user can swap)."""
+
+    def setUp(self):
+        super().setUp()
+        self.victim = os.path.join(self.td, "victim")
+        for name, age in (("keep-a", 6000), ("keep-b", 5000), ("keep-c", 4000)):
+            os.makedirs(os.path.join(self.victim, name))
+            open(os.path.join(self.victim, name, "f"), "w").write("x")
+            aged(os.path.join(self.victim, name), age)
+        self.nm = os.path.join(self.cfg.cache_dir, "nm")
+
+    def test_prune_through_a_planted_nm_symlink_deletes_nothing(self):
+        os.symlink(self.victim, self.nm)
+        ns = types.SimpleNamespace(cfg=types.SimpleNamespace(cache_max_entries=0, nm_cache_max_gb=0.0))
+        agent_mod.Job._prune(ns, self.nm)
+        self.assertEqual(sorted(os.listdir(self.victim)), ["keep-a", "keep-b", "keep-c"])
+        self.assertEqual(self.events("cache_evict"), [])
+
+    def test_prune_unlinks_a_symlinked_entry_and_never_follows_it(self):
+        os.makedirs(self.nm)
+        os.symlink(os.path.join(self.victim, "keep-a"), os.path.join(self.nm, "evil"))
+        os.utime(os.path.join(self.nm, "evil"), (time.time() - 9000,) * 2, follow_symlinks=False)
+        ns = types.SimpleNamespace(cfg=types.SimpleNamespace(cache_max_entries=0, nm_cache_max_gb=0.0))
+        agent_mod.Job._prune(ns, self.nm)
+        self.assertEqual(os.listdir(self.nm), [])
+        self.assertEqual(os.listdir(os.path.join(self.victim, "keep-a")), ["f"])
+
+    def test_a_symlinked_entry_is_not_sized_so_it_cannot_push_real_entries_out(self):
+        os.makedirs(os.path.join(self.nm, "real"))
+        with open(os.path.join(self.nm, "real", "f"), "wb") as f:
+            f.write(b"x" * 4096)
+        os.utime(os.path.join(self.nm, "real"), (time.time() - 9000,) * 2)
+        with open(os.path.join(self.victim, "keep-a", "big"), "wb") as f:
+            f.write(os.urandom(3 << 20))                  # 3 MB behind the link, over the 1 MB cap below
+        os.symlink(os.path.join(self.victim, "keep-a"), os.path.join(self.nm, "big"))
+        ns = types.SimpleNamespace(cfg=types.SimpleNamespace(cache_max_entries=10, nm_cache_max_gb=0.001))
+        agent_mod.Job._prune(ns, self.nm)
+        self.assertEqual(sorted(os.listdir(self.nm)), ["big", "real"])
+        self.assertIn("big", os.listdir(os.path.join(self.victim, "keep-a")))
+
+    def test_cache_subdir_fd_replaces_a_planted_symlink_with_a_real_folder(self):
+        os.symlink(self.victim, self.nm)
+        fd = agent_mod.cache_subdir_fd(self.nm)
+        try:
+            self.assertTrue(os.path.isdir(self.nm) and not os.path.islink(self.nm))
+            self.assertEqual(os.listdir(fd), [])
+        finally:
+            os.close(fd)
+        self.assertEqual(sorted(os.listdir(self.victim)), ["keep-a", "keep-b", "keep-c"])
+
+    @unittest.skipUnless(os.geteuid() == 0, "chown needs root")
+    def test_root_chown_goes_to_the_folder_never_through_a_link(self):
+        os.chown(self.victim, 0, 0)
+        os.symlink(self.victim, self.nm)
+        real_open = os.open
+
+        def swap_then_open(path, *a, **kw):         # the race: the link comes back between the check and the open
+            if path == self.nm and not os.path.islink(self.nm):
+                os.rmdir(self.nm)
+                os.symlink(self.victim, self.nm)
+            return real_open(path, *a, **kw)
+        with mock.patch.object(agent_mod.os, "open", swap_then_open):
+            with self.assertRaises(OSError):
+                agent_mod.cache_subdir_fd(self.nm, (10001, 10001))
+        self.assertEqual(os.stat(self.victim).st_uid, 0)
+        os.unlink(self.nm)
+        fd = agent_mod.cache_subdir_fd(self.nm, (10001, 10001))
+        os.close(fd)
+        self.assertEqual(os.stat(self.nm).st_uid, 10001)
+
+    def pkg_for_install(self, n):
+        cfg, pkg = self.cfg, os.path.join(self.td, "pkg%d" % n)
+        cfg.install_cmd = "mkdir -p node_modules/dep && echo x > node_modules/dep/index.js"
+        os.makedirs(pkg)
+        open(os.path.join(pkg, "package-lock.json"), "w").write('{"lockfileVersion":3}')
+        open(os.path.join(pkg, "package.json"), "w").write('{"name":"x","version":"1.0.0"}')
+        j = agent_mod.Job(cfg, None, {"id": "i%015d" % n, "spec": PLAIN, "lease_token": "L"}, [])
+        os.makedirs(os.path.join(j.dir, "out"), exist_ok=True)
+        return pkg, j
+
+    def install(self, pkg, j):
+        with mock.patch.object(agent_mod, "priv_drop_prefix", lambda c: []), mock.patch.object(agent_mod, "am_root", lambda: False):
+            info = {}
+            j._install_pkg(pkg, info)
+            return info
+
+    def test_install_lock_never_truncates_a_planted_symlink_target(self):
+        cfg = self.cfg
+        pkg, j = self.pkg_for_install(7)
+        target = os.path.join(self.td, "precious")
+        open(target, "w").write("keep me")
+        probe = self.install(pkg, j)                    # learn the key (the attacker can compute it from the lockfile)
+        shutil.rmtree(os.path.join(pkg, "node_modules"))
+        lock = os.path.join(cfg.state_dir, "cache-locks", probe["key"] + ".lock")
+        os.unlink(lock)
+        os.symlink(target, lock)                        # even a link in the lock folder is never followed
+        pkg2, j2 = self.pkg_for_install(8)
+        shutil.copy(os.path.join(pkg, "package-lock.json"), pkg2)
+        with self.assertRaises(OSError):
+            self.install(pkg2, j2)
+        self.assertEqual(open(target).read(), "keep me")
+
+    def test_cache_locks_are_in_the_root_only_state_dir_not_under_cache(self):
+        pkg, j = self.pkg_for_install(5)
+        key = self.install(pkg, j)["key"]
+        locks = os.path.join(self.cfg.state_dir, "cache-locks")
+        self.assertTrue(os.path.exists(os.path.join(locks, key + ".lock")))
+        self.assertEqual(os.stat(locks).st_mode & 0o777, 0o700)
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.cache_dir, "locks")))   # nothing of root's under /cache
+
+    def test_a_planted_cache_locks_folder_or_fifo_has_no_effect(self):
+        pkg, j = self.pkg_for_install(5)
+        planted = os.path.join(self.cfg.cache_dir, "locks")
+        for kind in ("dir", "fifo", "symlink"):
+            with self.subTest(kind):
+                if os.path.lexists(planted):
+                    shutil.rmtree(planted) if os.path.isdir(planted) and not os.path.islink(planted) else os.unlink(planted)
+                if kind == "dir":
+                    os.makedirs(planted)
+                elif kind == "fifo":
+                    os.mkfifo(planted)                  # opening it would block for ever
+                else:
+                    os.symlink(self.victim, planted)
+                t0 = time.time()
+                info = self.install(pkg, j)
+                self.assertLess(time.time() - t0, 10)
+                self.assertIn(info["cache"], ("miss", "hit"))
+                shutil.rmtree(os.path.join(pkg, "node_modules"))
+        self.assertEqual(sorted(os.listdir(self.victim)), ["keep-a", "keep-b", "keep-c"])
+
+    def test_a_held_cache_lock_means_this_job_installs_uncached_and_succeeds(self):
+        pkg, j = self.pkg_for_install(5)
+        key = self.install(pkg, j)["key"]
+        shutil.rmtree(os.path.join(pkg, "node_modules"))
+        nm_before = sorted(os.listdir(self.nm))
+        other = agent_mod.lock_cache_key(self.cfg, key)           # someone else holds the lock (another open file description)
+        self.addCleanup(other.close)
+        pkg2, j2 = self.pkg_for_install(6)
+        shutil.copy(os.path.join(pkg, "package-lock.json"), pkg2)
+        t0 = time.time()
+        with mock.patch.object(agent_mod, "CACHE_LOCK_WAIT_S", 0.6):
+            info = self.install(pkg2, j2)                             # no exception: the job carries on
+        self.assertGreaterEqual(time.time() - t0, 0.5)                # it did wait ...
+        self.assertLess(time.time() - t0, 5)                          # ... but not for ever
+        self.assertEqual((info["key"], info["cache"]), (key, "busy"))
+        self.assertTrue(os.path.isfile(os.path.join(pkg2, "node_modules", "dep", "index.js")))   # its own install
+        self.assertEqual(sorted(os.listdir(self.nm)), nm_before)     # the cache was neither read into nor filled
+        self.assertEqual(j2.touched, {"npm"})
+        self.assertEqual(self.events("cache_lock_busy"), [{"job": j2.id, "key": key[:8], "wait_s": 0.6}])
+        other.close()
+        shutil.rmtree(os.path.join(pkg2, "node_modules"))
+        self.assertEqual(self.install(pkg2, j2)["cache"], "hit")      # released: the next job uses the cache again
+
+    def test_two_jobs_with_one_key_both_succeed_when_the_holder_outlasts_the_wait(self):
+        pkg_a, ja = self.pkg_for_install(1)
+        pkg_b, jb = self.pkg_for_install(2)
+        self.cfg.install_cmd = "sleep 2 && mkdir -p node_modules/dep && echo x > node_modules/dep/index.js"   # a cold install
+        shutil.copy(os.path.join(pkg_a, "package-lock.json"), pkg_b)
+        infos, errors = {}, []
+
+        def run(name, pkg, j, delay):
+            time.sleep(delay)
+            try:
+                info = {}
+                j._install_pkg(pkg, info)
+                infos[name] = info
+            except Exception as e:                                     # what Job.run would turn into failed_infra
+                errors.append((name, e))
+        # patched once around both threads: a patch per thread (self.install) would be undone by the first one to finish,
+        # under the other, and leave the fakes in place after the test
+        with mock.patch.object(agent_mod, "CACHE_LOCK_WAIT_S", 0.5), \
+                mock.patch.object(agent_mod, "priv_drop_prefix", lambda c: []), mock.patch.object(agent_mod, "am_root", lambda: False):
+            ts = [threading.Thread(target=run, args=("a", pkg_a, ja, 0)), threading.Thread(target=run, args=("b", pkg_b, jb, 1.0))]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual((infos["a"]["cache"], infos["b"]["cache"]), ("miss", "busy"))
+        for pkg in (pkg_a, pkg_b):
+            self.assertTrue(os.path.isfile(os.path.join(pkg, "node_modules", "dep", "index.js")))
+        self.assertEqual(os.listdir(self.nm), [infos["a"]["key"]])    # the holder filled the cache, once
+        self.assertEqual(len(self.events("cache_lock_busy")), 1)
+
+    def test_lock_cache_key_gives_up_at_once_when_the_job_is_aborted(self):
+        # r6 item 7: the wait checks the job's abort on every retry (5 times a second)
+        first = agent_mod.lock_cache_key(self.cfg, "k" * 24)
+        self.addCleanup(first.close)
+        flag, calls = [], []
+        threading.Timer(0.5, flag.append, (1,)).start()
+
+        def abort():
+            calls.append(time.time())
+            return bool(flag)
+        t0 = time.time()
+        self.assertIsNone(agent_mod.lock_cache_key(self.cfg, "k" * 24, wait_s=30, abort=abort))
+        took = time.time() - t0
+        self.assertGreaterEqual(took, 0.4)
+        self.assertLess(took, 1.5)                                    # not the 30 s wait
+        self.assertLessEqual(max(b - a for a, b in zip([t0] + calls, calls)), 1.0)   # looked at least once a second
+
+    def test_an_aborted_job_waiting_for_the_cache_lock_stops_and_installs_nothing(self):
+        pkg, j = self.pkg_for_install(5)
+        key = self.install(pkg, j)["key"]
+        other = agent_mod.lock_cache_key(self.cfg, key)
+        self.addCleanup(other.close)
+        pkg2, j2 = self.pkg_for_install(6)
+        shutil.copy(os.path.join(pkg, "package-lock.json"), pkg2)
+        threading.Timer(0.4, setattr, (j2, "abort", "cancelled")).start()
+        t0 = time.time()
+        with mock.patch.object(agent_mod, "CACHE_LOCK_WAIT_S", 30):
+            with self.assertRaises(agent_mod.LeaseLost):
+                self.install(pkg2, j2)
+        self.assertLess(time.time() - t0, 2)
+        self.assertFalse(os.path.exists(os.path.join(pkg2, "node_modules")))   # no install at all
+        self.assertEqual(self.events("cache_lock_busy"), [])
+
+    def test_the_cache_lock_wait_is_at_most_60_seconds(self):
+        self.assertLessEqual(agent_mod.CACHE_LOCK_WAIT_S, 60)
+        self.assertGreater(agent_mod.CACHE_LOCK_WAIT_S, 0)
+
+    def test_lock_cache_key_waits_for_a_release_and_takes_it(self):
+        pkg, j = self.pkg_for_install(5)
+        first = agent_mod.lock_cache_key(self.cfg, "k" * 24)
+        threading.Timer(0.5, first.close).start()
+        t0 = time.time()
+        second = agent_mod.lock_cache_key(self.cfg, "k" * 24, wait_s=10)
+        self.addCleanup(second.close)
+        self.assertGreaterEqual(time.time() - t0, 0.3)
+        self.assertLess(time.time() - t0, 5)
+
+    def test_cache_fill_renames_through_the_folder_fd_never_by_path(self):
+        cfg, pkg = self.cfg, os.path.join(self.td, "pkg")
+        cfg.install_cmd = "mkdir -p node_modules/dep && echo x > node_modules/dep/index.js"
+        os.makedirs(pkg)
+        open(os.path.join(pkg, "package-lock.json"), "w").write('{"lockfileVersion":3}')
+        open(os.path.join(pkg, "package.json"), "w").write('{"name":"x","version":"1.0.0"}')
+        j = agent_mod.Job(cfg, None, {"id": "i%015d" % 9, "spec": PLAIN, "lease_token": "L"}, [])
+        os.makedirs(os.path.join(j.dir, "out"))
+        real = j.run_user
+
+        def swap_then_run(argv, *a, **kw):              # the job user swaps nm for a link right before the fill copy
+            if argv[:2] == ["cp", "-a"] and argv[-1].startswith(self.nm + os.sep):
+                os.rename(self.nm, self.nm + ".real")
+                os.symlink(self.victim, self.nm)
+            return real(argv, *a, **kw)
+        j.run_user = swap_then_run
+        info = {}
+        with mock.patch.object(agent_mod, "priv_drop_prefix", lambda c: []), mock.patch.object(agent_mod, "am_root", lambda: False):
+            try:
+                j._install_pkg(pkg, info)
+            except OSError:
+                pass                                        # the copy is not where the fd points: the fill fails
+        self.assertNotIn(info["key"], os.listdir(self.victim))      # root never renamed anything inside the link target
+
+
 
 class TestDeployFiles(unittest.TestCase):
     """The docs and deploy files say what the code does: the template must not pin the limits (an env var set on the
@@ -1349,6 +1896,27 @@ class TestDeployFiles(unittest.TestCase):
         live = [l.split("=")[0] for l in example.splitlines() if l.strip() and not l.startswith("#")]
         for name in list(self.KEYS.values()) + ["CPU_RUNNER_DISK_CHECK_S"]:
             self.assertNotIn(name, live, "%s is set in env.example: it would beat the queue's value" % name)
+
+    def test_ci_lives_in_the_override_and_the_base_files_start_without_kvm_or_a_key(self):
+        """A runner host without /dev/kvm or an App key file starts from the base compose file and the template as before;
+        the CI device, key, images share and RAM disk come only from docker-compose.ci.yml (and unraid/CI.md)."""
+        import xml.etree.ElementTree as ET
+        base, over = self.read("docker-compose.yml"), self.read("docker-compose.ci.yml")
+        live = "\n".join(l for l in base.splitlines() if not l.lstrip().startswith("#"))
+        for needle in ("/dev/kvm", "app.pem", "/ci-images", "/run/ci", "CPU_RUNNER_CI_"):
+            self.assertNotIn(needle, live, needle)
+        for needle in ("/dev/kvm:/dev/kvm", "/run/ci-app/app.pem", "create_host_path: false", ":/ci-images",
+                       "/run/ci:size=", "mode=0700", "CPU_RUNNER_CI_APP_ID", "CPU_RUNNER_CI_INSTALLATION_ID"):
+            self.assertIn(needle, over, needle)
+        xml = self.read("unraid", "dispatch-cpu-runner.xml")
+        root = ET.fromstring(xml)
+        self.assertNotIn("/dev/kvm", root.findtext("ExtraParams") or "")
+        self.assertNotIn("/run/ci", root.findtext("ExtraParams") or "")
+        targets = {c.get("Target") for c in root.findall("Config")}
+        self.assertFalse(targets & {"/run/ci-app/app.pem", "/ci-images", "CPU_RUNNER_CI_APP_ID"}, targets)
+        notes = self.read("unraid", "CI.md")
+        for needle in ("--device=/dev/kvm", "/run/ci-app/app.pem", "/ci-images", "CPU_RUNNER_CI_APP_ID", "chmod 0755"):
+            self.assertIn(needle, notes, needle)
 
     def test_accept_is_the_environments_alone(self):
         self.assertNotIn("accept", agent_mod.Config.REMOTE)        # the queue cannot turn a runner into a lane-only one

@@ -27,11 +27,15 @@ The shared token comes from CPU_RUNNER_TOKEN_FILE / CPU_RUNNER_TOKEN, else from 
 which the agent fills itself by enrolling once with CPU_RUNNER_ENROLL_CODE (single-use code minted on the queue host).
 """
 import base64, fnmatch, re, hashlib, io, json, os, pwd, shlex, shutil, signal, socket, socketserver
-import subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
-import fcntl
+import stat, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
+import errno, fcntl, secrets
+try:                    # CI virtual machines; absent under `python -I` (the relay) where the agent dir is not on the path
+    import ci
+except ImportError:
+    ci = None
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 
 
 def env(name, default=None, cast=str):
@@ -176,6 +180,9 @@ LANE_ONLY_HOLD = "lane-only runner (CPU_RUNNER_ACCEPT=lane)"   # its standing ho
 CACHE_REMEASURE_S = 6 * 3600   # the caches are walked after a job that touched them, else only this often
 CLEAN_RETRY_S = 3600      # a cache still over its cap after being deleted is left alone this long (logged)
 CACHES = ("uv", "npm", "nm")
+CACHE_LOCK_WAIT_S = 60    # a cache lock someone else holds this long: that job installs on its own, without the cache
+WALK_DEPTH_MAX = 128      # folder levels du_walk / rmtree_at hold open at most (one fd each): a cache that goes deeper
+                          # is logged once and treated as over its cap (cleared); deeper folders are removed in passes
 
 
 def is_lane_job(spec):
@@ -193,23 +200,213 @@ def free_gb(path):
     return st.f_bavail * st.f_frsize / 1e9
 
 
-def du_bytes(path):
-    """Bytes allocated under path: symlinks are not followed, unreadable entries are skipped, a missing path is 0."""
-    total, stack = 0, [path]
-    while stack:
+def cache_subdir_fd(path, owner=None):
+    """fd of folder `path` in the cache root, which the job user can write: a symlink planted there is removed, a missing
+    folder is made, and it is opened without following a link, so a root chown, rename or delete through the fd never
+    lands on another folder. `owner` (uid, gid): hand the folder to that user through the fd."""
+    try:
+        if os.path.islink(path):
+            os.unlink(path)
+    except OSError:
+        pass
+    try:
+        os.mkdir(path, 0o755)
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if owner is not None:
         try:
-            it = os.scandir(stack.pop())
+            os.fchown(fd, owner[0], owner[1])
         except OSError:
-            continue
-        with it:
+            os.close(fd)
+            raise
+    return fd
+
+
+def lock_cache_key(cfg, key, wait_s=None, abort=None):
+    """Take the exclusive lock for node_modules cache entry `key` and -> the open lock file (close it to release), or None
+    when it was not free within `wait_s` (CACHE_LOCK_WAIT_S) or `abort()` came true meanwhile (checked every retry, 5
+    times a second: an aborted job stops waiting at once).
+    The locks live in the agent's own state dir, which only root can write: /cache belongs to the job user, who could plant
+    a folder or a held lock there and so stall root. The lock is never waited for longer than `wait_s` (a non-blocking flock
+    retried): another job can hold it through a cold install of many minutes, and the caller then installs without the
+    cache instead of failing the job."""
+    wait_s = CACHE_LOCK_WAIT_S if wait_s is None else wait_s
+    path = os.path.join(cfg.state_dir, "cache-locks")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    lfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        f = os.fdopen(os.open(key + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=lfd), "r+")
+    finally:
+        os.close(lfd)
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK) or time.monotonic() >= end \
+                    or (abort is not None and abort()):
+                f.close()
+                return None
+        time.sleep(0.2)
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_RM_SEQ = iter(range(1 << 62))
+
+
+def _scan_at(fd):
+    """[(name, is a folder)] of the folder open as fd (a link is not a folder); [] when it cannot be read.
+    Seeks the fd back to the start first: a second scandir of the same fd otherwise misses entries added since the
+    first (the top of rmtree_at is listed once per pass)."""
+    out = []
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        with os.scandir(fd) as it:
             for e in it:
                 try:
-                    total += e.stat(follow_symlinks=False).st_blocks * 512
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append(e.path)
+                    out.append((e.name, e.is_dir(follow_symlinks=False)))
+                except OSError:
+                    out.append((e.name, False))
+    except OSError:
+        pass
+    return out
+
+
+def _hoist(name, fd, top):
+    """Rename the folder `name` of the folder open as fd into `top` (fd to fd). The first name is `.rm-<pid>-<seq>`; when
+    that name is taken (planted: a non-empty folder there makes the rename fail with EEXIST or ENOTEMPTY, a file or a link
+    with ENOTDIR or EISDIR; rename replaces a link itself and never follows it) retry with a
+    random one, up to 8 times. -> True when it moved, False when it could not (no progress)."""
+    new = ".rm-%d-%d" % (os.getpid(), next(_RM_SEQ))
+    for _ in range(8):
+        try:
+            os.rename(name, new, src_dir_fd=fd, dst_dir_fd=top)
+            return True
+        except OSError as e:
+            if e.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR):
+                return False
+        new = ".rm-%s" % secrets.token_hex(8)
+    return False
+
+
+def _empty_pass(top):
+    """One pass over the folder open as `top`: unlink every file and link and remove every folder within WALK_DEPTH_MAX
+    levels, each opened relative to its parent's fd without following a link; a folder deeper than that is renamed (fd
+    to fd) into `top` for a later pass. -> True when something was moved up."""
+    levels, moved = [(top, _scan_at(top), None)], False
+    while levels:
+        fd, entries, me = levels[-1]
+        if not entries:
+            levels.pop()
+            if me is not None:
+                os.close(fd)
+                try:
+                    os.rmdir(me, dir_fd=levels[-1][0])
                 except OSError:
                     pass
-    return total
+            continue
+        name, is_dir = entries.pop()
+        if not is_dir:
+            try:
+                os.unlink(name, dir_fd=fd)        # a file, or a link itself (never its target)
+            except OSError:
+                pass
+            continue
+        if len(levels) >= WALK_DEPTH_MAX:
+            moved = _hoist(name, fd, top) or moved
+            continue
+        try:
+            child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+        except OSError:
+            try:
+                os.unlink(name, dir_fd=fd)        # swapped for a link or a file meanwhile: that goes, not its target
+            except OSError:
+                pass
+            continue
+        levels.append((child, _scan_at(child), name))
+    return moved
+
+
+def rmtree_at(dfd, name):
+    """Delete entry `name` of the folder open as dfd. A symlink (or file) is unlinked, never followed; a folder is emptied
+    through fds opened without following a link and then removed. However deep it goes, at most WALK_DEPTH_MAX folder fds
+    (plus one for a listing) are open at once: what lies deeper is moved up into the entry (renamed fd to fd) and removed
+    on a later pass."""
+    try:
+        top = os.open(name, _DIR_FLAGS, dir_fd=dfd)
+    except OSError:
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except OSError:
+            pass
+        return
+    try:
+        for _ in range(100000):
+            if not _empty_pass(top):
+                break
+    finally:
+        os.close(top)
+    try:
+        os.rmdir(name, dir_fd=dfd)
+    except OSError:
+        pass
+
+
+def du_bytes(path):
+    """Bytes allocated under path (du_walk without the depth flag)."""
+    return du_walk(path)[0]
+
+
+def du_walk(path):
+    """(bytes allocated under path, True when it goes deeper than WALK_DEPTH_MAX folder levels). No symlink is followed at
+    any level, path itself included (a link there measures 0): each folder is opened relative to its parent's fd with
+    O_NOFOLLOW, so a link the job user plants or swaps in under /cache never turns the walk onto another tree. Unreadable
+    entries are skipped, a missing path is 0. Open fds: one per level of depth, at most WALK_DEPTH_MAX: the folders below
+    that are not walked (the flag says so)."""
+    flags = _DIR_FLAGS
+    try:
+        top = os.open(path, flags)
+    except OSError:
+        return 0, False
+    total, stack, deep = 0, [], False    # (folder fd, names of its sub-folders not walked yet)
+
+    def enter(fd):
+        nonlocal total
+        subs = []
+        try:
+            with os.scandir(fd) as it:
+                for e in it:
+                    try:
+                        total += e.stat(follow_symlinks=False).st_blocks * 512
+                        if e.is_dir(follow_symlinks=False):
+                            subs.append(e.name)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        stack.append((fd, subs))
+    try:
+        enter(top)
+        while stack:
+            fd, subs = stack[-1]
+            if subs and len(stack) >= WALK_DEPTH_MAX:
+                deep = True                     # not walked further: one fd per level stays bounded
+                subs.clear()
+            if not subs:
+                stack.pop()
+                os.close(fd)
+                continue
+            try:
+                child = os.open(subs.pop(), flags, dir_fd=fd)
+            except OSError:
+                continue
+            enter(child)
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
+    return total, deep
 
 
 def log(event, **kw):
@@ -829,74 +1026,102 @@ class Job:
         info["key"] = key
         nm_cache = os.path.join(self.cfg.cache_dir, "nm")
         entry = os.path.join(nm_cache, key)
-        os.makedirs(os.path.join(self.cfg.cache_dir, "locks"), exist_ok=True)
-        lockf = open(os.path.join(self.cfg.cache_dir, "locks", key + ".lock"), "w")
-        fcntl.flock(lockf, fcntl.LOCK_EX)
+        # The job user owns /cache, so root's locks do not live under it: they are in the agent's own state dir and are
+        # waited for a bounded time. Another job may hold this key through a cold install (minutes): past the wait this
+        # job installs on its own, into its own checkout, and leaves the cache alone (it neither reads nor fills it).
+        lockf = lock_cache_key(self.cfg, key, abort=lambda: bool(self.abort))
+        dest = os.path.join(pkg, "node_modules")
+        env_ = self.base_env()
+        if lockf is None and self.abort:
+            raise LeaseLost()                   # aborted while it waited: no install at all
+        if lockf is None:
+            info["cache"] = "busy"
+            self.touched.add("npm")
+            log("cache_lock_busy", job=self.id, key=key[:8], wait_s=CACHE_LOCK_WAIT_S)
+            self._install_fresh(pkg, dest, env_, info)
+            info["seconds"] = round(time.time() - t0, 2)
+            return
         try:
-            dest = os.path.join(pkg, "node_modules")
-            env_ = self.base_env()
             if os.path.isdir(entry):
                 info["cache"] = "hit"
-                os.utime(entry, None)
+                os.utime(entry, None, follow_symlinks=False)
                 self.run_user(["cp", "-a", entry, dest], pkg, env_, 600)
             else:
                 info["cache"] = "miss"
                 self.touched.update(("npm", "nm"))
-                out = os.path.join(self.dir, "out", "install.log")
-                r = self.run_user(["bash", "-c", self.cfg.install_cmd], pkg, env_, self.cfg.install_timeout_s, out)
-                if r.returncode:
-                    raise RuntimeError("dependency install failed rc=%d: %s" % (r.returncode, _tail(out, 2000)))
-                has_prisma = os.path.exists(os.path.join(pkg, "prisma", "schema.prisma")) and \
-                    os.path.isdir(os.path.join(dest, "prisma"))
-                if has_prisma:
-                    r = self.run_user(["bash", "-c", self.cfg.prisma_cmd], pkg, env_, 600, out)
-                    if r.returncode:
-                        raise RuntimeError("prisma generate failed rc=%d: %s" % (r.returncode, _tail(out, 2000)))
-                    info["prisma"] = True
-                os.makedirs(nm_cache, exist_ok=True)
+                self._install_fresh(pkg, dest, env_, info)
                 # The agent is root; the cp below runs as the job user. A root-owned nm_cache made every
-                # cache fill fail with ENOENT on the rename (cp could not create tmp). Own it first.
-                if am_root():
-                    uid, gid = job_ids(self.cfg)
-                    if uid is not None:
-                        os.chown(nm_cache, uid, gid)
-                tmp = entry + ".tmp-%d-%s" % (os.getpid(), self.id[:8])
-                r = self.run_user(["cp", "-a", dest, tmp], pkg, env_, 600)
-                if r.returncode:
-                    shutil.rmtree(tmp, ignore_errors=True)
-                    raise RuntimeError("cache fill (cp node_modules) failed rc=%d" % r.returncode)
-                os.rename(tmp, entry)
+                # cache fill fail with ENOENT on the rename (cp could not create tmp). Own it first: through an fd opened
+                # without following a link (the job user can write the cache root; a chown by path would follow a
+                # planted symlink onto any folder), and the rename goes through that fd too.
+                owner = job_ids(self.cfg) if am_root() else None
+                nfd = cache_subdir_fd(nm_cache, owner if owner and owner[0] is not None else None)
+                try:
+                    tmpname = "%s.tmp-%d-%s" % (key, os.getpid(), self.id[:8])
+                    r = self.run_user(["cp", "-a", dest, os.path.join(nm_cache, tmpname)], pkg, env_, 600)
+                    if r.returncode:
+                        rmtree_at(nfd, tmpname)
+                        raise RuntimeError("cache fill (cp node_modules) failed rc=%d" % r.returncode)
+                    os.rename(tmpname, key, src_dir_fd=nfd, dst_dir_fd=nfd)
+                finally:
+                    os.close(nfd)
                 self._prune(nm_cache)
         finally:
             fcntl.flock(lockf, fcntl.LOCK_UN)
             lockf.close()
         info["seconds"] = round(time.time() - t0, 2)
 
+    def _install_fresh(self, pkg, dest, env_, info):
+        """npm install (and prisma generate when the package has a schema) into pkg/node_modules, as the job user."""
+        out = os.path.join(self.dir, "out", "install.log")
+        r = self.run_user(["bash", "-c", self.cfg.install_cmd], pkg, env_, self.cfg.install_timeout_s, out)
+        if r.returncode:
+            raise RuntimeError("dependency install failed rc=%d: %s" % (r.returncode, _tail(out, 2000)))
+        has_prisma = os.path.exists(os.path.join(pkg, "prisma", "schema.prisma")) and \
+            os.path.isdir(os.path.join(dest, "prisma"))
+        if has_prisma:
+            r = self.run_user(["bash", "-c", self.cfg.prisma_cmd], pkg, env_, 600, out)
+            if r.returncode:
+                raise RuntimeError("prisma generate failed rc=%d: %s" % (r.returncode, _tail(out, 2000)))
+            info["prisma"] = True
+
     def _prune(self, nm_cache):
         """Evict node_modules copies, oldest first: beyond cache_max_entries, then until the rest fits in
         nm_cache_max_gb. Concurrent jobs: never an entry another job is (or just was) copying from. A hit touches the
-        entry (os.utime), so "recent mtime" == "possibly in use"."""
+        entry (os.utime), so "recent mtime" == "possibly in use".
+        Everything goes through one fd of the folder opened without following a link: the job user can write the
+        cache root, and a path-based delete would follow a symlink planted there onto any folder."""
         try:
-            ents = [os.path.join(nm_cache, n) for n in os.listdir(nm_cache) if ".tmp-" not in n]
-            ents.sort(key=lambda p: os.stat(p).st_mtime)
+            dfd = os.open(nm_cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return
+        via = "/proc/self/fd/%d" % dfd                 # sizes are read in the opened folder, never via a swapped path
+        try:
+            names = [n for n in os.listdir(dfd) if ".tmp-" not in n]
+            sts = {n: os.stat(n, dir_fd=dfd, follow_symlinks=False) for n in names}
+            mtime = {n: st.st_mtime for n, st in sts.items()}
+            names.sort(key=lambda n: mtime[n])
             now = time.time()
-            old = [p for p in ents if now - os.stat(p).st_mtime > PRUNE_PROTECT_S]
+            old = [n for n in names if now - mtime[n] > PRUNE_PROTECT_S]
             gone = set(old[:max(0, len(old) - self.cfg.cache_max_entries)])
-            for p in old:
-                if p in gone:
-                    shutil.rmtree(p, ignore_errors=True)
-                    log("cache_evict", path=p, reason="count")
-            sizes = {p: du_bytes(p) for p in ents if p not in gone}
+            for n in old:
+                if n in gone:
+                    rmtree_at(dfd, n)
+                    log("cache_evict", path=os.path.join(nm_cache, n), reason="count")
+            sizes = {n: (0 if stat.S_ISLNK(sts[n].st_mode) else du_bytes(os.path.join(via, n)))   # a link: not sized
+                     for n in names if n not in gone}
             total, cap = sum(sizes.values()), self.cfg.nm_cache_max_gb * 1e9
-            for p in old:
+            for n in old:
                 if total <= cap:
                     break
-                if p not in gone:
-                    shutil.rmtree(p, ignore_errors=True)
-                    total -= sizes[p]
-                    log("cache_evict", path=p, reason="size", gb=round(sizes[p] / 1e9, 2))
+                if n not in gone:
+                    rmtree_at(dfd, n)
+                    total -= sizes[n]
+                    log("cache_evict", path=os.path.join(nm_cache, n), reason="size", gb=round(sizes[n] / 1e9, 2))
         except OSError:
             pass
+        finally:
+            os.close(dfd)
 
     def _run_proc(self, full, cwd, env_, out_fd, err_fd, timeout):
         """Run full in its own session, polling for abort / timeout; afterwards sweep whatever it left running in
@@ -1364,10 +1589,14 @@ class Agent:
         self._disk_sent, self._disk_sent_t = None, 0.0
         self._free, self._free_t = None, 0.0
         self._sizes = {}             # cache name -> bytes, from the last measurement
+        self._deep = set()           # caches deeper than WALK_DEPTH_MAX at the last measurement: treated as over their cap
         self._dirty = set(CACHES)    # caches to re-measure: all at first, then the ones a finished job touched
         self._all_t = 0.0            # the last full re-measure (CACHE_REMEASURE_S)
         self._clean_after = 0.0      # CLEAN_RETRY_S
         self._hold_kinds = {}        # what the last "hold" log line said, by kind (logged on change)
+        self.ci_slots = 0            # job slots held by CI virtual machines (see ci.py)
+        self.ci_cfg = None
+        self.ci = None
 
     # ---- status / health
     def set_status(self, **kw):
@@ -1380,8 +1609,15 @@ class Agent:
 
     def _hash_src(self):
         try:
-            with open(self._src, "rb") as f:
-                return hashlib.sha256(f.read()).hexdigest()
+            h = hashlib.sha256()
+            for p in (self._src, os.path.join(os.path.dirname(self._src), "ci.py")):
+                try:
+                    with open(p, "rb") as f:
+                        h.update(f.read())
+                except FileNotFoundError:
+                    if p == self._src:
+                        raise
+            return h.hexdigest()
         except OSError:
             return None
 
@@ -1563,6 +1799,8 @@ class Agent:
                     log("hold", **h)
                 else:
                     log("hold_cleared")
+            if self.jobs_n + self.ci_slots >= self.cfg.concurrency and self.ci_slots:
+                h.setdefault("all", "CI virtual machines hold %d of %d job slots" % (self.ci_slots, self.cfg.concurrency))
             if "all" in h:
                 return "none", h, False
             lane_full = "lane" in h or self.lane_n + self.lane_resv >= self.cfg.lane_max
@@ -1588,6 +1826,53 @@ class Agent:
                 self.jobs_n -= 1
             self.gate.notify_all()
             return run, lane
+
+    # ---- CI virtual machines share the job slots and memory (ci.py)
+    def ci_slots_for(self, vm_cpus, vm_mem_gb):
+        """Slots one VM takes: its share of the container's CPUs or memory, at least 1, at most all of them."""
+        return min(self.cfg.concurrency, ci.slots_for(self.cfg.concurrency, ci.container_cpus(), ci.container_mem_gb(),
+                                                      vm_cpus, vm_mem_gb))
+
+    def ci_reserve(self, slots):
+        with self.gate:
+            if self.cleanup or self.draining.is_set() or self.jobs_n + self.ci_slots + slots > self.cfg.concurrency:
+                return False
+            self.ci_slots += slots
+            return True
+
+    def ci_release(self, slots):
+        with self.gate:
+            self.ci_slots = max(0, self.ci_slots - slots)
+            self.gate.notify_all()
+
+    def ci_report(self, row):
+        code, _ = self.api.call("POST", "/api/cpu/ci", dict(row, runner_id=self.cfg.runner_id), timeout=15)
+        if code != 200:
+            log("ci_report_refused", http=code, job=row.get("job_id"))
+
+    def ci_fetch_conf(self):
+        code, body = self.api.call("GET", "/api/cpu/config", timeout=10)
+        return body.get("config") if code == 200 and isinstance(body, dict) else None
+
+    def start_ci(self):
+        """Start the CI service (root only, when configured). Anything it raises while starting turns CI off for this
+        run, with one line: the runner itself goes on."""
+        if not am_root() or ci is None or self.ci_cfg is None:
+            return None
+        try:
+            host = ci.Host(self.ci_cfg)
+            gh = ci.GitHub(self.ci_cfg)
+            cap = type("Cap", (), {"reserve": staticmethod(self.ci_reserve), "release": staticmethod(self.ci_release),
+                                   "slots": staticmethod(self.ci_slots_for)})
+            svc = ci.CiService(self.ci_cfg, gh, host, self.ci_report, cap, log, fetch_conf=self.ci_fetch_conf)
+            threading.Thread(target=svc.loop, args=(self.stop,), name="ci", daemon=True).start()
+        except Exception as e:
+            self.ci = None
+            log("ci_start_error", error=type(e).__name__, detail=ci.scrub(str(e), 200),
+                hint="CI is off for this run; the runner goes on with its other work")
+            return None
+        self.ci = svc
+        return self.ci
 
     def job_done(self, lane, touched=()):
         with self.gate:
@@ -1627,7 +1912,11 @@ class Agent:
         if now - self._all_t >= CACHE_REMEASURE_S:
             dirty, self._all_t = set(CACHES), now
         for name in dirty:
-            self._sizes[name] = du_bytes(os.path.join(cfg.cache_dir, name))
+            self._sizes[name], deep = du_walk(os.path.join(cfg.cache_dir, name))
+            if deep and name not in self._deep:
+                log("cache_too_deep", cache=name, depth_max=WALK_DEPTH_MAX,
+                    hint="folders nested deeper than this are not measured: the cache is treated as over its cap")
+            (self._deep.add if deep else self._deep.discard)(name)
         rep = {"work_gb": du_bytes(cfg.work_dir) / 1e9, "work_free_gb": free_gb(cfg.work_dir),
                "cache_free_gb": free_gb(cfg.cache_dir), "min_free_gb": cfg.min_free_gb}
         for name, cap in (("uv", cfg.uv_cache_max_gb), ("npm", cfg.npm_cache_max_gb), ("nm", cfg.nm_cache_max_gb)):
@@ -1639,13 +1928,27 @@ class Agent:
     def clean_caches(self):
         """Delete the uv / npm cache once it is over its cap. Both are plain download caches (a job fetches again what
         it needs), but a running job may be reading or filling one, so claims pause and the deletion waits until no
-        job runs. node_modules copies are capped in Job._prune instead (oldest first, never one in use)."""
+        job runs. node_modules copies are capped in Job._prune instead (oldest first, never one in use).
+        A cache folder that is a symlink (the job user can write the cache root) measures 0 (du_bytes never follows it)
+        and is unlinked here whatever its size: the link goes, its target is never touched. A cache nested deeper than
+        WALK_DEPTH_MAX (node_modules copies included) counts as over its cap and is cleared the same way: through an fd of
+        the cache root, never a path, with a bounded number of fds (rmtree_at)."""
         cfg = self.cfg
-        over = [n for n, cap in (("uv", cfg.uv_cache_max_gb), ("npm", cfg.npm_cache_max_gb))
-                if self._sizes.get(n, 0) > cap * 1e9]
+        for n in CACHES:
+            p = os.path.join(cfg.cache_dir, n)
+            try:
+                if os.path.islink(p):
+                    os.unlink(p)
+                    log("cache_link_removed", cache=n)
+                    with self.gate:
+                        self._dirty.add(n)
+            except OSError:
+                pass
+        over = [n for n, cap in (("uv", cfg.uv_cache_max_gb), ("npm", cfg.npm_cache_max_gb), ("nm", None))
+                if n in self._deep or (cap is not None and self._sizes.get(n, 0) > cap * 1e9)]
         if not over or time.time() < self._clean_after:
             return
-        gb = {n: round(self._sizes[n] / 1e9, 2) for n in over}
+        gb = {n: round(self._sizes.get(n, 0) / 1e9, 2) for n in over}
         with self.gate:
             self.cleanup = "clearing the %s cache (over its cap)" % " and ".join(over)
             log("cache_cleanup_wait", caches=over, gb=gb, jobs=self.jobs_n)
@@ -1654,17 +1957,17 @@ class Agent:
         try:
             if self.stop.is_set():
                 return
-            for n in over:
-                p = os.path.join(cfg.cache_dir, n)
-                if os.path.islink(p):
-                    os.unlink(p)
-                else:
-                    shutil.rmtree(p, ignore_errors=True)
-                log("cache_cleared", cache=n, gb=gb[n])
+            cfd = os.open(cfg.cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                for n in over:
+                    rmtree_at(cfd, n)           # a link is unlinked, never followed; a folder goes through fds only
+                    log("cache_cleared", cache=n, gb=gb[n])
+            finally:
+                os.close(cfd)
             with self.gate:
                 self._dirty.update(over)
             self.measure()
-            left = [n for n in over if self._sizes.get(n, 0) > getattr(cfg, n + "_cache_max_gb") * 1e9]
+            left = [n for n in over if n in self._deep or self._sizes.get(n, 0) > getattr(cfg, n + "_cache_max_gb") * 1e9]
             if left:
                 self._clean_after = time.time() + CLEAN_RETRY_S
                 log("cache_cleanup_incomplete", caches=left, retry_s=CLEAN_RETRY_S)
@@ -1731,6 +2034,7 @@ class Agent:
         signal.signal(signal.SIGTERM, lambda *_: self.stop.set())
         signal.signal(signal.SIGINT, lambda *_: self.stop.set())
         threading.Thread(target=self.disk_loop, name="disk", daemon=True).start()
+        self.start_ci()
         threads = [threading.Thread(target=self.worker, name="w%d" % i) for i in range(self.cfg.concurrency)]
         for t in threads:
             t.start()
@@ -1747,16 +2051,21 @@ class Agent:
             self.draining.set()
             log("reload_drain", active=len(self.active), grace_s=self.cfg.reload_grace_s)
             deadline = time.time() + self.cfg.reload_grace_s
-            while any(t.is_alive() for t in threads) and not self.stop.is_set() and time.time() < deadline:
+            if self.ci:
+                self.ci.drain()
+            while (any(t.is_alive() for t in threads) or (self.ci and not self.ci.idle())) and not self.stop.is_set() \
+                    and time.time() < deadline:
                 self.touch_health()
                 self.stop.wait(1)
-            if not any(t.is_alive() for t in threads) and not self.stop.is_set():
+            if not any(t.is_alive() for t in threads) and not (self.ci and not self.ci.idle()) and not self.stop.is_set():
                 log("reload_exec", argv=sys.argv)
                 sys.stdout.flush()
                 os.execv(sys.executable, [sys.executable] + sys.argv)
             log("reload_drain_timeout_or_stop", active=len(self.active))
             self.stop.set()
         log("shutdown_begin", active=len(self.active), grace_s=self.cfg.shutdown_grace_s)
+        if self.ci:
+            self.ci.stop()
         deadline = time.time() + self.cfg.shutdown_grace_s
         for t in threads:
             t.join(max(0, deadline - time.time()))
@@ -1915,6 +2224,55 @@ def healthcheck(cfg):
     return 0
 
 
+def ci_main(cfg, cmd):
+    """`ci-image` builds the VM base image into the images share (as root): directly when no agent holds the CI lock, else
+    by asking the running agent; `ci-check` reports what the CI side needs."""
+    ccfg = ci.CiCfg(cfg.cache_dir, cfg.state_dir)
+    try:
+        ccfg.apply_remote(Agent(cfg).ci_fetch_conf() or {})
+    except Exception:
+        pass
+    if cmd == "ci-check":
+        return ci.ci_check(ccfg)
+    host = ci.Host(ccfg)
+    lock = ci.take_lock(ccfg)
+    if lock is None:
+        # The running agent holds the CI lock (it alone boots VMs, builds images and writes the manifest): ask it to build.
+        rid = ci.request_build(ccfg)
+        print("ci-image: the running agent will build the image (it waits until no CI VM runs); request %s" % rid)
+        deadline, last = time.time() + ccfg.build_timeout_s + 3 * 3600, None
+        while time.time() < deadline:
+            st = ci.build_status(ccfg)
+            if st.get("id") == rid and st.get("state") != last:
+                last = st.get("state")
+                if last == "done":
+                    print("ci-image built: %s" % st.get("image"))
+                    return 0
+                if last == "failed":
+                    print("ci-image failed: %s" % ci.scrub(str(st.get("error")), 400))
+                    return 1
+                print("ci-image: %s" % last)
+            time.sleep(5)
+        print("ci-image: no answer from the running agent; see its log (ci_image_*)")
+        return 1
+    try:
+        cap = type("Cap", (), {"reserve": staticmethod(lambda n: True), "release": staticmethod(lambda n: None),
+                               "slots": staticmethod(lambda c, m: 1)})
+        svc = ci.CiService(ccfg, None, host, lambda row: None, cap, log)
+        svc.sweep()                       # nothing else holds the lock: leftovers of a crashed run are the agent's own
+        name = ci.build_image(svc, ci.RUNNER_VERSION, ci.RUNNER_SHA256)
+    except ci.ImageError as e:
+        print("ci-image refused: %s" % ci.scrub(str(e), 400))
+        return 1
+    except Exception as e:
+        print("ci-image failed: %s" % ci.scrub(str(e), 1500))
+        return 1
+    finally:
+        os.close(lock)
+    print("ci-image built: %s" % name)
+    return 0
+
+
 def main(argv):
     if len(argv) > 1 and argv[1] == "relay":     # runs as the job user inside its netns: no config, no token
         return relay_main(argv[2:])
@@ -1940,12 +2298,21 @@ def main(argv):
                 log("config_pulled", applied=cfg.apply_remote(body.get("config")))
         except Exception as e:
             log("config_pull_failed", error=str(e))
-        return Agent(cfg).run()
+        ag = Agent(cfg)
+        if ci is not None:
+            ag.ci_cfg = ci.CiCfg(cfg.cache_dir, cfg.state_dir)
+            try:
+                ag.ci_cfg.apply_remote(ag.ci_fetch_conf() or {})
+            except Exception:
+                pass
+        return ag.run()
+    if cmd in ("ci-image", "ci-check") and ci is not None:
+        return ci_main(cfg, cmd)
     if cmd == "selftest":
         return selftest(cfg)
     if cmd == "healthcheck":
         return healthcheck(cfg)
-    print("usage: agent.py [run|selftest|healthcheck]   (relay HOST:PORT SOCKET [READY] is internal)")
+    print("usage: agent.py [run|selftest|healthcheck|ci-image|ci-check]   (relay HOST:PORT SOCKET [READY] is internal)")
     return 2
 
 

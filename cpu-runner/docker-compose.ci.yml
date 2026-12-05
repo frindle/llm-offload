@@ -1,0 +1,36 @@
+# CI jobs in a throwaway VM (README "CI jobs in a throwaway VM"): an override for docker-compose.yml. Only on a host with
+# /dev/kvm and the GitHub App key file:
+#   docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d
+# Without this file the runner starts exactly as before (no /dev/kvm, no key file and no images share needed; CI stays off).
+# The Unraid template equivalent is in unraid/CI.md.
+services:
+  cpu-runner:
+    environment:
+      # The GitHub App's ids (not secrets). CI stays off until the queue lists repos (`cpu_lane.py config ci_repos=...`).
+      CPU_RUNNER_CI_APP_ID: ${CPU_RUNNER_CI_APP_ID:?set CPU_RUNNER_CI_APP_ID in .env}
+      CPU_RUNNER_CI_INSTALLATION_ID: ${CPU_RUNNER_CI_INSTALLATION_ID:?set CPU_RUNNER_CI_INSTALLATION_ID in .env}
+    volumes:
+      # The App key, read-only, root-readable only (the host file must be root 0600; the job and VM users cannot open it).
+      # Long syntax: docker must NOT create a missing host file as a directory (create_host_path: false).
+      - type: bind
+        source: ${CPU_RUNNER_CI_KEY_FILE:?set CPU_RUNNER_CI_KEY_FILE in .env (host path of the App key, root 0600)}
+        target: /run/ci-app/app.pem
+        read_only: true
+        bind: {create_host_path: false}
+      # Base images (3+ GB) on an ARRAY share with no cache (the owner sets the host path). The agent trusts nothing on it:
+      # it builds in a root-only folder on /run/ci, records the sha256 in its own state dir, and before every boot hashes
+      # the image through an open fd and hands qemu that fd (qemu never opens a path on this share). It writes only to
+      # a folder it made itself (dispatch-cpu-runner-ci/, or a fresh dispatch-cpu-runner-ci-<hex>/ if that one is not
+      # root's). Best: the share root owned by root and not group- or other-writable (chown root:root, chmod 0755).
+      - ${CPU_RUNNER_CI_IMAGES_HOST:?set CPU_RUNNER_CI_IMAGES_HOST in .env (an array share path for the base images)}:/ci-images
+    # The VMs' overlay disks, seeds and the image build live in RAM (a job writes nothing to the SSD). Root-only: qemu runs
+    # as its own user and gets fds, never paths. The size must be at least ci_vm_disk_gb (and 12 GB for an image build, which never runs beside a VM);
+    # it counts against mem_limit below. 24g = one VM at ci_vm_disk_gb=20 plus its slack; raise it with ci_max_vms.
+    tmpfs:
+      - /run/ci:size=24g,mode=0700
+    devices:
+      - /dev/kvm:/dev/kvm
+    # CI VMs need RAM on top of the plain jobs: one VM is ci_vm_mem_gb (16) plus its overlay on the tmpfs. Its own variable,
+    # so the CPU_RUNNER_MEM=40g of a plain .env does not shrink it; VMs and jobs share these slots (README).
+    mem_limit: ${CPU_RUNNER_CI_MEM:-64g}
+    memswap_limit: ${CPU_RUNNER_CI_MEM:-64g}

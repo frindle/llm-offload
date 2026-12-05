@@ -35,6 +35,14 @@ printf "\\n@@AGENTJSON\\n"; cat ~/DarkbloomSandbox/agent/agent.json 2>/dev/null
 printf "\\n@@LOG\\n"; tail -c %d ~/DarkbloomSandbox/agent/agent.log 2>/dev/null
 printf "\\n@@REENROLL\\n"; cat ~/.darkbloom/sandbox-reenroll.log 2>/dev/null
 printf "\\n@@STATUS\\n"; cat ~/DarkbloomSandbox/agent/status.json 2>/dev/null
+printf "\\n@@CLAIM\\n"
+if [ -e ~/.darkbloom/sandbox-healer.json ] || [ -L ~/.darkbloom/sandbox-healer.json ]; then
+  if [ -f ~/.darkbloom/sandbox-healer.json ] && [ -r ~/.darkbloom/sandbox-healer.json ]; then
+    n=$(head -c 65537 ~/.darkbloom/sandbox-healer.json | wc -c)
+    if [ "$n" -gt 65536 ]; then echo "@@CLAIMERR"
+    else head -c 65537 ~/.darkbloom/sandbox-healer.json | LC_ALL=C tr '\r' '\n' | LC_ALL=C sed 's/^@@/ @@/'; fi
+  else echo "@@CLAIMERR"; fi
+else echo "@@CLAIMNONE"; fi
 printf "\\n@@END\\n"
 """ % LOG_TAIL
 
@@ -105,16 +113,50 @@ def parse_probe(text):
     """Splits the PROBE output into sections. Returns None if the output is not complete."""
     if not text or "@@END" not in text:
         return None
-    sec, cur = {}, None
+    sec, cur, claim_on = {}, None, False
     for ln in text.split("\n"):
-        if ln.startswith("@@"):
-            cur = ln[2:].strip()
+        key = ln[2:].strip() if ln.startswith("@@") else None
+        if key in ("CLAIMNONE", "CLAIMERR") and not claim_on:
+            key = None                      # honoured only after the probe's own @@CLAIM marker, never from earlier output
+        if key == "CLAIM":
+            claim_on = True
+            sec.pop("CLAIMNONE", None)      # a forged copy earlier in the log must not survive the real marker
+            sec.pop("CLAIMERR", None)
+        if key is not None:
+            cur = key
             sec[cur] = []
         elif cur:
             sec[cur].append(ln)
     out = {k: "\n".join(v) for k, v in sec.items()}
     out["RUNNING"] = out.get("RUNNING", "").strip() == "yes"
     return out
+
+
+HEALERS = ("bin", "ledger", "bloomgauge")
+
+
+CLAIM_NAMES = "healer claim names "
+
+
+def healer_claim(f):
+    """(ok, why) from a parsed probe: may this tool act on the Mac? The claim file is ~/.darkbloom/sandbox-healer.json
+    {"healer": "bin"|"ledger"|"bloomgauge"}. No claim file (or a probe without the section): ok, today's behaviour.
+    Claim `bin`: ok. Another healer, or an unreadable / invalid claim: not ok (fail closed), `why` says which."""
+    if "CLAIM" not in f:
+        return True, ""
+    if "CLAIMNONE" in f and not f["CLAIM"].strip():     # only when it is the whole section (the probe escapes file lines)
+        return True, ""
+    if "CLAIMERR" in f:
+        return False, "healer claim unreadable"
+    try:
+        healer = json.loads(f["CLAIM"])["healer"]
+    except (ValueError, KeyError, TypeError):
+        return False, "healer claim invalid"
+    if healer == "bin":
+        return True, ""
+    if healer in HEALERS:
+        return False, CLAIM_NAMES + healer
+    return False, "healer claim invalid (healer=%r)" % (healer,)
 
 
 def log_state(text):
@@ -287,6 +329,19 @@ class Reenroller:
         if f is None:
             self.out("reenroll[%s]: unreachable or incomplete probe, skipped" % t.name)
             return
+        ok, why = healer_claim(f)
+        if not ok:      # another healer owns this Mac (or the claim is unusable): no detect, launch or drift fix
+            st.pop("bad_since", None)           # time spent skipped must not count toward HOLD_S
+            if why.startswith(CLAIM_NAMES):     # handed over: state from before must not survive a flip back.
+                had_run = st.pop("run", None)   # An unusable claim (maybe mid-rewrite) keeps it: one bad tick
+                st.pop("bad_since", None)       # must not end our own run tracking.
+                if had_run and t.local and not dry_run:
+                    self.clear_run_marker()
+            if st.get("skip_why") != why:       # log on change only: the log file is never rotated
+                st["skip_why"] = why
+                self.out("reenroll[%s]: skipped, %s (only a claim of bin, or none, lets ~/bin act)" % (t.name, why))
+            return
+        st.pop("skip_why", None)
         ls = log_state(f.get("LOG", ""))
         cur = parse_slots(f.get("AGENTJSON", ""))
         run = st.get("run")
