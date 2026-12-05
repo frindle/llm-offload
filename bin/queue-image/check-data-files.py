@@ -33,6 +33,9 @@ NOT_SHIPPED = {
     "exo-cluster": "bloom_pair.py runs it only for `bloom-mode huge` (exo across the Macs over ssh), which cannot run in "
                    "the container; it also names the Macs' private hosts, so the sync's runtime check refuses it",
     "board": "board.py's X-Requested-With value, not a path; ~/bin/board is the Mac client that posts to the board",
+    "darkbloom_autopilot.py": "ollama-queue.py imports it only when the queue runs on the Mac (no QUEUE_AGENT_URL); "
+                              "in the container the enrolled answer comes from the Mac status service's lane-plan "
+                              "facts, and the module drives darkbloom on the Mac, so it cannot run there",
     "bloom_influx.py": "local_llm_influx.py imports it lazily and skips the Influx point when it is missing; it carries "
                        "the Influx host and the Macs' power accounting, which the image's private-info scan refuses",
 }
