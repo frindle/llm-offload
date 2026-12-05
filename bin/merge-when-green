@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""merge-when-green: squash-merge one reviewed PR once every check on it passes.
+
+usage: merge-when-green OWNER/REPO PR FULL_SHA [--timeout-min N] [--interval S] [--dry-run]
+
+The SHA is the commit that was reviewed. The merge is pinned to it with
+--match-head-commit, and the helper gives up without merging when:
+  - the head moves (a new push needs a new review): exit 4
+  - any check fails or is cancelled: exit 2
+  - the PR conflicts: exit 5
+  - the PR is closed: exit 3
+  - no checks appear within --no-checks-min, or the timeout passes: exit 6
+It never deletes the branch, never uses --admin or --auto, and never
+changes repo settings. Exit 0 = merged (or already merged).
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+
+PASS = {"pass", "skipping"}
+BAD = {"fail", "cancel"}
+
+
+def gh(args, runner=subprocess.run):
+    p = runner(["gh"] + args, capture_output=True, text=True, timeout=120)
+    return p.returncode, p.stdout, p.stderr
+
+
+def pr_state(repo, pr, runner):
+    rc, out, err = gh(["pr", "view", str(pr), "-R", repo, "--json",
+                       "state,headRefOid,mergeable,isDraft"], runner)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def checks(repo, pr, runner):
+    # gh exits 8 while checks are pending; the JSON is still printed.
+    rc, out, err = gh(["pr", "checks", str(pr), "-R", repo, "--json",
+                       "name,bucket"], runner)
+    try:
+        rows = json.loads(out) if out.strip() else []
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    if rc not in (0, 8) and not rows:
+        # "no checks reported" exits non-zero with no JSON rows
+        return [] if "no checks" in (err or "").lower() else None
+    return rows
+
+
+def step(repo, pr, sha, runner):
+    """One look. Returns ("wait", why) or ("done", exit_code, why) or ("merge", why)."""
+    st = pr_state(repo, pr, runner)
+    if st is None:
+        return ("wait", "pr view failed")
+    if st.get("state") == "MERGED":
+        return ("done", 0, "already merged")
+    if st.get("state") != "OPEN":
+        return ("done", 3, "pr is %s" % str(st.get("state")).lower())
+    if st.get("headRefOid") != sha:
+        return ("done", 4, "head moved; review the new head")
+    if st.get("isDraft"):
+        return ("done", 3, "pr is a draft")
+    if st.get("mergeable") == "CONFLICTING":
+        return ("done", 5, "conflicting")
+    rows = checks(repo, pr, runner)
+    if rows is None:
+        return ("wait", "checks unreadable")
+    if not rows:
+        return ("wait", "no checks yet")
+    bad = sorted({r.get("name", "?") for r in rows if r.get("bucket") in BAD})
+    if bad:
+        return ("done", 2, "failed: " + ", ".join(bad)[:300])
+    pending = [r for r in rows if r.get("bucket") not in PASS]
+    if pending:
+        return ("wait", "%d of %d checks pending" % (len(pending), len(rows)))
+    if st.get("mergeable") != "MERGEABLE":
+        return ("wait", "mergeable=%s" % st.get("mergeable"))
+    return ("merge", "%d checks green" % len(rows))
+
+
+def run(repo, pr, sha, timeout_s, interval_s, no_checks_s, dry_run,
+        runner=subprocess.run, clock=time.monotonic, sleep=time.sleep, say=print):
+    start = clock()
+    no_checks_since = None
+    while True:
+        r = step(repo, pr, sha, runner)
+        if r[0] == "done":
+            say("%s#%s: %s" % (repo, pr, r[2]))
+            return r[1]
+        if r[0] == "merge":
+            if dry_run:
+                say("%s#%s: would merge (%s)" % (repo, pr, r[1]))
+                return 0
+            rc, out, err = gh(["pr", "merge", str(pr), "-R", repo, "--squash",
+                               "--match-head-commit", sha], runner)
+            st = pr_state(repo, pr, runner) or {}
+            if st.get("state") == "MERGED":
+                say("%s#%s: merged (%s)" % (repo, pr, r[1]))
+                return 0
+            say("%s#%s: merge refused rc=%s: %s" % (repo, pr, rc, (err or out).strip()[:200]))
+            return 7
+        now = clock()
+        if r[1] == "no checks yet":
+            no_checks_since = now if no_checks_since is None else no_checks_since
+            if now - no_checks_since >= no_checks_s:
+                say("%s#%s: no checks appeared" % (repo, pr))
+                return 6
+        else:
+            no_checks_since = None
+        if now - start >= timeout_s:
+            say("%s#%s: timed out (%s)" % (repo, pr, r[1]))
+            return 6
+        sleep(interval_s)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Squash-merge a reviewed PR once all its checks pass.")
+    ap.add_argument("repo")
+    ap.add_argument("pr", type=int)
+    ap.add_argument("sha")
+    ap.add_argument("--timeout-min", type=float, default=240)
+    ap.add_argument("--interval", type=float, default=60)
+    ap.add_argument("--no-checks-min", type=float, default=15)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    if not re.fullmatch(r"[0-9a-f]{40}", a.sha):
+        ap.error("sha must be the full 40-character commit id")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", a.repo):
+        ap.error("repo must be OWNER/NAME")
+    return run(a.repo, a.pr, a.sha, a.timeout_min * 60, max(a.interval, 10),
+               a.no_checks_min * 60, a.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

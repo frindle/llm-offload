@@ -186,6 +186,65 @@ def lock_busy():
         return not lk.held
 
 
+# ------------------------------------------------------------------ Autopilot gate
+def autopilot_enrolled(m):
+    """Is that Mac enrolled in Darkbloom Autopilot? True / False / None (cannot tell). Runs darkbloom_autopilot's own
+    check on the Mac (its source goes over the same ssh stdin; python3 there, no files written)."""
+    try:
+        src = (Path(__file__).resolve().parent / "darkbloom_autopilot.py").read_text()
+    except OSError:
+        return None
+    script = (PATH_FIX + "python3 - <<'AP_PY_EOF'\n" + src + "\n_r = enrolled()\n"
+              "print('AUTOPILOT=' + ('1' if _r is True else '0' if _r is False else '?'))\nAP_PY_EOF\n")
+    rc, out, err = run_on(m, script, 60)
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip().startswith("AUTOPILOT=")]
+    if rc != 0 or not lines:
+        return None
+    return {"AUTOPILOT=1": True, "AUTOPILOT=0": False}.get(lines[-1])
+
+
+AP_REFUSED_NAME = "bloom-pair-autopilot-refused.json"
+
+
+def autopilot_note_refusal(why):
+    """Remember a refused pairing so the queue's lease hook does not respawn it every tick (cluster_lease)."""
+    try:
+        (home_dir() / AP_REFUSED_NAME).write_text(json.dumps({"at": now(), "why": why}))
+    except OSError:
+        pass
+
+
+def autopilot_refused_recent(window_s=900.0):
+    """-> the refusal reason when a pairing was refused for Autopilot less than window_s ago, else None."""
+    try:
+        d = json.loads((home_dir() / AP_REFUSED_NAME).read_text())
+        return d.get("why") or "autopilot" if now() - float(d.get("at") or 0) < window_s else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def autopilot_refusal(macs):
+    """Preflight for a pairing (`darkbloom cluster` / stopping Darkbloom changes what the Macs serve): the first Mac
+    that is enrolled in Autopilot, or whose state cannot be read (fail closed), as 'name (enrolled|unknown)'; else None."""
+    for m in macs:
+        enr = autopilot_enrolled(m)
+        if enr is not False:
+            return "%s (%s)" % (m["name"], "enrolled" if enr else "unknown")
+    return None
+
+
+def autopilot_probe(macs):
+    """Both Macs' enrollment, every one read: -> (names enrolled in Autopilot, names whose state could not be read)."""
+    enrolled_, unknown = [], []
+    for m in macs:
+        enr = autopilot_enrolled(m)
+        if enr is None:
+            unknown.append(m["name"])
+        elif enr:
+            enrolled_.append(m["name"])
+    return enrolled_, unknown
+
+
 def manager_budget_ok(m, cfg, s, extra=1):
     """True when `extra` more Manager changes on this Mac stay inside BloomGauge's hourly limit."""
     recent = [t for t in (s.get("mgr_changes") or {}).get(m["name"], []) if now() - t < 3600]
@@ -515,12 +574,24 @@ def rollback(cfg, s, step, detail):
 
 
 # ------------------------------------------------------------------ big / solo
+RETRY_STEP = "cluster stop (not run: enrollment unknown)"
+
+
 def solo_steps(cfg, s, why):
     """Take the pair down and hand every Manager back. Every step runs even when an earlier one failed.
     -> list of (step, ok, detail)."""
     res = []
     L, F = mac(cfg, "leader"), mac(cfg, "follower")
-    if s.get("kind") != "huge":            # a huge (exo) pairing never started a Darkbloom cluster
+    ap_on, ap_unknown = autopilot_probe((L, F)) if s.get("kind") != "huge" else ([], [])
+    if ap_unknown:
+        # An enrollment we cannot read (one ssh hiccup) is NOT a reason to call the stop done: the cluster may still run.
+        # The step fails (retryable); nothing that records "solo" or forgets the API record happens (see do_solo).
+        res.append((RETRY_STEP, False, "autopilot: enrollment unknown on " + ", ".join(ap_unknown) + "; will retry"))
+    elif ap_on:
+        # `darkbloom cluster stop` changes what the Macs serve: Autopilot owns that on an enrolled Mac. A pairing is
+        # never started on one (do_big / do_huge refuse), so there is none to stop.
+        res.append(("cluster stop (skipped)", True, "autopilot: %s (enrolled)" % ap_on[0]))
+    elif s.get("kind") != "huge":          # a huge (exo) pairing never started a Darkbloom cluster
         rc, out, err = run_on(L, PATH_FIX + _darkbloom(L) + " cluster stop 2>&1", int(cfg["step_timeout_s"]))
         res.append(("cluster stop (leader)", rc == 0, (out or err)[-120:]))
         for m in (L, F):
@@ -534,7 +605,8 @@ def solo_steps(cfg, s, why):
         except Exception as e:  # noqa: BLE001 - a mode's own stop must not keep the Managers off
             res.append(("stop %s" % name, False, "%s: %s" % (type(e).__name__, e)))
     res.extend(managers_on(cfg, s))
-    api_clear()
+    if not ap_unknown:
+        api_clear()                # the cluster may still be up when its stop was not run: keep the record that names it
     for step, ok, d in res:
         log(("ok " if ok else "FAILED ") + step, why=why, detail=d)
     return res
@@ -548,8 +620,12 @@ def do_solo(cfg, apply, why="solo"):
     with Lock() as lk:
         if not lk.held:
             return {"ok": False, "error": "another bloom-mode run is in progress"}
+        prev = state_load()
         s = begin("solo")
         res = solo_steps(cfg, s, why)
+        if any(a == RETRY_STEP for a, _, _ in res):
+            state_save(prev)         # not solo: the cluster stop did not run, so the next run (the guard's retry) redoes it
+            return {"ok": False, "retry": True, "steps": [{"step": a, "ok": b, "detail": c} for a, b, c in res]}
         ok = all(o for _, o, _ in res)
         finish(s, "solo" if ok else "broken", None, None if ok else [x for x in res if not x[1]])
         return {"ok": ok, "steps": [{"step": a, "ok": b, "detail": c} for a, b, c in res]}
@@ -581,6 +657,12 @@ def do_big(cfg, model, apply):
             return rollback(cfg, s, step, detail)
 
         # 1. preflight (changes nothing)
+        why = autopilot_refusal((L, F))
+        if why:
+            finish(s, prev if prev in ("solo", "broken") else "solo", s.get("model_before"), {"step": "preflight", "detail": "autopilot: " + why})
+            log("preflight stop: autopilot: %s; nothing changed" % why)
+            autopilot_note_refusal(why)
+            return {"ok": False, "failed_step": "preflight", "detail": "autopilot: " + why, "rolled_back": False, "nothing_changed": True}
         for m in (L, F):
             st = cluster_status(m)
             if st.get("state") in ("unreachable", "not_paired", "unknown", "pairing_unreadable"):
@@ -804,6 +886,11 @@ def do_huge(cfg, model, apply):
         if not lk.held:
             return {"ok": False, "error": "another bloom-mode run is in progress"}
         prev = state_load().get("phase")
+        why = autopilot_refusal([macof(cfg, n["name"]) for n in members])
+        if why:
+            log("preflight stop: autopilot: %s; nothing changed" % why)
+            autopilot_note_refusal(why)
+            return {"ok": False, "failed_step": "preflight", "detail": "autopilot: " + why, "rolled_back": False, "nothing_changed": True}
         # preflight: staging only adds links in the exo models dir, it does not touch Darkbloom
         for n in members:
             r = stage_model(cfg, n, macof(cfg, n["name"]), model, True)

@@ -78,18 +78,19 @@ check("wait: exit 4 without JSON (stopped) fails fast", bp.wait_fails_fast(bp.cl
 
 import subprocess as _sp
 ssh_log = Path(home, "ssh-scripts.log")
-def solo_local_stops(state_rc, state_out="not json", kind="big"):
+def solo_local_stops(state_rc, state_out="not json", kind="big", enrolled=False):
     ssh_log.write_text("")
     os.environ["FAKE_STATUS_RC"] = str(state_rc); os.environ["FAKE_STATUS_OUT"] = state_out
     scfg = dict(cfg)
-    orig = (bp.managers_on, bp.api_clear)
+    orig = (bp.managers_on, bp.api_clear, bp.autopilot_enrolled)
+    bp.autopilot_enrolled = lambda m: enrolled            # the fake ssh answers every call with the status
     hooks = dict(bp.DOWN_HOOKS); bp.DOWN_HOOKS.clear()   # the exo hook would run a real script
     bp.managers_on = lambda c, st: []
     bp.api_clear = lambda: None
     try:
         bp.solo_steps(scfg, {"kind": kind, "phase": "big"}, "test")
     finally:
-        bp.managers_on, bp.api_clear = orig; bp.DOWN_HOOKS.update(hooks)
+        bp.managers_on, bp.api_clear, bp.autopilot_enrolled = orig; bp.DOWN_HOOKS.update(hooks)
     return ssh_log.read_text().count("cluster stop --local-only")
 for rc, state, expect in [(0, "serving", True), (3, "not_serving", True), (5, "other_mac_away", True), (7, "pairing_unreadable", True),
                           (4, "stopped", False), (6, "not_paired", False)]:
@@ -99,5 +100,9 @@ check("solo_steps: JSON loading still runs --local-only", solo_local_stops(3, js
 check("solo_steps: JSON unknown with exit 3 (reloading) runs --local-only", solo_local_stops(3, json.dumps({"state": "unknown"})) > 0)
 check("solo_steps: JSON unknown with exit 1 skips --local-only", solo_local_stops(1, json.dumps({"state": "unknown"})) == 0)
 check("solo_steps: huge pairing never runs cluster stop", solo_local_stops(7, kind="huge") == 0)
+for _enr in (True, None):
+    ssh_log.write_text("")
+    check("solo_steps: enrolled/unknown Autopilot (%s) runs no cluster stop at all" % _enr,
+          solo_local_stops(0, enrolled=_enr) == 0 and "cluster stop" not in ssh_log.read_text())
 for k in ("FAKE_STATUS_RC", "FAKE_STATUS_OUT"): os.environ.pop(k, None)
 print("FAILED: %s" % fails if fails else "all passed"); sys.exit(1 if fails else 0)

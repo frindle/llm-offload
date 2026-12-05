@@ -41,6 +41,7 @@ _qc_dir = _qc_os.path.dirname(_qc_os.path.realpath(__file__))
 if _qc_dir not in _qc_sys.path:
     _qc_sys.path.append(_qc_dir)
 import queue_config
+import darkbloom_autopilot
 import datetime
 import fcntl
 import json
@@ -71,6 +72,8 @@ def load_cfg():
         "conf": Path(_env("KEEPWARM_CONF", str(Path(__file__).resolve().with_name("darkbloom-keepwarm.json")))),
         "queue_state": Path(_env("KEEPWARM_QUEUE_STATE", str(queue_config.state_dir() / "ollama-queue-state.json"))),
         "local_json": Path(_env("KEEPWARM_LOCAL_JSON", str(Path.home() / ".darkbloom" / "local.json"))),
+        "toml": Path(_env("KEEPWARM_TOML", str(darkbloom_autopilot.default_toml_path()))),
+        "daemon_json": Path(_env("KEEPWARM_DAEMON_JSON", str(darkbloom_autopilot.default_state_path()))),
         "idle_state": Path(_env("KEEPWARM_BLOOM_IDLE_STATE", str(home / "bloom-idle-state.json"))),
         "loaded_json": Path(_env("KEEPWARM_LOADED_JSON", str(Path.home() / ".darkbloom" / "loaded-models.json"))),
         "models": list(DEFAULT_MODELS), "touch_interval_s": 600.0, "rewarm_min_gap_s": 120.0,
@@ -242,6 +245,16 @@ def tick(cfg):
             pass
         return 0
     st = read_state(cfg)
+    enr = darkbloom_autopilot.enrolled(cfg["toml"], cfg["daemon_json"], now)
+    if enr is not False:
+        # every action here is a load request, and a load request bypasses Autopilot: do nothing while enrolled
+        # (or unknown: fail closed); the queue stops holding on this guard
+        msg = "autopilot: %s: no touch, no re-warm" % ("enrolled" if enr else "enrollment unknown")
+        if st.get("last_msg") != msg:
+            log(cfg, msg)
+        st.update(last_msg=msg, hold=[], missing=[])
+        write_state(cfg, st)
+        return 0
     if idle_switch_owns(cfg, now):
         if st.get("last_msg") != "idle-switch owns":
             log(cfg, "bloom-idle-switch is away/restoring: the optimizer owns the choice, not defending the pair")

@@ -337,6 +337,16 @@ def _json_file(path):
         return None
 
 
+def autopilot_enrolled(toml_path, state_path):
+    """darkbloom_autopilot.enrolled() on THIS Mac's files: True / False / None (cannot tell). The container-side queue
+    has no Darkbloom files of its own, so it asks for this fact. Never raises (None)."""
+    try:
+        v = _load_module("dba", "darkbloom_autopilot.py", "darkbloom_autopilot").enrolled(toml_path, state_path)
+        return v if isinstance(v, bool) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def lane_plan_payload(now=None, sources=None, pid_alive=None):
     """The facts lane_plan.take_snapshot reads (lane_plan.py:183-190, 328-330, 345-460), WITHOUT local.json's api_key:
     file facts (age/size), the parsed non-secret fields, the pid and whether it is alive, and the snapshot the same
@@ -376,6 +386,7 @@ def lane_plan_payload(now=None, sources=None, pid_alive=None):
                          "advertised_models": [str(x) for x in ds.get("advertised_models") or [] if x]
                          if isinstance(ds.get("advertised_models"), list) else []},
         "loaded_models": _json_file(src.loaded_models),
+        "autopilot": {"enrolled": autopilot_enrolled(src.provider_toml, src.daemon_state)},
         "provider_toml_served": lp.served_from_texts(toml_txt, None),
         "provider_pid": {"pid": pid, "alive": (alive(pid) if pid else None)},
         "hosts": hosts,
@@ -533,7 +544,13 @@ def validate_bg_work(body):
     if epoch is not None and (not isinstance(epoch, str) or len(epoch) > 64):
         return None, None, None, "epoch must be short text or null"
     why = " ".join(_CTRL_RE.sub(" ", why).split())[:BG_WHY_MAX]
-    return {"busy": busy, "why": why, "target": target}, ack, epoch, None
+    gpu_busy = body.get("gpu_busy")
+    if gpu_busy is not None and not isinstance(gpu_busy, bool):
+        return None, None, None, "gpu_busy must be true, false or null"
+    work = {"busy": busy, "why": why, "target": target}
+    if gpu_busy is not None:
+        work["gpu_busy"] = gpu_busy
+    return work, ack, epoch, None
 
 
 class BloomTick:

@@ -72,12 +72,18 @@ def test_control_alert_dedupe_holds_across_threads(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- hint: never a command
 def test_the_darkbloom_hint_names_no_command():
-    on = oq.darkbloom_fix_hint({"qwen3.6-35b-a3b-vl-mtp-mxfp8"}, mode="on")
-    off = oq.darkbloom_fix_hint({"qwen3.6-35b-a3b-vl-mtp-mxfp8"}, mode="off")
-    assert on.startswith("nothing to run: the queue's BloomGauge control pins qwen3.6-35b-a3b-vl-mtp-mxfp8")
-    assert off.startswith(f"needs {oq.queue_config.operator_name()}: pick qwen3.6-35b-a3b-vl-mtp-mxfp8 in BloomGauge")
-    for h in (on, off, oq.darkbloom_fix_hint(set(), mode="shadow")):
-        assert "darkbloom start" not in h and "never run darkbloom" in h.lower()
+    m = "qwen3.6-35b-a3b-vl-mtp-mxfp8"
+    on = oq.darkbloom_fix_hint({m}, mode="on", enr=False)
+    off = oq.darkbloom_fix_hint({m}, mode="off", enr=False)
+    ap = oq.darkbloom_fix_hint({m}, mode="off", enr=True)
+    unk = oq.darkbloom_fix_hint({m}, mode="on", enr=None)
+    assert on.startswith(f"nothing to run: the queue's BloomGauge control pins {m}")
+    assert off.startswith(f"needs {oq.queue_config.operator_name()}: {m} is not served and nothing is picking models")
+    for h in (ap, unk):                      # enrolled or unknown: Autopilot picks; BloomGauge is off
+        assert h.startswith("nothing to run: Darkbloom Autopilot picks which models load") and "BloomGauge is off" in h
+        assert "pick" not in h.replace("picks", "") and "in BloomGauge" not in h
+    for h in (on, off, ap, oq.darkbloom_fix_hint(set(), mode="shadow", enr=False)):
+        assert "darkbloom start" not in h and ("never run darkbloom" in h.lower() or "never runs darkbloom" in h.lower())
 
 
 def test_the_launch_wait_uses_the_hint():
@@ -98,7 +104,7 @@ def test_control_mode_is_cached_and_off_on_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "bloomgauge_control", types.SimpleNamespace(config=lambda: 1 / 0))
     assert oq._bloomgauge_control_mode(1000.0 + oq.BG_MODE_CACHE_S - 1) == "on"          # cached
     assert oq._bloomgauge_control_mode(1000.0 + oq.BG_MODE_CACHE_S) == "off"             # re-read, broke
-    assert oq.darkbloom_fix_hint({"m"}).startswith(f"needs {oq.queue_config.operator_name()}: pick m in BloomGauge")   # mode read: off
+    assert oq.darkbloom_fix_hint({"m"}, enr=False).startswith(f"needs {oq.queue_config.operator_name()}: m is not served")   # mode read: off
 
 
 # ---------------------------------------------------------------- drift grace
@@ -115,12 +121,16 @@ def test_with_control_on_a_drift_alerts_only_after_the_grace(monkeypatch):
 
 def test_with_control_off_a_missing_model_alerts_at_once_and_a_down_endpoint_after_15_min(monkeypatch):
     monkeypatch.setattr(oq, "_darkbloom_url", lambda: "http://127.0.0.1:8000")
-    msg = oq.darkbloom_drift_alert(["m"], {}, 1000.0, mode="off")
-    assert msg.startswith("Darkbloom does not serve m but the next queued run needs it: pick it in BloomGauge")
+    msg = oq.darkbloom_drift_alert(["m"], {}, 1000.0, mode="off", enr=False)
+    assert msg.startswith("Darkbloom does not serve m but the next queued run needs it: nothing is picking models on this Mac")
+    assert "BloomGauge is off" in msg and "pick it in BloomGauge" not in msg
+    amsg = oq.darkbloom_drift_alert(["m"], {}, 1000.0, mode="off", enr=True)
+    assert "enrolled in Darkbloom Autopilot, which picks the models (BloomGauge is off)" in amsg
+    assert "in BloomGauge" not in amsg
     st = {}
     assert oq.darkbloom_drift_alert(["m"], st, 1000.0, mode="off", down=True) is None
-    msg = oq.darkbloom_drift_alert(["m"], st, 1000.0 + oq.DRIFT_DOWN_GRACE_S, mode="off", down=True)
-    assert msg.startswith("Darkbloom has not answered at http://127.0.0.1:8000 while the next queued run needs m: start it")
+    msg = oq.darkbloom_drift_alert(["m"], st, 1000.0 + oq.DRIFT_DOWN_GRACE_S, mode="off", down=True, enr=False)
+    assert msg.startswith("Darkbloom has not answered at http://127.0.0.1:8000 while the next queued run needs m: nothing is picking")
 
 
 def test_the_daemon_routes_drift_to_the_control_alert_and_marks_state():
