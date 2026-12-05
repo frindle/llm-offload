@@ -3964,6 +3964,107 @@ class TestFairOrder(Base):
         s.stop()
 
 
+    def names(self, cands):
+        return [r for r, _ in self.ids(cands)]
+
+    def many(self, **per_repo):
+        return [self.cand("acme/" + r, 100 * i + k) for i, (r, n) in enumerate(sorted(per_repo.items()), 1) for k in range(n)]
+
+    def test_two_slots_free_at_once_end_level(self):
+        c = self.many(a=5, b=5)
+        # b holds none, a holds two: both free slots go to b (2/2), not one each (3/1)
+        self.assertEqual(self.names(ci.fair_order(c, {}, {"acme/a": 2}))[:2], ["acme/b", "acme/b"])
+        # a holds 2, b holds 1: b first; then a and b tie at 2, the served order (a longer ago) decides
+        got = self.names(ci.fair_order(c, {"acme/a": 1, "acme/b": 2}, {"acme/a": 2, "acme/b": 1}))[:3]
+        self.assertEqual(got, ["acme/b", "acme/a", "acme/b"])
+        got = self.names(ci.fair_order(c, {"acme/a": 2, "acme/b": 1}, {"acme/a": 2, "acme/b": 1}))[:3]
+        self.assertEqual(got, ["acme/b", "acme/b", "acme/a"])             # b served longer ago: b to 3 first, still level
+        got = self.names(ci.fair_order(c, {}, {"acme/a": 2, "acme/b": 1}))[:2]
+        self.assertEqual(got, ["acme/b", "acme/a"])                       # tie after b's pick: oldest job id decides
+
+    def test_three_repos_four_slots_stay_level(self):
+        c = self.many(a=9, b=9, c=9)
+        held = {"acme/a": 2, "acme/b": 1}
+        picked = self.names(ci.fair_order(c, {}, held))[:6]
+        end = dict(held)
+        for r in picked[:2]:                                            # two free slots (ci_max_vms 4 means 2 + 2 held)
+            end[r] = end.get(r, 0) + 1
+        self.assertEqual(picked[:2], ["acme/c", "acme/b"])               # c first (holds none); then b and c tie, b's job is older
+        self.assertEqual(end, {"acme/a": 2, "acme/b": 2, "acme/c": 1})
+        end = {}
+        for r in self.names(ci.fair_order(c, {}, {}))[:4]:               # nothing held, four free: 2/1/1, never 4/0/0 or 3/1/0
+            end[r] = end.get(r, 0) + 1
+        self.assertEqual(sorted(end.values()), [1, 1, 2])
+
+    def test_jobs_of_one_repo_stay_oldest_first_under_water_fill(self):
+        c = [self.cand("acme/a", j) for j in (30, 10, 20)] + [self.cand("acme/b", 25)]
+        self.assertEqual(self.ids(ci.fair_order(c, {}, {"acme/b": 1})),
+                         [("acme/a", 10), ("acme/a", 20), ("acme/b", 25), ("acme/a", 30)])
+
+    def test_already_taken_job_does_not_count_for_its_repo(self):
+        c = self.many(a=3, b=3)
+        it = ci.fair_iter(c, {}, {})
+        first = next(it)
+        self.assertEqual(first[0], "acme/a")
+        second = it.send(False)                  # a's job was already taken: a still holds nothing new
+        self.assertEqual((second[0], second[2]["id"]), ("acme/a", c[1][2]["id"]))
+        third = it.send(True)                    # a launched: now b is next
+        self.assertEqual(third[0], "acme/b")
+        self.assertEqual(it.send(None)[0], "acme/a")     # a plain next-style resume counts as a launch: a 1, b 1 -> a (older)
+        # without the send, every pick counts
+        self.assertEqual(self.names(ci.fair_order(c, {}, {}))[:4], ["acme/a", "acme/b", "acme/a", "acme/b"])
+
+    def test_tick_does_not_count_a_taken_job_as_a_vm(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.cfg.max_vms = 2
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)
+        self.gh.add("acme/one", 12, 102)
+        self.gh.add("acme/two", 21, 201)
+        self.gh.job_status[101] = "in_progress"         # one's oldest job is already taken by an earlier VM's runner
+        s = self.svc(self.host)
+        s.tick()
+        self.assertEqual(sorted(vm.repo for vm in s.active.values()), ["acme/one", "acme/two"])
+        self.assertEqual(sorted(s.active), [102, 201])
+        self.assertEqual(s.served, {"acme/one": 1, "acme/two": 2})
+        s.stop()
+        self.wait_idle(s)
+
+    def test_served_is_set_once_at_launch_and_not_again_when_the_vm_ends(self):
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc()
+        c = s.poll()[0]
+        self.assertTrue(s.launch("owner/proj", c[1], c[2]))   # one job, a VM that boots, runs and ends
+        self.wait_idle(s)
+        for t in list(s.threads):
+            t.join(5)
+        self.assertEqual((s.served, s.serve_seq, s.active), ({"owner/proj": 1}, 1, {}))
+        s.stop()
+
+    def test_poll_orders_by_the_exact_count_of_held_vms(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)                # one has the oldest job and was never served
+        self.gh.add("acme/two", 21, 201)
+        s = self.svc(self.host)
+        s.active[900] = types.SimpleNamespace(repo="acme/one")
+        s.active[901] = types.SimpleNamespace(repo="acme/one")
+        s.active[902] = types.SimpleNamespace(repo="acme/two")
+        self.assertEqual(self.ids(s.poll())[0], ("acme/two", 201))      # 2 VMs against 1: two goes first, not by age
+        s.active.clear()
+        s.stop()
+
+    def test_a_refused_launch_ends_the_tick(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)
+        self.gh.add("acme/two", 21, 201)
+        s = self.svc(self.host)
+        with mock.patch.object(s, "launch", return_value=False) as launch:
+            s.tick()
+        self.assertEqual(launch.call_count, 1)
+        s.stop()
+
     def test_single_slot_alternates(self):
         self.cfg.repos = ["acme/one", "acme/two"]
         self.host = FakeHost(self.cfg, mode="hang")
