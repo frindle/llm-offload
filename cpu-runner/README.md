@@ -196,6 +196,10 @@ Setup (owner, once):
    strand a job; those refunds are capped per job at the run's job count, past which a sibling counts as an ordinary
    launch). The bounce counts and the
    pause are kept in the state dir, so a restart does not clear them; a paused repo never holds up another repo.
+   Queued jobs are launched round-robin across repos: each repo's oldest job first, repos ordered by how many VMs they hold right
+   now (fewest first), then by when a VM was last launched for them (never served first, then the longest ago; ties by the
+   oldest job id), then each repo's second job, and so
+   on, so one repo with a long backlog cannot hold every VM slot while the others wait.
    A launch refused before boot (no verified image, no room on `/run/ci`, nft rules not in place, the agent draining,
    or an image that could not be read just now: EMFILE, EIO, EACCES, the Unraid mover moving it) does not count and is
    retried on the next tick. Only a failed integrity check (owner, mode, size, sha256, a link) drops an image at once.

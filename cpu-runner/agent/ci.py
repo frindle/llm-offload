@@ -1783,6 +1783,22 @@ class VmRun:
 
 
 # ----------------------------------------------------------------------------------------------- service
+def fair_order(cands, served, held=None):
+    """Round-robin the candidates (repo, run, job) across repos. Each repo's jobs stay oldest id first; the repos go by
+    the VMs they hold right now (`held` maps repo -> running VM count; fewest first), then least recently served (never
+    served first; `served` maps repo -> launch sequence number), then the id of the repo's oldest job. Round one is
+    every repo's oldest job in that order, round two every second job, and so on."""
+    held = held or {}
+    by = {}
+    for c in sorted(cands, key=lambda c: c[2]["id"]):
+        by.setdefault(c[0], []).append(c)
+    repos = sorted(by, key=lambda r: (held.get(r, 0), served.get(r, 0), by[r][0][2]["id"]))
+    out = []
+    for i in range(max((len(v) for v in by.values()), default=0)):
+        out += [by[r][i] for r in repos if i < len(by[r])]
+    return out
+
+
 class CiService:
     """The poller + launcher. cap: object with reserve(slots)->bool, release(slots), slots(cpus, mem_gb)->int.
 
@@ -1800,6 +1816,8 @@ class CiService:
         self.draining = False
         self.etags = {}                   # url -> (etag, json)
         self.skip_until, self.logged = {}, {}
+        self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
+        self.serve_seq = 0
         self.reported_queued = set()
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
@@ -2090,7 +2108,12 @@ class CiService:
                                      "or the App is not installed on it); skipped for 10 minutes")
                 else:
                     self.once(("err", repo), "ci_poll_error", every=60, repo=repo, error=str(e))
-        return sorted(cands, key=lambda c: c[2]["id"])
+        with self.lock:
+            served = dict(self.served)
+            held = {}
+            for vm in self.active.values():
+                held[vm.repo] = held.get(vm.repo, 0) + 1
+        return fair_order(cands, served, held)
 
     # ---- launching ---------------------------------------------------------------------------------------------
     def share_usable(self):
@@ -2392,6 +2415,9 @@ class CiService:
             t = threading.Thread(target=body, name="ci-%d" % jid, daemon=True)
             t.start()
             started = True                       # from here the thread owns the VM, its slots and its counts
+            with self.lock:                      # served only once the VM really runs: a launch undone leaves it unchanged
+                self.serve_seq += 1
+                self.served[repo] = self.serve_seq
             self.threads = [x for x in self.threads if x.is_alive()] + [t]
         except Exception as e:
             if started:

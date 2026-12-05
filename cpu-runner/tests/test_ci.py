@@ -3817,5 +3817,167 @@ class TestStreaksR6(Base):
                           "ci_image_unreadable_ended"])
 
 
+class TestFairOrder(Base):
+    def cand(self, repo, jid):
+        return (repo, {"id": jid * 10}, {"id": jid})
+
+    def ids(self, cands):
+        return [(c[0], c[2]["id"]) for c in cands]
+
+    def test_one_repo_stays_oldest_first(self):
+        c = [self.cand("acme/one", j) for j in (5, 2, 9)]
+        self.assertEqual(self.ids(ci.fair_order(c, {})), [("acme/one", 2), ("acme/one", 5), ("acme/one", 9)])
+        self.assertEqual(ci.fair_order([], {}), [])
+
+    def test_three_repos_uneven_round_robin(self):
+        c = [self.cand("acme/one", j) for j in (1, 2, 3, 4)] + [self.cand("acme/two", j) for j in (5, 8)] + \
+            [self.cand("acme/three", 6)]
+        got = self.ids(ci.fair_order(c, {}))
+        self.assertEqual(got, [("acme/one", 1), ("acme/two", 5), ("acme/three", 6),
+                               ("acme/one", 2), ("acme/two", 8), ("acme/one", 3), ("acme/one", 4)])
+
+    def test_never_served_first_then_least_recent(self):
+        c = [self.cand("acme/one", 1), self.cand("acme/two", 2), self.cand("acme/three", 3)]
+        served = {"acme/one": 7, "acme/two": 3}                 # three never served; two served before one
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served))], ["acme/three", "acme/two", "acme/one"])
+
+    def test_served_beats_older_job_ties_by_oldest_id(self):
+        c = [self.cand("acme/one", 1), self.cand("acme/two", 2), self.cand("acme/three", 3)]
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {"acme/one": 1}))], ["acme/two", "acme/three", "acme/one"])
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {}))], ["acme/one", "acme/two", "acme/three"])
+        same = {"acme/one": 4, "acme/two": 4, "acme/three": 4}  # equal served: the oldest job id decides
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, same))], ["acme/one", "acme/two", "acme/three"])
+
+    def test_launch_records_served_and_starved_repo_gets_next_vm(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.cfg.max_vms = 2
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)                  # old job; its VMs keep running other jobs, so it stays queued
+        self.gh.add("acme/one", 12, 102)
+        self.gh.add("acme/two", 21, 201)                  # newer job in another repo
+        s = self.svc(self.host)
+        first = s.poll()
+        self.assertEqual(first[0][2]["id"], 101)
+        self.assertEqual(self.ids(first)[:2], [("acme/one", 101), ("acme/two", 201)])
+        self.assertTrue(s.launch(*first[0]))
+        self.assertEqual(s.served, {"acme/one": 1})
+        s.handled.discard(101)                            # after_vm: the VM ran a sibling, the job is queued again
+        nxt = s.poll()
+        self.assertEqual(self.ids(nxt)[0], ("acme/two", 201))      # the other repo goes before the old job's repo
+        self.assertTrue(s.launch(*nxt[0]))
+        self.assertEqual(s.served["acme/two"], 2)
+        s.stop()
+        self.wait_idle(s)
+
+    def test_fewest_held_vms_beats_least_recently_served(self):
+        c = [self.cand("acme/one", 1), self.cand("acme/two", 2)]
+        served = {"acme/one": 9}                        # one was served most recently ...
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served, {"acme/two": 1}))], ["acme/one", "acme/two"])
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served, {}))], ["acme/two", "acme/one"])
+        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {}, {"acme/one": 2, "acme/two": 2}))], ["acme/one", "acme/two"])
+
+    def test_poll_counts_the_vms_a_repo_holds_now(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.cfg.max_vms = 2
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)
+        self.gh.add("acme/one", 12, 102)
+        self.gh.add("acme/two", 21, 201)
+        s = self.svc(self.host)
+        s.served["acme/two"] = 5                        # two was served more recently, but one holds a VM
+        s.active[900] = types.SimpleNamespace(repo="acme/one")
+        self.assertEqual(self.ids(s.poll())[0], ("acme/two", 201))
+        s.active.clear()
+        self.assertEqual(self.ids(s.poll())[0], ("acme/one", 101))
+        s.stop()
+
+    def test_long_jobs_repo_cannot_hold_both_slots_while_a_short_repo_waits(self):
+        """2 slots; repo A runs 25-minute jobs, repo B 2-minute jobs, both with a deep backlog (minute-step simulation)."""
+        dur = {"acme/a": 25, "acme/b": 2}
+        queued = {r: [(r, {"id": i}, {"id": (1 if r == "acme/a" else 2) * 1000 + i}) for i in range(12)] for r in dur}
+        active, served, seq = [], {}, 0
+        last, gaps, both_a = {r: 0 for r in dur}, {r: [] for r in dur}, 0
+        for t in range(400):
+            active = [(r, e) for r, e in active if e > t]
+            cands = [c for r in queued for c in queued[r]]
+            held = {}
+            for r, _ in active:
+                held[r] = held.get(r, 0) + 1
+            for c in ci.fair_order(cands, dict(served), held):
+                if len(active) >= 2:
+                    break
+                r = c[0]
+                queued[r].remove(c)
+                seq += 1
+                served[r] = seq
+                active.append((r, t + dur[r]))
+                gaps[r].append(t - last[r])
+                last[r] = t
+                held[r] = held.get(r, 0) + 1
+            if len(active) == 2 and all(r == "acme/a" for r, _ in active) and queued["acme/b"]:
+                both_a += 1
+        self.assertEqual(both_a, 0)
+        self.assertLessEqual(max(gaps["acme/b"][1:]), 2 + 1)         # about one short job between B's launches
+        self.assertGreater(len(gaps["acme/b"]), 10)
+
+    def test_refused_launches_and_taken_jobs_leave_served_unchanged(self):
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc(self.host)
+        c = s.poll()[0]
+        args = ("owner/proj", c[1], c[2])
+
+        def refused():
+            self.assertFalse(s.launch(*args))
+            self.assertEqual((s.served, s.serve_seq, s.active), ({}, 0, {}))
+
+        with mock.patch.object(s, "_check_images", return_value=(None, False)):    # no image
+            refused()
+        self.host.rules_error = "nft refused"                                       # rules not in place
+        refused()
+        self.host.rules_error = None
+        self.host.free = 0                                                          # no room
+        refused()
+        self.host.free = 100 << 30
+        self.cap.allow = False                                                      # no slots
+        refused()
+        self.cap.allow = True
+        with mock.patch.object(ci, "VmRun", side_effect=OSError(errno.ENOMEM, "no memory")):
+            refused()
+
+        class Boom(threading.Thread):
+            def start(self):
+                raise RuntimeError("can't start new thread")
+        with mock.patch.object(threading, "Thread", Boom):                          # thread would not start
+            refused()
+        s.drain()                                                                   # draining
+        refused()
+        s.stop()
+
+    def test_already_taken_job_leaves_served_unchanged(self):
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc()
+        c = s.poll()[0]
+        self.gh.job_status[311] = "in_progress"
+        self.assertTrue(s.launch("owner/proj", c[1], c[2]))
+        self.assertEqual((s.served, s.serve_seq, s.active), ({}, 0, {}))
+        s.stop()
+
+
+    def test_single_slot_alternates(self):
+        self.cfg.repos = ["acme/one", "acme/two"]
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("acme/one", 11, 101)
+        self.gh.add("acme/two", 21, 201)
+        s = self.svc(self.host)
+        order = []
+        for _ in range(4):
+            c = s.poll()[0]
+            order.append(c[0])
+            s.served[c[0]] = max(s.served.values(), default=0) + 1     # as launch() does
+        self.assertEqual(order, ["acme/one", "acme/two", "acme/one", "acme/two"])
+        s.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
