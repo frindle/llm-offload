@@ -1889,6 +1889,7 @@ class CiService:
         self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
         self.serve_seq = 0
         self.reported_queued = set()
+        self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
         self.build_request = None         # id of an `agent.py ci-image` request being served
@@ -2157,6 +2158,19 @@ class CiService:
                 if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
                     seen.add(run["id"])
                     listed.append(run)
+        # GitHub's status filter can leave out a run whose own status is still queued: also read the newest runs unfiltered
+        up = "/repos/%s/actions/runs?per_page=30" % repo
+        keep.add(up)
+        for run in (self._get_etagged(repo, up).get("workflow_runs") or []):
+            if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
+                seen.add(run["id"])
+                listed.append(run)
+                if run["id"] not in self.reported_unlisted:
+                    self.reported_unlisted.add(run["id"])
+                    if len(self.reported_unlisted) > 2000:
+                        self.reported_unlisted.clear()
+                    self.log("ci_run_unlisted", repo=repo, run=run["id"],
+                             hint="found only by the unfiltered run list; GitHub's status filter left it out")
         for run in listed:
             path = "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100" % (repo, run["id"])
             keep.add(path)

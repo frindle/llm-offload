@@ -65,6 +65,7 @@ class FakeGh:
         self.took = None                     # job id the next deleted runner is recorded as having run (with keep_queued)
         self.total = 0                       # total_count the jobs API reports (0: the real number of jobs; -1: left out)
         self.deleted = []
+        self.unlisted = set()                # run ids the status-filtered run lists leave out (GitHub's filter missing a run)
 
     def add(self, repo, run_id, job_id, event="push", labels=("self-hosted", "linux", "x64", "unraid"), head=None, prs=None,
             run_status="queued"):
@@ -89,7 +90,7 @@ class FakeGh:
             if parts[4:] == ["runs"] and method == "GET":
                 want = (parse_qs(urlparse(url).query).get("status") or [None])[0]
                 return self._etagged(headers, path, {"workflow_runs": [r for r in self.runs.get(repo, [])
-                                                                       if want is None or r["status"] == want]})
+                                                                       if want is None or (r["status"] == want and r["id"] not in self.unlisted)]})
             if len(parts) == 7 and parts[4] == "runs" and parts[6] == "jobs":
                 js = self.jobs.get(int(parts[5]), [])
                 doc = {"jobs": js}
@@ -411,10 +412,10 @@ class TestPoller(Base):
         n_runs = self.gh.count("GET", "/actions/runs?")
         self.assertEqual(len(s.scan_repo("owner/proj")), 1)                  # 304 -> the cached list, still found
         calls = [c for c in self.gh.calls if c[0] == "GET" and "/actions/runs" in c[1]]
-        self.assertTrue(all("If-None-Match" in c[2] for c in calls[-3:]))
-        self.assertEqual(self.gh.count("GET", "/actions/runs?"), n_runs + 2)         # queued and in_progress lists
+        self.assertTrue(all("If-None-Match" in c[2] for c in calls[-4:]))
+        self.assertEqual(self.gh.count("GET", "/actions/runs?"), n_runs + 3)         # queued, in_progress and unfiltered lists
         first = [c for c in calls if "If-None-Match" not in c[2]]
-        self.assertEqual(len(first), 3)                                      # first pass only: two run lists + one jobs list
+        self.assertEqual(len(first), 4)                                      # first pass only: three run lists + one jobs list
 
     def test_queued_job_in_an_in_progress_run_is_found(self):
         self.gh.add("owner/proj", 11, 111, run_status="in_progress")         # another job of the run already started
@@ -422,9 +423,44 @@ class TestPoller(Base):
         s = self.svc()
         self.assertEqual(sorted(j["id"] for _, j in s.scan_repo("owner/proj")), [111, 112])
         lists = [c[1] for c in self.gh.calls if "/actions/runs?" in c[1]]
-        self.assertEqual(sorted(l.split("status=")[1].split("&")[0] for l in lists), ["in_progress", "queued"])
+        self.assertEqual(sorted(l.split("status=")[1].split("&")[0] if "status=" in l else "" for l in lists),
+                         ["", "in_progress", "queued"])
         self.gh.add("owner/proj", 13, 113, event="pull_request_target", run_status="in_progress")
         self.assertEqual(sorted(j["id"] for _, j in s.scan_repo("owner/proj")), [111, 112])    # filters still apply there
+
+    def test_run_missing_from_the_status_filter_is_found_unfiltered(self):
+        self.gh.add("owner/proj", 11, 111)
+        self.gh.unlisted.add(11)                                             # the filtered lists never return it
+        s = self.svc()
+        self.assertEqual([j["id"] for _, j in s.scan_repo("owner/proj")], [111])
+        s.scan_repo("owner/proj")
+        ev = [l for l in self.logs if l["event"] == "ci_run_unlisted"]
+        self.assertEqual(len(ev), 1)                                         # once per run id across scans
+        self.assertEqual((ev[0]["repo"], ev[0]["run"]), ("owner/proj", 11))
+
+    def test_run_in_both_lists_is_returned_once(self):
+        self.gh.add("owner/proj", 11, 111)
+        s = self.svc()
+        self.assertEqual([j["id"] for _, j in s.scan_repo("owner/proj")], [111])
+        self.assertEqual([l for l in self.logs if l["event"] == "ci_run_unlisted"], [])
+
+    def test_completed_run_in_the_unfiltered_list_is_ignored(self):
+        self.gh.add("owner/proj", 11, 111, run_status="completed")
+        s = self.svc()
+        self.assertEqual(s.scan_repo("owner/proj"), [])
+        self.assertEqual([l for l in self.logs if l["event"] == "ci_run_unlisted"], [])
+        self.assertEqual(self.gh.count("GET", "/runs/11/jobs"), 0)
+
+    def test_unfiltered_list_304_uses_the_cache(self):
+        self.gh.add("owner/proj", 11, 111)
+        self.gh.unlisted.add(11)
+        s = self.svc()
+        self.assertEqual(len(s.scan_repo("owner/proj")), 1)
+        self.assertEqual(len(s.scan_repo("owner/proj")), 1)                  # 304 on every list -> cached, still found
+        un = [c for c in self.gh.calls if c[1].endswith("/actions/runs?per_page=30")]
+        self.assertEqual(len(un), 2)
+        self.assertNotIn("If-None-Match", un[0][2])
+        self.assertIn("If-None-Match", un[1][2])
 
     def test_workflow_run_refused_by_the_poller(self):
         self.gh.add("owner/proj", 14, 114, event="workflow_run")
