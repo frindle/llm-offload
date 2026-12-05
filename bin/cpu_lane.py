@@ -408,8 +408,8 @@ _CI_V4_RUN_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)+)(/\d{1,3}(?!\d))?")
 # needs two groups and a digit in one of them (so std::move, Foo::bar, abc::def and x[::2] stay); a zone (%eth0) is left
 # after it, and a v4 tail may have leading zeros (::ffff:192.168.001.001).
 # A run that holds an address and goes on with a colon is scrubbed whole (a::fd00::4667:4b28:1687:2f85).
-# Plain MACs (00:00:5e:ef:10:89) are kept on purpose: not an IPv6 form, and the only MAC that can appear is the qemu default
-# (00:00:5e:ef:10:89); the feed sits behind Cloudflare Access. An EUI-64 (52:54:00:ff:fe:12:34:56) is an IPv6 form and goes.
+# Plain MACs (52:54:00:12:34:56) are kept on purpose: not an IPv6 form, and the only MAC that can appear is the qemu default
+# (52:54:00:12:34:56); the feed sits behind Cloudflare Access. An EUI-64 (52:54:00:ff:fe:12:34:56) is an IPv6 form and goes.
 # Accepted residuals: 1.192.168.1.5 and 5.6.7.8.443 stay as they are (the single-digit exemption: a 5+ part run starting
 # with one digit reads as a version), and ::1 and dead:beef::cafe are not scrubbed (no two groups with a digit / no digit).
 _CI_V6_RUN_RE = re.compile(r"[0-9A-Fa-f:.]+")

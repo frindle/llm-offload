@@ -118,6 +118,7 @@ EMAIL = re.compile(r"(?<![\\A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?
 PRIVATE_NETS = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
 DOC_BLOCKS = ("192.0.2", "198.51.100", "203.0.113")
 DOC_MAC = "00:00:5e:ef:10"                      # RFC 7042 documentation range
+PUBLIC_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "52:54:00:12:34:56"}   # null, broadcast, qemu's default NIC
 OK_USERS = {"user", "username", "you", "me", "name", "example", "someone", "runner", "app", "home", "nobody", "root",
             "Shared", "$USER", "USER", "<user>", "claude", "test", "tester", "queue", "alice", "bob", "dev"}
 OK_EMAIL_DOMAINS = {"users.noreply.github.com", "noreply.github.com", "example.com", "example.org", "example.net",
@@ -386,14 +387,22 @@ def _private_ip(s):
     return any(ip in n for n in PRIVATE_NETS)
 
 
+PRIVATE_NET_BASES = {str(n.network_address) for n in PRIVATE_NETS}
+NFT_LEN = re.compile(r'[ \t]*"[ \t]*,[ \t]*"len"[ \t]*:[ \t]*(\d{1,2})(?!\d)')    # same line only: the scan is per line
+
+
 def _generic_range(m):
-    """'10.0.0.0/8'-style ranges (prefix 16 or shorter) name the RFC ranges themselves, not a host."""
-    return m.group(2) is not None and int(m.group(2)[1:]) <= 16
+    """'10.0.0.0/8'-style ranges (prefix 16 or shorter) name the RFC ranges themselves, not a host; so does nft's JSON
+    form of one, a private range's own network address with "len" 16 or shorter ({"addr": "10.0.0.0", "len": 8})."""
+    if m.group(2) is None:
+        n = NFT_LEN.match(m.string, m.end())
+        return m.group(1) in PRIVATE_NET_BASES and n is not None and int(n.group(1)) <= 16
+    return int(m.group(2)[1:]) <= 16
 
 
 def _doc_mac(s):
     low = s.lower().replace("-", ":")
-    return low.startswith(DOC_MAC) or low in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")
+    return low.startswith(DOC_MAC) or low in PUBLIC_MACS
 
 
 def scrub_text(text, cfg):
