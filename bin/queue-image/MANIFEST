@@ -38,6 +38,7 @@ darkbloom-field-probe.py
 darkbloom-keepwarm.py
 darkbloom_chat.py
 darkbloom_coldgate.py
+darkbloom_routing.py
 dataless_policy.py
 edit_guard.py
 anchored_edit.py
