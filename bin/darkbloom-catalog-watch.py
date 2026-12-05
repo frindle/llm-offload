@@ -45,6 +45,8 @@ from pathlib import Path
 HOME = Path.home()
 E = os.environ.get
 HERE = str(Path(__file__).resolve().parent)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 DISK_FACTOR = 1.3                                   # free space must cover weights * this ...
 DISK_FLOOR_GB = float(E("DBWATCH_DISK_FLOOR_GB", "50"))   # ... plus this many GB
@@ -447,6 +449,14 @@ def main(argv=None):
     mode.add_argument("--apply", action="store_true", help="download, enable, write the manifest, alert")
     args = ap.parse_args(argv)
     apply = bool(args.apply)
+    if apply:
+        import darkbloom_autopilot
+        enr = darkbloom_autopilot.enrolled(TOML, E("DBWATCH_DAEMON_JSON") or darkbloom_autopilot.default_state_path())
+        if enr is not False:
+            # Autopilot owns the model set (and downloads for it); a BloomGauge plan add would be refused anyway
+            say("autopilot: this Mac is %s in Darkbloom Autopilot: --apply skipped, dry run only" % (
+                "enrolled" if enr else "possibly enrolled (state unreadable)"))
+            apply = False
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     fh = open(LOCK, "a+")
     try:

@@ -123,7 +123,7 @@ def test_remote_hook_posts_the_work_from_a_thread_and_never_imports_the_tick(mon
                         {"epoch": "e1", "mode": "on", "alerts": []})
     state = {"jobs": [{"id": "rrrrrrrrrrrr9", "status": "running", "model": "m1"}]}
     work = oq.bloomgauge_hook(state, PK, 100.0)
-    assert work == {"busy": True, "why": oq.bloom_queue_work_remaining(state, PK, 100.0)[1], "target": "m1"}
+    assert work == {"busy": True, "why": oq.bloom_queue_work_remaining(state, PK, 100.0)[1], "target": "m1", "gpu_busy": True}
     oq._BG_REMOTE["thread"].join(5)
     assert posted == [("/v1/bloomgauge-tick", dict(work, ack=0, epoch=None), oq.BG_REMOTE_TIMEOUT_S)]
     assert "bloomgauge_tick" not in _sys.modules

@@ -27,7 +27,7 @@
 # DBAPPLY_QUEUE_STATE, DBAPPLY_BACKUPS, DBAPPLY_WAIT_S, DBAPPLY_PAIR ("a,b").
 # No heredoc (2026-10-08): bash 5.3 deadlocks writing a >pipe-size heredoc when macOS shrinks pipes to
 # 512 B under kernel pipe-memory pressure. The program is read from THIS file, after the marker line.
-exec python3 -c 'import sys; s = open(sys.argv[1]).read().split("\n#@@PYBODY@@\n", 1)[1]; sys.argv = ["darkbloom-apply-wide-models"] + sys.argv[2:]; exec(compile(s, sys.argv[0], "exec"))' "$0" "$@"
+exec python3 -c 'import sys, os; sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1]))); s = open(sys.argv[1]).read().split("\n#@@PYBODY@@\n", 1)[1]; sys.argv = ["darkbloom-apply-wide-models"] + sys.argv[2:]; exec(compile(s, sys.argv[0], "exec"))' "$0" "$@"
 #@@PYBODY@@
 import argparse, json, os, re, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
@@ -205,6 +205,12 @@ def main():
     if (a.apply or a.rollback) and not E("DBAPPLY_BIN") and E("DARKBLOOM_BY_OWNER") != "1":
         say("REFUSED: retired: BloomGauge runs Darkbloom and the queue's BloomGauge control picks models; a hand-run darkbloom/BloomGauge change fights it and spends BloomGauge's hourly change budget. The owner only: DARKBLOOM_BY_OWNER=1")
         return 2
+    if a.apply or a.rollback:
+        import darkbloom_autopilot
+        enr = darkbloom_autopilot.enrolled(TOML, E("DBAPPLY_DAEMON_JSON") or darkbloom_autopilot.default_state_path())
+        if enr is not False:
+            say("REFUSED: autopilot: this Mac is %s in Darkbloom Autopilot, which decides what loads; `darkbloom start` would rewrite its selection" % ("enrolled" if enr else "possibly enrolled (unreadable state)"))
+            return 3
     qj = queue_jobs()
     if a.apply or a.rollback:
         if qj is None:

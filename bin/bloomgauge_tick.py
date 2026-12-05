@@ -284,8 +284,8 @@ def wanted(cfg=None, ctl=None):
     mode = cfg.get("mode", "off")
     if mode in ("shadow", "on"):
         return True
-    # mode == "off": check for a real lease file
-    return ctl.lease_load(cfg["lease_path"]) is not None
+    # mode == "off": a real lease file, or the autopilot pause (it does not depend on BloomGauge's mode)
+    return ctl.lease_load(cfg["lease_path"]) is not None or autopilot_wanted(cfg, ctl)
 
 
 def read_inputs(client, cfg, lease, eff, policy):
@@ -393,7 +393,7 @@ def ownerless(now, cfg, client, policy, ctl, eff):
     return dec
 
 
-def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
+def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
     """One control step. Picks the effective mode and lease file (a real lease held while the mode
     is not 'on' is handed back: busy forced False, idle_s and quiet_s 0). Idle with no lease: returns None with
     no network read at all. Otherwise reads BloomGauge (view None when it does not answer), the
@@ -456,7 +456,7 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
     dec, new = policy.decide(lease, view, work, now, cfg, bud)
 
     # Step 7: Apply decision; a failed write leaves the lease as it was (a pick: minus the pick)
-    result = ctl.apply(dec, client, eff, cfg["ledger_path"], now)
+    result = ctl.apply(dec, client, eff, cfg["ledger_path"], now, **({"ap": ap} if ap is not None else {}))
     if result["ok"] and dec.get("action") == "mgr_on" and not result.get("op_id"):
         # nothing to settle (shadow sends nothing; an answer without an operation id cannot be
         # followed): release as soon as the write is answered, as before 2026-11-03
@@ -492,13 +492,64 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None):
     return dec
 
 
+def autopilot_step(work, now=None, cfg=None, ctl=None, ap=None, run=None):
+    """Pause / resume Darkbloom Autopilot from the queue's own GPU work on this Mac, independent of BloomGauge (its
+    control may be off, it may not be running; nothing here calls it). work['busy'] (the queue holds the GPU):
+    ctl.autopilot_hold pauses when enrolled and not paused already. Idle: after the same idle window the lease
+    uses (cfg idle_s) ctl.autopilot_release resumes our pause, and retries every tick until it works; before the
+    window the pause's heartbeat is only refreshed. Never raises. -> the hold / release answer, or None."""
+    try:
+        now = time.time() if now is None else now
+        if ctl is None:
+            import bloomgauge_control as ctl
+        cfg = dict(cfg or ctl.config())
+        lp = cfg["ledger_path"]
+        owner = cfg.get("owner_pid", os.getpid())
+
+        def deliver(key, msg):
+            _raise({"key": key, "msg": msg})
+        # gpu_busy: work actually running / about to run on this Mac's GPU. A job that only waits for Autopilot to load
+        # its model is not GPU work (pausing for it would keep Autopilot from ever loading it). Older senders: busy.
+        w = work or {}
+        gpu_busy = w["gpu_busy"] if isinstance(w.get("gpu_busy"), bool) else w.get("busy")
+        if gpu_busy:
+            _STATE["ap_idle_since"] = None
+            return ctl.autopilot_hold(lp, now, ap=ap, run=run, pid=owner, deliver=deliver)
+        if _STATE.get("ap_idle_since") is None or _STATE["ap_idle_since"] > now:   # (a clock that went back restarts it)
+            _STATE["ap_idle_since"] = now
+        if now - _STATE["ap_idle_since"] < float(cfg.get("idle_s", 900.0)):
+            ctl.autopilot_touch(lp, now, owner)
+            return None
+        return ctl.autopilot_release(lp, now, ap=ap, run=run, why="queue idle", deliver=deliver)
+    except Exception as e:
+        print(f"[queue] autopilot pause/resume: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
+def autopilot_wanted(cfg=None, ctl=None, ap=None):
+    """True when the autopilot step has something to do: a pause record exists (resume / clear it) or this Mac is
+    enrolled (a busy tick may pause). Cheap: two small local files. Never raises."""
+    try:
+        if ctl is None:
+            import bloomgauge_control as ctl
+        cfg = cfg or ctl.config()
+        if ctl.autopilot_record(cfg["ledger_path"]):
+            return True
+        if not ctl.ap_pause_enabled():
+            return False
+        return ctl._ap_mod(ap).enrolled() is True
+    except Exception:
+        return False
+
+
 def run_async(work, now=None, cfg=None, fn=None):
     """Start tick(work) on a daemon thread, at most once per cfg tick_s (default 30 s) and never
     while the previous one is still running (a BloomGauge call can take 25 s; the queue tick must
     never wait on it). fn (default tick) is called as fn(work, now, cfg). Errors are printed to
     stderr, never raised. -> True when started."""
+    ap_fn = None
     if fn is None:
-        fn = tick
+        fn, ap_fn = tick, autopilot_step      # only the real control step carries the autopilot pause
     state = _STATE
     th = state["thread"]
     if th is not None and th.is_alive():
@@ -507,13 +558,16 @@ def run_async(work, now=None, cfg=None, fn=None):
         now = time.time()
     tick_s = (cfg or {}).get("tick_s", 30)
     last = state["last"]
-    if (now - last) < tick_s:
+    # a clock that went back (now < last) must not freeze the throttle until it catches up: that is a due step
+    if 0 <= (now - last) < tick_s:
         return False
     def _worker():
         try:
             fn(work, now, cfg)
         except Exception as e:
             print(f"[queue] bloomgauge-control: error {type(e).__name__}: {e}", file=sys.stderr)
+        if ap_fn is not None:
+            ap_fn(work, now, cfg)
     th = threading.Thread(target=_worker, name="bloomgauge-control", daemon=True)
     state["thread"] = th
     state["last"] = now

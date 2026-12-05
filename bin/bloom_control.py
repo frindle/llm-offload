@@ -83,9 +83,42 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent)) if str(Path(__file__).resolve().parent) not in sys.path else None
+import darkbloom_autopilot as _ap  # noqa: E402
+
 # 2026-10-16 (the owner): 35B only. The 9B is unused for offload and, while serving, blocked the 35B load (needs 30.3 GB).
 DEFAULT_PAIR = ["qwen3.6-35b-a3b-vl-mtp-mxfp8"]
 _SECRETISH = re.compile(r"[A-Za-z0-9_\-]{28,}")
+
+
+# Subcommands that change what Darkbloom serves or loads (Autopilot owns that while enrolled). status, autoupdate,
+# models list/catalog are not here: they read or only touch the updater.
+MODEL_CHANGING_CMDS = ("start", "switch", "restart", "stop", "cluster", "idle", "models")
+_MODEL_READ_SUBS = ("list", "catalog", "download")
+
+
+def autopilot_blocked(cfg, what):
+    """True (and one logged 'autopilot' line per `what`) while this Mac is enrolled in Darkbloom Autopilot or that
+    cannot be told (fail closed): Autopilot picks the models, so no start / switch / provider.toml edit / load
+    request from here. cfg["toml"] / cfg["daemon_json"] are the files read (cfg["autopilot_enrolled"], a callable,
+    replaces the check in tests)."""
+    try:
+        fn = cfg.get("autopilot_enrolled")
+        enr = fn() if fn else _ap.enrolled(cfg.get("toml"), cfg.get("daemon_json"))
+    except Exception:
+        enr = None
+    if enr is False:
+        return False
+    log_on_change(cfg, "autopilot-" + what, enr, "autopilot: skipped %s (%s)" % (
+        what, "enrolled" if enr else "enrollment unknown, failing closed"), "INFO")
+    return True
+
+
+def _changes_models(args):
+    a = [str(x) for x in args]
+    if not a or a[0] not in MODEL_CHANGING_CMDS:
+        return False
+    return not (a[0] == "models" and len(a) > 1 and a[1] in _MODEL_READ_SUBS)
 
 
 def _env(name, default=None):
@@ -643,6 +676,8 @@ def _switch_cli(cfg, models, why):
     args = ["switch"] + [a for m in models for a in ("--model", m)] + ["--timeout", str(T)]
     if cfg["dry_run"]:
         return run_cli(cfg, args, T + 120)
+    if autopilot_blocked(cfg, "darkbloom switch"):
+        return 64, "skipped: autopilot"
     ops = provider_ops(cfg)
     log(cfg, "SET: darkbloom switch (%s) %s, drain timeout %ds, %s request(s) in flight" % (
         ", ".join(models), why, T, None if ops is None else ops.get("unfinished")))
@@ -773,7 +808,10 @@ def desired_toml(text, pair, enabled=None):
 
 
 def _write_toml(cfg, new, changes):
-    """Back up provider.toml, then atomic replace. -> True on success. Never raises."""
+    """Back up provider.toml, then atomic replace. -> True on success. Never raises. Skipped (False) while enrolled
+    in Autopilot: its model keys belong to Autopilot."""
+    if autopilot_blocked(cfg, "provider.toml edit"):
+        return False
     try:
         tomllib.loads(new)
     except tomllib.TOMLDecodeError as e:
@@ -1002,6 +1040,8 @@ def run_cli(cfg, args, timeout):
     if cfg["dry_run"]:
         log(cfg, "DRY-RUN: " + " ".join([Path(cfg["bin"]).name] + list(args)))
         return 0, "dry-run"
+    if _changes_models(args) and autopilot_blocked(cfg, "darkbloom " + str(args[0])):
+        return 64, "skipped: autopilot"
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return p.returncode, scrub((p.stdout + p.stderr).strip()[-300:])
@@ -1165,6 +1205,8 @@ def _serve_primary_alone(cfg, inf, degraded, notes):
 def _warm_one(cfg, model, max_tokens=1):
     """One small chat request (1 token by default; the post-load warm-ups use 64). -> (status, why): 'ok',
     'retry' (429/503/timeout), 'unknown'."""
+    if autopilot_blocked(cfg, "load request"):
+        return "unknown", "autopilot"
     base, key = db_base_key(cfg)
     if not base:
         return "unknown", "no endpoint"

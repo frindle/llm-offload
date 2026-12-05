@@ -4,6 +4,11 @@ if [ "${DARKBLOOM_BY_OWNER:-}" != "1" ]; then
   echo "darkbloom-widen-now.sh: retired: BloomGauge runs Darkbloom and the queue's BloomGauge control picks models; a hand-run darkbloom/BloomGauge change fights it and spends BloomGauge's hourly change budget. The owner only: DARKBLOOM_BY_OWNER=1" >&2
   exit 2
 fi
+HERE="$(cd "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")" && pwd)"
+if ! python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import darkbloom_autopilot as a; sys.exit(0 if a.enrolled() is False else 1)' "$HERE"; then
+  echo "darkbloom-widen-now.sh: REFUSED: autopilot: this Mac is enrolled in Darkbloom Autopilot (or that cannot be read); darkbloom start would rewrite its selection" >&2
+  exit 3
+fi
 Q="python3 $HOME/bin/ollama-queue.py"
 DB=$(python3 "$HOME/bin/queue_config.py" darkbloom-base 2>/dev/null); DB=${DB:-http://127.0.0.1:8000}   # base from env / local.json / config
 HELD=/tmp/widen-held.ids; : > "$HELD"
