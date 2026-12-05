@@ -138,7 +138,11 @@ every rule install, and one that does not resolve stops VMs from booting rather 
 Queue tunables (`cpu_lane.py config ...`): `ci_repos` (default none), `ci_max_vms` (1), `ci_vm_cpus` (8), `ci_vm_mem_gb`
 (16), `ci_vm_disk_gb` (20: the guest's disk size and its per-VM allowance on the `/run/ci` RAM disk, reserved with the
 memory; a VM does not boot while `/run/ci`'s free space, minus what the running VMs may still grow into, is below it;
-`/run/ci` must be at least this big), `ci_job_timeout_min` (180), `ci_label` (unraid). A VM whose disk fills `/run/ci`,
+`/run/ci` must be at least this big), `ci_vm_disk_reserve_gb` (0 = off: reserve the whole guest disk; otherwise
+the per-VM reserve in GB, capped at `ci_vm_disk_gb`. Real writes are usually far below the guest disk, so a smaller
+reserve fits more VMs; a VM that writes past the full guest disk is still stopped. Size `/run/ci` plus `ci_max_vms` x
+`ci_vm_mem_gb` within the container's memory, since tmpfs pages count against it; a warning is logged and shown by
+the doctor otherwise, and a full `/run/ci` stops VMs as failed), `ci_job_timeout_min` (180), `ci_label` (unraid). A VM whose disk fills `/run/ci`,
 or that writes more than 64 MB of serial output, is stopped as failed at once. The image build waits until no job VM
 runs, and no VM launches while it builds. A VM takes its share of the agent's job slots (by CPUs or memory, whichever is
 larger) so queue jobs and VMs never oversubscribe the container. Progress is reported to `POST /api/cpu/ci` and the
