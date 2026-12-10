@@ -1045,6 +1045,7 @@ def digest_view(rec):
     before = rec.get("before") or {}
     prev = before.get("items") or {}
     needs, still, since = [], [], []
+    gone = {}
     seen = set()
     owner = sorted(al.get("owner") or [], key=lambda i: bool(i.get("seen_days")))       # new first
     for it in owner:
@@ -1110,8 +1111,17 @@ def digest_view(rec):
             since.append(("Not posted", "%s sent no lines for this day (the day before: %s)" % (
                 p.get("title") or key[4:], _short(p.get("first") or "", 120))))
         else:
-            since.append(("Not seen again", "%s%s" % (p.get("title") or key, " (was: %s)" % _short(p["first"], 120)
-                                                if key.startswith("app:") and p.get("first") else "")))
+            title = p.get("title") or key
+            sample = " (was: %s)" % _short(p["first"], 120) if key.startswith("app:") and p.get("first") else ""
+            if title in gone:                       # same title again: one line "title (xN)", first sample kept
+                gone[title][0] += 1
+            else:
+                gone[title] = [1, sample]
+                since.append(("Not seen again", title))
+    for i, (kind, text) in enumerate(since):
+        if kind == "Not seen again" and text in gone:
+            n, sample = gone[text]
+            since[i] = (kind, "%s%s%s" % (text, " (x%d)" % n if n > 1 else "", sample))
     if (rec.get("playback") or {}).get("spells"):
         try:
             import plex_playback
