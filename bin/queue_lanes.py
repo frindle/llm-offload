@@ -16,6 +16,10 @@ queue state; ollama-queue.py does the I/O and passes the results in.
    queue reaches that Mac's Darkbloom local API through an ssh port-forward bound to 127.0.0.1 on the queue host
    (local port EXTRA_LANE_PORT_BASE + index, default 18100). The remote port and api key are read from that Mac's
    own ~/.darkbloom/local.json over the same ssh; the key lives in memory only. Hosts, users, ports: all config.
+   Direct LAN mode: when that Mac's local.json base_url host is not loopback, the queue calls it directly and starts
+   no forward (direct_base). The probe is queue-peer-probe.sh (PROBE_SCRIPT is read from it); a restricted key may
+   run it as a forced command (no forwards; command and stdin ignored). Peer field "known_hosts" adds
+   -o UserKnownHostsFile. MAC_ROUTER=1 adds capacity-aware routing (queue_mac_router.py).
    A lane may instead be pointed at an already-running forward or relay with EXTRA_LANE_URL_<PEER>
    (EXTRA_LANE_KEY_<PEER> for its key).
 
@@ -54,6 +58,7 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LOCAL_MAC = "local"
 LANE_PREFIX = "studio-db-"
@@ -204,12 +209,23 @@ def base_url(port):
     return "http://127.0.0.1:%d" % int(port)
 
 
+def _abs_path(p, what):
+    """An absolute path (after ~ expansion) with no whitespace/control characters: it goes into argv as ONE item, and
+    ssh -o would split a value with spaces. A relative or odd path raises ValueError (the probe then fails visibly)."""
+    q = os.path.expanduser(str(p))
+    if not os.path.isabs(q) or any(c.isspace() or ord(c) < 32 for c in q):
+        raise ValueError("peer %s must be an absolute path without spaces" % what)
+    return q
+
+
 def ssh_argv(cfg, extra=()):
     """ssh command prefix for a peer (same options model-pool-sync.py uses; key and alias from the peer entry)."""
-    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4"]
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
     if cfg.get("key"):
-        argv += ["-i", os.path.expanduser(cfg["key"]), "-o", "IdentitiesOnly=yes"]
+        argv += ["-i", _abs_path(cfg["key"], "key"), "-o", "IdentitiesOnly=yes"]
+    if cfg.get("known_hosts"):       # a container's ssh home is not persistent: the peers file points at a mapped folder
+        argv += ["-o", "UserKnownHostsFile=" + _abs_path(cfg["known_hosts"], "known_hosts")]
     if cfg.get("host_key_alias"):
         argv += ["-o", "HostKeyAlias=" + cfg["host_key_alias"]]
     return argv + list(extra)
@@ -230,23 +246,79 @@ def ssh_probe_cmd(cfg, host):
     return ssh_argv(cfg) + [dest(cfg, host), "bash -s"]
 
 
-PROBE_SCRIPT = r"""
-D="$HOME/.darkbloom"
-echo "@@local"; cat "$D/local.json" 2>/dev/null
-echo "@@loaded"; cat "$D/loaded-models.json" 2>/dev/null
-echo "@@status"
-for b in "$D/bin/darkbloom" "$D/Darkbloom.app/Contents/MacOS/darkbloom" "/Applications/Darkbloom.app/Contents/MacOS/darkbloom"; do
-  if [ -x "$b" ]; then "$b" status 2>/dev/null; break; fi
-done
-"""
+PROBE_SCRIPT_FILE = Path(__file__).resolve().parent / "queue-peer-probe.sh"
+
+
+def _read_probe_script():
+    """The probe script text, read from queue-peer-probe.sh (the same file a restricted ssh key runs on the peer).
+    "" when it cannot be read: every probe then fails visibly instead of the queue failing to import."""
+    try:
+        return PROBE_SCRIPT_FILE.read_text()
+    except OSError:
+        return ""
+
+
+PROBE_SCRIPT = _read_probe_script()
+
+
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0", "")
+
+
+def is_loopback_host(host):
+    """PURE. True for every loopback / unspecified spelling: localhost (with or without a trailing dot, any case),
+    127/8, ::1, ::, 0.0.0.0, a bare "0", IPv4-mapped forms of those, and the old numeric/short IPv4 forms (inet_aton)."""
+    import ipaddress
+    import socket
+    h = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if h in ("", "localhost") or h.endswith(".localhost"):
+        return True
+    cands = [h]
+    try:
+        cands.append(socket.inet_ntoa(socket.inet_aton(h)))       # "0", "127.1", "2130706433"
+    except (OSError, ValueError):
+        pass
+    for c in cands:
+        try:
+            ip = ipaddress.ip_address(c.split("%")[0])
+        except ValueError:
+            continue
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if ip.is_loopback or ip.is_unspecified:
+            return True
+    return False
+
+
+def direct_base(base_url, allowed_hosts=()):
+    """PURE. The Darkbloom base (no trailing /v1) the queue may call DIRECTLY, or None. Direct LAN mode: when a Mac's
+    local.json base_url names a LAN host, no ssh -L forward is needed. The host must be EXACTLY one of allowed_hosts (the
+    host the probe ssh'd to, and that peer's hosts in the peers file); a loopback/unspecified form, userinfo, or any other
+    host gives None (the caller keeps the ssh forward)."""
+    try:
+        u = urlsplit(str(base_url or "").strip())
+        host = (u.hostname or "").lower()
+        if u.scheme not in ("http", "https") or not host or "@" in u.netloc or is_loopback_host(host):
+            return None
+        allowed = {str(h).strip().strip("[]").lower() for h in (allowed_hosts or ()) if h}
+        if host not in allowed:
+            return None
+        u.port                                                  # a bad port raises ValueError -> None
+        base = "%s://%s" % (u.scheme, u.netloc.lower())
+        path = u.path.rstrip("/")
+        if path.endswith("/v1"):
+            path = path[:-3]
+        return (base + path).rstrip("/")
+    except ValueError:
+        return None
 
 
 def parse_probe(text, status_parser):
-    """Probe output -> {"port", "api_key", "loaded": [ids], "status": dict}. Missing parts are absent/empty.
+    """Probe output -> {"port", "base_url", "api_key", "loaded": [ids], "status": dict, "ram_gb", "pinned": [ids]|None (union of
+    live+configured pinned_models from @@autopilot; None when unknown)}. Missing parts are absent/empty.
     The api key is returned to the caller for in-memory use only."""
     parts, cur = {}, None
     for line in (text or "").splitlines(keepends=True):
-        m = re.match(r"@@(local|loaded|status)\s*$", line)
+        m = re.match(r"@@(local|loaded|status|ram|autopilot)\s*$", line)
         if m:
             cur = m.group(1)
             parts[cur] = ""
@@ -258,9 +330,19 @@ def parse_probe(text, status_parser):
         if isinstance(lj, dict):
             if lj.get("port"):
                 out["port"] = int(lj["port"])
+            if lj.get("base_url"):
+                out["base_url"] = str(lj["base_url"]).strip()
+                if "port" not in out:
+                    try:
+                        out["port"] = int(urlsplit(out["base_url"]).port or 0) or None
+                    except ValueError:
+                        pass
+                    if out.get("port") is None:
+                        out.pop("port", None)
             key = lj.get("api_key") or lj.get("apiKey") or lj.get("key")
-            if key:
-                out["api_key"] = str(key)
+            key = str(key).strip() if key else ""        # a stray CR/LF would make http.client quote the Bearer header
+            if key and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key):
+                out["api_key"] = key
     except (ValueError, TypeError):
         pass
     try:
@@ -272,20 +354,39 @@ def parse_probe(text, status_parser):
                 out["loaded"].append(str(mid))
     except (ValueError, TypeError, AttributeError):
         pass
+    try:
+        b = int((parts.get("ram") or "").strip().split()[0])         # hw.memsize, bytes
+        if b > 0:
+            out["ram_gb"] = round(b / float(1 << 30), 1)
+    except (ValueError, IndexError):
+        pass
+    out["pinned"] = None                  # None = unknown (no/invalid autopilot status): the router then pins nothing there
+    try:
+        ap = json.loads(parts.get("autopilot") or "null")
+        if isinstance(ap, dict):
+            seen = []
+            for sec in ("live", "configured"):
+                for x in (ap.get(sec) or {}).get("pinned_models") or []:
+                    if isinstance(x, str) and x and x not in seen:
+                        seen.append(x)
+            out["pinned"] = seen
+    except (ValueError, TypeError, AttributeError):
+        pass
     out["status"] = status_parser(parts.get("status") or "") or {}
     return out
 
 
-def remote_paid_wait(obs, last_served, our_running, now, last_paid_at, cooldown=PAID_COOLDOWN_S):
+def remote_paid_wait(obs, last_served, our_running, now, last_paid_at, cooldown=PAID_COOLDOWN_S, allow_cold=False):
     """PURE. Paid-first rule for a remote Mac. -> (skip_reason or None, new_last_paid_at).
     obs is the parsed probe ({"status": {...}}) or None; last_served the counter at the previous probe;
-    our_running True when one of our jobs runs on that lane (then served moving is ours)."""
+    our_running True when one of our jobs runs on that lane (then served moving is ours). allow_cold: no warm model is
+    not a reason to wait (the Mac router loads one itself); the unfinished-request and cooldown checks still apply."""
     st = (obs or {}).get("status") or {}
     if not st:
         return "no Darkbloom status from that Mac (waiting: paid work cannot be ruled out)", last_paid_at
     if st.get("daemon_running") is False:
         return "Darkbloom daemon not running there", last_paid_at
-    if not st.get("warm"):
+    if not st.get("warm") and not allow_cold:
         return "no warm model there", last_paid_at
     if st.get("unfinished", 0) > 0:
         return "%d unfinished request(s) there (paid work first)" % st["unfinished"], last_paid_at

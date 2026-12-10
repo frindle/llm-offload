@@ -46,6 +46,9 @@ unreadable or missing source closes NOTHING):
   INFRA (Q)                (ollama-queue _control_alert tag INFRA, 2026-11-02) `path-access`
                           (a path queued jobs open stayed held with the screen unlocked):
                           the queue state's `_path_blocked` is empty or absent.
+                          `mac-router-wait-<model>` (a model's rows waited over 1 h with no
+                          Mac running them): the queue state's `_mr_alerted` no longer lists
+                          the key (the model has no row waiting over 1 h, or a job of it ran).
 
 HOW: a same-length, in-place `[ ]` -> `[x]` byte flip at the row's offset (re-read
 and re-checked under the write), so a row another process appends concurrently is
@@ -223,6 +226,14 @@ class Facts:
         d = self._q.get("_path_blocked")
         return [str(x) for x in d] if isinstance(d, list) else []
 
+    def mr_alerted(self):
+        """Alert keys of the models the Mac router's 1 h wait alert is standing for (the queue state's `_mr_alerted`;
+        [] = none), None unreadable."""
+        if not self.queue_ok():
+            return None
+        d = self._q.get("_mr_alerted")
+        return [str(x) for x in d] if isinstance(d, list) else []
+
     # -- the queue's BloomGauge control (read-only) -------------------------
     def _bg_cfg(self):
         if self._bg is None:
@@ -378,6 +389,13 @@ def decide(row, facts, newest_q_ts=None):
             if not held:
                 return True, "a new process opens every path queued jobs use (no _path_blocked in queue state)"
             return False, f"still held: {', '.join(held)}"
+        if plan.startswith("mac-router-wait-"):
+            standing = facts.mr_alerted()
+            if standing is None:
+                return False, "queue state unreadable"
+            if plan not in standing:
+                return True, "that model has no row waiting over 1 h with no Mac running it (not in _mr_alerted)"
+            return False, "rows of that model are still waiting over 1 h"
         return False, f"unknown {INFRA_TAG} key {plan}"
     # BLOOMGAUGE CONTROL (queue, 2026-11-02): the queue's BloomGauge control could not do its
     # job (ollama-queue _control_alert). Closes only on positive evidence, never on silence.

@@ -168,6 +168,27 @@ idx6.write_text(r_done + "\n")
 J.run([idx6], facts=facts(), apply=False, out=lambda *_: None)
 chk("dry run leaves the file untouched", idx6.read_text(), r_done + "\n")
 
+# INFRA mac-router-wait-<model> (the Mac router's 1 h alert): closes once the queue state no longer lists the key
+def infra(key, ts=TS):
+    return f"- [ ] `{key}` **INFRA** Q - {ts} - needs the operator: Mac router: 2 job(s) have waited over 1 h"
+
+
+qmr = T / "qmr.json"
+qmr.write_text(json.dumps({"jobs": [], "_mr_alerted": ["mac-router-wait-m-stuck"]}))
+idx7 = T / "E7.md"
+idx7.write_text("\n".join([infra("mac-router-wait-m-stuck"), infra("mac-router-wait-m-fine")]) + "\n")
+J.run([idx7], facts=facts(q=qmr), apply=True, log_path=T / "l7", out=lambda *_: None)
+l7 = idx7.read_text().splitlines()
+chk("mac-router-wait row, model still waiting over 1 h -> OPEN", l7[0].startswith("- [ ] "), True)
+chk("mac-router-wait row, model no longer listed -> close", l7[1].startswith("- [x] "), True)
+qmr.write_text(json.dumps({"jobs": []}))
+J.run([idx7], facts=facts(q=qmr), apply=True, log_path=T / "l7b", out=lambda *_: None)
+chk("mac-router-wait row, nothing listed -> close", idx7.read_text().splitlines()[0].startswith("- [x] "), True)
+idx8 = T / "E8.md"
+idx8.write_text(infra("mac-router-wait-m-stuck") + "\n")
+J.run([idx8], facts=facts(q=T / "missing.json"), apply=True, log_path=T / "l8", out=lambda *_: None)
+chk("mac-router-wait row, queue state unreadable -> OPEN", idx8.read_text().startswith("- [ ] "), True)
+
 # WATCHER WIRING: run_once's index_janitor() ticks rows against the watcher's own
 # (overridable) SLICE_RUNS and index paths; the kill switch disables it.
 WATCHER = Path(os.environ.get("WATCHER", HERE / "dispatch-escalation-watcher.py"))

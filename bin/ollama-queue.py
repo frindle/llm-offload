@@ -10057,7 +10057,7 @@ def _external_dispatch_running(lane_name):
 # ---------------------------------------------------------------------------------------------------------------
 _QL_MOD = [None]
 _XL = {"obs": {}, "health": {}, "procs": {}, "probe_at": {}, "probing": set(), "served": {}, "paid_at": {},
-       "ours": {}, "host": {}, "names": (None, 0.0, []), "local_reach": {}}
+       "ours": {}, "host": {}, "names": (None, 0.0, []), "local_reach": {}, "direct": {}, "direct_rej": set()}
 _XL_LOCK = threading.Lock()
 EXTRA_LANE_PROBE_S = float(os.environ.get("EXTRA_LANE_PROBE_S") or 30)
 LANE_OBS_MAX_AGE_S = 5 * EXTRA_LANE_PROBE_S
@@ -10085,7 +10085,10 @@ def _xl_env(kind, name):
 
 
 def _xl_base(name, idx):
-    return (_xl_env("URL", name) or _ql().base_url(_ql().forward_port(idx))).rstrip("/")
+    """A peer lane's endpoint: the operator's EXTRA_LANE_URL_<PEER>, else (direct LAN mode, only with MAC_ROUTER on) the
+    non-loopback base_url the Mac's own local.json reported to the last probe, else the ssh -L forward on loopback."""
+    _d = _XL["direct"].get(name) if _XL["direct"] and _mr_enabled() else None
+    return (_xl_env("URL", name) or _d or _ql().base_url(_ql().forward_port(idx))).rstrip("/")
 
 
 def _xl_model(name):
@@ -10233,7 +10236,7 @@ def route_resident(job, state, now=None):
         return {"lane": lane, "reason": reason, "url": url or None, "shadow": lane in rm.REMOTE_LANES and not url,
                 "macs": macs}
     except Exception as e:
-        print(f"[queue] route_resident {job.get('id')}: {e!r} (today's routing)", file=sys.stderr)
+        print(f"[queue] route_resident {job.get('id')}: {type(e).__name__} (today's routing)", file=sys.stderr)
         return None
 
 
@@ -10391,6 +10394,10 @@ def _xl_approve_model(job, lane_url):
         if _resident_refuses_private(job):
             return None
         return _darkbloom_model(job.get("model"))       # the ledger said that Mac selects it; it loads it on demand
+    if r and _mr_approved(job, r["peer"]):
+        if ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
+            return None
+        return _darkbloom_model(job.get("model"))       # the Mac router put it here: that Mac loads or holds this model
     if not r or not r["model"]:
         return None
     if ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
@@ -10508,14 +10515,14 @@ def size_reap(job, state, lane_url, w, now=None):
         job["error"] = dec["reason"]
         return f"[queue] NEEDS-SPLIT: {job['id']} ({job.get('label')}): {dec['reason']}"
     except Exception as e:
-        print(f"[queue] size_reap {job.get('id')}: {e!r}", file=sys.stderr)
+        print(f"[queue] size_reap {job.get('id')}: {type(e).__name__}", file=sys.stderr)
         return None
 
 
 def _xl_forward(name, idx, cfg, host, rport):
     """Keep one ssh port-forward (127.0.0.1 only) per extra lane alive, pointed at the Mac's own Darkbloom port."""
-    if _xl_env("URL", name):
-        return                      # a forward/relay the operator runs: not ours to manage
+    if _xl_env("URL", name) or (_XL["direct"].get(name) and _mr_enabled()):
+        return                      # a forward/relay the operator runs, or a direct LAN base (router on): no forward of ours
     lport = _ql().forward_port(idx)
     cur = _XL["procs"].get(name)
     if cur and cur[0].poll() is None and cur[1] == (host, rport):
@@ -10556,7 +10563,24 @@ def _xl_probe(name, idx, cfg, now, run=None):
                 continue
             obs.update(o, ok=True, host=host)
             _XL["host"][name] = host
-            if o.get("port"):
+            # DIRECT LAN MODE (MAC_ROUTER on only; off = the ssh -L forward, as before the router): a base_url whose host is
+            # the host we ssh'd to (or one of this peer's hosts) needs no ssh -L. Any other host (a peer's local.json is not
+            # trusted to name where our key and prompts go) keeps the forward.
+            _db = ql.direct_base(o.get("base_url"), set(cfg.get("hosts") or []) | {host}) if _mr_enabled() else None
+            if _db:
+                _XL["direct"][name] = _db
+                _XL["direct_rej"].discard(name)
+            else:
+                _XL["direct"].pop(name, None)
+                _bu = o.get("base_url")
+                try:
+                    _lb = (not _bu) or ql.is_loopback_host(__import__("urllib.parse").parse.urlsplit(str(_bu)).hostname)
+                except ValueError:
+                    _lb = False
+                if not _lb and name not in _XL["direct_rej"] and _mr_enabled():     # one line per peer, never the URL or the key
+                    _XL["direct_rej"].add(name)
+                    print(f"[queue] extra lane {name}: direct base_url rejected (host not the probed host); using the ssh forward")
+            if o.get("port") and not _db:
                 _xl_forward(name, idx, cfg, host, o["port"])
             break
         if not obs["ok"]:
@@ -10596,15 +10620,44 @@ def extra_lane_tick(now=None, peers=None, run=None, threaded=True):
             else:
                 _xl_probe(n, i, cfg, now, run)
     except Exception as e:  # noqa: BLE001
-        print(f"[queue] extra-lane tick error {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"[queue] extra-lane tick error {type(e).__name__}", file=sys.stderr)
+
+
+_LOCAL_RAM = {"gb": None, "tried": None}
+LOCAL_RAM_RETRY_S = 300.0       # the agent is asked again this long after a failed ask (an hour after a good one)
+
+
+def _local_ram_gb(now=None):
+    """Ingen's RAM in GiB (the Mac router's Ingen budget is that minus the headroom), or None (the router then uses
+    BUDGET_LOCAL_GB). In the Unraid container (QUEUE_AGENT_URL set) this machine is NOT Ingen: Ingen's RAM comes from the
+    Mac status agent's /v1/mac memory.total_gb (decimal GB, converted), asked outside the state lock only and at most
+    every LOCAL_RAM_RETRY_S; the container host's own RAM is never used. On Ingen itself: this machine's RAM."""
+    if queue_config.agent_url():
+        c = _LOCAL_RAM
+        mono = time.monotonic() if now is None else now
+        wait = LOCAL_RAM_RETRY_S if c["gb"] is None else 3600.0
+        if _STATE_LOCK_DEPTH <= 0 and (c["tried"] is None or not 0 <= mono - c["tried"] < wait):
+            c["tried"] = mono
+            doc = queue_config.agent_get("/v1/mac", timeout=3)
+            mem = doc.get("memory") if isinstance(doc, dict) else None
+            tg = mem.get("total_gb") if isinstance(mem, dict) else None
+            if isinstance(tg, (int, float)) and not isinstance(tg, bool) and tg > 0:
+                c["gb"] = round(float(tg) * 1e9 / float(1 << 30), 1)
+        return c["gb"]
+    try:
+        return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / float(1 << 30), 1)
+    except (ValueError, OSError, AttributeError):
+        return None
 
 
 def local_lane_tick(now=None):
     """Pre-lock: the local Darkbloom's status + loaded models for the health check (the CLI may run here)."""
     try:
         now = time.time() if now is None else now
-        _XL["obs"]["local"] = {"at": now, "ok": True, "status": darkbloom_status(now) or {},
-                               "loaded": _darkbloom_loaded_ids()}
+        o = {"at": now, "ok": True, "status": darkbloom_status(now) or {}, "loaded": _darkbloom_loaded_ids()}
+        if _mr_enabled():
+            o["ram_gb"] = _local_ram_gb()       # the Mac router's Ingen budget (off: the observation is as before)
+        _XL["obs"]["local"] = o
     except Exception:
         pass
     _local_reach_tick(now)
@@ -10632,7 +10685,7 @@ def _local_reach_tick(now, probe=None):
         pass
 
 
-def extra_lane_launch_wait(lane_url, now=None):
+def extra_lane_launch_wait(lane_url, now=None, job=None):
     """None when a prompt job may start on this extra lane now, else why not. Cache-only (held under the state lock).
     The paid-first rule is queue_lanes.remote_paid_wait: with no better signal on that Mac it waits unless Darkbloom
     there is warm and idle, and it yields for EXTRA_LANE_PAID_COOLDOWN_S after its served counter moved on its own."""
@@ -10643,14 +10696,790 @@ def extra_lane_launch_wait(lane_url, now=None):
     o = _XL["obs"].get(r["peer"])
     if not o or not o.get("ok") or now - o.get("at", 0) > LANE_OBS_MAX_AGE_S:
         return f"{r['lane']}: no fresh probe of that Mac"
-    if not r["model"]:
+    _mr_ok = _mr_approved(job, r["peer"])        # the Mac router chose this Mac (resident, or a try just loaded it)
+    if not r["model"] and not _mr_ok:
         return f"{r['lane']}: no model loaded there (a prompt job never loads one)"
     if not r["api_key"] and not _xl_env("URL", r["peer"]):
         return f"{r['lane']}: no api key read from that Mac"
     cd = float(os.environ.get("EXTRA_LANE_PAID_COOLDOWN_S") or _ql().PAID_COOLDOWN_S)
     why, _ = _ql().remote_paid_wait(o, (o.get("status") or {}).get("served"), False, now,
-                                    _XL["paid_at"].get(r["peer"], 0), cd)
+                                    _XL["paid_at"].get(r["peer"], 0), cd,
+                                    allow_cold=_mr_ok)      # the router loads a model itself; unfinished / paid-first / cooldown still apply
     return f"{r['lane']}: {why}" if why else None
+
+
+# MAC ROUTER (queue_mac_router.py has the rule and its description; off unless MAC_ROUTER=1). A Darkbloom job goes to a Mac
+# where its model is resident (Ingen first), else to the first Mac whose budget could hold it and whose Darkbloom accepts
+# the load (a 1-token try; HTTP 429 capacity = "not now", next Mac), else it waits pending with a recorded reason and NO
+# lanes (no spillover to a non-Mac GPU). mr_reserve_tick forces a load on one reserved Mac when a model's rows wait too
+# long and alerts once after an hour. The try runs in a thread; the launch loop reads caches only.
+#   seen: {job id: {"mk", "model", "since", "last", "private", "reason"}} rows the router looked at (demand per model);
+#   progress: {model_key: last time an M job ran on a Mac}; resv: {mac: {"model", "mk", "at", "fired_at", "why"}};
+#   rest: {model_key: until} after a capped reservation; forced_ref: {(mac, model_key): until} after a refused forced
+#   load; alerted: {model_key} the 1 h alert went out for M's current wait.
+#   rest_n: {model_key: n} capped reservations in a row that ended with no job of M run (doubles M's rest, cleared when one runs).
+#   resv, rest, rest_n and progress are also kept in the queue state under "_mr_state" (restored once after a restart), and
+#   the alerted models' alert keys under "_mr_alerted" (the janitor closes a mac-router-wait row once its key is gone).
+_MR = {"refused": {}, "needs": {}, "tries": {}, "go": {}, "seen": {}, "progress": {}, "resv": {}, "rest": {},
+       "forced_ref": {}, "alerted": set(), "rest_n": {}, "restored": False}
+_MR_LOCK = threading.Lock()
+
+
+def _mr_mod():
+    _dir = str(Path(__file__).resolve().parent)
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+    import queue_mac_router
+    return queue_mac_router
+
+
+_MR_WARNED = set()
+
+
+def _mr_enabled():
+    try:
+        return bool(_mr_mod().enabled())
+    except Exception as e:  # noqa: BLE001
+        if str(os.environ.get("MAC_ROUTER") or "").strip().lower() in ("1", "true", "yes", "on") and "import" not in _MR_WARNED:
+            _MR_WARNED.add("import")      # once: MAC_ROUTER=1 must never silently do nothing (a missing file in the image)
+            print(f"[queue] WARNING: MAC_ROUTER=1 but queue_mac_router cannot be loaded ({type(e).__name__}: {e}); "
+                  "the Mac router is OFF (is queue_mac_router.py in the image MANIFEST?)", file=sys.stderr)
+        return False
+
+
+def _mr_approved(job, peer):
+    """True when the Mac router chose `peer` for this job in this launch pass."""
+    return bool(job) and _MR["go"].get(job.get("id")) == peer
+
+
+def _mr_eligible(job):
+    """An ordinary Darkbloom job (not a prompt job, GPU-exclusive, Bonsai or cluster-pair row) that may use any of our Macs."""
+    try:
+        if not job.get("model") or job.get("model") == BONSAI_MODEL or _is_prompt_job(job) or _is_gpu_exclusive_job(job):
+            return False
+        hp = job.get("host_pref")
+        if hp not in DARKBLOOM_PREFS and not str(hp or "").startswith(_ql().LANE_PREFIX):
+            return False
+        if _cluster_held(job.get("model")) or _cluster_route(job.get("model")):
+            return False
+        return _darkbloom_url() is not None
+    except Exception:
+        return False
+
+
+def _mr_router_active(job):
+    """True when the Mac router decided this row's lanes this pass (it goes to a Mac, or waits on a recorded reason)."""
+    return bool(_MR["go"].get(job.get("id"))) or bool(job.get("mac_router"))
+
+
+def _mr_fallback_lanes(job, router_active):
+    """The EXTRA_LANES_MODE=fallback lanes to add for a row; none when the Mac router decided its lanes (they would put the
+    row back on a Mac the router just found refusing)."""
+    return [] if router_active else fallback_extra_lanes(job)
+
+
+def _mr_pin(job):
+    hp = str(job.get("host_pref") or "")
+    if hp in (DARKBLOOM_LANE, DARKBLOOM_HOST_NAME):
+        return "local"
+    return _ql().peer_for_lane(hp)
+
+
+def _mr_busy(name, lane, o, state, now):
+    """Why this Mac is busy for a new job (an own job runs on its lane, unfinished requests, paid work holding it), else None."""
+    for j in (state or {}).get("jobs") or []:
+        if j.get("status") == "running" and j.get("lane") == lane:    # job["lane"] is already a lane name
+            return "own job %s running" % j.get("id")
+    n = int(((o or {}).get("status") or {}).get("unfinished") or 0)
+    if n > 0:
+        return "%d unfinished request(s)" % n
+    cd = float(os.environ.get("EXTRA_LANE_PAID_COOLDOWN_S") or _ql().PAID_COOLDOWN_S)
+    pa = _XL["paid_at"].get(name, 0)
+    if pa and 0 <= now - pa < cd:
+        return "paid work %ds ago" % int(now - pa)
+    return None
+
+
+def _mr_macs(job, now, state=None):
+    """The Macs in routing order with their cache-only facts: Ingen (the local lane), then EXTRA_DARKBLOOM_LANES in order."""
+    ql, mr = _ql(), _mr_mod()
+    out = []
+    o = _XL["obs"].get("local") or {}
+    fresh = bool(o) and 0 <= now - o.get("at", 0) <= LANE_OBS_MAX_AGE_S
+    peers = ql.load_peers()
+    out.append({"name": "local", "lane": DARKBLOOM_LANE, "fresh": fresh, "takes_private": True,
+                "budget_gb": mr.budget_gb("local", ram_gb=o.get("ram_gb")),
+                "busy": _mr_busy("local", DARKBLOOM_LANE, o, state, now) if fresh else None,
+                "loaded": {str(x).lower() for x in (o.get("loaded") or [])} if fresh else None})
+    for n in _xl_enabled():
+        o = _XL["obs"].get(n) or {}
+        fresh = bool(o.get("ok")) and 0 <= now - o.get("at", 0) <= LANE_OBS_MAX_AGE_S
+        ld = o.get("loaded") or (o.get("status") or {}).get("warm") or []
+        out.append({"name": n, "lane": ql.lane_for_peer(n), "fresh": fresh,
+                    "budget_gb": mr.budget_gb(n, ram_gb=o.get("ram_gb"), peer_gb=(peers.get(n) or {}).get("budget_gb")),
+                    "busy": _mr_busy(n, ql.lane_for_peer(n), o, state, now) if fresh else None,
+                    "takes_private": (peers.get(n) or {}).get("private_ok") is True,
+                    "loaded": {str(x).lower() for x in ld} if fresh else None})
+    return out
+
+
+def _mr_endpoint(mac, now=None):
+    """(base_url, api_key) for a Mac, or (None, None)."""
+    if mac == "local":
+        return _darkbloom_url(), str(_darkbloom_record().get("api_key") or "")
+    for i, n in enumerate(_xl_enabled()):
+        if n == mac:
+            o = _XL["obs"].get(n) or {}
+            return _xl_base(n, i), _xl_env("KEY", n) or o.get("api_key")
+    return None, None
+
+
+def _mr_start_try(mac, model, now, post=None, threaded=True, forced=False):
+    """Start the 1-token load try for (mac, model) in a thread (once: a try in progress blocks a second). A 429 capacity
+    refusal sits that (mac, model) out for the fixed COOLDOWN_S (Ingen too); an error backs it off (doubling); either
+    way it teaches the model's size and nothing here fails a job. forced: mr_reserve_tick's load on a reserved Mac; when
+    it does not succeed, that Mac sits M out of reservations for COOLDOWN_S and the reservation ends (the next tick
+    reserves another Mac)."""
+    mr = _mr_mod()
+    mk = mr.model_key(model)
+    base, key = _mr_endpoint(mac, now)
+    with _MR_LOCK:
+        cur = _MR["tries"].get((mac, mk)) or {}
+        if cur.get("state") == "loading" and not mr.loading_expired(cur, now):
+            return False                  # a live try; one older than the timeout plus a margin is a lost thread: try again
+        mine = {"state": "loading", "at": now}
+        _MR["tries"][(mac, mk)] = mine
+
+    def run():
+        try:
+            try:
+                res = mr.try_load(base, key, model, post, mr.try_timeout_s()) \
+                    if base else {"state": "error", "why": "no endpoint for that Mac"}
+            except Exception as e:  # noqa: BLE001
+                res = {"state": "error", "why": type(e).__name__}
+            t = time.time()
+            with _MR_LOCK:
+                if res["state"] == "ok":
+                    _MR["tries"][(mac, mk)] = {"state": "ok", "at": t}
+                    mr.clear_refusal(_MR["refused"], mac, model)
+                else:
+                    _MR["tries"].pop((mac, mk), None)
+                    (mr.note_cooldown if res["state"] == "refused" else mr.note_refusal)(
+                        _MR["refused"], mac, model, t, res.get("why") or res["state"], res.get("need_gb"), _MR["needs"])
+                    if forced:
+                        _MR["forced_ref"][(mac, mk)] = t + mr.COOLDOWN_S
+                        if (_MR["resv"].get(mac) or {}).get("mk") == mk:
+                            _MR["resv"].pop(mac, None)
+            print(f"[queue] mac-router: {'forced load' if forced else 'try'} {model} on {mac}: {res['state']}"
+                  + (f" ({res.get('why')})" if res.get("why") else "")
+                  + (f"; {mac} sits {model} out for {int(mr.COOLDOWN_S // 60)} min, another Mac is reserved"
+                     if forced and res["state"] != "ok" else ""))
+        finally:
+            with _MR_LOCK:                # whatever happened above, this thread's "loading" mark does not outlive it
+                if _MR["tries"].get((mac, mk)) is mine:
+                    _MR["tries"].pop((mac, mk), None)
+
+    if threaded:
+        threading.Thread(target=run, daemon=True).start()
+    else:
+        run()
+    return True
+
+
+# BATCH PIN. A Studio evicts an IDLE resident model to load a local request, and Autopilot may swap the model out between
+# jobs. Once a model the router sent there is resident, `darkbloom autopilot pin <model>` runs on that Studio (through the
+# restricted key: queue-peer-probe.sh accepts only the status probe, `autopilot pin <model>` for a model in that Mac's
+# live.selected_models and `autopilot unpin <model>` for a selected or pinned one). The queue unpins only pins it made
+# (state file), after MR_PIN_IDLE_S with no job there. A pin is only forgotten (or a pin seen there called foreign) on a
+# probe taken AFTER the queue made it. A failed pin/unpin waits 5 min doubling to 1 h before the same one is tried again.
+MR_PIN_PATH = queue_config.state_dir() / "mac-router-pins.json"
+_MR_PINS = {"book": None, "last_busy": {}, "inflight": set(), "fail": {}}
+_MR_PINS_LOCK = threading.RLock()       # the book, inflight and fail are changed by the pin threads and read by the ticks
+
+
+def _mr_pins_book(path=None):
+    """{mac: {model: {"at"}}} the pins the queue made ("at": when the pin command returned); loaded once from the state
+    file (a restart reconciles from it)."""
+    with _MR_PINS_LOCK:
+        if _MR_PINS["book"] is None:
+            book = {}
+            try:
+                raw = json.loads(Path(path or MR_PIN_PATH).read_text())
+                for mac, d in (raw or {}).items():
+                    if isinstance(d, dict):
+                        book[str(mac)] = {str(k): v for k, v in d.items() if isinstance(v, dict)}
+            except (OSError, ValueError, AttributeError):
+                pass
+            _MR_PINS["book"] = book
+        return _MR_PINS["book"]
+
+
+def _mr_pins_save(path=None):
+    """Write the book atomically. Never raises (a full disk or a bad entry is logged, the queue goes on)."""
+    try:
+        with _MR_PINS_LOCK:
+            data = json.dumps(_MR_PINS["book"] or {}, sort_keys=True)
+            f = Path(path or MR_PIN_PATH)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_name(f.name + ".tmp")
+            tmp.write_text(data)
+            os.replace(tmp, f)
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router pins: state file not written ({type(e).__name__})", file=sys.stderr)
+
+
+def _mr_pin_failed(mac, verb, model, t, why="failed"):
+    """Back the (mac, model, verb) off (5 min doubling to 1 h); the line is logged once until it works again."""
+    mr = _mr_mod()
+    k = (mac, mr.model_key(model), verb)
+    with _MR_PINS_LOCK:
+        n = int((_MR_PINS["fail"].get(k) or {}).get("n") or 0) + 1
+        _MR_PINS["fail"][k] = {"n": n, "until": t + mr.pin_fail_backoff(n)}
+    if n == 1:
+        print(f"[queue] mac-router: {verb} {model} on {mac} {why}; next try in {int(mr.pin_fail_backoff(1) // 60)} min, "
+              f"doubling to {int(mr.PIN_FAIL_CAP_S // 60)} min (logged once until it works)")
+
+
+def _mr_pin_run(mac, verb, model, run=None):
+    """One `autopilot pin|unpin <model>` on a Studio over the restricted key. True on exit 0. Never raises."""
+    mr, ql = _mr_mod(), _ql()
+    try:
+        if verb not in ("pin", "unpin") or not mr.PIN_MODEL_RE.match(str(model)):
+            return False
+        cfg = ql.load_peers().get(mac)
+        if not cfg:
+            return False
+        host = _XL["host"].get(mac) or (cfg.get("hosts") or [None])[0]
+        if not host:
+            return False
+        run = run or (lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30))
+        r = run(ql.ssh_argv(cfg) + [ql.dest(cfg, host), f"autopilot {verb} {model}"])
+        return r.returncode == 0
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router: {verb} {model} on {mac} failed ({type(e).__name__})", file=sys.stderr)
+        return False
+
+
+def mr_pin_tick(state, now=None, run=None, threaded=True, path=None):
+    """Under the state lock, once per tick: pin resident models the router sent to a Studio, release queue-made pins that
+    sat idle (or that hold a Mac reserved for another model's batch). With the router off, or for a Mac that left the
+    lanes, every pin still in the book is released (best effort, same unpin path and backoff); a book entry goes only
+    once its unpin worked or the backoff gave up (PIN_GIVE_UP_FAILS). Never unpins a model the queue did not pin.
+    -> [(verb, mac, model)] started. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        if not _mr_enabled():
+            return _mr_pin_release(state, now, run, threaded, path, None)
+        mr, ql = _mr_mod(), _ql()
+        names = _xl_enabled()
+        lane2mac = {ql.lane_for_peer(n): n for n in names}
+        busy = {}
+        for j in (state or {}).get("jobs") or []:
+            mac = None
+            if j.get("status") == "pending":
+                mac = _MR["go"].get(j.get("id"))
+            elif j.get("status") == "running" and j.get("mac_router_last"):
+                mac = lane2mac.get(j.get("lane")) or lane2mac.get(_lane_name(j.get("lane")))
+            if mac and mac != "local" and j.get("model"):
+                mdl = _darkbloom_model(j["model"])
+                busy[(mac, mr.model_key(mdl))] = mdl
+        with _MR_LOCK:
+            reserved = {k: v["mk"] for k, v in _MR["resv"].items()}
+        gone = []
+        with _MR_PINS_LOCK:
+            book = _mr_pins_book(path)
+            loaded, foreign = {}, {}
+            for n in names:
+                o = _XL["obs"].get(n) or {}
+                if not (o.get("ok") and 0 <= now - o.get("at", 0) <= LANE_OBS_MAX_AGE_S):
+                    continue
+                seen = o.get("pinned")      # union of live+configured pinned_models from the probe; None = unknown
+                if seen is None:
+                    continue                # pins unknown: pin nothing there (a foreign pin must never be claimed), forget nothing
+                loaded[n] = {str(x).lower() for x in (o.get("loaded") or (o.get("status") or {}).get("warm") or [])}
+                seen = {mr.model_key(x) for x in seen}
+                mine = book.get(n, {})
+                foreign[n] = seen - {mr.model_key(x) for x in mine}
+                at = float(o.get("at") or 0)
+                for mdl, e in list(mine.items()):
+                    if at <= float((e if isinstance(e, dict) else {}).get("at") or 0):
+                        continue            # a probe that started before the pin was made cannot show it: decide nothing
+                    if mr.model_key(mdl) in seen:
+                        _MR_PINS["fail"].pop((n, mr.model_key(mdl), "pin"), None)     # it stuck: a clean slate
+                    else:
+                        mine.pop(mdl, None)                                       # the pin is gone
+                        gone.append((n, mdl))
+            dropped = [m_ for m_ in book if m_ not in names]
+            for mac in [m_ for m_ in dropped if not book.get(m_)]:
+                book.pop(mac)                   # nothing left to release there
+            if gone or dropped:
+                _mr_pins_save(path)
+            snap = {mac: dict(d) for mac, d in book.items() if mac in names}
+            inflight = set(_MR_PINS["inflight"])
+        for n, mdl in gone:
+            with _MR_PINS_LOCK:
+                first = (n, mr.model_key(mdl), "pin") not in _MR_PINS["fail"]
+            if first:                                   # a pin that keeps vanishing is logged once (below), not per probe
+                print(f"[queue] mac-router: our pin of {mdl} on {n} is gone (its status no longer lists it); forgotten")
+            if (n, mr.model_key(mdl)) in busy:          # still wanted there: re-pin, but not every probe if it never sticks
+                _mr_pin_failed(n, "pin", mdl, now, "did not stick (the pin vanished)")
+        with _MR_PINS_LOCK:
+            fail = dict(_MR_PINS["fail"])           # after the line above: a vanished pin is not re-sent this same tick
+        acts = []
+        for verb, mac, model in mr.pin_step(snap, busy, loaded, foreign, _MR_PINS["last_busy"], now, reserved=reserved):
+            key = (mac, mr.model_key(model))
+            if key in inflight or float((fail.get(key + (verb,)) or {}).get("until") or 0) > now:
+                continue                                # in flight, or failed lately: backing off
+            if verb == "unpin" and model not in snap.get(mac, {}):
+                continue                                # never release a pin the queue did not make
+            acts.append((verb, mac, model))
+        return _mr_pin_exec(acts, now, run, threaded, path) + _mr_pin_release(state, now, run, threaded, path, names)
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router pins: {type(e).__name__}", file=sys.stderr)
+        return []
+
+
+def _mr_pin_release(state, now, run, threaded, path, names):
+    """Release the pins in the book of every Mac not in `names` (None: every Mac, the router being off). Best effort,
+    through _mr_pin_run and the same backoff as any pin; an entry is dropped once its unpin worked (in the worker) or
+    after PIN_GIVE_UP_FAILS failed unpins (logged). Only models in our book are ever unpinned."""
+    try:
+        mr = _mr_mod()
+        with _MR_PINS_LOCK:
+            book = _mr_pins_book(path)
+            todo = [(mac, mdl) for mac, d in sorted(book.items()) if names is None or mac not in names for mdl in sorted(d)]
+            if not todo:
+                if any(not d for d in book.values()) and names is None:
+                    for mac in [k for k, d in book.items() if not d]:
+                        book.pop(mac)
+                    _mr_pins_save(path)
+                return []
+            inflight = set(_MR_PINS["inflight"])
+            fail = dict(_MR_PINS["fail"])
+            acts = []
+            for mac, mdl in todo:
+                key = (mac, mr.model_key(mdl))
+                f = fail.get(key + ("unpin",)) or {}
+                if int(f.get("n") or 0) >= mr.PIN_GIVE_UP_FAILS:
+                    book.get(mac, {}).pop(mdl, None)
+                    _MR_PINS["fail"].pop(key + ("unpin",), None)
+                    _mr_pins_save(path)
+                    print(f"[queue] mac-router: gave up releasing our pin of {mdl} on {mac} after {f['n']} failed unpins; "
+                          f"forgotten (it may still be pinned there)")
+                    continue
+                if key in inflight or float(f.get("until") or 0) > now:
+                    continue
+                acts.append(("unpin", mac, mdl))
+        return _mr_pin_exec(acts, now, run, threaded, path)
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router pin release: {type(e).__name__}", file=sys.stderr)
+        return []
+
+
+def _mr_pin_exec(acts, now, run, threaded, path):
+    """Run the pin/unpin actions (one thread each when threaded). -> [(verb, mac, model)] started."""
+    mr = _mr_mod()
+    try:
+        started = []
+        m0 = time.monotonic()
+        for verb, mac, model in acts:
+            key = (mac, mr.model_key(model))
+            with _MR_PINS_LOCK:
+                _MR_PINS["inflight"].add(key)
+
+            def work(verb=verb, mac=mac, model=model, key=key):
+                try:
+                    ok = _mr_pin_run(mac, verb, model, run)
+                    t = now + max(0.0, time.monotonic() - m0)       # when the command returned, on the tick's clock
+                    if ok:
+                        with _MR_PINS_LOCK:
+                            b = _mr_pins_book(path)
+                            if verb == "pin":
+                                b.setdefault(mac, {})[model] = {"at": t}
+                                prev = _MR_PINS["fail"].get(key + (verb,))
+                                if prev:            # kept until a later probe shows the pin (one that vanishes backs off)
+                                    prev["until"] = 0.0
+                            else:
+                                b.get(mac, {}).pop(model, None)
+                                prev = _MR_PINS["fail"].pop(key + (verb,), None)
+                            _mr_pins_save(path)
+                        print(f"[queue] mac-router: {verb} {model} on {mac}: ok"
+                              + (f" (after {prev['n']} failed tries)" if prev else ""))
+                    else:
+                        _mr_pin_failed(mac, verb, model, t)
+                finally:
+                    with _MR_PINS_LOCK:
+                        _MR_PINS["inflight"].discard(key)
+            if threaded:
+                threading.Thread(target=work, daemon=True).start()
+            else:
+                work()
+            started.append((verb, mac, model))
+        return started
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router pins: {type(e).__name__}", file=sys.stderr)
+        return []
+
+
+MR_SEEN_FRESH_S = 120.0     # a row the launch loop has not looked at for this long is not demand (a gate or focus holds it)
+
+
+def _mr_alert_key(mk):
+    return "mac-router-wait-" + (re.sub(r"[^A-Za-z0-9._-]+", "-", str(mk)).strip("-") or "model")
+
+
+MR_PROGRESS_SAVE_S = 60.0       # a changed "progress" time is written to the state at most this often
+
+
+def _mr_restore(state, now):
+    """Once per process: reservations, rests and last-progress times kept in the queue state come back after a restart, so
+    waited() does not fall back to the rows' old "since" (a false forced load or 1 h alert). Never raises."""
+    try:
+        if _MR.get("restored") or not isinstance(state, dict):
+            return
+        _MR["restored"] = True
+        ps = state.get("_mr_state")
+        if not isinstance(ps, dict):
+            return
+        with _MR_LOCK:
+            for mac, r in (ps.get("resv") or {}).items():
+                if isinstance(r, dict) and r.get("mk") and r.get("model") and mac not in _MR["resv"]:
+                    _MR["resv"][str(mac)] = {"model": r["model"], "mk": r["mk"], "at": float(r.get("at") or now),
+                                             "fired_at": r.get("fired_at"), "why": r.get("why")}
+            for k, v in (ps.get("rest") or {}).items():
+                if float(v) > now:
+                    _MR["rest"].setdefault(str(k), float(v))
+            for k, v in (ps.get("progress") or {}).items():
+                if 0 < float(v) <= now:
+                    _MR["progress"][str(k)] = max(float(v), float(_MR["progress"].get(str(k)) or 0))
+            for k, v in (ps.get("rest_n") or {}).items():
+                _MR["rest_n"].setdefault(str(k), int(v))
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router state restore: {type(e).__name__}", file=sys.stderr)
+
+
+def _mr_persist(state, now):
+    """Write resv / rest / rest_n / progress to state["_mr_state"] and the alerted models' alert keys to
+    state["_mr_alerted"]. -> True when the state changed. Never raises."""
+    try:
+        if not isinstance(state, dict):
+            return False
+        changed = False
+        with _MR_LOCK:
+            old = state.get("_mr_state") if isinstance(state.get("_mr_state"), dict) else {}
+            oldp = old.get("progress") if isinstance(old.get("progress"), dict) else {}
+            prog = {}
+            for k, v in _MR["progress"].items():
+                if now - float(v) > 86400:
+                    continue
+                o = oldp.get(k)
+                prog[k] = o if o is not None and 0 <= float(v) - float(o) < MR_PROGRESS_SAVE_S else float(v)
+            new = {"resv": {k: dict(v) for k, v in _MR["resv"].items()},
+                   "rest": {k: v for k, v in _MR["rest"].items() if v > now},
+                   "rest_n": dict(_MR["rest_n"]), "progress": prog}
+            alerted = sorted(_mr_alert_key(k) for k in _MR["alerted"])
+        if new["resv"] or new["rest"] or new["rest_n"] or new["progress"]:
+            if old != new:
+                state["_mr_state"] = new
+                changed = True
+        elif state.pop("_mr_state", None) is not None:
+            changed = True
+        if alerted:
+            if state.get("_mr_alerted") != alerted:
+                state["_mr_alerted"] = alerted
+                changed = True
+        elif state.pop("_mr_alerted", None) is not None:
+            changed = True
+        return changed
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router state save: {type(e).__name__}", file=sys.stderr)
+        return False
+
+
+def mr_reserve_tick(state, now=None, post=None, threaded=True, alert=None, path=None):
+    """Under the state lock, once per tick, before mr_pin_tick: jobs never sit for days (queue_mac_router doc, d. and e.).
+    Per model M with pending rows the router looked at lately: when no M job runs on a Mac, no load try of M is in flight,
+    and M's oldest row has waited FORCE_WAIT_S (or FORCE_ROWS rows wait), ONE Mac that can hold M is reserved for M's
+    batch: plan() sends it no other model's new job, mr_pin_tick releases the queue's pins of other models there, and once
+    nothing of ours runs or is pinned there the load of M is asked for (_mr_start_try forced). The reservation ends when
+    the batch drains, runs on another Mac, the Mac loses its probe, after RESERVE_CAP_S (M then rests RESERVE_REST_S) or
+    when the Mac refuses the forced load (it sits M out COOLDOWN_S; the next tick reserves another Mac). A row of M
+    waiting ALERT_WAIT_S with no M job run on a Mac raises ONE INFRA alert with the reason (flagged on the rows, so a
+    restart does not repeat it; re-armed once an M job runs). -> True when a row changed. Never raises; off (and every
+    reservation dropped) unless the router is on."""
+    try:
+        if not _mr_enabled():
+            if _MR["resv"]:
+                with _MR_LOCK:
+                    _MR["resv"].clear()
+            gone_ = False
+            if isinstance(state, dict):
+                for k_ in ("_mr_state", "_mr_alerted"):
+                    if state.pop(k_, None) is not None:
+                        gone_ = True
+            return gone_
+        now = time.time() if now is None else now
+        mr, ql = _mr_mod(), _ql()
+        alert = alert or _control_alert
+        _mr_restore(state, now)
+        jobs = (state or {}).get("jobs") or []
+        pend = {j.get("id"): j for j in jobs if j.get("status") == "pending"}
+        for jid in [k for k in _MR["seen"] if k not in pend]:
+            _MR["seen"].pop(jid, None)
+        names = _xl_enabled()
+        lane2mac = {DARKBLOOM_LANE: "local"}
+        lane2mac.update({ql.lane_for_peer(n): n for n in names})
+        run_on, ours_on = {}, {}            # {model_key: {mac: n}} M jobs running per Mac; {mac: n} our jobs running there
+        for j in jobs:
+            if j.get("status") != "running":
+                continue
+            mac = lane2mac.get(j.get("lane"))
+            if not mac:
+                continue
+            ours_on[mac] = ours_on.get(mac, 0) + 1
+            if j.get("model"):
+                mk = mr.model_key(_darkbloom_model(j["model"]))
+                run_on.setdefault(mk, {})[mac] = run_on.get(mk, {}).get(mac, 0) + 1
+        for mk in run_on:
+            _MR["progress"][mk] = now
+            _MR["rest_n"].pop(mk, None)         # a job of it ran: its rest is back to the base
+        demand = {}
+        for jid, ent in _MR["seen"].items():
+            if not 0 <= now - float(ent.get("last") or 0) <= MR_SEEN_FRESH_S:
+                continue
+            d = demand.setdefault(ent["mk"], {"model": ent["model"], "rows": [], "priv": [], "since": None, "reason": None})
+            d["rows"].append(pend[jid])
+            d["priv"].append(bool(ent.get("private")))
+            if d["since"] is None or ent["since"] < d["since"]:
+                d["since"], d["reason"] = ent["since"], ent.get("reason")
+        macs = _mr_macs(None, now, state)
+        byname = {x["name"]: x for x in macs}
+        with _MR_LOCK:
+            for k in [k for k, v in _MR["forced_ref"].items() if v <= now]:
+                _MR["forced_ref"].pop(k, None)
+            tries, refusals, needs = dict(_MR["tries"]), dict(_MR["refused"]), dict(_MR["needs"])
+            forced_ref = dict(_MR["forced_ref"])
+        for k in [k for k, v in _MR["rest"].items() if v <= now]:
+            _MR["rest"].pop(k, None)
+
+        def ready(mac, mk):
+            x = byname.get(mac) or {}
+            if x.get("fresh") and mk in (x.get("loaded") or ()):
+                return True
+            t = tries.get((mac, mk)) or {}
+            return t.get("state") == "ok" and 0 <= now - float(t.get("at") or 0) <= mr.TRY_OK_TTL_S
+
+        def trying(mk):
+            for (_m, k), t in tries.items():
+                if k == mk and ((t.get("state") == "loading" and not mr.loading_expired(t, now))
+                                or (t.get("state") == "ok" and 0 <= now - float(t.get("at") or 0) <= mr.TRY_OK_TTL_S)):
+                    return True
+            return False
+
+        def waited(mk):
+            return now - max(float(demand[mk]["since"]), float(_MR["progress"].get(mk) or 0))
+
+        changed = False
+        # 1. reservations that end
+        with _MR_LOCK:
+            resv = dict(_MR["resv"])        # a try thread may end one meanwhile
+        for mac, r in resv.items():
+            mk = r["mk"]
+            ron = run_on.get(mk) or {}
+            end = mr.reserve_end(r, now, len((demand.get(mk) or {}).get("rows") or []), bool(ron.get(mac)),
+                                 any(v for k, v in ron.items() if k != mac), ready(mac, mk),
+                                 bool((byname.get(mac) or {}).get("fresh")))
+            if end:
+                with _MR_LOCK:
+                    if _MR["resv"].get(mac) is r:
+                        _MR["resv"].pop(mac, None)
+                rest_s = mr.RESERVE_REST_S
+                if end[0] == "cap":
+                    n_ = int(_MR["rest_n"].get(mk) or 0)
+                    rest_s = mr.rest_after_cap(n_)
+                    if float(_MR["progress"].get(mk) or 0) < float(r.get("at") or 0):
+                        _MR["rest_n"][mk] = n_ + 1      # no job of it ran in this reservation: the next rest doubles
+                    else:
+                        _MR["rest_n"].pop(mk, None)
+                    _MR["rest"][mk] = now + rest_s
+                print(f"[queue] mac-router: {mac} is no longer reserved for the {r['model']} batch ({end[1]})"
+                      + (f"; {r['model']} is not reserved again for {int(rest_s // 60)} min" if end[0] == "cap" else ""))
+        # 2. new reservations, the longest-waiting model first: one Mac per model, one model per Mac
+        with _MR_LOCK:
+            resv = dict(_MR["resv"])
+        taken = set(resv)
+        have = {r["mk"] for r in resv.values()}
+        for mk, d in sorted(demand.items(), key=lambda kv: kv[1]["since"]):
+            if mk in have or mk in run_on or trying(mk):
+                continue
+            why = mr.force_due(len(d["rows"]), waited(mk), now, _MR["rest"].get(mk))
+            if not why:
+                continue
+            pick = mr.reserve_pick(d["model"], macs, now, taken, forced_ref, refusals, needs,
+                                   private=all(d["priv"]), prefer_private=any(d["priv"]))
+            if pick is None:
+                continue
+            with _MR_LOCK:
+                _MR["resv"][pick] = {"model": d["model"], "mk": mk, "at": now, "fired_at": None, "why": why}
+            taken.add(pick)
+            have.add(mk)
+            print(f"[queue] mac-router: reserving {pick} for the {d['model']} batch ({why}; {len(d['rows'])} job(s) "
+                  f"waiting): no other model's new job goes there until the batch drains "
+                  f"(at most {int(mr.RESERVE_CAP_S // 60)} min), then it is asked to load {d['model']}")
+        # 3. the forced load on a reserved Mac that has drained (nothing of ours running or pinned there)
+        with _MR_PINS_LOCK:
+            book = {k: dict(v) for k, v in (_mr_pins_book(path) or {}).items()}
+            pin_busy = {k[0] for k in _MR_PINS["inflight"]}
+            pin_fail = dict(_MR_PINS["fail"])
+        with _MR_LOCK:
+            resv = dict(_MR["resv"])
+        for mac, r in resv.items():
+            mk = r["mk"]
+            others = [x for x in book.get(mac, {}) if mr.model_key(x) != mk
+                      and (mac, mr.model_key(x), "unpin") not in pin_fail]     # one we cannot release must not block it
+            drained = not ours_on.get(mac) and not others and mac not in pin_busy
+            t = tries.get((mac, mk)) or {}
+            loading = t.get("state") == "loading" and not mr.loading_expired(t, now)
+            if mr.forced_try_due(r, now, drained, ready(mac, mk), loading):
+                r["fired_at"] = now
+                print(f"[queue] mac-router: {mac} has drained; asking it to load {r['model']} for the batch")
+                _mr_start_try(mac, r["model"], now, post, threaded, forced=True)
+        # 4. the 1 h alert, once per wait
+        with _MR_LOCK:
+            resv = dict(_MR["resv"])
+        for mk, d in demand.items():
+            if mk in run_on:
+                continue
+            if any(isinstance(j.get("mac_router"), dict) and j["mac_router"].get("alerted") for j in d["rows"]):
+                _MR["alerted"].add(mk)                   # it went out before a restart
+            if mk in _MR["alerted"] or waited(mk) < mr.ALERT_WAIT_S:
+                continue
+            rv = next((m_ for m_, r in resv.items() if r["mk"] == mk), None)
+            msg = (f"Mac router: {len(d['rows'])} job(s) for {d['model']} have waited over "
+                   f"{int(mr.ALERT_WAIT_S // 3600)} h with no Mac running them; reason: "
+                   f"{d.get('reason') or 'no Mac took them'}; "
+                   + ((f"{rv} is reserved for the batch and has it loaded, but the jobs have not started"
+                       if ready(rv, mk) else f"{rv} is reserved for the batch but has not loaded it") if rv else
+                      "no Mac can be reserved for the batch now (none fresh, able to hold it and not refusing it)"))
+            alert(_mr_alert_key(mk), msg, now=now, tag=INFRA_ALERT_TAG)
+            _MR["alerted"].add(mk)
+            print(f"[queue] !!! {msg}", file=sys.stderr)
+            for j in d["rows"]:
+                if isinstance(j.get("mac_router"), dict) and not j["mac_router"].get("alerted"):
+                    j["mac_router"]["alerted"] = True
+                    changed = True
+        # re-arm: an M job ran on a Mac (its rows lose the flag), or M has no waiting row
+        for mk in list(_MR["alerted"]):
+            if mk in run_on or mk not in demand:
+                _MR["alerted"].discard(mk)
+        for jid, j in pend.items():
+            rec = j.get("mac_router")
+            ent = _MR["seen"].get(jid)
+            if isinstance(rec, dict) and rec.get("alerted") and ent and ent["mk"] in run_on:
+                rec.pop("alerted", None)
+                changed = True
+        if _mr_persist(state, now):
+            changed = True
+        return changed
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] mac-router reserve: {type(e).__name__}", file=sys.stderr)
+        return False
+
+
+def _mr_prune_go(state):
+    """Drop approvals of jobs that are no longer pending (launched, finished, failed, removed from the state)."""
+    live = {j.get("id") for j in (state or {}).get("jobs") or [] if j.get("status") == "pending"}
+    for jid in list(_MR["go"]):
+        if jid not in live:
+            _MR["go"].pop(jid, None)
+
+
+def _mr_mac_lanes(lanes):
+    """The Mac lanes (the local Darkbloom lane and the enabled extra lanes) among `lanes`. Never raises."""
+    out = []
+    for u in lanes or []:
+        try:
+            if u == _darkbloom_url() or _extra_lane_route(u):
+                out.append(u)
+        except Exception:
+            pass
+    return out
+
+
+def _mr_note_seen(job, model, decision, now):
+    """Keep the router's demand view of this row (mr_reserve_tick reads it): since = the earlier of the row's recorded
+    wait and the first time the router looked at it."""
+    mk = _mr_mod().model_key(model)
+    since0 = (job.get("mac_router") or {}).get("since") if isinstance(job.get("mac_router"), dict) else None
+    ent = _MR["seen"].get(job["id"])
+    if not ent or ent.get("mk") != mk:
+        ent = {"mk": mk, "model": model, "since": since0 or now}
+    elif since0 and since0 < ent["since"]:
+        ent["since"] = since0
+    ent.update(last=now, private=_ql().is_private_row(job), reason=str(decision.get("reason") or "")[:300])
+    _MR["seen"][job["id"]] = ent
+
+
+def _mac_router_step(job, state, lanes, now=None, post=None, threaded=True):
+    """The launch loop's use of the Mac router: (lanes_to_try, wait_note_or_None, changed). Off / not eligible: (lanes,
+    None, False). A decision to go replaces the lane list with that Mac's lane. A wait returns NO lanes and the note: the
+    row stays pending and never spills over to a non-Mac lane (the Unraid ollama lane, any other GPU). Any failure keeps
+    only the row's Mac lanes. Never raises."""
+    try:
+        if not _mr_enabled() or not _mr_eligible(job):
+            return lanes, None, False
+        now = time.time() if now is None else now
+        mr, ql = _mr_mod(), _ql()
+        _mr_prune_go(state)
+        model = _darkbloom_model(job["model"])
+        macs = _mr_macs(job, now, state)
+        with _MR_LOCK:
+            refusals, tries, needs = dict(_MR["refused"]), dict(_MR["tries"]), dict(_MR["needs"])
+            reserved = {k: v["mk"] for k, v in _MR["resv"].items()}
+        d = mr.plan(model, macs, now, refusals, tries, needs, private=ql.is_private_row(job), pin=_mr_pin(job),
+                    reserved=reserved)
+        changed = False
+        if d.get("pin_overridden") and not job.get("mac_router_pin_logged"):
+            job["mac_router_pin_logged"] = True
+            changed = True
+            print(f"[queue] {job['id']} ({job.get('label')}) mac-router: {d['pin_overridden']}; routing by capacity instead")
+        if d["action"] == "fail":                  # no Mac can EVER hold it: a clear failure, not an endless wait
+            _MR["go"].pop(job["id"], None)
+            _MR["seen"].pop(job["id"], None)
+            job["status"] = "failed"
+            job["terminal_reason"] = "no_mac_fits"
+            job["failure_class"] = "context"       # an existing class: the model does not fit, not a model verdict
+            job["failure_detail"] = job["error"] = "mac-router: " + d["reason"]
+            job["mac_router"] = None
+            print(f"[queue] {job['id']} ({job.get('label')}) FAILED -- {job['error']}")
+            return [], None, True
+        _mr_note_seen(job, model, d, now)
+        if d["action"] == "try":
+            _mr_start_try(d["mac"], model, now, post, threaded)
+        rec, ch = mr.wait_record(job.get("mac_router"), d, now)
+        if ch:
+            job["mac_router"] = rec
+            changed = True
+        if d["action"] == "go":
+            idx = {n: i for i, n in enumerate(_xl_enabled())}
+            url = _darkbloom_url() if d["mac"] == "local" else _xl_base(d["mac"], idx[d["mac"]])
+            _MR["go"][job["id"]] = d["mac"]
+            if job.get("mac_router_last", {}).get("mac") != d["mac"]:
+                job["mac_router_last"] = {"mac": d["mac"], "tier": d["tier"], "at": now}
+                changed = True
+                print(f"[queue] {job['id']} ({job.get('label')}) mac-router: {d['reason']} -> {d['mac']}")
+            return [url], None, changed
+        _MR["go"].pop(job["id"], None)
+        age = int(now - ((rec or {}).get("since") or now))
+        note = wait_note("mac-router-wait", ("macs: " + d["reason"])[:160],
+                         f"waiting for a Mac with room ({d['reason'][:200]}); waiting {age // 60} min, nothing failed",
+                         {"kind": "mac-router", "detail": d["reason"][:200], "since": (rec or {}).get("since"),
+                          "next_try_at": d.get("next_try_at")})
+        return [], note, changed                  # no lanes: a Mac-model row never spills over to a non-Mac GPU
+    except Exception as e:  # noqa: BLE001
+        _MR["go"].pop((job or {}).get("id"), None)       # a stale approval must not survive the error
+        print(f"[queue] mac-router {job.get('id')}: {type(e).__name__} (its Mac lanes only)", file=sys.stderr)
+        return _mr_mac_lanes(lanes), None, False
 
 
 def lane_down_wait(lane):
@@ -17723,6 +18552,9 @@ def cmd_run(args):
             try:
                 if lane_health_eval(state):
                     changed = True
+                if mr_reserve_tick(state):         # Mac router: forced load on a reserved Mac, the 1 h alert
+                    changed = True
+                mr_pin_tick(state)
                 _ldr = lane_down_resume(state)
                 if _ldr:
                     changed = True
@@ -18394,14 +19226,25 @@ def cmd_run(args):
                 _lanes_try = list(_candidate_lanes(job, w))
                 _lanes_try, _rt_changed = _route_launch_lanes(job, state, _lanes_try)
                 changed = changed or _rt_changed
-                if (_commit_key is not None and is_bundle_gate_job(job)
+                _mr_active = False
+                if _mr_enabled():                  # MAC_ROUTER=1: resident Mac, else a Mac that accepts the load, else wait
+                    _lanes_try, _mr_note, _mr_ch = _mac_router_step(job, state, _lanes_try)
+                    changed = changed or _mr_ch
+                    if _mr_note is not None:
+                        _job_wait[job["id"]] = _mr_note
+                        continue
+                    if job.get("status") == "failed":            # no Mac can ever hold the model: the router failed it
+                        continue
+                    # a row the router owns gets no other GPU added below (no spillover)
+                    _mr_active = _mr_router_active(job) or _mr_eligible(job)
+                if (not _mr_active and _commit_key is not None and is_bundle_gate_job(job)
                         and gate_is_committed(job, _pk(job), _commit_key)):
                     # the committed bundle's gate may use ANY lane the model fits
                     try:
                         _lanes_try += gate_alt_lane_urls(job, w)
                     except Exception:
                         pass
-                for _fl, _fu in fallback_extra_lanes(job):     # EXTRA_LANES_MODE=fallback: only while the local lane is down
+                for _fl, _fu in _mr_fallback_lanes(job, _mr_active):     # EXTRA_LANES_MODE=fallback: only while the local lane is down
                     if _fu not in _lanes_try:
                         _lanes_try.append(_fu)
                 _plex_why = None
@@ -18428,7 +19271,7 @@ def cmd_run(args):
                         _down_lanes.append(name)
                         continue
                     if _extra_lane_route(lane_url):
-                        _xw = extra_lane_launch_wait(lane_url)
+                        _xw = extra_lane_launch_wait(lane_url, job=job)
                         if _xw:
                             _lane_why.append(_xw)
                             continue
@@ -18737,6 +19580,7 @@ def cmd_run(args):
                             logf.close()
                         except Exception:
                             pass
+                    _MR["go"].pop(job["id"], None)
                     job["status"] = "failed"
                     job["error"] = f"launch failed: {e}"
                     changed = True
@@ -18746,6 +19590,7 @@ def cmd_run(args):
 
                 active[proc.pid] = (chosen, proc, logf)
                 job["status"] = "running"
+                _MR["go"].pop(job["id"], None)         # the Mac router's approval is spent
                 job["pid"] = proc.pid
                 job["pid_start"] = _pid_start(proc.pid) or None     # H1: identity = pid + start time
                 job["attempt_id"] = _att_id

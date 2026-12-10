@@ -65,6 +65,11 @@ class Extra(unittest.TestCase):
         self.assertEqual(o["loaded"], ["a", "b"])
         self.assertNotIn("port", o)
         self.assertEqual(ql.parse_probe("", parse_status)["status"], {})
+        self.assertIsNone(o["pinned"])
+        ap = {"configured": {"pinned_models": ["a", "b"]}, "live": {"pinned_models": ["b", "c"], "selected_models": ["a"]}}
+        o = ql.parse_probe("@@status\n\n@@autopilot\n" + json.dumps(ap) + "\n", parse_status)
+        self.assertEqual(o["pinned"], ["b", "c", "a"])
+        self.assertIsNone(ql.parse_probe("@@autopilot\nnot json\n", parse_status)["pinned"])
 
 
 class Paid(unittest.TestCase):
