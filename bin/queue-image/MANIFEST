@@ -169,6 +169,7 @@ error_digest_alerts.json
 prompt_jobs.py
 prompt_paid.py
 digest_lines.py
+digest_stats.py
 docker_update_watch.py
 escalation_intake.py
 issue_poke.py

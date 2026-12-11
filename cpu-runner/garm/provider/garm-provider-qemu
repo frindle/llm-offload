@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""GARM external provider (interface v0.1.1, GARM v0.2.2) that boots each runner as a throwaway QEMU VM.
+
+It reuses agent/ci.py (installed as /opt/runner/ci.py in the dispatch-cpu-runner image) for everything that touches the
+machine: the verified base image, the qcow2 overlay on the /run/ci tmpfs, the seed ISO, qemu's argv and its fd handling,
+the LAN-block nft rules, private-folder creation and removal. Nothing of that is copied here.
+
+How a runner gets its registration (the part that differs from the old agent): GARM creates the JIT runner on GitHub and
+keeps its three files; CreateInstance fetches them from GARM's metadata endpoint (instance token, loopback only), repacks
+them into the `--jitconfig` string the existing guest script already expects, and writes it into the seed ISO. The guest
+never talks to GARM; the provider posts only `installing` (never `idle`: GARM's bootstrap timeout must be able to reap a
+runner that never comes online) and treats a failed callback after the VM is running as non-fatal.
+
+Process model: GARM runs this binary once per command and waits for it (and for its stdout to close). CreateInstance
+therefore starts a detached supervisor (`--supervise NAME`, own session, stdout/stderr on the log file) that owns the
+qemu process until the VM powers off, then deletes the VM's folder. Every VM lives in /run/ci/garm-<name> with a
+meta.json that tags it with the GARM controller id and pool id; List/RemoveAll/Delete only look at folders that carry
+such a tag, so VMs of the old runner (job-*, build-*) are never seen or touched.
+
+Exit codes follow garm-provider-common: 0 ok, 1 error (message on stderr), 30 not found, 31 duplicate.
+"""
+import base64, contextlib, fcntl, json, os, re, signal, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _d in (os.environ.get("GARM_QEMU_CI_DIR"), "/opt/runner", os.path.join(HERE, "..", "..", "agent")):
+    if _d and os.path.isfile(os.path.join(_d, "ci.py")):
+        sys.path.insert(0, os.path.abspath(_d))
+        break
+import ci  # noqa: E402  (agent/ci.py)
+
+VERSION = "0.1.0"
+INTERFACE_VERSIONS = ["v0.1.0", "v0.1.1"]
+EXIT_NOT_FOUND, EXIT_DUPLICATE = 30, 31
+DIR_PREFIX = "garm-"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
+DIR_RE = re.compile(r"^garm-[A-Za-z0-9_-]{1,80}$")
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+META, STATE, QEMU_PID, SUP_PID = "meta.json", "state.json", "qemu.pid", "supervisor.pid"
+DEFAULT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"       # GARM starts the binary with a nearly empty environment
+
+COMMANDS = ("CreateInstance", "DeleteInstance", "GetInstance", "ListInstances", "RemoveAllInstances", "StartInstance",
+            "StopInstance", "Start", "Stop", "GetVersion", "GetSupportedInterfaceVersions", "ValidatePoolInfo",
+            "GetConfigJSONSchema", "GetExtraSpecsJSONSchema")
+
+CONFIG_SCHEMA = {
+    "$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "additionalProperties": False,
+    "properties": {k: {"type": t} for k, t in (
+        ("tmp", "string"), ("images", "string"), ("state_dir", "string"), ("ci_dir", "string"), ("log_file", "string"),
+        ("max_vms", "integer"), ("vm_cpus", "integer"), ("vm_mem_gb", "integer"), ("vm_disk_gb", "integer"),
+        ("vm_disk_reserve_gb", "integer"), ("reserved_for_old_gb", "integer"), ("max_lifetime_min", "integer"),
+        ("boot_wait_s", "integer"), ("http_timeout_s", "integer"), ("allow_remote_urls", "boolean"),
+        ("allowed_repos", "array"), ("block_extra", "array"))}}
+EXTRA_SPECS_SCHEMA = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                      "additionalProperties": False, "properties": {}}
+
+
+class ProviderError(Exception):
+    def __init__(self, msg, code=1):
+        super().__init__(msg)
+        self.code = code
+
+
+# ------------------------------------------------------------------------------------------------------ settings
+class Settings:
+    DEFAULTS = dict(tmp="/run/ci", images="/ci-images", state_dir="/state", ci_dir="", log_file="/var/lib/garm/provider-qemu.log",
+                    max_vms=1, vm_cpus=8, vm_mem_gb=16, vm_disk_gb=20, vm_disk_reserve_gb=0, reserved_for_old_gb=0,
+                    max_lifetime_min=360, boot_wait_s=90, http_timeout_s=20, allow_remote_urls=False,
+                    allowed_repos=[], block_extra=[])
+
+    def __init__(self, **kw):
+        bad = set(kw) - set(self.DEFAULTS)
+        if bad:
+            raise ProviderError("unknown provider config keys: %s" % ", ".join(sorted(bad)))
+        for k, v in self.DEFAULTS.items():
+            setattr(self, k, kw.get(k, list(v) if isinstance(v, list) else v))
+        for k in ("max_vms", "vm_cpus", "vm_mem_gb", "vm_disk_gb"):
+            if not isinstance(getattr(self, k), int) or getattr(self, k) < 1:
+                raise ProviderError("config %s must be a positive integer" % k)
+        mlm = self.max_lifetime_min
+        if isinstance(mlm, bool) or not isinstance(mlm, int) or mlm < 1:
+            raise ProviderError("config max_lifetime_min must be a positive integer")
+        for k in ("allowed_repos", "block_extra"):
+            v = getattr(self, k)
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ProviderError("config %s must be a list of strings" % k)
+
+    @classmethod
+    def load(cls, path):
+        if not path:
+            return cls()
+        try:
+            import tomllib
+            with open(path, "rb") as f:
+                return cls(**tomllib.load(f))
+        except OSError as e:
+            raise ProviderError("cannot read provider config: %s" % os.strerror(e.errno or 0))
+        except ValueError as e:
+            raise ProviderError("provider config is not valid TOML: %s" % e)
+
+    def ci_cfg(self):
+        c = ci.CiCfg(state_dir=self.state_dir)
+        c.tmp, c.img_root = self.tmp, self.images
+        c.vm_cpus, c.vm_mem_gb, c.vm_disk_gb = self.vm_cpus, self.vm_mem_gb, max(self.vm_disk_gb, ci.BASE_DISK_GB)
+        c.vm_disk_reserve_gb = self.vm_disk_reserve_gb
+        c.block_extra = list(self.block_extra)
+        return c
+
+
+# --------------------------------------------------------------------------------------------------- callbacks
+class Http:
+    """The two loopback calls to GARM: fetch a JIT file, post a status. Tests replace it."""
+
+    def __init__(self, timeout=20):
+        self.timeout = timeout
+
+    def _req(self, method, url, token, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers={"Authorization": "Bearer " + token, "Accept": "application/json",
+                                              "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            raise ProviderError("GARM answered %d for %s" % (e.code, urllib.parse.urlsplit(url).path))
+        except (urllib.error.URLError, OSError) as e:
+            raise ProviderError("GARM unreachable for %s: %s" % (urllib.parse.urlsplit(url).path, type(e).__name__))
+
+    def get(self, url, token):
+        return self._req("GET", url, token)
+
+    def post(self, url, token, body):
+        return self._req("POST", url, token, body)
+
+
+JIT_FILES = (".runner", ".credentials", ".credentials_rsaparams")
+
+
+def build_jit(http, metadata_url, token):
+    """-> (jit string for `run.sh --jitconfig`, agent id or None). The three files come decoded from GARM."""
+    out = {}
+    for fname in JIT_FILES:
+        raw = http.get("%s/credentials/%s" % (metadata_url.rstrip("/"), fname.lstrip(".")), token)
+        if not raw:
+            raise ProviderError("GARM returned an empty %s" % fname)
+        out[fname] = base64.b64encode(raw).decode()
+    agent_id = None
+    try:
+        agent_id = int(json.loads(base64.b64decode(out[".runner"]).decode("utf-8-sig")).get("agentId"))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return base64.b64encode(json.dumps(out, separators=(",", ":")).encode()).decode(), agent_id
+
+
+def check_url(url, allow_remote, what):
+    p = urllib.parse.urlsplit(url or "")
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ProviderError("bootstrap %s is missing or not a URL" % what)
+    if p.hostname not in LOOPBACK and not allow_remote:
+        raise ProviderError("bootstrap %s is not loopback; the VM provider talks to GARM on 127.0.0.1 only "
+                            "(set allow_remote_urls to override)" % what)
+    return url.rstrip("/")
+
+
+def repo_of(url):
+    p = urllib.parse.urlsplit(url or "")
+    parts = [x for x in p.path.split("/") if x]
+    repo = "/".join(parts)
+    if len(parts) != 2 or p.hostname != "github.com" or not ci.REPO_RE.match(repo):
+        raise ProviderError("only repository-level runners are supported (repo_url must be https://github.com/OWNER/REPO)")
+    return repo
+
+
+# ----------------------------------------------------------------------------------------------------- the model
+class Entry:
+    """One GARM VM folder: its tag (meta), whether its supervisor is alive, how much it has written to /run/ci."""
+
+    def __init__(self, name, meta, alive, used):
+        self.name, self.meta, self.alive, self.used = name, meta, alive, used
+
+    def unused(self):
+        return max(0, int(self.meta.get("reserve", 0)) - self.used)
+
+
+def instance_json(e):
+    return {"provider_id": e.meta.get("provider_id") or e.name, "name": e.meta.get("name") or e.name, "os_type": "linux", "os_name": "ubuntu",
+            "os_version": "24.04", "os_arch": "amd64", "addresses": [],
+            "status": "running" if e.alive else "stopped"}
+
+
+class Provider:
+    def __init__(self, env, st, backend, http, stdin_text="", now=time.time, err=None):
+        self.env, self.st, self.be, self.http, self.stdin, self.now = env, st, backend, http, stdin_text, now
+        self.err = err or (lambda m: print(m, file=sys.stderr))
+
+    # -- tagging
+    def controller(self):
+        c = self.env.get("GARM_CONTROLLER_ID", "")
+        if not c:
+            raise ProviderError("GARM_CONTROLLER_ID is not set")
+        return c
+
+    def mine(self, entries=None):
+        c = self.controller()
+        return [e for e in (self.be.entries() if entries is None else entries) if e.meta.get("controller_id") == c]
+
+    def find(self, name):
+        for e in self.mine():
+            if name in (e.name, e.meta.get("name"), e.meta.get("provider_id")):
+                return e
+        return None
+
+    def instance_id(self):
+        n = self.env.get("GARM_INSTANCE_ID", "")
+        if not n:
+            raise ProviderError("GARM_INSTANCE_ID is not set")
+        return n
+
+    # -- commands
+    def run(self, command):
+        fn = {"CreateInstance": self.create, "DeleteInstance": self.delete, "GetInstance": self.get,
+              "ListInstances": self.list, "RemoveAllInstances": self.remove_all, "StartInstance": self.start,
+              "Start": self.start, "StopInstance": self.stop, "Stop": self.stop, "GetVersion": self.version,
+              "GetSupportedInterfaceVersions": self.versions, "ValidatePoolInfo": self.validate,
+              "GetConfigJSONSchema": self.config_schema, "GetExtraSpecsJSONSchema": self.extra_schema}.get(command)
+        if fn is None:
+            raise ProviderError("unknown command %r" % command)
+        return fn()
+
+    def version(self):
+        return VERSION
+
+    def versions(self):
+        return json.dumps(INTERFACE_VERSIONS)
+
+    def config_schema(self):
+        return json.dumps(CONFIG_SCHEMA)
+
+    def extra_schema(self):
+        return json.dumps(EXTRA_SPECS_SCHEMA)
+
+    def validate(self):
+        raw = self.env.get("GARM_POOL_EXTRASPECS", "")
+        if raw:
+            try:
+                specs = json.loads(base64.b64decode(raw))
+            except ValueError:
+                raise ProviderError("GARM_POOL_EXTRASPECS is not base64 JSON")
+            if specs not in (None, {}, ""):
+                raise ProviderError("this provider takes no extra specs")
+        return ""
+
+    def get(self):
+        e = self.find(self.instance_id())
+        if e is None:
+            raise ProviderError("instance not found", EXIT_NOT_FOUND)
+        return json.dumps(instance_json(e))
+
+    def list(self):
+        pool = self.env.get("GARM_POOL_ID", "")
+        return json.dumps([instance_json(e) for e in self.mine() if not pool or e.meta.get("pool_id") == pool])
+
+    def delete(self):
+        e = self.find(self.instance_id())
+        if e is not None:                       # not ours or already gone: nothing to do, which is success
+            self.be.destroy(e.name)
+        return ""
+
+    def stop(self):
+        e = self.find(self.instance_id())
+        if e is None:
+            raise ProviderError("instance not found", EXIT_NOT_FOUND)
+        self.be.destroy(e.name)                 # an ephemeral runner has no state worth keeping
+        return ""
+
+    def start(self):
+        raise ProviderError("ephemeral runner VMs cannot be restarted; GARM should create a new one")
+
+    def remove_all(self):
+        for e in self.mine():
+            self.be.destroy(e.name)
+        return ""
+
+    def create(self):
+        try:
+            bs = json.loads(self.stdin)
+        except ValueError:
+            raise ProviderError("CreateInstance: stdin is not the bootstrap JSON")
+        name = str(bs.get("name", ""))
+        if not NAME_RE.match(name):
+            raise ProviderError("instance name %r is not usable as a folder name" % name[:40])
+        controller = self.controller()
+        pool = self.env.get("GARM_POOL_ID") or str(bs.get("pool_id") or "")
+        repo = repo_of(bs.get("repo_url"))
+        if repo not in self.st.allowed_repos:      # an empty list refuses every repository (fail closed)
+            raise ProviderError("repository %s is not in this provider's allowed_repos" % repo)
+        remote = self.st.allow_remote_urls
+        meta_url = check_url(bs.get("metadata-url"), remote, "metadata-url")
+        cb_url = check_url(bs.get("callback-url"), remote, "callback-url")
+        token = bs.get("instance-token") or ""
+        if not token:
+            raise ProviderError("bootstrap params carry no instance token")
+        self.be.preflight()
+        cfg = self.be.cfg
+        need = (ci.disk_reserve_gb(cfg) << 30) + ci.DISK_SLACK
+        allow = (cfg.vm_disk_gb << 30) + ci.DISK_SLACK
+        meta = {"name": name, "provider_id": name, "controller_id": controller, "pool_id": pool, "repo": repo,
+                "created": int(self.now()), "reserve": need, "allow": allow, "tag": "garm-provider-qemu"}
+        with self.be.lock():
+            entries = self.be.entries()
+            if any(e.name == dir_name(name) for e in entries):
+                raise ProviderError("instance %s already exists" % name, EXIT_DUPLICATE)
+            if len(entries) >= self.st.max_vms:
+                raise ProviderError("refused: %d GARM VMs already exist (max_vms=%d)" % (len(entries), self.st.max_vms))
+            room = self.be.free_bytes() - sum(e.unused() for e in entries) - (self.st.reserved_for_old_gb << 30)
+            if room < need:
+                raise ProviderError("refused: no room on %s (%.1f GB available after reserves, a VM needs %.1f GB)" % (
+                    self.st.tmp, room / (1 << 30), need / (1 << 30)))
+            self.be.reserve(name, meta)
+        try:
+            jit, _agent_id = build_jit(self.http, meta_url, token)
+            self.be.spawn(name, {"jit": jit, "repo": repo})
+            jit = None
+            self.be.wait_running(name, self.st.boot_wait_s)
+        except BaseException:
+            self.be.destroy(name)
+            raise
+        # The VM is up. From here on nothing may destroy it: a job can already be running in it, and then GARM's instance
+        # token can answer 401 to the status call. The instance stays at "installing" on purpose (never POST idle): GARM's
+        # bootstrap timeout then reaps a runner that never comes online on GitHub, instead of it holding the slot forever.
+        try:
+            self.http.post(cb_url + "/status", token, {"status": "installing", "message": "qemu vm started"})
+        except Exception as e:
+            self.err("garm-provider-qemu: status callback failed after the VM started (VM kept): %s" % ci.scrub(e, 200))
+        e = next((x for x in self.be.entries() if x.name == dir_name(name)), None)
+        return json.dumps(instance_json(e) if e else {"provider_id": name, "name": name, "os_type": "linux",
+                                                      "os_name": "ubuntu", "os_version": "24.04", "os_arch": "amd64",
+                                                      "addresses": [], "status": "running"})
+
+
+# ------------------------------------------------------------------------------------------- real VM backend
+def dir_name(name):
+    return name if name.startswith(DIR_PREFIX) else DIR_PREFIX + name
+
+
+def _read_at(dfd, fname):
+    fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    with os.fdopen(fd) as f:
+        return f.read()
+
+
+def _write_at(dfd, fname, text):
+    tmp = "." + fname + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.rename(tmp, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def _pid_is(pid, needle):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return needle.encode() in f.read()
+    except OSError:
+        return False
+
+
+class RealBackend:
+    def __init__(self, st):
+        self.st, self.cfg = st, st.ci_cfg()
+        self.host = ci.Host(self.cfg)
+
+    def _dir(self, name):
+        return os.path.join(self.st.tmp, dir_name(name))
+
+    @contextlib.contextmanager
+    def lock(self):
+        fd = os.open(os.path.join(self.st.tmp, ".garm.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def free_bytes(self):
+        return self.host.free_bytes(self.st.tmp)
+
+    def preflight(self):
+        """Refuse before anything is reserved when the host cannot boot a VM at all."""
+        why = ci.tmp_problem(self.cfg)
+        if why:
+            raise ProviderError("refused: " + why)
+        if ci.svc_current_image(self.cfg) is None:
+            raise ProviderError("refused: no verified base image on the images share yet (build it with the old runner's ci-image)")
+        try:
+            uid = self.host.ids()[0] if self.host.root else os.geteuid()
+            self.host.install_rules(uid)
+        except (ci.NetRulesError, KeyError) as e:
+            raise ProviderError("refused: the LAN-block rules could not be installed (%s)" % getattr(e, "what", type(e).__name__))
+
+    def entries(self):
+        out = []
+        try:
+            names = os.listdir(self.st.tmp)
+        except OSError:
+            return out
+        for n in sorted(names):
+            if not DIR_RE.match(n):
+                continue
+            try:
+                dfd = os.open(os.path.join(self.st.tmp, n), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                stt = os.fstat(dfd)
+                if stt.st_uid not in ci.trusted_uids() or stt.st_mode & 0o077:
+                    continue
+                try:
+                    meta = json.loads(_read_at(dfd, META))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(meta, dict) or not meta.get("controller_id"):
+                    continue
+                alive = False
+                try:
+                    pid = int(_read_at(dfd, SUP_PID).strip())
+                    alive = _pid_is(pid, n)
+                except (OSError, ValueError):
+                    alive = self.now_young(meta)
+                used = 0
+                for f in ci.VmRun.FILES:
+                    try:
+                        used += os.lstat(f, dir_fd=dfd).st_blocks * 512
+                    except OSError:
+                        pass
+                out.append(Entry(n, meta, alive, used))
+            finally:
+                os.close(dfd)
+        return out
+
+    @staticmethod
+    def now_young(meta):
+        """A folder whose supervisor has not written its pid yet counts as alive for a short while."""
+        return time.time() - float(meta.get("created", 0)) < 30
+
+    def reserve(self, name, meta):
+        want = dir_name(name)
+        path, fd = ci.make_private_dir(self.st.tmp, want)
+        try:
+            if os.path.basename(path) != want:
+                raise ProviderError("folder name %s is taken by something that is not ours" % want)
+            _write_at(fd, META, json.dumps(meta))
+        except BaseException:
+            ci.remove_made_dir(path, fd)
+            raise
+        os.close(fd)
+
+    def spawn(self, name, payload):
+        logf = os.open(self.st.log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        env = {"PATH": DEFAULT_PATH, "LANG": "C"}
+        if os.environ.get("GARM_PROVIDER_CONFIG_FILE"):
+            env["GARM_PROVIDER_CONFIG_FILE"] = os.environ["GARM_PROVIDER_CONFIG_FILE"]
+        try:
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--supervise", dir_name(name)],
+                                 stdin=subprocess.PIPE, stdout=logf, stderr=logf, env=env, start_new_session=True,
+                                 close_fds=True)
+        finally:
+            os.close(logf)
+        try:
+            p.stdin.write(json.dumps(payload).encode())
+            p.stdin.close()
+        except OSError:
+            raise ProviderError("the VM supervisor died at start")
+
+    def wait_running(self, name, timeout):
+        path = self._dir(name)
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                raise ProviderError("the VM folder vanished while booting")
+            try:
+                try:
+                    state = json.loads(_read_at(dfd, STATE))
+                except (OSError, ValueError):
+                    state = {}
+            finally:
+                os.close(dfd)
+            if state.get("state") == "running":
+                return
+            if state.get("state") == "failed":
+                raise ProviderError("VM did not start: %s" % ci.scrub(state.get("msg", ""), 300))
+            time.sleep(0.25)
+        raise ProviderError("VM did not reach running within %d s" % timeout)
+
+    def destroy(self, name):
+        path = self._dir(name)
+        try:
+            dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            sup = None
+            try:
+                sup = int(_read_at(dfd, SUP_PID).strip())
+            except (OSError, ValueError):
+                pass
+            if sup and _pid_is(sup, dir_name(name)):
+                try:
+                    os.kill(sup, signal.SIGTERM)       # the supervisor stops qemu and removes the folder itself
+                except OSError:
+                    pass
+                end = time.time() + 20
+                while time.time() < end and os.path.isdir(path) and _pid_is(sup, dir_name(name)):
+                    time.sleep(0.2)
+                if _pid_is(sup, dir_name(name)):
+                    try:
+                        os.kill(sup, signal.SIGKILL)
+                    except OSError:
+                        pass
+            # Only now, with the supervisor gone, is qemu.pid final: qemu may have been started late in the grace window.
+            # Kill only a qemu that holds this VM's files open: a stale qemu.pid whose pid was reused by another
+            # VM's qemu must not be killed (qemu gets its disk as a passed fd, so its cmdline need not name the folder).
+            qpids = _qemu_pids_in(path)
+            for qpid in qpids:
+                if qpid and _comm_is_qemu(qpid):
+                    try:
+                        os.killpg(qpid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            os.kill(qpid, signal.SIGKILL)
+                        except OSError:
+                            pass
+        finally:
+            if os.path.isdir(path):
+                ci.remove_made_dir(path, dfd)          # closes dfd
+            else:
+                os.close(dfd)
+
+
+def _qemu_pids_in(path):
+    """Pids of qemu processes that hold a file inside the VM folder `path` open (qemu opens disk.qcow2 and serial.log)."""
+    out, prefix = [], os.path.realpath(path) + os.sep
+    try:
+        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        if not _comm_is_qemu(pid):
+            continue
+        try:
+            for fd in os.listdir("/proc/%d/fd" % pid):
+                try:
+                    if os.readlink("/proc/%d/fd/%s" % (pid, fd)).startswith(prefix):
+                        out.append(pid)
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return out
+
+
+def _comm_is_qemu(pid):
+    try:
+        with open("/proc/%d/comm" % pid) as f:
+            return f.read().strip().startswith("qemu-system")
+    except OSError:
+        return False
+
+
+# -------------------------------------------------------------------------------------------------- supervisor
+def newest_image(cfg):
+    """-> ImageHandle of the newest base image that passes the sha256 check."""
+    dfd = ci.open_img_dir(cfg, create=False)
+    try:
+        for _, name, meta in ci._images_at(cfg, dfd):
+            try:
+                return ci.verify_image(dfd, name, meta)
+            except ci.ImageError:
+                continue
+    finally:
+        os.close(dfd)
+    raise RuntimeError("no verified base image")
+
+
+def supervise(name, st, payload, host=None, sleep=time.sleep, clock=time.time):
+    """Boot the VM of folder `name` and own it until it ends; always removes the folder. Returns the end state."""
+    cfg = st.ci_cfg()
+    host = host or ci.Host(cfg)
+    path = os.path.join(st.tmp, name)
+    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    meta = json.loads(_read_at(dfd, META))
+    _write_at(dfd, SUP_PID, str(os.getpid()))
+    aborted = []
+    signal.signal(signal.SIGTERM, lambda *_: aborted.append(1))
+    signal.signal(signal.SIGINT, lambda *_: aborted.append(1))
+    image, fds, proc, state = None, [], None, "failed"
+    t0 = clock()
+    try:
+        image = newest_image(cfg)
+        ids = host.ids() if host.root else None
+        disk, seed = os.path.join(path, "disk.qcow2"), os.path.join(path, "seed.iso")
+        r = host.run(["qemu-img", "create", "-q", "-f", "qcow2", "-u", "-F", "qcow2", "-b", "/dev/fdset/%d" % ci.FDSET["base"],
+                      disk, str(cfg.vm_disk_gb << 30)], timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("qemu-img failed: " + ci.scrub(r.stderr[-200:]))
+        ci.write_seed_dir(dfd, "seed", ci.seed_files(payload["jit"], name, payload.get("repo", "")))
+        host.build_iso(os.path.join(path, "seed"), seed)
+        payload["jit"] = None
+        ci._rm_at(dfd, "seed")
+        fds = [ci._open_for_qemu(disk, write=True), ci._open_for_qemu(seed), ci._open_serial(os.path.join(path, "serial.log"))]
+        vmfds = {"base": image.fd, "disk": fds[0], "seed": fds[1], "serial": fds[2]}
+        cmd = ci.qemu_cmd(cfg, vmfds, ids, kvm_gid=host.kvm_gid())
+        proc = host.popen(cmd, os.path.join(path, "qemu.err"), pass_fds=list(vmfds.values()))
+        ci._close_all(fds)
+        fds = []
+        _write_at(dfd, QEMU_PID, str(proc.pid))
+        _write_at(dfd, STATE, json.dumps({"state": "running"}))
+        print(json.dumps({"event": "vm_started", "vm": name, "cpus": cfg.vm_cpus, "mem_gb": cfg.vm_mem_gb}), flush=True)
+        deadline = clock() + st.max_lifetime_min * 60
+        allow = int(meta.get("allow", 0))
+        why = None
+        while proc.poll() is None:
+            if aborted:
+                why = "stopped on request"
+            elif clock() >= deadline:
+                why = "max lifetime (%d min) reached" % st.max_lifetime_min
+            elif sum(host.used_bytes(os.path.join(path, f)) for f in ci.VmRun.FILES) > allow > 0:
+                why = "the VM outgrew its disk allowance"
+            elif host.used_bytes(os.path.join(path, "serial.log")) > ci.SERIAL_CAP:
+                why = "serial output cap exceeded"
+            elif host.free_bytes(st.tmp) < ci.TMPFS_FLOOR:
+                why = "%s is full" % st.tmp
+            if why:
+                break
+            sleep(1.0)
+        state = "stopped" if why else ("done" if proc.poll() == 0 else "failed")
+        if why:
+            _kill(proc)
+        print(json.dumps({"event": "vm_end", "vm": name, "state": state, "seconds": round(clock() - t0, 1),
+                          "reason": ci.scrub(why or "", 120)}), flush=True)
+    except BaseException as e:
+        try:
+            _write_at(dfd, STATE, json.dumps({"state": "failed", "msg": ci.scrub("%s: %s" % (type(e).__name__, e), 300)}))
+        except OSError:
+            pass
+        print(json.dumps({"event": "vm_error", "vm": name, "error": ci.scrub(type(e).__name__ + ": " + str(e), 200)}), flush=True)
+        if proc is not None:
+            _kill(proc)
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            raise
+    finally:
+        ci._close_all(fds)
+        if image is not None:
+            image.close()
+        time.sleep(0.1)
+        ci.remove_made_dir(path, dfd)
+    return state
+
+
+def _kill(proc):
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        end = time.time() + wait
+        while time.time() < end:
+            if proc.poll() is not None:
+                return
+            time.sleep(0.05)
+
+
+# --------------------------------------------------------------------------------------------------------- main
+def main(argv=None, env=None, stdin=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = dict(os.environ) if env is None else env
+    os.environ.setdefault("PATH", DEFAULT_PATH)
+    try:
+        st = Settings.load(env.get("GARM_PROVIDER_CONFIG_FILE", ""))
+        if not st.allowed_repos:
+            raise ProviderError("allowed_repos is empty: set it to the repositories this provider may serve (owner/name); "
+                                "an empty list would refuse every repository")
+        if argv and argv[0] == "--supervise":
+            payload = json.loads((stdin or sys.stdin).read() or "{}")
+            supervise(argv[1], st, payload)
+            return 0
+        command = env.get("GARM_COMMAND", "")
+        if not command:
+            raise ProviderError("GARM_COMMAND is not set")
+        raw = ""
+        if command == "CreateInstance":
+            raw = (stdin or sys.stdin).read()
+        p = Provider(env, st, RealBackend(st), Http(st.http_timeout_s), raw)
+        out = p.run(command)
+        if out:
+            sys.stdout.write(out + "\n")
+        return 0
+    except ProviderError as e:
+        print("garm-provider-qemu: %s" % ci.scrub(e, 400), file=sys.stderr)
+        return e.code
+    except Exception as e:
+        print("garm-provider-qemu: %s: %s" % (type(e).__name__, ci.scrub(e, 400)), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

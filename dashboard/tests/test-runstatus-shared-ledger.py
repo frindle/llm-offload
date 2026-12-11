@@ -73,7 +73,8 @@ def setup(m, live_jobs=()):
 
         def load(self):
             return {"jobs": list(live_jobs)}
-    m.q._Locked = lambda *a, **k: FakeLock()
+    m.q._Locked = type("_FakeLocked", (), {"__new__": lambda c, *a, **k: FakeLock(),
+                                             "read_only": staticmethod(lambda *a, **k: FakeLock().load())})
     m._auto_run_states = lambda: {}
     m._live_auto_runs = lambda: []
     return root, ld, hd, so_path

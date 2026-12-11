@@ -163,8 +163,8 @@ def t_digest():
     s1, t1 = ED.notify_text(rec(extra=ex))
     chk("subject unchanged without needs_you", s0 == s1 == "Unraid Mon Nov 16: nothing needs you", (s0, s1))
     chk("no extra: nothing needs you, no app named", t0.startswith("Nothing needs you.") and "Resell" not in t0, t0)
-    chk("routine lines are only counted, in the count line", "3 orders synced" not in t1
-        and "1 routine line from Resell." in t1 and t1.index("Not for you") < t1.index("Full digest"), t1)
+    chk("routine lines are listed under the app's title, before the count line", "\nResell\n\n* 3 orders synced\n" in t1
+        and "routine line" not in t1 and t1.index("3 orders synced") < t1.index("Not for you") < t1.index("Full digest"), t1)
     exn = [dict(ex[0], needs_you=True)]
     s2, t2 = ED.notify_text(rec(extra=exn))
     chk("needs_you in the subject", s2 == "Unraid Mon Nov 16: 1 thing needs you: Resell", s2)

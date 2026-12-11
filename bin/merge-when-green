@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """merge-when-green: squash-merge one reviewed PR once every check on it passes.
 
-usage: merge-when-green OWNER/REPO PR FULL_SHA [--timeout-min N] [--interval S] [--dry-run]
+usage: merge-when-green OWNER/REPO PR FULL_SHA [--timeout-min N] [--interval S] [--dry-run] [--then CMD]
 
 The SHA is the commit that was reviewed. The merge is pinned to it with
 --match-head-commit, and the helper gives up without merging when:
@@ -12,6 +12,7 @@ The SHA is the commit that was reviewed. The merge is pinned to it with
   - no checks appear within --no-checks-min, or the timeout passes: exit 6
 It never deletes the branch, never uses --admin or --auto, and never
 changes repo settings. Exit 0 = merged (or already merged).
+--then CMD (shell string) runs once after a successful merge (incl. already merged); its failure only prints a warning.
 """
 import argparse
 import json
@@ -122,6 +123,20 @@ def run(repo, pr, sha, timeout_s, interval_s, no_checks_s, dry_run,
         sleep(interval_s)
 
 
+def run_then(cmd, runner=subprocess.run, say=print):
+    """Run the --then command once; never raises and never changes the caller's exit code."""
+    try:
+        p = runner(cmd, shell=True, capture_output=True, text=True, timeout=1800)
+    except Exception as e:  # noqa: BLE001 - a failing hook must not fail the merge
+        say("warning: --then could not run (%s)" % type(e).__name__)
+        return
+    text = ((p.stdout or "") + (p.stderr or "")).rstrip()
+    if text:
+        say(text)
+    if p.returncode != 0:
+        say("warning: --then command exited rc=%s" % p.returncode)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Squash-merge a reviewed PR once all its checks pass.")
     ap.add_argument("repo")
@@ -131,13 +146,17 @@ def main(argv=None):
     ap.add_argument("--interval", type=float, default=60)
     ap.add_argument("--no-checks-min", type=float, default=15)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--then", metavar="CMD", help="shell command to run once after a successful merge")
     a = ap.parse_args(argv)
     if not re.fullmatch(r"[0-9a-f]{40}", a.sha):
         ap.error("sha must be the full 40-character commit id")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", a.repo):
         ap.error("repo must be OWNER/NAME")
-    return run(a.repo, a.pr, a.sha, a.timeout_min * 60, max(a.interval, 10),
-               a.no_checks_min * 60, a.dry_run)
+    rc = run(a.repo, a.pr, a.sha, a.timeout_min * 60, max(a.interval, 10),
+             a.no_checks_min * 60, a.dry_run)
+    if rc == 0 and a.then and not a.dry_run:
+        run_then(a.then)
+    return rc
 
 
 if __name__ == "__main__":

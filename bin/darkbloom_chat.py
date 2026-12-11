@@ -387,6 +387,47 @@ def _post(base, wire, timeout, sleep=None, urlopen=None):
 RETRY_REPETITION_PENALTY = 1.2
 
 
+class TruncatedOutput(RuntimeError):
+    """The model's answer was cut off by max_tokens and the budget could not be raised
+    any further (or the raised budget was also exhausted). A RuntimeError subclass so
+    existing `except RuntimeError` callers keep working; callers that care can tell
+    truncation (more tokens needed) from every other failure."""
+
+
+_TRUNC_RE = re.compile(r"cut off by max_tokens", re.I)
+TRUNC_BUDGET_MULT = 4
+TRUNC_BUDGET_MAX = 32768
+TRUNC_IMAGE_CHARS = 12000     # conservative per-image allowance (~4000 prompt tokens at len/3)
+
+
+def is_truncation_422(code, body_text):
+    """True for a 422 whose body says the output was cut off by max_tokens before the
+    structured (response_format) answer was complete."""
+    return code == 422 and bool(_TRUNC_RE.search(str(body_text or "")))
+
+
+def truncation_ceiling(model, role, system, user):
+    """Largest max_tokens worth asking for: the profile's ctx minus a rough prompt-token
+    estimate (len(text)/3), never above max(TRUNC_BUDGET_MAX, 4 x the profile max_tokens)
+    (so a 32768-token profile on a 65k/131k-context model can really be raised)."""
+    try:
+        prof = _mp.get_profile(model, role)
+        ctx = int(prof.get("ctx") or 0)
+        pmax = int(prof.get("max_tokens") or 0)
+    except Exception:
+        ctx, pmax = 0, 0
+    if isinstance(user, list):    # content parts: count text characters, not parts
+        ulen = sum(len(str(p.get("text") or "")) for p in user
+                   if isinstance(p, dict) and p.get("type") == "text")
+        ulen += TRUNC_IMAGE_CHARS * sum(1 for p in user if isinstance(p, dict) and p.get("type") != "text")
+    else:
+        ulen = len(user or "")
+    est = (len(system or "") + ulen) // 3
+    top = max(TRUNC_BUDGET_MAX, TRUNC_BUDGET_MULT * pmax)
+    cap = top if ctx <= 0 else min(top, ctx - est)
+    return max(cap, 0)
+
+
 def chat(host, model, system, user, schema=None, temperature=None, max_tokens=None,
          think=None, timeout=900, role="review", schema_start=None, reasoning_effort=None):
     """Returns (content, finish_reason). Raises RuntimeError on HTTP/transport
@@ -434,6 +475,7 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
     if schema is not None and schema_start in ("relaxed", "none"):
         rungs = rungs[[r[0] for r in rungs].index(schema_start):]
     data, t0, used = None, time.time(), None
+    trunc_seen, trunc_budget = False, None
     for i, rung in enumerate(rungs):
         if rung is not None:
             name, sch, strict = rung
@@ -455,6 +497,9 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
             # retries are no-ops. The likeliest way output fails its own schema is
             # truncation: give the relaxed rung twice the token budget.
             body["max_tokens"] = int(max_tokens or 0) * 2
+        if trunc_seen:
+            # The previous rung was cut off by max_tokens: a real budget raise, not x2.
+            body["max_tokens"] = trunc_budget
         t0 = time.time()
         wire = {k: v for k, v in body.items() if k != "_json_contract"}
         try:
@@ -466,7 +511,27 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
                     STATS["schema_dropped"] += 1
             break
         except urllib.error.HTTPError as e:
-            msg = e.read().decode(errors="replace")[:200]
+            full = e.read().decode(errors="replace")
+            msg = full[:200]
+            if is_truncation_422(e.code, full):
+                import sys
+                if rung is not None:
+                    print(f"[darkbloom_chat] 422 on schema rung {rung[0]!r}: {msg}",
+                          file=sys.stderr, flush=True)
+                    STATS["schema_422"] += 1
+                STATS["truncated"] = STATS.get("truncated", 0) + 1
+                if rung is None or i >= len(rungs) - 1:
+                    raise TruncatedOutput(f"darkbloom HTTP {e.code}: {msg}") from None
+                ceiling = truncation_ceiling(model, role, system, user)
+                want = min(int(max_tokens or 0) * TRUNC_BUDGET_MULT, ceiling)
+                if trunc_seen or want <= int(body.get("max_tokens") or 0):
+                    # already raised once (or no room to raise): the ceiling is reached
+                    raise TruncatedOutput(f"darkbloom HTTP {e.code}: {msg} "
+                                          f"(budget {body.get('max_tokens')} is at the ceiling {ceiling})") from None
+                trunc_seen, trunc_budget = True, want
+                print(f"[darkbloom_chat] truncated at max_tokens={body.get('max_tokens')}; "
+                      f"next rung asks for {want} (ceiling {ceiling})", file=sys.stderr, flush=True)
+                continue
             if e.code == 422 and rung is not None and i < len(rungs) - 1:
                 import sys
                 print(f"[darkbloom_chat] 422 on schema rung {rung[0]!r}: {msg}",
@@ -511,6 +576,13 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
         # One retry at temperature>0 (a temp-0 resend is the identical sample) before
         # raising, so a single bad sample is not a failed call.
         err = _local_schema_error(content, schema)
+        if err and trunc_seen and choice.get("finish_reason") == "length":
+            # Cut off by max_tokens even after the raise: a resend at the same budget
+            # cannot help (and a temperature>0 retry would only burn another full
+            # generation). A "stop" finish is never truncation; a "length" finish with
+            # no 422 truncation seen keeps the repetition-penalty retry below.
+            raise TruncatedOutput("darkbloom: output cut off by max_tokens at "
+                                  f"{body.get('max_tokens')} and fails the schema ({err})")
         if err:
             STATS["schema_local_retry"] = STATS.get("schema_local_retry", 0) + 1
             wire = {k: v for k, v in body.items() if k != "_json_contract"}

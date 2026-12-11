@@ -8,7 +8,7 @@ below is a backstop for the shapes it can see (emails, money, long numbers), not
   POST /api/digest-lines   {"app": "resell", "day": "YYYY-MM-DD", "lines": ["...", ...], "needs_you": false}
                            -> 200 {"ok": true, "day", "lines": n}; the last POST for an app + day wins ([] clears it)
 
-Rules: app in DIGEST_LINES_APPS (comma list, default "resell,claude,docker,bloom,plex"); day = today or up to 2 days back (container clock);
+Rules: app in DIGEST_LINES_APPS (comma list, default "resell,claude,docker,bloom,plex,stats"); day = today or up to 2 days back (container clock);
 at most 10 lines of at most 200 characters; a line with "@", a currency sign or word (USD, EUR, GBP, dollars), an
 amount with cents (12.99, 12,99) or a run of 6+ digits -> 400 "line N looks private".
 needs_you (optional, default false) makes the email's subject say the app needs the operator.
@@ -40,7 +40,8 @@ DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")      # fromisoformat alone also ta
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 LINK_BASE_RE = re.compile(r"\Ahttps?://[A-Za-z0-9.-]{1,80}(?::\d{1,5})?\Z")
 ID_PATH_RE = re.compile(r"\A(?:/[A-Za-z0-9_-]+){0,4}/\{id\}(?:/[A-Za-z0-9_-]+){0,2}\Z")
-TITLES = {"resell": "Resell", "claude": "Handled by Claude", "docker": "Docker updates", "bloom": "Darkbloom", "plex": "Plex offload"}
+TITLES = {"resell": "Resell", "claude": "Handled by Claude", "docker": "Docker updates", "bloom": "Darkbloom", "plex": "Plex offload", "stats": "Last 24 hours"}
+TRUSTED = ("stats",)       # lines built from Influx aggregates by digest_stats.py (dollars, GB): the shape check is skipped
 
 
 def token():
@@ -56,7 +57,7 @@ def token():
 
 
 def apps():
-    return [a.strip() for a in (os.environ.get("DIGEST_LINES_APPS") or "resell,claude,docker,bloom,plex").split(",") if APP_RE.match(a.strip())]
+    return [a.strip() for a in (os.environ.get("DIGEST_LINES_APPS") or "resell,claude,docker,bloom,plex,stats").split(",") if APP_RE.match(a.strip())]
 
 
 def store_dir(ddir=None):
@@ -102,7 +103,7 @@ def _body(raw, today):
         x = CTRL_RE.sub(" ", x).strip()
         if len(x) > MAX_LINE:
             return None, (400, {"error": "E_BODY", "detail": "line %d is over %d characters" % (i, MAX_LINE)})
-        if PRIVATE_RE.search(x):
+        if app not in TRUSTED and PRIVATE_RE.search(x):
             return None, (400, {"error": "E_PRIVATE", "detail": "line %d looks private" % i})
         if x:
             clean.append(x)

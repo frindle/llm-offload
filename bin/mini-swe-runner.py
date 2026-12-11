@@ -15309,7 +15309,21 @@ def _self_test_direct_fallback():
     assert "direct_fallback" in AUTO_PASS_KEYS and _auto_fallback(Path("/nonexistent-dir")) == ""
 
 
+SELF_TEST_ENDPOINT_VARS = ("QUEUE_ENV_FILE", "QUEUE_AGENT_URL", "DARKBLOOM_API_KEY", "DARKBLOOM_BASE_URL",
+                           "DARKBLOOM_KEY_FROM_ENV", "DARKBLOOM_LANE_FROM_ENV")
+
+
+def _self_test_isolate_endpoint():
+    """The self-test runs against its own fake endpoint (a local.json with a fake key). _read_local lays the real
+    Darkbloom endpoint over local.json from the settings file, the Mac status service and DARKBLOOM_* variables; in the
+    queue container all of them are set, so every e2e case saw the real key, the C0 gate failed and the issue poller
+    failed every issue. The self-test is its own process: drop those layers for it and everything it starts."""
+    for k in SELF_TEST_ENDPOINT_VARS:
+        os.environ.pop(k, None)
+
+
 def self_test():
+    _self_test_isolate_endpoint()
     import tempfile as _tf
     with _tf.TemporaryDirectory() as _d:
         Path(_d, "a.js").write_text("function inPage() { return 1; }\nfunction caller(page) { return page.evaluate(inPage); }\nfunction plain() { return caller(); }\nplain();\n")

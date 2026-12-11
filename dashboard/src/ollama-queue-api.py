@@ -6018,8 +6018,7 @@ def _completed_jobs(limit=50):
     (_LIVE_QUEUE_STATUSES); a `done`/`failed`/etc. row flows through to its durable
     verdict like any reaped job, whether or not the daemon has pruned its live
     entry yet."""
-    with q._Locked() as lock:
-        state = lock.load()
+    state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
     live_status_by_id = {j["id"]: str(j.get("status") or "") for j in state["jobs"]}
     out = []
     for r in q._iter_job_results():
@@ -6178,8 +6177,7 @@ def _run_status_jobs(limit=100):
     # auto-author CONCERNS row whose feature already has a running/pending refine
     # stage is an intermediate that a human should NOT have to eyeball.
     try:
-        with q._Locked() as lock:
-            live_labels = _live_queue_labels(lock.load().get("jobs", []))
+        live_labels = _live_queue_labels(q._Locked.read_only().get("jobs", []))
     except Exception:
         live_labels = []
     _annotate_run_groups(rows, live_labels, auto_runs=_auto_run_states(), acted=acted)
@@ -8162,8 +8160,7 @@ def _bundle_views(state=None, runs_dir=None, chain_dir=None, log_dir=None,
     missing lib or unreadable file yields an empty payload, never a 500."""
     now = time.time() if now is None else now
     if state is None:
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
     try:
         bv, dp = _bundle_view_lib()
     except Exception:
@@ -8340,8 +8337,7 @@ def _finished_bundle_views(days=FINISHED_BUNDLE_DAYS, limit=FINISHED_BUNDLE_PAGE
            "stalled_actionable": 0, "stale_total": 0,
            "superseded": [], "superseded_total": 0}
     if state is None:
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
     try:
         bv, dp = _bundle_view_lib()
     except Exception:
@@ -9865,8 +9861,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # is a private read: token, or loopback without proxy headers.
         if not self._require_private_read_auth("/api/state"):
             return
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         self._json(state)
 
     def _results(self):
@@ -10222,8 +10217,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._text("not found", 404)
 
     def _build_jobs_payload(self):
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         # The rendered order follows the daemon's OWN focused bundle (read from the
         # same state we just loaded), so a bundle that is first stays first across
         # the gap where its next slice has not been enqueued yet.
@@ -10416,8 +10410,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
     def _livelog(self, job_id):
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         job = next((j for j in state["jobs"] if j["id"] == job_id), None)
         path = _livelog_path(job, job_id)
         if path is None:
@@ -10642,8 +10635,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         whole run dir instead (mini-finish's mirror); 404 when the job's run dir is not under the mini-work root."""
         if not self._require_private_read_auth("job result"):
             return
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         job = next((j for j in state["jobs"] if str(j.get("id")) == job_id), None)
         if job is None:
             # a finished row is pruned on the next tick: serve it from its never-pruned done.json (2026-11-15)
@@ -10832,9 +10824,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # failed with the real exit code, exactly like every manual `kill`
         # used all night. No direct state edit here, so there's no way for
         # this and the daemon's reap to race into an inconsistent state.
-        with q._Locked() as lock:
-            state = lock.load()
-            job = next((j for j in state["jobs"] if j["id"] == job_id), None)
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
+        job = next((j for j in state["jobs"] if j["id"] == job_id), None)
         if job is None:
             return self._text("job not found", 404)
         if job.get("status") != "running":
@@ -11213,7 +11204,8 @@ def _self_test():
                     return {"jobs": [{"id": "2livejob0002", "status": "running"}]}
 
             orig_locked = q._Locked
-            q._Locked = lambda *a, **k: FakeLock()
+            q._Locked = type("_FakeLocked", (), {"__new__": lambda c, *a, **k: FakeLock(),
+                                                     "read_only": staticmethod(lambda *a, **k: FakeLock().load())})
             try:
                 rows = _completed_jobs()
             finally:
@@ -11253,7 +11245,8 @@ def _self_test():
             ho.signoff_blocks_acting = (lambda jid, label:
                 "REQUIRES sign-off" if jid == "4signoffjob0" else None)
             orig_locked2 = q._Locked
-            q._Locked = lambda *a, **k: FakeLock()
+            q._Locked = type("_FakeLocked", (), {"__new__": lambda c, *a, **k: FakeLock(),
+                                                     "read_only": staticmethod(lambda *a, **k: FakeLock().load())})
             try:
                 runs = _run_status_jobs()
                 run_ids = {r["id"] for r in runs}

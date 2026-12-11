@@ -341,7 +341,9 @@ def noise_action(rules, container, line):
 #   lines the digest counts as errors or warnings, see level(): for a catch-all rule, so an INFO line that merely
 #   mentions "error", such as supervisord naming the error-digest program, does not match), after_noise true (lines
 #   the noise rules fold as routine or leave out do not match: for a catch-all rule, so a line already known to be
-#   harmless is not counted again under "for Claude").
+#   harmless is not counted again under "for Claude"), resolved_by "<regex>" (owner rules: when the daily run finds a
+#   line of the rule's container matching it after the item's last error, the item is listed as resolved, not as
+#   needing you; a Loki error keeps the item).
 # do "<one line>" (owner rules: what the operator should do, shown under the item in the daily message), cmd "<command>"
 # (shown under it, when one command is the next step), class security|disk|data|backup|deploy (a held item of the
 # class is still named in the mail, under "Since the day before"; see NEVER_HIDE).
@@ -373,6 +375,7 @@ def load_alerts(*paths):
                      "gap_min": float(r.get("gap_min", 10)), "hold": str(r.get("hold") or ""),
                      "names": r.get("names") is True, "counted_only": r.get("counted_only") is True,
                      "after_noise": r.get("after_noise") is True,
+                     "resolved_by": re.compile(r["resolved_by"], re.I) if r.get("resolved_by") else None,
                      "do": str(r.get("do") or "")[:200], "cmd": str(r.get("cmd") or "")[:200],
                      "class": str(r.get("class") or "")}
                 seen.add(key)
@@ -551,10 +554,11 @@ class Loki:
                 out[m["container"]] = m["image"]
         return out
 
-    def lines(self, container, start, end, cap=None):
-        """The container's error-ish lines in [start, end), oldest first: ([(ns, line)], capped)."""
+    def lines(self, container, start, end, cap=None, pattern=None):
+        """The container's error-ish lines (or those matching `pattern`) in [start, end), oldest first:
+        ([(ns, line)], capped)."""
         cap = cap or LINE_CAP
-        q = '{job="docker", container="%s"} |~ "%s"' % (_esc(container), _esc(LOGQL_ERR))
+        q = '{job="docker", container="%s"} |~ "%s"' % (_esc(container), _esc(pattern or LOGQL_ERR))
         got, lo, hi = [], int(start * 1e9), int(end * 1e9)
         while lo < hi and len(got) < cap:
             d = self.get("/loki/api/v1/query_range", query=q, start=str(lo), end=str(hi), limit=str(PAGE),
@@ -733,7 +737,28 @@ def build_day(loki, day, ddir, rules, say=print, arules=()):
         prev = alert_history(ddir, day)
         for it in rec["alerts"]["owner"] + rec["alerts"]["held"]:
             it["seen_days"] = prev.get(it["what"], 0)
+        rec["alerts"]["resolved"] = resolved_items(loki, rec["alerts"]["owner"], list(arules))
     return rec
+
+
+def resolved_items(loki, owner, arules, now=None):
+    """[what] of owner items whose rule has resolved_by and whose container logged a matching line after the item's
+    last error. Fail open: a Loki error keeps the item."""
+    out = []
+    for it in owner:
+        rx = next((a["resolved_by"] for a in arules if a["route"] == "owner" and a["what"] == it["what"]
+                   and a["resolved_by"]), None)
+        if not rx:
+            continue
+        try:
+            for c in it["containers"]:
+                rows = loki.lines(c, it["last_ns"] / 1e9 + 1e-6, now or time.time(), cap=200, pattern="(?i)" + rx.pattern)[0]
+                if any(rx.search(unglue(clean(line))) for _, line in rows):
+                    out.append(it["what"])
+                    break
+        except LokiError:
+            continue
+    return out
 
 
 def _before_midnight(loki, start, acc, arules, groups):
@@ -1051,6 +1076,9 @@ def digest_view(rec):
     for it in owner:
         key = "log:" + it["what"]
         seen.add(key)
+        if it["what"] in (al.get("resolved") or []):
+            since.append(("Resolved since", it["what"]))
+            continue
         tag = "ongoing" if key in prev else "again" if it.get("seen_days") else "new"    # vs the day before, then the week
         since_day = (prev.get(key) or {}).get("since") or day
         needs.append({"key": key, "src": "log", "title": it["what"], "tag": tag,
@@ -1062,6 +1090,7 @@ def digest_view(rec):
     for it in al.get("held") or []:
         cls = it.get("class") if it.get("class") in NEVER_HIDE else critical_class(it["what"] + " " + it.get("sample", ""))
         (held_show if cls else held_rest).append(it)
+    owner = [i for i in owner if i["what"] not in (al.get("resolved") or [])]
     owned = set(al.get("owner_sigs") or []) | {i.get("sample") for i in owner + (al.get("held") or [])}
     promoted = set()
     for c, info in sorted((rec.get("containers") or {}).items()):
@@ -1084,12 +1113,13 @@ def digest_view(rec):
                 still.append(dict(item, lines=[item["sample"]], since=p.get("since") or before.get("day") or day))
             else:
                 needs.append(dict(item, tag="new", since=day))
-    routine, posted = {}, set()
+    routine, posted = [], set()
     for e in rec.get("extra") or []:
         posted.add(e["app"])
         act, rest = _app_actions(e)
+        rest = [x for x in rest if x not in act]
         if rest:
-            routine[e["title"]] = len(rest)
+            routine.append({"title": e["title"], "lines": rest[:10], "app": e})
         if not act:
             continue
         key = "app:" + e["app"]
@@ -1131,10 +1161,25 @@ def digest_view(rec):
     since += [("Below its alert bar", "%s (%s; %s)" % (it["what"], _when(it), it["held"])) for it in held_show]
     cs = rec.get("containers") or {}
     new_kinds = [k for k in al.get("new_for_claude") or [] if k.get("id") not in promoted]
+    ck = _claude_kinds(al)
     rest = {"lines": sum(sc["count"] for i in cs.values() for sc in i["sigs"]), "containers": len(cs),
             "claude": len(al.get("claude") or []) + len(new_kinds) + (al.get("new_for_claude_more") or 0),
+            "cleared": len(set(before["claude"]) - set(ck)) if "claude" in before else None,
+            "since_wd": _wd(before.get("day")),
             "held": len(held_rest), "routine": routine}
     return {"day": day, "before": before.get("day"), "needs": needs, "still": still, "since": since, "rest": rest}
+
+
+def _claude_kinds(al):
+    """The day's Claude kinds as comparable keys: rule whats and new-kind ids."""
+    return sorted({"w:" + c["what"] for c in al.get("claude") or []} | {"n:" + k["id"] for k in al.get("new_for_claude") or []})
+
+
+def _wd(day):
+    try:
+        return dt.date.fromisoformat(day).strftime("%A")
+    except (TypeError, ValueError):
+        return ""
 
 
 def day_keys(rec):
@@ -1150,7 +1195,7 @@ def day_keys(rec):
         items[it["key"]] = {"title": it["title"], "norm": it.get("norm") or [], "since": it.get("since") or rec["day"]}
         if it.get("lines"):
             items[it["key"]]["first"] = _short(it["lines"][0], 160)
-    return {"day": rec["day"], "items": items}
+    return {"day": rec["day"], "items": items, "claude": _claude_kinds(rec["alerts"])}
 
 
 def _plural(n, one, many=None):
@@ -1159,12 +1204,11 @@ def _plural(n, one, many=None):
 
 def _rest_line(r):
     bits = ["%s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container"))]
-    if r["claude"]:
-        bits.append("%s for Claude" % _plural(r["claude"], "item"))
+    if r["claude"] or r.get("cleared"):
+        bits.append("Claude: %d open%s" % (r["claude"], ", %d cleared since %s" % (r["cleared"], r["since_wd"])
+                                           if r.get("cleared") is not None and r["since_wd"] else ""))
     if r["held"]:
         bits.append("%s below its alert bar" % _plural(r["held"], "item"))
-    if r["routine"]:
-        bits.append("%s from %s" % (_plural(sum(r["routine"].values()), "routine line"), " and ".join(r["routine"])))
     return "Not for you: " + "; ".join(bits) + "."
 
 
@@ -1243,6 +1287,8 @@ def notify_text(rec):
         t.append("")
     if v["since"]:
         t += ["Since the day before", ""] + ["* %s: %s" % (a, b) for a, b in v["since"]] + [""]
+    for ap in v["rest"]["routine"]:
+        t += [ap["title"], ""] + ["* %s" % _short(x, 200) for x in ap["lines"]] + [""]
     t.append(_rest_line(v["rest"]))
     t.append("Full digest: %s" % (SHOW_CMD % day))
     return subj, "\n".join(t) + "\n"
@@ -1378,6 +1424,11 @@ def notify_html(rec):
         o.append('<tr><td class="px i" style="padding:4px 30px 0;font-size:15px;line-height:1.5;color:%s">%s</td>'
                  '</tr>' % (_C["ink"], "".join('<div style="padding:5px 0"><b>%s:</b> %s</div>' % (_e(a), _e(b))
                                                for a, b in v["since"])))
+    for ap in v["rest"]["routine"]:
+        heading(ap["title"])
+        o.append('<tr><td class="px i" style="padding:4px 30px 0;font-size:15px;line-height:1.5;color:%s">%s</td>'
+                 '</tr>' % (_C["ink"], "".join('<div style="padding:3px 0">%s</div>' % _linked(_short(x, 200), ap["app"])
+                                               for x in ap["lines"])))
     o.append('<tr><td class="px" style="padding:26px 30px 26px"><div class="s r" style="border-top:1px solid %s;'
              'padding-top:12px;font-size:13px;line-height:1.5;color:%s">%s<br>Full digest: '
              '<span style="font-family:%s">%s</span></div></td></tr>' % (
@@ -1609,6 +1660,13 @@ def cmd_run(argv, days=None):
                 rec["playback"] = pb
         except Exception as e:  # noqa: BLE001 - the digest goes out without it
             rec["playback_error"] = type(e).__name__
+        try:    # the "Last 24 hours" lines must be stored before the read below, or they miss this email
+            import digest_stats
+            import digest_lines as _dl
+            digest_stats.run_once(day, log=lambda m: None,
+                                  handle=lambda *a, **k: _dl.handle(*a, ddir=ddir, **k))
+        except Exception:  # noqa: BLE001 - the digest goes out without them
+            pass
         try:
             import digest_lines
             ex = digest_lines.read_day(day, ddir)

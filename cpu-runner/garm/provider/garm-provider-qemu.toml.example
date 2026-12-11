@@ -1,0 +1,21 @@
+# Config of garm-provider-qemu (the [provider.external] config_file). Every key is optional; these are the pilot values.
+# Unknown keys are refused (typos fail loudly).
+
+tmp = "/run/ci"            # the sidecar's own tmpfs (mode 0700); NOT the old runner's tmpfs
+images = "/ci-images"      # base images share, mounted read-only
+state_dir = "/state"       # <state_dir>/ci/manifest.json: the old runner's manifest, mounted read-only
+log_file = "/var/lib/garm/provider-qemu.log"
+
+max_vms = @@MAX_VMS@@                # set by deploy-pilot.sh from MAX_VMS (also the scale set's max-runners). Hard cap on live GARM VMs in this sidecar (counts every GARM folder). Raise together with the tmpfs size.
+vm_cpus = 8
+vm_mem_gb = 16
+vm_disk_gb = 20            # guest disk (qcow2 overlay on the tmpfs); one VM reserves this + 256 MiB slack
+vm_disk_reserve_gb = 0     # 0 = reserve the whole guest disk per VM (never overcommit); >0 = reserve less
+reserved_for_old_gb = 0    # GB of /run/ci kept free for something else (0: the sidecar's tmpfs is GARM's alone)
+max_lifetime_min = 360     # a VM still up after this is SIGKILLed, running job included: every workflow on garm-unraid must set timeout-minutes below it (CUTOVER.md)
+boot_wait_s = 90           # CreateInstance waits this long for qemu to be running
+http_timeout_s = 20
+
+allowed_repos = ["frindle/llm-offload"]   # the guest also enforces the repo; a second lock for the pilot
+allow_remote_urls = false  # metadata/callback URLs must be loopback (provider and GARM share a container)
+block_extra = @@BLOCK_EXTRA@@           # same value as the old runner's CPU_RUNNER_CI_BLOCK_EXTRA (extra destinations the VM may not reach)

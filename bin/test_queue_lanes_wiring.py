@@ -101,6 +101,31 @@ class Routes(unittest.TestCase):
             m._xl_forward = old
 
 
+class PromptNoSwap(unittest.TestCase):
+    def test_a_prompt_job_uses_a_loaded_model_and_never_swaps_one(self):
+        old = m.PROMPT_JOB_MODELS
+        pom = m.prompt_ollama_model
+        try:
+            m.PROMPT_JOB_MODELS = ()
+            self.assertEqual(pom("u", "own:1", 6144, loaded=[]), ("own:1", 6144))         # nothing loaded: load own
+            self.assertIsNone(pom("u", "own:1", 6144, loaded=[("other:2", 32768)]))      # another model: skip
+            self.assertEqual(pom("u", "own:1", 6144, loaded=[("Own:1", 32768)]), ("Own:1", 32768))  # as loaded
+            self.assertIsNone(pom("u", "own:1", 6144, loaded=[("own:1", 4096)]))         # loaded context too small
+            self.assertEqual(pom("u", "own:1", 6144, loaded=[("own:1", 0)]), ("own:1", 6144))       # old Ollama
+            m._OLLAMA_PS["http://192.0.2.9:11434"] = (time.time(), None)                  # /api/ps unreadable: skip
+            self.assertIsNone(pom("http://192.0.2.9:11434", "own:1", 6144))
+            self.assertEqual(m.prompt_db_model(loaded=["x:9"]), "x:9")                    # no list: any loaded model
+            m.PROMPT_JOB_MODELS = ("a:1", "b:2")
+            self.assertEqual(pom("u", "own:1", 6144, loaded=[("x:9", 8192), ("b:2", 8192)]), ("b:2", 8192))
+            self.assertIsNone(pom("u", "own:1", 6144, loaded=[("own:1", 8192)]))         # loaded but not proven
+            self.assertEqual(m.prompt_db_model(loaded=["x:9", "a:1"]), "a:1")
+            self.assertIsNone(m.prompt_db_model(loaded=["x:9"]))
+            self.assertIsNone(pom("u", "qwen3-vl:8b", 6144, loaded=[("a:1", 8192)]))  # image job: only its vision model
+            self.assertEqual(pom("u", "qwen3-vl:8b", 6144, loaded=[("qwen3-vl:8b", 8192)]), ("qwen3-vl:8b", 8192))
+        finally:
+            m.PROMPT_JOB_MODELS = old
+
+
 class Health(unittest.TestCase):
     def setUp(self):
         reset()
