@@ -65,14 +65,14 @@ def grab(html, name):
 
 def run(src):
     html = html_of(src)
-    names = ["jobWaitText", "driverActiveSlices", "sliceWaitInfo", "sliceChipInfo", "driverNote", "laneWaitText", "laneOfJob", "idleWaitText",
+    names = ["jobWaitText", "driverActiveSlices", "sliceWaitInfo", "sliceChipInfo", "driverNote", "laneWaitText", "laneOfJob", "laneLabel", "nowLanes", "idleWaitText",
              "cpuQueueRows", "cpuQueueCounts", "laneNowRows", "autoRunHtml", "laneNowHtml", "escapeHtml", "formatElapsed"]
     parts = {n: grab(html, n) for n in names}
     for n, p in parts.items():
         check(f"{n} present", bool(p), True)
     if not all(parts.values()):
         return
-    lanes = re.search(r"^const NOW_LANES = .*$", html, re.M).group(0)
+    lanes = re.search(r"^const NOW_LANES = .*$", html, re.M).group(0) + "\n" + re.search(r"^const LANE_LABELS = .*$", html, re.M).group(0)
     prelude = ("let queueWait = null; globalThis.window = {cpuLaneData: null, cpuLaneRunning: [], cpuLaneLocal: []};\n"
                + lanes + "\n" + "\n".join(parts.values()))
     pend = {"id": "6e6944f9ab84", "status": "pending", "lane": "studio-db", "label": "auto-author-x-s1",

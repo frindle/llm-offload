@@ -78,7 +78,9 @@ def env(tmp_path, monkeypatch):
     q._DB_TRANS.update(down=None, hold=None)
     _kill_probes()
     q._PATH_VERDICT.clear()
+    q._PATH_WANTED.clear()
     q._PATH_PRIME.update(at=None, locked=None, open_logged=None)
+    monkeypatch.setattr(q, "PATH_ACCESS_GATE", True)     # these tests run on Linux, where it defaults off
     q._PATH_ALERTED.clear()
     alerts = []
     monkeypatch.setattr(q, "_control_alert", lambda key, msg, now=None, idx=None, tag=None:
@@ -333,7 +335,7 @@ def test_the_primes_run_before_the_lock_and_the_gate_before_any_path_use():
     a, b, r = (SRC.rindex(s, 0, lock) for s in ("prime_darkbloom_view()", "prime_path_access()",
                                                 "prime_darkbloom_ready()"))
     assert lock - 1500 < a < b < r < lock
-    gate = SRC.index("_paw = path_access_wait(job, time.time())")
+    gate = SRC.index("_paw = path_access_wait(job, time.time(), want=True)")
     assert gate < SRC.index("revalidate_at_pop(job)", gate) and gate < SRC.index('tree_lock_try(job["cwd"])', gate)
     assert SRC.index("_dbw = darkbloom_launch_wait(_dbm, time.time())") < gate
     assert lock < SRC.index("_pbl = path_blocked_list()", lock) < gate
@@ -726,3 +728,85 @@ def test_deadman_lets_a_sandbox_hold_or_a_locked_screen_run_long():
     assert deadman("infra-path-access", 6 * 60 + 1) == {}
     assert "stalled:infra-path-access" in deadman("infra-path-access", 12 * 60 + 1)
     assert "stalled:lane-busy" in deadman("lane-busy", 16)
+
+
+def _gate_default(platform, env):
+    """The PATH_ACCESS_GATE assignment from the source, evaluated for a given platform and environment."""
+    import re
+    line = re.search(r"^PATH_ACCESS_GATE = .*$", (HERE / "ollama-queue.py").read_text(), re.M).group(0)
+    ns = {"os": SimpleNamespace(environ=env), "sys": SimpleNamespace(platform=platform)}
+    exec(line, ns)
+    return ns["PATH_ACCESS_GATE"]
+
+
+def test_the_gate_is_on_by_default_only_on_macos():
+    """2026-12-10: in the Linux queue container (no TCC) the gate only held launches."""
+    assert _gate_default("darwin", {}) is True
+    assert _gate_default("linux", {}) is False
+    assert _gate_default("linux", {"PATH_ACCESS_GATE": "1"}) is True, "1 forces it on"
+    assert _gate_default("darwin", {"PATH_ACCESS_GATE": "0"}) is False, "0 is the kill switch"
+    assert _gate_default("linux", {"PATH_ACCESS_GATE": ""}) is False, "an empty value (compose ${VAR} unset) is unset"
+    assert _gate_default("darwin", {"PATH_ACCESS_GATE": " "}) is True
+
+
+def test_a_job_the_launch_loop_chose_is_probed_first_in_a_long_queue(env, monkeypatch):
+    """2026-12-10: 4,200 probe keys, more than one TTL of probing reaches; the probes always started at the
+    top of the list, so the jobs at its end (Ingen's whole reserved batch) never got a verdict. A job the
+    launch loop chose and held on this gate is probed first at the next prime."""
+    monkeypatch.setattr(q, "PATH_PROBE_SRC", HANG_SRC)
+    monkeypatch.setattr(q, "PATH_PROBE_WAIT_S", 0.3)
+    monkeypatch.setattr(q, "PATH_PROBE_MAX_INFLIGHT", 1)
+    jobs = []
+    for i in range(4):
+        d = env.tmp / f"w{i}"
+        d.mkdir()
+        jobs.append({"id": f"j{i}", "status": "pending", "cwd": str(d)})
+    key = lambda i: ("path", jobs[i]["cwd"])
+    t0 = 1_793_690_000.0
+    q.prime_path_access(t0, jobs=jobs, locked=False)
+    assert set(q._PATH_PROBES) == {key(0)}, "top of the list first, up to the in-flight cap"
+    n = q.path_access_wait(jobs[3], t0)
+    assert n["code"] == "infra-path-access" and not q._PATH_WANTED, "a per-tick recheck never marks a want"
+    n = q.path_access_wait(jobs[3], t0, want=True)
+    assert n["code"] == "infra-path-access" and key(3) in q._PATH_WANTED
+    (env.tmp / "w0.release").write_text("1")
+    _until_exits(key(0))
+    q.prime_path_access(t0 + 1, jobs=jobs, locked=False)
+    assert q._PATH_VERDICT[key(0)]["state"] == "ok"
+    assert set(q._PATH_PROBES) == {key(3)}, "the chosen job jumps the rest of the list"
+    (env.tmp / "w3.release").write_text("1")
+    _until_exits(key(3))
+    q.prime_path_access(t0 + 2, jobs=jobs, locked=False)
+    assert q.path_access_wait(jobs[3], t0 + 2) is None, "it launches at the next tick"
+    q.prime_path_access(t0 + 3, jobs=jobs[:3], locked=False)
+    assert key(3) not in q._PATH_WANTED, "a job that left drops its want"
+    q.path_access_wait(jobs[2], t0 + 3, want=True)
+    assert key(2) in q._PATH_WANTED
+    q.prime_path_access(t0 + 3 + q.PATH_WANTED_TTL_S + 1, jobs=jobs[:3], locked=False)
+    assert key(2) not in q._PATH_WANTED, "an old want expires"
+
+
+def test_with_nothing_wanted_the_longest_unprobed_path_goes_first(env, monkeypatch):
+    """2026-12-10 review: list order re-probed the top of a long queue every TTL and never reached its end.
+    Never-probed paths go first, then the oldest verdicts, wherever they sit in the list."""
+    monkeypatch.setattr(q, "PATH_PROBE_SRC", HANG_SRC)
+    monkeypatch.setattr(q, "PATH_PROBE_WAIT_S", 0.3)
+    monkeypatch.setattr(q, "PATH_PROBE_MAX_INFLIGHT", 1)
+    jobs = []
+    for i in range(3):
+        d = env.tmp / f"a{i}"
+        d.mkdir()
+        jobs.append({"id": f"a{i}", "status": "pending", "cwd": str(d)})
+    key = lambda i: ("path", jobs[i]["cwd"])
+    t0 = 1_793_690_000.0
+    stale = q.PATH_PROBE_OK_TTL_S
+    for i, age in ((0, stale + 100), (1, stale + 200), (2, stale + 900)):
+        q._PATH_VERDICT[key(i)] = {"state": "ok", "at": t0 - age, "locked": False}
+    q.prime_path_access(t0, jobs=jobs, locked=False)
+    assert set(q._PATH_PROBES) == {key(2)}, "the oldest verdict first, though it is last in the list"
+    (env.tmp / "a2.release").write_text("1")
+    _until_exits(key(2))
+    q.prime_path_access(t0 + 1, jobs=jobs, locked=False)
+    assert set(q._PATH_PROBES) == {key(1)}, "then the next oldest"
+    (env.tmp / "a1.release").write_text("1")
+    _until_exits(key(1))

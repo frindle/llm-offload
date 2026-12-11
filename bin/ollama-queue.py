@@ -14878,7 +14878,12 @@ def cmd_results(args):
 # PATH_PROBE_WAIT_S, never duplicated while one hangs), and the launch loop holds a job whose paths are
 # held or not yet proven readable (INFRA WAIT infra-path-access) instead of launching it into the
 # freeze. The daemon itself touches none of a job's paths before that verdict.
-PATH_ACCESS_GATE = os.environ.get("PATH_ACCESS_GATE", "1").strip() != "0"   # kill switch
+# The hold it guards against is macOS TCC (a locked screen holds ~/Desktop and removable volumes), so it is
+# ON by default only on macOS. Linux (the queue container) has no TCC, and there the gate only cost launches:
+# 2026-12-10, 2,100 pending jobs = 4,200 probe keys, more than the prime refreshes inside the 300 s TTL, so jobs
+# near the end of the list (a whole Mac's reserved batch) never got a fresh verdict and never launched.
+# PATH_ACCESS_GATE=1 forces it on, 0 off (the kill switch).
+PATH_ACCESS_GATE = ((os.environ.get("PATH_ACCESS_GATE") or "").strip() or ("1" if sys.platform == "darwin" else "0")) != "0"
 PATH_PROBE_WAIT_S = 1.5          # per tick, prime waits at most this long for the probes it starts
 PATH_PROBE_BLOCKED_S = 5.0       # a probe silent this long is held by the kernel: blocked
 PATH_PROBE_OK_TTL_S = 300.0      # a readable verdict lasts this long, unless the screen locked since
@@ -14956,6 +14961,8 @@ except Exception as e:
 _PATH_PROBES = {}        # (mode, path) -> live probe {"proc", "out", "started", "locked"[, "killed"]}
 _PATH_VERDICT = {}       # (mode, path) -> {"state", "at", "locked", "since", "held", "detail", "via"}
 _PATH_PRIME = {"at": None, "locked": None, "open_logged": None}
+_PATH_WANTED = {}        # (mode, path) -> when the launch loop last chose a job that waited on it (probed first)
+PATH_WANTED_TTL_S = 120.0
 _PATH_ALERTED = {}       # held path -> when its INFRA row was written
 
 
@@ -15152,9 +15159,15 @@ def prime_path_access(now=None, jobs=None, locked=None):
                          if p.get("killed") is None and now - p["started"] < PATH_PROBE_BLOCKED_S)
             return flying < PATH_PROBE_MAX_INFLIGHT and len(_PATH_PROBES) < PATH_PROBE_MAX_PROCS
 
-        # paths outside the protected folders first: their answers come back while the rest may hang
+        for k in [k for k, t in _PATH_WANTED.items() if k not in keys or not (0 <= now - t <= PATH_WANTED_TTL_S)]:
+            _PATH_WANTED.pop(k, None)
+        # the paths of jobs the launch loop chose for a free lane (and held on this gate) first; then paths outside
+        # the protected folders, whose answers come back while the rest may hang; within each, the never-probed
+        # and then the longest-unprobed first (not list order), so a queue bigger than one TTL of probing
+        # reaches still cycles through every job instead of re-probing its top
         todo = sorted((k for k in keys if k not in _PATH_PROBES and not _stands(k)),
-                      key=lambda k: _path_root(k[1]) is not None)
+                      key=lambda k: (k not in _PATH_WANTED, _path_root(k[1]) is not None,
+                                     float((_PATH_VERDICT.get(k) or {}).get("at") or 0)))
         deadline = time.monotonic() + PATH_PROBE_WAIT_S
         while todo and time.monotonic() < deadline:
             batch = []
@@ -15194,9 +15207,12 @@ def prime_path_access(now=None, jobs=None, locked=None):
         return {}
 
 
-def path_access_wait(job, now=None):
+def path_access_wait(job, now=None, want=False):
     """The INFRA WAIT note (code infra-path-access) for a job a fresh process cannot open the files of
     yet (blocked), or whose paths no probe has answered for (pending); None = it may launch.
+    want=True only from the launch loop (the job was chosen for a free lane): its unanswered paths are
+    probed first at the next prime. The per-tick rechecks never mark, or every row that once waited
+    here would stay wanted and the wanted tier would grow back into the whole queue.
     Cache-only: the launch loop holds the state lock. Fails OPEN when the gate is off or the last prime
     is older than PATH_PRIME_STALE_S (a broken prime never holds the queue)."""
     if not PATH_ACCESS_GATE:
@@ -15232,6 +15248,10 @@ def path_access_wait(job, now=None):
             f"INFRA WAIT: a new process cannot open {h} since {when} -- {why}",
             {"kind": "infra", "detail": f"path held: {h}", "path": h, "since": since,
              "screen_locked": locked})
+    if pending is not None and want:
+        for k in job_access_probes(job):
+            if not _path_verdict_fresh(_PATH_VERDICT.get(k), now, locked):
+                _PATH_WANTED[k] = now        # the next prime probes these first
     if pending is not None:
         return wait_note(
             "infra-path-access", "infra: checking that a new process can open its files",
@@ -19464,7 +19484,7 @@ def cmd_run(args):
                 # PATH-ACCESS GATE (2026-11-02): a job whose files a new process cannot open yet (macOS holds
                 # ~/Desktop while the screen is locked) waits here rather than freezing at its first git
                 # call; nothing below touches its paths before this verdict (cache-only under the lock).
-                _paw = path_access_wait(job, time.time())
+                _paw = path_access_wait(job, time.time(), want=True)
                 if _paw is not None:
                     _job_wait[job["id"]] = _paw
                     continue

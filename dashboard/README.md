@@ -22,7 +22,7 @@ checkout** on the Mac, not from Docker:
 | `src/dashboard_chat.py` | `/chat` + `/api/chat/*` |
 | `src/runstatus_retention.py` | run-status retention predicate (also used by `qctl runs-clear` via HTTP) |
 | `chat/chat.html` | chat front end (served from `~/.ollama-dispatch/chat/chat.html`, a symlink to this file) |
-| `tests/test-*.py` | dashboard tests (`test-bundle-history`, `test-dashboard-b`, `test-dashboard-chat`, `test-dashboard-layout`, `test-dashboard-slice-child-indent`, `test-runstatus-retention-api`) |
+| `tests/test-*.py` | dashboard tests (`test-bundle-history`, `test-dashboard-b`, `test-dashboard-chat`, `test-dashboard-ci-panel`, `test-dashboard-layout`, `test-dashboard-slice-child-indent`, `test-runstatus-retention-api`) |
 
 The shared **pipeline** (`ollama-queue.py`, `handoff-emit.py`, `dispatch_progress.py`,
 worker, gates, preflight) stays in `~/bin` and is **not** part of this repo's runtime;
@@ -50,7 +50,7 @@ replaces the file instead of writing through would break the symlink).
 override with `DASHBOARD_SRC` / `OLLAMA_PIPELINE_BIN`):
 
 ```bash
-for t in tests/test-bundle-history.py tests/test-dashboard-b.py tests/test-dashboard-chat.py tests/test-dashboard-layout.py \
+for t in tests/test-bundle-history.py tests/test-dashboard-b.py tests/test-dashboard-chat.py tests/test-dashboard-ci-panel.py tests/test-dashboard-layout.py \
          tests/test-dashboard-slice-child-indent.py tests/test-runstatus-retention-api.py; do
   python3 "$t" || echo "FAIL $t"; done
 python3 tests/test-runstatus-retention-api.py --revert-check

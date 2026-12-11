@@ -380,8 +380,13 @@ CREATE INDEX IF NOT EXISTS ci_runs_updated ON ci_runs(updated);
 CI_STATES = ("queued", "booting", "running", "done", "refused", "failed", "timeout")
 CI_KEEP = 500                  # rows kept (the newest by update time); older ones are deleted on each report
 CI_FEED = 20                   # rows in the dashboard feed
+CI_RECENT_MAX = 20             # rows in ci_recent
+CI_ACTIVE_MAX = 200            # rows in ci_active
+CI_ACTIVE_S = 7200             # a queued / running row not updated for this long is a ghost: left out of ci_active, counted as stale
+CI_STALE_MAX_S = 86400           # a ghost older than this is no longer counted as stale
+CI_LABEL_MAX = 100             # branch / workflow / job name
 CI_REASON_MAX = 4000
-_CI_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
+_CI_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$")
 # Anything token-shaped is cut from a stored reason (the runner cuts it first; this is the second layer).
 _CI_SECRET_RE = re.compile(
     r"(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]*)?"
@@ -393,6 +398,11 @@ _CI_SECRET_RE = re.compile(
 def ci_clean_reason(text):
     t = _CI_SECRET_RE.sub("[cut]", str(text or ""))
     return t[:CI_REASON_MAX]
+
+
+def ci_clean_label(text):
+    """A branch, workflow or job name: the same token scrub as a reason, then at most CI_LABEL_MAX characters."""
+    return _CI_SECRET_RE.sub("[cut]", text if isinstance(text, str) else "").strip()[:CI_LABEL_MAX]
 
 
 # IP addresses (with an optional prefix length) in what the unauthenticated feed shows: an nft or qemu error can echo the
@@ -542,6 +552,20 @@ class Store:
                         c.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (col, typ))
                     except sqlite3.OperationalError:
                         pass
+            # CI feed labels (an older store has none: those rows read "")
+            cols = {r[1] for r in c.execute("PRAGMA table_info(ci_runs)")}
+            for col in ("branch", "workflow", "job"):
+                if col not in cols:
+                    try:
+                        c.execute("ALTER TABLE ci_runs ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
+                    except sqlite3.OperationalError:
+                        pass
+            # first_seen: when the row was first reported (set on insert only); an older row falls back to updated
+            if "first_seen" not in cols:
+                try:
+                    c.execute("ALTER TABLE ci_runs ADD COLUMN first_seen REAL")
+                except sqlite3.OperationalError:
+                    pass
 
     # one short-lived autocommit connection per operation: safe across threads and
     # across processes (the queue daemon reads the same file).
@@ -1161,9 +1185,12 @@ class Store:
                         pass
                 runners.append(ent)
         waiting = self.outstanding_by_bundle()
+        ci_active, ci_vms = self.ci_active(public=True)
         return {"enabled": True, "counts": counts, "queue_depth": counts.get("pending", 0),
                 "running": running, "pending": pending, "recent": done, "runners": runners,
                 "local_stages_active": local_active, "ci": self.ci_rows(public=True),
+                "ci_recent": self.ci_recent(public=True),
+                "ci_active": ci_active, "ci_vms": ci_vms,
                 "bundles_waiting": {k: len(v) for k, v in waiting.items()},
                 "model_hold": {"held": held, "cause": cause or None}}
 
@@ -1197,26 +1224,76 @@ class Store:
             else:
                 return False, "%s: a non-negative number" % k
         reason = ci_clean_reason(b.get("reason"))
+        labels = [ci_clean_label(b.get(k)) for k in ("branch", "workflow", "job")]
         now = self.clock()
         with self.lock, self._conn() as c:
-            c.execute("INSERT INTO ci_runs(repo,run_id,job_id,state,started,ended,vm_seconds,reason,runner_id,updated) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repo,job_id) DO UPDATE SET run_id=excluded.run_id, "
+            c.execute("INSERT INTO ci_runs(repo,run_id,job_id,state,started,ended,vm_seconds,reason,runner_id,updated,branch,workflow,job,first_seen) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repo,job_id) DO UPDATE SET run_id=excluded.run_id, "
                       "state=excluded.state, started=COALESCE(excluded.started, started), ended=excluded.ended, "
                       "vm_seconds=excluded.vm_seconds, reason=excluded.reason, runner_id=excluded.runner_id, "
-                      "updated=excluded.updated",
+                      "updated=excluded.updated, "
+                      "branch=CASE WHEN excluded.branch<>'' THEN excluded.branch ELSE branch END, "
+                      "workflow=CASE WHEN excluded.workflow<>'' THEN excluded.workflow ELSE workflow END, "
+                      "job=CASE WHEN excluded.job<>'' THEN excluded.job ELSE job END",
                       (repo, ids["run_id"], ids["job_id"], b["state"], nums["started"], nums["ended"], nums["vm_seconds"],
-                       reason, str(runner_id or "")[:100], now))
+                       reason, str(runner_id or "")[:100], now, *labels, now))
             c.execute("DELETE FROM ci_runs WHERE seq NOT IN (SELECT seq FROM ci_runs ORDER BY updated DESC, seq DESC LIMIT ?)",
                       (CI_KEEP,))
         return True, ""
 
+    @staticmethod
+    def _ci_row(r, public):
+        def lab(x):
+            x = x or ""
+            return _CI_V4_RUN_RE.sub(_ci_v4, _ci_v6_sub(x)) if public else x
+        return dict(repo=r["repo"], run_id=r["run_id"], job_id=r["job_id"], state=r["state"], started=r["started"],
+                    ended=r["ended"], vm_seconds=r["vm_seconds"],
+                    reason=ci_reason_class(r["reason"]) if public else (r["reason"] or ""), runner=r["runner_id"],
+                    updated=r["updated"], first_seen=r["first_seen"] if r["first_seen"] is not None else r["updated"],
+                    branch=lab(r["branch"]), workflow=lab(r["workflow"]), job=lab(r["job"]))
+
     def ci_rows(self, limit=CI_FEED, public=False):
         with self._conn() as c:
             rows = c.execute("SELECT * FROM ci_runs ORDER BY updated DESC, seq DESC LIMIT ?", (int(limit),)).fetchall()
-        return [dict(repo=r["repo"], run_id=r["run_id"], job_id=r["job_id"], state=r["state"], started=r["started"],
-                     ended=r["ended"], vm_seconds=r["vm_seconds"],
-                     reason=ci_reason_class(r["reason"]) if public else (r["reason"] or ""), runner=r["runner_id"],
-                     updated=r["updated"]) for r in rows]
+        return [self._ci_row(r, public) for r in rows]
+
+    def ci_recent(self, public=False, limit=CI_RECENT_MAX):
+        """The newest finished rows (done, failed, timeout, refused), newest first, so Recent CI is not crowded out of
+        `ci` (newest by update) by re-posted queued / running rows during a backlog."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM ci_runs WHERE state IN ('done','failed','timeout','refused') "
+                             "ORDER BY updated DESC, seq DESC LIMIT ?", (int(limit),)).fetchall()
+        return [self._ci_row(r, public) for r in rows]
+
+    def ci_active(self, public=False):
+        """-> (rows, ci_vms): queued / running rows updated within CI_ACTIVE_S, oldest first_seen (updated when null) first, at most
+        CI_ACTIVE_MAX; and the VM numbers. Older queued / running rows are ghosts (see ci_report: the runner never
+        posts a final state for a job GitHub cancelled while it was queued) and only count as `stale`."""
+        now = self.clock()
+        cut = now - CI_ACTIVE_S
+        try:
+            tmo = float(self.runner_config().get("ci_job_timeout_min"))
+        except (TypeError, ValueError):
+            tmo = float(DEFAULT_RUNNER_CONFIG["ci_job_timeout_min"])
+        # a running / booting row is posted once and not again until the job ends (or by the runner's heartbeat): it is
+        # a ghost only after the job timeout plus 10 minutes
+        run_cut = now - max(CI_ACTIVE_S, tmo * 60 + 600)
+        floor = now - CI_STALE_MAX_S
+        live = ("(state='queued' AND updated>=:cut) OR (state IN ('running','booting') AND updated>=:rcut)")
+        old = ("updated>=:floor AND ((state='queued' AND updated<:cut) OR (state IN ('running','booting') AND updated<:rcut))")
+        prm = {"cut": cut, "rcut": run_cut, "floor": floor, "lim": CI_ACTIVE_MAX}
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM ci_runs WHERE " + live +
+                             " ORDER BY COALESCE(first_seen, updated) ASC, updated ASC, seq ASC LIMIT :lim", prm).fetchall()
+            stale = c.execute("SELECT COUNT(*) FROM ci_runs WHERE " + old, prm).fetchone()[0]
+        out = [self._ci_row(r, public) for r in rows]
+        queued = [r["first_seen"] for r in out if r["state"] == "queued"]
+        try:
+            mx = int(self.runner_config().get("ci_max_vms"))
+        except (TypeError, ValueError):
+            mx = DEFAULT_RUNNER_CONFIG["ci_max_vms"]
+        return out, {"max": mx, "running": sum(1 for r in out if r["state"] in ("running", "booting")), "queued": len(queued),
+                     "oldest_queued_s": round(max(0.0, now - min(queued)), 1) if queued else None, "stale": stale}
 
     def prune(self):
         now = self.clock()
