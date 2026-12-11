@@ -62,6 +62,16 @@ def fake_q(missing=(), boom=()):
 
 
 def main():
+    import tempfile
+    cfg = Path(tempfile.mkdtemp()) / "config.json"
+    cfg.write_text('{"owner": "example"}')
+    S.POLLER_CFG = cfg
+    gh_calls = []
+
+    class R:
+        stdout = '[{"number": 1}, {"number": 2}]'
+
+    S.GH = lambda argv, **kw: gh_calls.append(argv) or R()
     rows = S.parse_csv(csv_(["_field", "_value"], [("a", 1)]) + csv_(["x", "_value"], [("y", 2)]))
     rows = S.parse_csv(csv_(["_field", "_value"], [("a", 1)]) + csv_(["x", "_value"], [("y", 2)]))
     chk("parse_csv handles two tables with their own headers", [r["_value"] for r in rows] == ["1", "2"], rows)
@@ -74,9 +84,15 @@ def main():
             "Darkbloom Sandbox: 3 runs, $0.40",
             "Local AI queue: 41 jobs finished, 1.2M tokens generated",
             "Array free space: 25.0 TB of 60.0 TB",
-            "Plex peak streams at once: 2"]
+            "Fix lane: 2 issues the local models could not fix"]
     chk("all lines", lines == want, lines)
     chk("no log noise on success", logs == [], logs)
+    chk("fix lane asks GitHub for open local-failed issues of the poller's owner",
+        gh_calls and gh_calls[0][:4] == ["gh", "search", "issues", "--owner"] and "example" in gh_calls[0]
+        and "local-failed" in gh_calls[0], gh_calls)
+    R.stdout = "[]"
+    chk("no failed issues -> no fix lane line", not any(x.startswith("Fix lane") for x in S.build(fake_q(), logs.append)))
+    R.stdout = '[{"number": 1}, {"number": 2}]'
     lines = S.build(fake_q(missing=("media_sync", "local_llm_job")), logs.append)
     chk("missing measurements drop only their lines", len(lines) == 6 and not any("episodes" in x or "Local AI" in x for x in lines), lines)
     logs.clear()
@@ -84,7 +100,9 @@ def main():
     chk("an Influx error drops its lines, logs the type only, keeps the rest",
         len(lines) == 4 and logs == ["digest-stats: line_network failed (OSError)", "digest-stats: bloom failed (OSError)"]
         and not any("192.0.2" in x for x in logs), (lines, logs))
+    gh_ok, S.GH = S.GH, lambda *a, **k: (_ for _ in ()).throw(OSError("x"))
     chk("everything down -> []", S.build(lambda f: (_ for _ in ()).throw(OSError("x")), lambda m: None) == [])
+    S.GH = gh_ok
 
     posted = []
 
@@ -97,6 +115,7 @@ def main():
     posted.clear()
     chk("dry run posts nothing", S.run_once("2026-12-10", True, q=fake_q(), handle=handle, log=lambda m: None) == 0 and not posted)
     posted.clear()
+    R.stdout = "[]"
     chk("no data: nothing posted (an earlier post is not wiped)",
         S.run_once("2026-12-10", q=lambda f: [], handle=handle, tok="t" * 32, log=lambda m: None) == 0 and not posted)
     chk("post refused: returns 1, never raises",

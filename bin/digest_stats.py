@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import urllib.request
+from pathlib import Path
 
 APP = "stats"
 TOK_ENVS = ("INFLUX_READ_TOKEN", "BLOOM_INFLUX_TOKEN")
@@ -166,12 +167,18 @@ def line_array(q):
         return "Array free space: %.1f TB of %.1f TB" % (s["fs_free_kb"] / 1e9, s["fs_size_kb"] / 1e9)
 
 
-def line_streams(q):
-    rows = q(bucket() + '|>range(start:-24h)|>filter(fn:(r)=>r._measurement=="media_plex" and r._field=="streams")'
-             '|>group()|>max()')
-    v = num(rows[0]["_value"]) if rows else None
-    if v is not None:
-        return "Plex peak streams at once: %d" % v
+POLLER_CFG = Path.home() / ".ollama-dispatch/issue-poller/config.json"
+GH = subprocess.run
+
+
+def line_fix_lane(q):
+    """Open issues the local fix lane gave up on (label local-failed). None -> no line: the owner hears only when some are left."""
+    owner = json.loads(POLLER_CFG.read_text())["owner"]
+    r = GH(["gh", "search", "issues", "--owner", owner, "--label", "local-failed", "--state", "open", "--json", "number",
+            "--limit", "100"], capture_output=True, text=True, timeout=30, check=True)
+    n = len(json.loads(r.stdout or "[]"))
+    if n:
+        return "Fix lane: %d issue%s the local models could not fix" % (n, "" if n == 1 else "s")
 
 
 def build(q=None, log=print):
@@ -196,7 +203,7 @@ def build(q=None, log=print):
         log("digest-stats: bloom failed (%s)" % type(e).__name__)
     run(line_queue)
     run(line_array)
-    run(line_streams)
+    run(line_fix_lane)
     return out[:10]
 
 

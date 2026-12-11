@@ -563,6 +563,14 @@ def test_headline_and_sections():
         sq == "Unraid Sun Nov 29: nothing needs you" and tq.startswith("Nothing needs you.") and "* 3 orders synced" in tq
         and "routine line" not in tq and len([x for x in tq.splitlines() if x.strip()]) == 5
         and ">Nothing needs you<" in hq and ED._C["calm"] in hq, (sq, tq))
+    chk("status pill: N need you vs All clear", ">1 need you</span>" in h and ">All clear</span>" in hq
+        and ">All clear</span>" not in h, (h[:900], hq[:900]))
+    st = {"app": "stats", "title": "Last 24 hours", "needs_you": False, "lines": [
+        "Darkbloom earned $4.20 in 24 h: Ingen $4.20", "Plex: 3 new episodes, 2 new movies"]}
+    hs = ED.notify_html(dict(rec, extra=[st]))
+    chk("stat tiles: a stat with data is a tile, a missing stat (tokens, network, sandbox) is left out, not 0",
+        ">$4.20<" in hs and ">5<" in hs and "Tokens generated" not in hs and "Network down" not in hs
+        and "Sandbox runs" not in hs and ">0<" not in hs, hs[:2500])
     allact = dict(rec, extra=[dict(extra[0], lines=["ALERT one", "ALERT two"])])
     chk("only ALERT lines: no routine count", "routine" not in ED.notify_text(allact)[1])
     hint = dict(rec, extra=[{"app": "bloom", "title": "Darkbloom", "needs_you": True, "lines": [
@@ -632,7 +640,7 @@ def test_notify(base):
             "with its reason, no example line; claude items only counted", "Lutron Pico buttons went silent" in nt
             and "Log line: [Lutron] Failed to re-subscribe" in nt and "* Below its alert bar: Failed Vaultwarden logins" in nt
             and "Failed Vaultwarden logins" in nt and "3 needed" in nt and "incorrect" not in nt
-            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude: 1 open" in nt, nt)
+            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude working on 1" in nt, nt)
         hrec = dict(r)
         hrec["alerts"] = dict(r["alerts"], owner=[dict(r["alerts"]["owner"][0], do="Restart <the> bridge")])
         hrec["extra"] = [{"app": "resell", "title": "Resell", "lines": ["ALERT 2 new <orders>"], "needs_you": True}]
@@ -1512,7 +1520,7 @@ def test_mail_layout():
         and "Still open\n\n* Resell: 3 orders in dispute, oldest 41 days" in t2 and "  Open since Nov 28\n" in t2
         and "Needs you" not in t2, t2)
     chk("... and the HTML twin says the same, calm", ">Nothing needs you<" in ED.notify_html(d2)
-        and "Open since Nov 28" in ED.notify_html(d2))
+        and ">1d</span>" in ED.notify_html(d2))
     d3 = dict(d2, day="2026-11-30", extra=[app(["ALERT 4 orders in dispute, oldest 42 days. /orders?status=partial"])])
     d3["before"] = ED.day_keys(d2)
     s3, t3 = ED.notify_text(d3)
@@ -1636,11 +1644,13 @@ def test_resolved_and_status():
           new_for_claude=[{"id": "n1", "container": "c", "count": 1, "text": "t"}])}
     d2 = {"day": "2026-12-08", "containers": {}, "alerts": dict(none, claude=[{"what": "K2"}]), "before": ED.day_keys(d1)}
     _, t2 = ED.notify_text(d2)
-    chk("(d) Claude: N open, M cleared since <weekday>", "Claude: 1 open, 2 cleared since Monday" in t2
-        and "for Claude" not in t2 and "Claude: 1 open, 2 cleared since Monday" in ED.notify_html(d2), t2)
+    chk("(d) Claude working on N", "Claude fixed 2 since" in t2 and ", working on 1" in t2
+        and "for Claude" not in t2 and "cleared" not in t2 and ", working on 1" in ED.notify_html(d2), t2)
+    rl = ED._rest_line({"lines": 5, "containers": 1, "claude": 1, "cleared": 2, "since_wd": "Wed", "held": 0})
+    chk("(d) wins shown: fixed since + still working", "Claude fixed 2 since Wed, working on 1" in rl, rl)
     old = dict(d2, before={"day": "2026-12-07", "items": {}})
     to = ED.notify_text(old)[1]
-    chk("(d) an old record without the claude keys: open count only", "Claude: 1 open" in to and "cleared" not in to, to)
+    chk("(d) an old record without the claude keys: open count only", "Claude working on 1" in to and "cleared" not in to, to)
 
 
 def main():
