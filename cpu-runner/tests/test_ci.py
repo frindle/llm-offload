@@ -1,6 +1,6 @@
 """CI virtual machine support (agent/ci.py) against a fake GitHub and a fake host: no network, no KVM, fake ids only.
 The live boot under KVM is tests/live_kvm.sh (run on a machine with /dev/kvm)."""
-import errno, random, hashlib, ipaddress, json, math, os, shutil, subprocess, sys, tempfile, threading, time, types, unittest
+import errno, io, random, hashlib, ipaddress, json, math, os, shutil, subprocess, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
@@ -65,6 +65,7 @@ class FakeGh:
         self.took = None                     # job id the next deleted runner is recorded as having run (with keep_queued)
         self.total = 0                       # total_count the jobs API reports (0: the real number of jobs; -1: left out)
         self.deleted = []
+        self.unlisted = set()                # run ids the status-filtered run lists leave out (GitHub's filter missing a run)
 
     def add(self, repo, run_id, job_id, event="push", labels=("self-hosted", "linux", "x64", "unraid"), head=None, prs=None,
             run_status="queued"):
@@ -89,7 +90,7 @@ class FakeGh:
             if parts[4:] == ["runs"] and method == "GET":
                 want = (parse_qs(urlparse(url).query).get("status") or [None])[0]
                 return self._etagged(headers, path, {"workflow_runs": [r for r in self.runs.get(repo, [])
-                                                                       if want is None or r["status"] == want]})
+                                                                       if want is None or (r["status"] == want and r["id"] not in self.unlisted)]})
             if len(parts) == 7 and parts[4] == "runs" and parts[6] == "jobs":
                 js = self.jobs.get(int(parts[5]), [])
                 doc = {"jobs": js}
@@ -178,6 +179,11 @@ class FakeHost:
 
     def free_bytes(self, path):
         return self.free
+
+    total = 48 << 30
+
+    def total_bytes(self, path):
+        return self.total
 
     def used_bytes(self, path):
         n = os.path.basename(path)
@@ -406,10 +412,10 @@ class TestPoller(Base):
         n_runs = self.gh.count("GET", "/actions/runs?")
         self.assertEqual(len(s.scan_repo("owner/proj")), 1)                  # 304 -> the cached list, still found
         calls = [c for c in self.gh.calls if c[0] == "GET" and "/actions/runs" in c[1]]
-        self.assertTrue(all("If-None-Match" in c[2] for c in calls[-3:]))
-        self.assertEqual(self.gh.count("GET", "/actions/runs?"), n_runs + 2)         # queued and in_progress lists
+        self.assertTrue(all("If-None-Match" in c[2] for c in calls[-4:]))
+        self.assertEqual(self.gh.count("GET", "/actions/runs?"), n_runs + 3)         # queued, in_progress and unfiltered lists
         first = [c for c in calls if "If-None-Match" not in c[2]]
-        self.assertEqual(len(first), 3)                                      # first pass only: two run lists + one jobs list
+        self.assertEqual(len(first), 4)                                      # first pass only: three run lists + one jobs list
 
     def test_queued_job_in_an_in_progress_run_is_found(self):
         self.gh.add("owner/proj", 11, 111, run_status="in_progress")         # another job of the run already started
@@ -417,9 +423,89 @@ class TestPoller(Base):
         s = self.svc()
         self.assertEqual(sorted(j["id"] for _, j in s.scan_repo("owner/proj")), [111, 112])
         lists = [c[1] for c in self.gh.calls if "/actions/runs?" in c[1]]
-        self.assertEqual(sorted(l.split("status=")[1].split("&")[0] for l in lists), ["in_progress", "queued"])
+        self.assertEqual(sorted(l.split("status=")[1].split("&")[0] if "status=" in l else "" for l in lists),
+                         ["", "in_progress", "queued"])
         self.gh.add("owner/proj", 13, 113, event="pull_request_target", run_status="in_progress")
         self.assertEqual(sorted(j["id"] for _, j in s.scan_repo("owner/proj")), [111, 112])    # filters still apply there
+
+    def test_run_missing_from_the_status_filter_is_found_unfiltered(self):
+        self.gh.add("owner/proj", 11, 111)
+        self.gh.unlisted.add(11)                                             # the filtered lists never return it
+        s = self.svc()
+        self.assertEqual([j["id"] for _, j in s.scan_repo("owner/proj")], [111])
+        s.scan_repo("owner/proj")
+        ev = [l for l in self.logs if l["event"] == "ci_run_unlisted"]
+        self.assertEqual(len(ev), 1)                                         # once per run id across scans
+        self.assertEqual((ev[0]["repo"], ev[0]["run"]), ("owner/proj", 11))
+
+    def test_run_in_both_lists_is_returned_once(self):
+        self.gh.add("owner/proj", 11, 111)
+        s = self.svc()
+        self.assertEqual([j["id"] for _, j in s.scan_repo("owner/proj")], [111])
+        self.assertEqual([l for l in self.logs if l["event"] == "ci_run_unlisted"], [])
+
+    def test_completed_run_in_the_unfiltered_list_is_ignored(self):
+        self.gh.add("owner/proj", 11, 111, run_status="completed")
+        s = self.svc()
+        self.assertEqual(s.scan_repo("owner/proj"), [])
+        self.assertEqual([l for l in self.logs if l["event"] == "ci_run_unlisted"], [])
+        self.assertEqual(self.gh.count("GET", "/runs/11/jobs"), 0)
+
+    def test_unfiltered_list_304_uses_the_cache(self):
+        self.gh.add("owner/proj", 11, 111)
+        self.gh.unlisted.add(11)
+        s = self.svc()
+        self.assertEqual(len(s.scan_repo("owner/proj")), 1)
+        self.assertEqual(len(s.scan_repo("owner/proj")), 1)                  # 304 on every list -> cached, still found
+        un = [c for c in self.gh.calls if c[1].endswith("/actions/runs?per_page=30")]
+        self.assertEqual(len(un), 2)
+        self.assertNotIn("If-None-Match", un[0][2])
+        self.assertIn("If-None-Match", un[1][2])
+
+    def label(self, run_id, job_id, branch, wf, name):
+        next(r for r in self.gh.runs["owner/proj"] if r["id"] == run_id).update(head_branch=branch, name=wf)
+        next(j for j in self.gh.jobs[run_id] if j["id"] == job_id)["name"] = name
+
+    def test_poll_reports_labels_on_queued_and_refused_rows(self):
+        self.gh.add("owner/proj", 21, 211)
+        self.label(21, 211, "feature/q", "CI", "unit")
+        self.gh.add("owner/proj", 22, 221, event="workflow_run")
+        self.label(22, 221, "feature/r", "Release", "pack")
+        s = self.svc()
+        s.poll()
+        q = [r for r in self.rows if r["job_id"] == 211]
+        f = [r for r in self.rows if r["job_id"] == 221]
+        self.assertEqual([(r["state"], r["branch"], r["workflow"], r["job"]) for r in q], [("queued", "feature/q", "CI", "unit")])
+        self.assertEqual([(r["state"], r["branch"], r["workflow"], r["job"]) for r in f],
+                         [("refused", "feature/r", "Release", "pack")])
+
+    def test_queued_row_is_posted_again_every_heartbeat(self):
+        self.gh.add("owner/proj", 21, 211)
+        self.label(21, 211, "feature/q", "CI", "unit")
+        t = [1000.0]
+        s = self.svc()
+        s.clock = lambda: t[0]
+        s.poll()
+        t[0] += ci.HEARTBEAT_S - 1
+        s.poll()
+        self.assertEqual(self.states(211), ["queued"])                      # not yet due
+        t[0] += 1
+        s.poll()
+        self.assertEqual(self.states(211), ["queued", "queued"])
+        self.assertEqual(self.rows[-1]["branch"], "feature/q")              # the repeat carries the labels too
+        s.poll()
+        self.assertEqual(self.states(211), ["queued", "queued"])
+
+    def test_queued_repost_skips_a_job_our_vm_holds(self):
+        self.gh.add("owner/proj", 21, 211)
+        t = [1000.0]
+        s = self.svc()
+        s.clock = lambda: t[0]
+        s.poll()
+        s.active[211] = types.SimpleNamespace(repo="owner/proj")
+        t[0] += ci.HEARTBEAT_S * 3
+        s.poll()
+        self.assertEqual(self.states(211), ["queued"])
 
     def test_workflow_run_refused_by_the_poller(self):
         self.gh.add("owner/proj", 14, 114, event="workflow_run")
@@ -505,6 +591,18 @@ class TestVm(Base):
         self.assertTrue(s.handled.has(311))
         jit = [c for c in self.gh.calls if c[1].endswith("generate-jitconfig")][0][3]
         self.assertEqual(jit["name"], "unraid-ci-311")
+
+    def test_running_row_is_posted_again_while_the_job_runs(self):
+        old = ci.HEARTBEAT_S
+        ci.HEARTBEAT_S = 0.1
+        self.addCleanup(setattr, ci, "HEARTBEAT_S", old)
+        host = FakeHost(self.cfg)
+        self.run_job(host)
+        st = self.states(311)
+        self.assertEqual(st[:3], ["queued", "booting", "running"])
+        self.assertEqual(st[-1], "done")                                    # the end row is last
+        self.assertGreaterEqual(st.count("running"), 2, st)
+        self.assertTrue(all(r.get("branch") is not None for r in self.rows if r["job_id"] == 311 and r["state"] == "running"))
 
     def test_qemu_flags(self):
         self.run_job()
@@ -1570,6 +1668,31 @@ class TestVmUserPrivileges(Base):
         self.assertEqual(self.cur(), self.image)
 
 
+class TestFeedFields(unittest.TestCase):
+    def test_job_meta_from_run_and_job(self):
+        run = {"id": 1, "head_branch": "feature/x", "name": "CI"}
+        self.assertEqual(ci.job_meta(run, {"id": 2, "name": "build (3.12)"}),
+                         {"branch": "feature/x", "workflow": "CI", "job": "build (3.12)"})
+        self.assertEqual(ci.job_meta(run, {"head_branch": "b2", "workflow_name": "Release", "name": "j"}),
+                         {"branch": "b2", "workflow": "Release", "job": "j"})
+
+    def test_missing_values_are_empty_and_long_ones_cut(self):
+        self.assertEqual(ci.job_meta({"id": 1}, {"id": 2}), {"branch": "", "workflow": "", "job": ""})
+        self.assertEqual(ci.job_meta(None, {"name": None, "head_branch": 5}), {"branch": "", "workflow": "", "job": ""})
+        self.assertEqual(len(ci.job_meta({}, {"name": "x" * 300})["job"]), 100)
+
+    def test_vmrun_report_carries_them(self):
+        sent = []
+        svc = types.SimpleNamespace(report=sent.append, cfg=types.SimpleNamespace(tmp="/tmp"))
+        vm = ci.VmRun(svc, "example-org/example-repo", 1, 2, meta={"branch": "main", "workflow": "CI", "job": "test"})
+        vm.report("running", started=1.0)
+        self.assertEqual((sent[0]["branch"], sent[0]["workflow"], sent[0]["job"], sent[0]["state"]),
+                         ("main", "CI", "test", "running"))
+        bare = ci.VmRun(svc, "example-org/example-repo", 1, 3)
+        bare.report("done")
+        self.assertNotIn("branch", sent[1])
+
+
 class TestAgentReport(unittest.TestCase):
     def test_ci_report_sends_the_runner_id(self):
         a = agent_mod.Agent.__new__(agent_mod.Agent)
@@ -1852,6 +1975,289 @@ class TestRebuildR2(Base):
         s.ensure_image()
         self.wait_idle(s)
         self.assertEqual(len(calls), 2)
+
+
+class TestDiskReserve(Base):
+    """ci_vm_disk_reserve_gb: the launch gate holds back less than the guest disk; the outgrow limit stays the guest disk."""
+
+    def setUp(self):
+        super().setUp()
+        self.slot_calls = []
+        self.cap.slots = lambda c, m: (self.slot_calls.append((c, m)), 1)[1]
+        self.cfg.vm_disk_gb, self.cfg.vm_mem_gb = 15, 4
+
+    def fill(self, n, reserve, free=48 << 30):
+        self.cfg.max_vms, self.cfg.vm_disk_reserve_gb = n, reserve
+        host = FakeHost(self.cfg, mode="hang")
+        host.free = free
+        host.usage = {x: 0 for x in ci.VmRun.FILES}
+        self.host = host
+        for i in range(n):
+            self.gh.add("owner/proj", 40 + i, 400 + i)
+        s = self.svc(host)
+        self.addCleanup(lambda: [p.send_signal(9) for p in host.procs if p.poll() is None])
+        ok = 0
+        for c in s.poll():
+            ok += bool(s.launch(*c))
+            host.free = free                            # nothing is written: the free space stays put
+        return s, host, ok
+
+    def stop(self, s):
+        s.stop()
+        self.wait_idle(s)
+
+    def test_reserve_zero_is_todays_behaviour(self):
+        s, host, ok = self.fill(6, 0)
+        slot = (15 << 30) + ci.DISK_SLACK
+        self.assertEqual(ok, 3)                          # 48 GB / (15 GB + slack)
+        vm = next(iter(s.active.values()))
+        self.assertEqual((vm.allow, vm.reserve, vm.unused()), (slot, slot, slot))
+        self.assertEqual(self.slot_calls[0], (self.cfg.vm_cpus, 4 + 15))
+        self.stop(s)
+
+    def test_reserve_fits_more_vms(self):
+        s, host, ok = self.fill(8, 8)
+        self.assertEqual(ok, 5)                          # 48 GB / (8 GB + slack)
+        self.assertEqual(self.slot_calls[0], (self.cfg.vm_cpus, 4 + 8))
+        self.stop(s)
+
+    def test_written_bytes_free_the_reserve(self):
+        s, host, ok = self.fill(1, 8)
+        vm = next(iter(s.active.values()))
+        host.usage["disk.qcow2"] = 6 << 30
+        self.assertEqual(vm.unused(), (2 << 30) + ci.DISK_SLACK)
+        host.usage["disk.qcow2"] = 9 << 30
+        self.assertEqual(vm.unused(), 0)                 # past the reserve: nothing more is held back
+        self.stop(s)
+
+    def test_reserve_above_the_disk_is_clamped(self):
+        s, host, ok = self.fill(6, 40)
+        self.assertEqual(ok, 3)
+        self.assertEqual(ci.disk_reserve_gb(self.cfg), 15)
+        self.assertEqual(self.slot_calls[0], (self.cfg.vm_cpus, 4 + 15))
+        self.stop(s)
+
+    def hang(self, after):
+        self.cfg.vm_disk_reserve_gb, self.cfg.timeout_min = 8, 60
+        host = FakeHost(self.cfg, mode="hang")
+        self.host = host
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc(host)
+        c = s.poll()[0]
+        self.addCleanup(lambda: [p.send_signal(9) for p in host.procs if p.poll() is None])
+        self.assertTrue(s.launch("owner/proj", c[1], c[2]))
+        for _ in range(200):
+            if host.procs:
+                break
+            time.sleep(0.01)
+        after(host)
+        self.wait_idle(s)
+        return [r for r in self.rows if r["job_id"] == 311][-1]
+
+    def test_outgrow_is_still_the_full_guest_disk(self):
+        slot = (15 << 30) + ci.DISK_SLACK
+        self.cfg.timeout_min = 60
+        s, host, ok = self.fill(1, 8)
+        vm = next(iter(s.active.values()))
+        host.usage["disk.qcow2"] = slot - 1              # past the reserve, inside the guest disk: left running
+        self.assertIsNone(vm._limits())
+        host.usage["disk.qcow2"] = slot + 1
+        self.assertIn("outgrew", vm._limits())
+        self.stop(s)
+        row = self.hang(lambda h: h.usage.__setitem__("disk.qcow2", slot + 1))
+        self.assertIn("outgrew", row["reason"])
+
+    def test_full_tmpfs_still_stops_an_overcommitted_vm(self):
+        row = self.hang(lambda h: setattr(h, "free", ci.TMPFS_FLOOR - 1))
+        self.assertIn("stopped to free", row["reason"])
+
+    def test_memory_warning_fires_once_and_only_when_over(self):
+        self.cfg.max_vms, self.cfg.vm_mem_gb = 4, 4      # 48 + 16 = 64 GB
+        orig = ci.container_mem_gb
+        self.addCleanup(lambda: setattr(ci, "container_mem_gb", orig))
+        ci.container_mem_gb = lambda: 63.0
+        s = self.svc()
+        for _ in range(3):
+            s.tick()
+        ev = [l for l in self.logs if l["event"] == "ci_tmpfs_may_exceed_memory"]
+        self.assertEqual(len(ev), 1)
+        self.logs.clear()
+        ci.container_mem_gb = lambda: 64.0
+        s2 = self.svc()
+        s2.tick()
+        self.assertFalse([l for l in self.logs if l["event"] == "ci_tmpfs_may_exceed_memory"])
+
+    def test_env_wins_and_values_clamp(self):
+        c = ci.CiCfg("/nonexistent-cache", "/nonexistent-state")
+        self.assertEqual(c.vm_disk_reserve_gb, 0)
+        c.apply_remote({"ci_vm_disk_reserve_gb": 8})
+        self.assertEqual(c.vm_disk_reserve_gb, 8)
+        c.apply_remote({"ci_vm_disk_reserve_gb": 9999})
+        self.assertEqual(c.vm_disk_reserve_gb, 500)
+        c.apply_remote({"ci_vm_disk_reserve_gb": -3})
+        self.assertEqual(c.vm_disk_reserve_gb, 0)
+        with mock.patch.dict(os.environ, {"CPU_RUNNER_CI_VM_DISK_RESERVE_GB": "6"}):
+            c.apply_remote({"ci_vm_disk_reserve_gb": 8})
+            self.assertEqual(c.vm_disk_reserve_gb, 6)
+
+    def overcommit(self, reserve=8, n=3, used=None):
+        """n running VMs (reserve below the guest disk); per-job usage via host.usage_by_job."""
+        s, host, ok = self.fill(n, reserve)
+        self.assertEqual(ok, n)
+        vms = sorted(s.active.values(), key=lambda v: v.seq)
+        gb = used or [1] * n
+        by = {v.job_id: g << 30 for v, g in zip(vms, gb)}
+        host.used_bytes = lambda path: by.get(int(os.path.basename(os.path.dirname(path)).split("-")[1]), 0) \
+            if os.path.basename(path) == "disk.qcow2" else 0
+        return s, host, vms
+
+    def test_low_space_stops_only_the_biggest_overshooter(self):
+        s, host, vms = self.overcommit(used=[9, 12, 10])
+        host.free = ci.OVERCOMMIT_HEADROOM - 1
+        got = [v._limits() for v in vms]
+        self.assertIsNone(got[0])
+        self.assertIn("stopped to free", got[1])
+        self.assertIn("12.0 GB", got[1])
+        self.assertIsNone(got[2])
+        self.assertEqual([v._limits() for v in vms].count(None), 2)    # still only the one, asked again
+        self.assertEqual(len([l for l in self.logs if l["event"] == "ci_vm_stopped_for_space"]), 1)
+        host.free = 100 << 30
+        self.assertIn("stopped to free", vms[1]._limits())            # the logged choice is carried out
+        self.assertIsNone(vms[0]._limits())
+        self.stop(s)
+
+    def test_a_victim_chosen_by_another_vm_is_stopped_after_space_returns(self):
+        s, host, vms = self.overcommit(used=[9, 12, 10])
+        host.free = ci.OVERCOMMIT_HEADROOM - 1
+        self.assertIsNone(vms[0]._limits())                            # vms[0]'s tick picks vms[1]
+        host.free = 100 << 30                                          # another job ended before vms[1] ticked
+        self.assertIn("stopped to free", vms[1]._limits())
+        host.free = ci.OVERCOMMIT_HEADROOM - 1                         # while it is torn down nobody else is picked
+        self.assertEqual([vms[0]._limits(), vms[2]._limits()], [None, None])
+        with s.lock:
+            del s.active[vms[1].job_id]                                 # torn down: the next low event picks again
+        self.assertIn("stopped to free", vms[2]._limits())
+        self.assertEqual(len([l for l in self.logs if l["event"] == "ci_vm_stopped_for_space"]), 2)
+        with s.lock:
+            s.active[vms[1].job_id] = vms[1]                            # back, so stop() ends its thread too
+        self.stop(s)
+
+    def test_a_torn_down_victim_does_not_block_the_next_pick(self):
+        # its runner delete may retry for about 2 minutes after its folder is gone: the next low-space check picks again
+        s, host, vms = self.overcommit(used=[9, 12, 10])
+        host.free = ci.OVERCOMMIT_HEADROOM - 1
+        self.assertIn("stopped to free", vms[1]._limits())
+        self.assertEqual([vms[0]._limits(), vms[2]._limits()], [None, None])    # its folder is still there
+        vms[1].disk_released = True                                             # folder gone, still in active
+        self.assertIn("stopped to free", vms[2]._limits())
+        self.assertIsNone(vms[0]._limits())
+        self.assertEqual(len([l for l in self.logs if l["event"] == "ci_vm_stopped_for_space"]), 2)
+        self.stop(s)
+
+    def test_cleanup_gives_the_folder_back_before_the_runner_delete_retries(self):
+        s, host, vms = self.overcommit(n=1, used=[1])
+        vm = ci.VmRun(s, "owner/proj", 1, 999)
+        vm.runner_id, vm.dir_fd = 7, 123
+        order = []
+
+        def delete(repo, rid):
+            order.append(("delete", vm.disk_released))
+            raise ci.GhError(422, "still running a job")
+
+        with mock.patch.object(ci, "remove_made_dir", lambda path, fd, log=None: order.append(("rm", fd))), \
+                mock.patch.object(s.gh, "delete_runner", delete):
+            vm._cleanup()
+        self.assertEqual(order[0], ("rm", 123))
+        self.assertEqual(order[1:], [("delete", True)] * (len(self.cfg.delete_backoff) + 1))
+        self.stop(s)
+
+    def test_a_failed_folder_removal_still_deletes_the_runner(self):
+        s, host, vms = self.overcommit(n=1, used=[1])
+        vm = ci.VmRun(s, "owner/proj", 1, 999)
+        vm.runner_id, vm.dir_fd = 7, 123
+        deleted = []
+
+        def boom(path, fd, log=None):
+            raise RuntimeError("not an OSError")
+
+        with mock.patch.object(ci, "remove_made_dir", boom), \
+                mock.patch.object(s.gh, "delete_runner", lambda repo, rid: deleted.append(rid)):
+            vm._cleanup()                                                    # does not raise
+        self.assertEqual(deleted, [7])
+        self.assertTrue(vm.disk_released)
+        self.assertTrue([l for l in self.logs if l["event"] == "ci_dir_remove_error"])
+        self.stop(s)
+
+    def test_below_the_floor_the_biggest_writer_is_stopped_whatever_its_reserve(self):
+        s, host, vms = self.overcommit(used=[3, 10, 0])
+        vms[0].reserve, vms[1].reserve = 4 << 30, 12 << 30                   # both under; vms[0] is the closest to its reserve
+        self.assertEqual(s.space_victim(ci.TMPFS_FLOOR - 1), vms[1].job_id)
+        self.stop(s)
+
+    def test_below_the_floor_a_vm_that_wrote_nothing_is_never_stopped(self):
+        s, host, vms = self.overcommit(used=[0, 0, 0])
+        self.assertIsNone(s.space_victim(ci.TMPFS_FLOOR - 1))
+        self.assertFalse([l for l in self.logs if l["event"] == "ci_vm_stopped_for_space"])
+        self.stop(s)
+
+    def test_a_vm_whose_folder_is_gone_is_not_picked_again(self):
+        s, host, vms = self.overcommit(used=[9, 12, 10])
+        vms[1].disk_released = True                                          # gone, never marked evicted
+        self.assertEqual(s.space_victim(ci.OVERCOMMIT_HEADROOM - 1), vms[2].job_id)
+        self.stop(s)
+
+    def test_nobody_under_their_reserve_is_stopped_above_the_floor(self):
+        s, host, vms = self.overcommit(used=[7, 7, 7])                      # each under its 8 GB (+ slack) reserve
+        host.free = ci.OVERCOMMIT_HEADROOM - 1
+        self.assertEqual([v._limits() for v in vms], [None] * 3)
+        self.assertFalse([l for l in self.logs if l["event"] == "ci_vm_stopped_for_space"])
+        host.free = ci.TMPFS_FLOOR - 1                                       # out of space all the same: stop one
+        self.assertEqual([v._limits() is None for v in vms], [True, True, False])
+        self.stop(s)
+
+    def test_turning_the_reserve_off_does_not_stop_every_overcommitted_vm(self):
+        s, host, vms = self.overcommit(used=[1, 2, 3])
+        self.cfg.vm_disk_reserve_gb = 0                                      # off while they run
+        host.free = ci.TMPFS_FLOOR - 1
+        got = [v._limits() for v in vms]
+        self.assertEqual([g is None for g in got], [True, True, False])
+        self.assertIn("stopped to free", got[2])
+        self.stop(s)
+
+    def test_a_tie_stops_the_newest(self):
+        s, host, vms = self.overcommit(used=[10, 10, 10])
+        host.free = ci.OVERCOMMIT_HEADROOM - 1
+        got = [v._limits() for v in vms]
+        self.assertEqual([g is None for g in got], [True, True, False])
+        self.stop(s)
+
+    def test_enough_free_space_stops_nobody(self):
+        s, host, vms = self.overcommit(used=[10, 12, 10])
+        host.free = ci.OVERCOMMIT_HEADROOM + 1
+        self.assertEqual([v._limits() for v in vms], [None] * 3)
+        self.stop(s)
+
+    def test_reserve_off_each_vm_checks_the_16_mib_floor(self):
+        s, host, vms = self.overcommit(reserve=0, used=[1, 2, 3])
+        host.free = ci.OVERCOMMIT_HEADROOM - 1             # headroom does not apply without a reserve
+        self.assertEqual([v._limits() for v in vms], [None] * 3)
+        host.free = ci.TMPFS_FLOOR - 1
+        self.assertTrue(all("is full" in v._limits() for v in vms))
+        self.stop(s)
+
+    def test_doctor_warns_about_memory(self):
+        self.cfg.max_vms, self.cfg.vm_mem_gb = 4, 4
+        orig = ci.container_mem_gb
+        self.addCleanup(lambda: setattr(ci, "container_mem_gb", orig))
+        out = []
+        for mem, want in ((63.0, True), (64.0, False)):
+            ci.container_mem_gb = lambda mem=mem: mem
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                host = FakeHost(self.cfg)
+                host.iso_tool = lambda: None
+                ci.ci_check(self.cfg, host)
+            self.assertEqual("WARN ci_tmpfs_may_exceed_memory" in buf.getvalue(), want, buf.getvalue())
 
 
 class TestDiskR2(Base):

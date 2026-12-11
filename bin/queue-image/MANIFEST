@@ -24,6 +24,8 @@ settings_page.py  # ollama-queue-api.py's /settings and /api/settings routes imp
 # config layer (new)
 queue_config.py
 queue_lanes.py
+queue_mac_router.py   # ollama-queue.py imports it when MAC_ROUTER=1 (missing: the router silently did nothing)
+queue-peer-probe.sh  # queue_lanes.PROBE_SCRIPT is read from it (missing: every extra-lane probe failed)
 queue_size.py
 queue_remote.py
 queue_remote_cli.py
@@ -40,6 +42,7 @@ darkbloom_chat.py
 darkbloom_coldgate.py
 darkbloom_routing.py
 dataless_policy.py
+darkbloom_autopilot.py   # ollama-queue.py imports it (try/except) for the autopilot enrolment check
 edit_guard.py
 anchored_edit.py
 mutation_recovery.py

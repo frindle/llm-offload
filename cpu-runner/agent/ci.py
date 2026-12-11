@@ -14,7 +14,7 @@ deletes everything. Stdlib only. Design rules this file keeps:
   * The VM reaches the internet but not the LAN: qemu user-mode networking from the agent's namespace plus nftables rules
     matching the VM user's uid. If the rules cannot be installed the VM is not booted.
 """
-import calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pwd, re, secrets, shlex, shutil, signal, socket, stat
+import itertools, calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pwd, re, secrets, shlex, shutil, signal, socket, stat
 import subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 POLL_S = 20
@@ -27,6 +27,7 @@ ATTEMPTS_MAX = 3                  # failed VMs per job when GitHub still shows i
 LAUNCHES_MAX = 10                 # VMs per job in total; a VM refunded because it ran another job does not count
 SIBLING_REFUNDS_MAX = 256         # refunds per job for VMs that ran a matrix sibling when the run's job count is unknown
 BOUNCES_MAX = 30                  # such refunded VMs per repo per hour; past it CI pauses for that repo until the hour is up
+HEARTBEAT_S = 600                 # a running / queued row is posted again this often (the dashboard drops a silent row as stale)
 BOUNCE_WINDOW_S = 3600
 GONE_TICKS = 3                    # an image file missing on this many ticks in a row is treated as gone (rebuilt); one
                                   # unreadable (EIO, EACCES, EMFILE) this many ticks in a row is passed over for an older one
@@ -48,6 +49,9 @@ VM_MAC = "52:54:00:12:34:56"
 BASE_DISK_GB = 10                 # virtual size of the base image; each job's overlay is grown to ci_vm_disk_gb (>= this)
 DISK_SLACK = 256 << 20            # per VM on /run/ci beyond the guest disk: qcow2 metadata, seed, serial log, qemu.err
 SERIAL_CAP = 64 << 20             # a guest that writes more serial output than this is stopped
+# With a disk reserve below the guest disk, a nearly full /run/ci is expected. Guest disks use werror=report, so guests
+# get EIO well before the 16 MiB floor; at this much free space ONE VM (the biggest over its reserve) is stopped for the rest.
+OVERCOMMIT_HEADROOM = 1 << 30
 TMPFS_FLOOR = 16 << 20            # /run/ci this close to full: stop the VM as failed instead of letting it pause
 FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4}      # qemu -add-fd sets: qemu never opens an image by path
 IMAGE_KEEP = 2
@@ -107,6 +111,7 @@ LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
 REMOTE_KEYS = {"ci_max_vms": ("CPU_RUNNER_CI_MAX_VMS", int, 0, 8), "ci_vm_cpus": ("CPU_RUNNER_CI_VM_CPUS", int, 1, 64),
                "ci_vm_mem_gb": ("CPU_RUNNER_CI_VM_MEM_GB", int, 1, 256),
                "ci_vm_disk_gb": ("CPU_RUNNER_CI_VM_DISK_GB", int, BASE_DISK_GB, 500),
+               "ci_vm_disk_reserve_gb": ("CPU_RUNNER_CI_VM_DISK_RESERVE_GB", int, 0, 500),
                "ci_job_timeout_min": ("CPU_RUNNER_CI_JOB_TIMEOUT_MIN", int, 5, 720)}
 
 
@@ -117,6 +122,7 @@ class CiCfg:
         self.repos = []
         self.max_vms, self.vm_cpus, self.vm_mem_gb, self.timeout_min, self.label = 1, 8, 16, 180, "unraid"
         self.vm_disk_gb = 20
+        self.vm_disk_reserve_gb = 0        # 0 = reserve the whole guest disk per VM (see disk_reserve_gb)
         self.key = _env("CPU_RUNNER_CI_KEY", "/run/ci-app/app.pem")
         self.app_id = _env("CPU_RUNNER_CI_APP_ID", "")
         self.installation_id = _env("CPU_RUNNER_CI_INSTALLATION_ID", "")
@@ -160,7 +166,8 @@ class CiCfg:
             self.label = label.strip().lower()
             applied["ci_label"] = self.label
         attr = {"ci_max_vms": "max_vms", "ci_vm_cpus": "vm_cpus", "ci_vm_mem_gb": "vm_mem_gb",
-                "ci_job_timeout_min": "timeout_min", "ci_vm_disk_gb": "vm_disk_gb"}
+                "ci_job_timeout_min": "timeout_min", "ci_vm_disk_gb": "vm_disk_gb",
+                "ci_vm_disk_reserve_gb": "vm_disk_reserve_gb"}
         for key, (envname, cast, lo, hi) in REMOTE_KEYS.items():
             if _env(envname) is not None:
                 try:
@@ -669,6 +676,23 @@ def container_mem_gb(read=None):
         return 16.0
 
 
+def disk_reserve_gb(cfg):
+    """GB reserved on /run/ci per VM: the guest disk, or ci_vm_disk_reserve_gb when set (never above the guest disk)."""
+    r = getattr(cfg, "vm_disk_reserve_gb", 0)
+    return min(r, cfg.vm_disk_gb) if r > 0 else cfg.vm_disk_gb
+
+
+def tmpfs_memory_warning(cfg, host, mem_gb=None):
+    """A line when the tmpfs plus every VM's RAM could outgrow the container's memory (its pages count against it), else None."""
+    mem = container_mem_gb() if mem_gb is None else mem_gb
+    tmpfs = host.total_bytes(cfg.tmp) / (1 << 30)
+    need = tmpfs + cfg.max_vms * cfg.vm_mem_gb
+    if need > mem:
+        return "%s (%.1f GB) + %d VMs x %d GB RAM = %.1f GB is more than the container memory (%.1f GB)" % (
+            cfg.tmp, tmpfs, cfg.max_vms, cfg.vm_mem_gb, need, mem)
+    return None
+
+
 def slots_for(concurrency, cpus, mem_gb, vm_cpus, vm_mem_gb):
     """How many of the agent's job slots one VM occupies: its share of the container's CPUs or memory, whichever is
     larger, rounded up (a slot is 1/concurrency of the container). 0 slots is never returned."""
@@ -877,6 +901,13 @@ class Host:
         try:
             st = os.statvfs(path)
             return st.f_bavail * st.f_frsize
+        except OSError:
+            return 0
+
+    def total_bytes(self, path):
+        try:
+            st = os.statvfs(path)
+            return st.f_blocks * st.f_frsize
         except OSError:
             return 0
 
@@ -1610,6 +1641,24 @@ def remove_made_dir(path, fd, log=None):
     return True
 
 
+_VM_SEQ = itertools.count()
+
+
+def job_meta(run, job):
+    """{branch, workflow, job} for the dashboard feed, from the run and job objects the poller already read ("" when
+    GitHub's answer does not carry one). Each is cut to 100 characters; the queue scrubs them again."""
+    run, job = run if isinstance(run, dict) else {}, job if isinstance(job, dict) else {}
+
+    def pick(*vals):
+        for v in vals:
+            if isinstance(v, str) and v:
+                return v[:100]
+        return ""
+    return {"branch": pick(job.get("head_branch"), run.get("head_branch")),
+            "workflow": pick(job.get("workflow_name"), run.get("name")),
+            "job": pick(job.get("name"))}
+
+
 class VmRun:
     """One CI job: JIT registration -> VM -> wait -> cleanup. Always cleans up (finally) and always reports.
 
@@ -1618,25 +1667,41 @@ class VmRun:
 
     FILES = ("disk.qcow2", "seed.iso", "serial.log", "qemu.err")
 
-    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0):
+    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None):
         self.svc, self.repo, self.run_id, self.job_id = svc, repo, run_id, job_id
-        self.image, self.allow = image, allow
+        self.meta = dict(meta or {})                   # branch / workflow / job name for the feed
+        self.seq = next(_VM_SEQ)                       # launch order (a tie for eviction goes to the newest)
+        self.evicted = False                           # chosen to be stopped for space
+        self.disk_released = False                     # its folder on /run/ci is gone (torn down, maybe still in active)
+        self.image, self.allow = image, allow          # allow: the most it may write (guest disk + slack)
+        self.reserve = allow if reserve is None else reserve   # what the launch gate holds back for it on /run/ci
         self.abort = threading.Event()
         self.proc = None
         self.runner_id = None
         self.state = None
         self.dir = os.path.join(svc.cfg.tmp, "job-%d" % job_id)
         self.dir_fd = None                 # set once this run has made its own folder
+        self.hb = None                     # the heartbeat post in flight (a thread): never two at once, joined before the end row
+        self.hb_at = None                  # when the next `running` heartbeat is due (None until the job has started)
 
     def report(self, state, **kw):
-        self.svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state=state, **kw))
+        self.svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state=state, **dict(self.meta, **kw)))
+
+    def heartbeat(self, now, t0):
+        """Post `running` again every HEARTBEAT_S while the job runs. The post goes out on its own thread: a slow
+        dashboard never holds up the VM's limit / timeout checks."""
+        if self.hb_at is None or now < self.hb_at or (self.hb is not None and self.hb.is_alive()):
+            return
+        self.hb_at = now + HEARTBEAT_S
+        self.hb = threading.Thread(target=self.report, args=("running",), kwargs={"started": t0}, daemon=True)
+        self.hb.start()
 
     def used(self):
         return sum(self.svc.host.used_bytes(os.path.join(self.dir, n)) for n in self.FILES)
 
     def unused(self):
-        """Bytes of this VM's allowance on /run/ci it has not written yet (still reserved for it)."""
-        return max(0, self.allow - self.used())
+        """Bytes of this VM's reserve on /run/ci it has not written yet (still held back for it)."""
+        return max(0, self.reserve - self.used())
 
     def kill(self):
         p = self.proc
@@ -1663,7 +1728,17 @@ class VmRun:
             return "the VM outgrew its disk allowance (%d GB) on %s" % (cfg.vm_disk_gb, cfg.tmp)
         if host.used_bytes(os.path.join(self.dir, "serial.log")) > SERIAL_CAP:
             return "the guest wrote more than %d MB of serial output" % (SERIAL_CAP >> 20)
-        if host.free_bytes(cfg.tmp) < TMPFS_FLOOR:
+        # the mode this VM launched in, not today's setting: turning the reserve off must not stop every VM that was
+        # launched overcommitted at once (they would all meet the 16 MiB floor together)
+        overcommitted = self.reserve < self.allow
+        if self.evicted or overcommitted:
+            free = host.free_bytes(cfg.tmp)
+            # once chosen it is stopped even if space came back meanwhile: the choice is logged, and a chosen VM left
+            # running would block every later pick
+            if self.evicted or (free < OVERCOMMIT_HEADROOM and self.svc.space_victim(free) == self.job_id):
+                return "stopped to free %s for the other VMs (it had written %.1f GB, %.1f GB free)" % (
+                    cfg.tmp, self.used() / (1 << 30), free / (1 << 30))
+        if not overcommitted and host.free_bytes(cfg.tmp) < TMPFS_FLOOR:
             return "%s is full" % cfg.tmp
         return None
 
@@ -1726,9 +1801,11 @@ class VmRun:
                         rn = svc.gh.runner(self.repo, self.runner_id)
                         if rn is not None and rn.get("busy") and not started:
                             started = True
+                            self.hb_at = now + HEARTBEAT_S
                             self.report("running", started=t0)
                     except GhError as e:
                         svc.log("ci_runner_poll_error", job=self.job_id, error=str(e))
+                self.heartbeat(now, t0)
                 svc.sleep(cfg.tick_s)
             if not stopped:                        # a stopped VM is killed in the finally below
                 rc = self.proc.poll()
@@ -1750,6 +1827,9 @@ class VmRun:
         finally:
             _close_all(fds)
             self.kill()
+            self.hb_at = None
+            if self.hb is not None:
+                self.hb.join(10)                  # the end row must be the last one the dashboard gets
             if state in ("timeout", "failed"):
                 reason = (reason + ("\n" + self._tail() if "\n" not in reason and self.proc is not None else "")).strip()
             ended = svc.clock()
@@ -1766,6 +1846,20 @@ class VmRun:
 
     def _cleanup(self):
         svc = self.svc
+        # the folder first: a VM stopped for space gives its disk back now, not after the runner delete's retries
+        fd, self.dir_fd = self.dir_fd, None
+        try:
+            remove_made_dir(self.dir, fd, svc.log)
+        except Exception as e:
+            # logged, not raised: _cleanup runs in run()'s finally, and the runner delete and ci_vm_end must still happen
+            svc.log("ci_dir_remove_error", job=self.job_id, error=scrub("%s: %s" % (type(e).__name__, e), 200))
+        finally:
+            # a folder that could not be removed does not come back by waiting on this VM (it leaves `active` right after)
+            self.disk_released = True
+        self._delete_runner()
+
+    def _delete_runner(self):
+        svc = self.svc
         if self.runner_id is not None:
             # GitHub answers 422 while it still thinks the runner is running a job: retry with backoff (about 2 minutes);
             # whatever is left is removed by the hourly offline-runner sweep.
@@ -1778,8 +1872,6 @@ class VmRun:
                         svc.log("ci_runner_delete_error", job=self.job_id, repo=self.repo, error=str(e))
                         break
                     svc.sleep(wait)
-        fd, self.dir_fd = self.dir_fd, None
-        remove_made_dir(self.dir, fd, svc.log)
 
 
 # ----------------------------------------------------------------------------------------------- service
@@ -1829,7 +1921,8 @@ class CiService:
         self.skip_until, self.logged = {}, {}
         self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
         self.serve_seq = 0
-        self.reported_queued = set()
+        self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
+        self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
         self.build_request = None         # id of an `agent.py ci-image` request being served
@@ -1863,6 +1956,31 @@ class CiService:
             self._report(row)
         except Exception as e:
             self._log("ci_report_error", error=scrub(str(e), 200))
+
+    def space_victim(self, free):
+        """Job id of the one VM to stop for space now, or None. Only a VM that wrote more than its reserve is picked (the
+        launch gate promised the others that much), the most over it first, a tie to the newest; only below the 16 MiB
+        floor is the biggest writer picked even under its reserve. Chosen once under the lock: while a chosen VM still
+        holds its folder, nobody else is picked; once its folder is gone (its runner delete may still be retrying) the
+        next low-space check picks again."""
+        with self.lock:
+            vms = [v for v in self.active.values() if not v.disk_released]
+            for vm in vms:
+                if vm.evicted:
+                    return vm.job_id
+            over = [v for v in vms if v.used() > v.reserve]
+            if over:
+                vm = max(over, key=lambda v: (v.used() - v.reserve, v.seq))
+            else:
+                # below the floor: the biggest writer, whatever its reserve; a VM that wrote nothing frees nothing
+                wrote = [v for v in vms if v.used() > 0] if free < TMPFS_FLOOR else []
+                if not wrote:
+                    return None
+                vm = max(wrote, key=lambda v: (v.used(), v.seq))
+            vm.evicted = True
+            self.log("ci_vm_stopped_for_space", job=vm.job_id, used_gb=round(vm.used() / (1 << 30), 1),
+                     free_gb=round(free / (1 << 30), 1), running=len(vms))
+            return vm.job_id
 
     def once(self, key, event, every=3600, **kw):
         now = self.clock()
@@ -2073,6 +2191,19 @@ class CiService:
                 if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
                     seen.add(run["id"])
                     listed.append(run)
+        # GitHub's status filter can leave out a run whose own status is still queued: also read the newest runs unfiltered
+        up = "/repos/%s/actions/runs?per_page=30" % repo
+        keep.add(up)
+        for run in (self._get_etagged(repo, up).get("workflow_runs") or []):
+            if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
+                seen.add(run["id"])
+                listed.append(run)
+                if run["id"] not in self.reported_unlisted:
+                    self.reported_unlisted.add(run["id"])
+                    if len(self.reported_unlisted) > 2000:
+                        self.reported_unlisted.clear()
+                    self.log("ci_run_unlisted", repo=repo, run=run["id"],
+                             hint="found only by the unfiltered run list; GitHub's status filter left it out")
         for run in listed:
             path = "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100" % (repo, run["id"])
             keep.add(path)
@@ -2086,13 +2217,17 @@ class CiService:
                 if why:
                     self.handled.add(job["id"])
                     self.log("ci_refused", repo=repo, run=run["id"], job=job["id"], run_event=run.get("event"), reason=why)
-                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="refused", reason=why))
+                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="refused", reason=why, **job_meta(run, job)))
                     continue
-                if job["id"] not in self.reported_queued:
-                    self.reported_queued.add(job["id"])
+                with self.lock:
+                    seen = self.reported_queued.get(job["id"])
+                    mine = job["id"] in self.active        # a VM of ours holds it: its own rows say where it is
+                now = self.clock()
+                if seen is None or (not mine and now - seen >= HEARTBEAT_S) or now < seen:
                     if len(self.reported_queued) > 2000:
                         self.reported_queued.clear()
-                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="queued"))
+                    self.reported_queued[job["id"]] = now
+                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="queued", **job_meta(run, job)))
                 out.append((run, job))
         for p in [p for p in self.etags if "/repos/%s/" % repo in p and p not in keep]:
             del self.etags[p]
@@ -2374,22 +2509,24 @@ class CiService:
                           hint="no VM is booted: the LAN-block rules could not be installed (needs NET_ADMIN and nft)")
                 return False
             allow = (cfg.vm_disk_gb << 30) + DISK_SLACK
+            rgb = disk_reserve_gb(cfg)
+            need = (rgb << 30) + DISK_SLACK
             with self.lock:
                 if self._gate():
                     return False
                 room = self.host.free_bytes(cfg.tmp) - sum(vm.unused() for vm in self.active.values())
-                if room < allow:
+                if room < need:
                     self.once("disk", "ci_waiting_for_disk", every=300, path=cfg.tmp, room_gb=round(room / (1 << 30), 1),
-                              need_gb=round(allow / (1 << 30), 1), running=len(self.active))
+                              need_gb=round(need / (1 << 30), 1), running=len(self.active))
                     return False
-                slots = self.cap.slots(cfg.vm_cpus, cfg.vm_mem_gb + cfg.vm_disk_gb)    # the overlay is tmpfs: RAM
+                slots = self.cap.slots(cfg.vm_cpus, cfg.vm_mem_gb + rgb)    # the overlay is tmpfs: RAM
                 if not self.cap.reserve(slots):
                     self.once(("cap", jid), "ci_waiting_for_slots", every=300, job=jid, slots=slots)
                     return False
                 free = Once(lambda: self.cap.release(slots))     # the slots go back exactly once, whoever gets there first
                 vm = None
                 try:                                             # from here a failure must give everything back
-                    vm = VmRun(self, repo, run["id"], jid, image, allow)
+                    vm = VmRun(self, repo, run["id"], jid, image, allow, need, meta=job_meta(run, job))
                     image = None                                 # the VM owns it now
                     self.active[jid] = vm
                     self.attempts[jid] = self.attempts.get(jid, 0) + 1
@@ -2494,6 +2631,13 @@ class CiService:
         if not self.share_usable():
             return                                   # no polling while the images share is missing
         self.ensure_image()
+        try:
+            warn = tmpfs_memory_warning(cfg, self.host)
+        except Exception:
+            warn = None
+        if warn:
+            self.once("tmpfs_mem", "ci_tmpfs_may_exceed_memory", every=1e18, detail=warn,
+                      hint="lower the tmpfs size, ci_max_vms or ci_vm_mem_gb, or give the container more memory")
         with self.lock:
             if self._gate() == "image build":
                 return
@@ -2849,8 +2993,11 @@ def ci_check(cfg, host=None):
         line("LAN-block nft rules install and read back", False, str(e).splitlines()[0] if str(e) else "")
     why = tmp_problem(cfg)
     line("%s is root-owned with no group/other access (tmpfs mode=0700)" % cfg.tmp, not why, why or "")
-    line("tmpfs for VM disks", os.path.isdir(cfg.tmp) and host.free_bytes(cfg.tmp) >= (cfg.vm_disk_gb << 30) + DISK_SLACK,
+    line("tmpfs for VM disks", os.path.isdir(cfg.tmp) and host.free_bytes(cfg.tmp) >= (disk_reserve_gb(cfg) << 30) + DISK_SLACK,
          cfg.tmp)
+    warn = tmpfs_memory_warning(cfg, host) if os.path.isdir(cfg.tmp) else None
+    if warn:
+        print("WARN ci_tmpfs_may_exceed_memory: " + warn)
     try:
         os.close(open_nofollow(cfg.img_root, True, owner_ok="any", mode_forbid=0))
         line("images share %s mounted" % cfg.img_root, True)
