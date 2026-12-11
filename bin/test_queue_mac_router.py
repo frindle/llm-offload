@@ -1998,6 +1998,17 @@ class Item4IngenRam(WiringBase):
         self.step(job=dict(self.job, id="j-small", model=SMALL), now=self.now + 1)
         self.assertEqual([u for u, _k in self.posts], [LOCAL_URL + "/v1/chat/completions"])     # SMALL: Ingen first
 
+    def test_loaded_export_publishes_the_per_mac_view(self):
+        import json, tempfile, pathlib
+        p = pathlib.Path(tempfile.mkdtemp()) / "mr.json"
+        macs = [{"name": "local", "fresh": True, "loaded": {"b", "a"}, "budget_gb": 28.0},
+                {"name": "sorna", "fresh": False, "loaded": None, "budget_gb": None}]
+        self.assertTrue(m.mr_loaded_export(self.now, path=p, macs=macs))
+        d = json.loads(p.read_text())
+        self.assertEqual(d["macs"], {"local": {"fresh": True, "loaded": ["a", "b"], "budget_gb": 28.0},
+                                     "sorna": {"fresh": False, "loaded": [], "budget_gb": None}})
+        self.assertEqual(m.load_wait_state(p)["written_at"], self.now)
+
     def test_a_big_ingen_is_not_skipped_for_the_big_model(self):
         self.doc = {"memory": {"total_gb": 137.44}}                  # 128 GiB
         self.local_tick()
@@ -2377,7 +2388,8 @@ class BenchCmdRunBase(WiringBase):
         super().setUp()
         self.tmpd = Path(tempfile.mkdtemp(prefix="benchrun-", dir=TMP))
         for k, v in (("STATE_PATH", self.tmpd / "s.json"), ("LOCK_PATH", self.tmpd / "s.lock"),
-                     ("DAEMON_LOCK_PATH", self.tmpd / "d.lock"), ("LOG_DIR", self.tmpd / "logs")):
+                     ("DAEMON_LOCK_PATH", self.tmpd / "d.lock"), ("LOG_DIR", self.tmpd / "logs"),
+                     ("MR_LOADED_PATH", self.tmpd / "mr-loaded.json")):
             p = mock.patch.object(m, k, v)
             p.start()
             self.addCleanup(p.stop)

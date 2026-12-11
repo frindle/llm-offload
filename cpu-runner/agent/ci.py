@@ -800,7 +800,7 @@ echo "%(rsha)s  runner.tgz" | sha256sum -c -
 tar xzf runner.tgz && rm runner.tgz
 ./bin/installdependencies.sh
 chown -R runner:runner /opt/actions-runner
-%(hook_step)ssystemctl enable docker ci-job.service
+%(hook_step)s%(cache_step)ssystemctl enable docker ci-job.service
 systemctl mask apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service snapd.service snapd.socket || true
 rm -f /etc/netplan/50-cloud-init.yaml
 touch /etc/cloud/cloud-init.disabled
@@ -815,6 +815,42 @@ chmod 0755 "$R/opt/ci/job-started.sh" "$R/opt/ci/run-job.sh"
 [ -x "$R/opt/ci/job-started.sh" ] || { echo "hook missing or not executable"; exit 1; }
 grep -qx "ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/ci/job-started.sh" "$R/opt/actions-runner/.env" || { echo "hook not wired"; exit 1; }
 '''
+# Downloads every fresh VM would repeat per job, baked into the image instead (jobs stay isolated: each VM boots its own
+# overlay of this read-only base). Pinned by version + sha256 like the runner. Layout is the actions' tool cache:
+# $AGENT_TOOLSDIRECTORY/<tool>/<version>/x64 plus an x64.complete marker, which setup-node and codeql-action look up first
+# (a version not baked here still downloads, as before). Bump these with the runner; a stale entry only costs bytes.
+TOOL_CACHE = "/opt/hostedtoolcache"
+NODE_TOOLS = (("22.24.0", "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"),
+              ("26.15.0", "8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6"))
+# the bundle codeql-action v4.39.x ships (src/defaults.json); the toolcache version is the CLI version
+CODEQL_TOOL = ("2.27.6", "codeql-bundle-v2.27.6", "89824352b54c92eaff54dfcd27cfada6cb579a4c09d6668eba01a32d5a63745d")
+# images a workflow's `container:` pulls on every job (resell-tracker typecheck); `docker pull` later fetches only changed layers
+PREPULL_IMAGES = ("node:26",)
+
+
+def cache_step():
+    """Build-script text (CI_ROOT is a test-only prefix) that bakes the tool cache and the pre-pulled images. Any failed
+    checksum or missing marker fails the build, so the OK marker is never printed for a half-baked cache."""
+    out = ['R="${CI_ROOT:-}"', 'T="$R%s"' % TOOL_CACHE, 'mkdir -p "$T"',
+           'echo "AGENT_TOOLSDIRECTORY=%s" >> "$R/opt/actions-runner/.env"' % TOOL_CACHE]
+    for ver, sha in NODE_TOOLS:
+        out += ['curl -fsSL -o /tmp/tool.tar.xz "https://nodejs.org/dist/v%s/node-v%s-linux-x64.tar.xz"' % (ver, ver),
+                'echo "%s  /tmp/tool.tar.xz" | sha256sum -c -' % sha,
+                'mkdir -p "$T/node/%s/x64" && tar xJf /tmp/tool.tar.xz -C "$T/node/%s/x64" --strip-components=1' % (ver, ver),
+                'touch "$T/node/%s/x64.complete"' % ver]
+    cli, tag, sha = CODEQL_TOOL
+    out += ['curl -fsSL -o /tmp/tool.tgz "https://github.com/github/codeql-action/releases/download/%s/codeql-bundle-linux64.tar.gz"' % tag,
+            'echo "%s  /tmp/tool.tgz" | sha256sum -c -' % sha,
+            'mkdir -p "$T/CodeQL/%s/x64" && tar xzf /tmp/tool.tgz -C "$T/CodeQL/%s/x64"' % (cli, cli),
+            'touch "$T/CodeQL/%s/x64.complete"' % cli, 'rm -f /tmp/tool.tar.xz /tmp/tool.tgz',
+            '[ -x "$T/node/%s/x64/bin/node" ] && [ -d "$T/CodeQL/%s/x64/codeql" ] || { echo "tool cache incomplete"; exit 1; }'
+            % (NODE_TOOLS[0][0], cli),
+            'chown -R runner:runner "$T" 2>/dev/null || [ -n "${CI_ROOT:-}" ]']
+    if PREPULL_IMAGES:
+        out += ["systemctl start docker"] + ["docker pull %s" % i for i in PREPULL_IMAGES] + ["systemctl stop docker.socket docker"]
+    return "\n".join(out) + "\n"
+
+
 BUILD_MARKER = "CI-BUILD-OK"
 NETPLAN = 'network:\n  version: 2\n  ethernets:\n    nic:\n      match:\n        name: "en*"\n      dhcp4: true\n'
 
@@ -823,7 +859,7 @@ def build_user_data(rver, rsha):
     def indent(text):
         return "\n".join("      " + ln if ln else "" for ln in text.splitlines())
     script = GUEST_BUILD % {"docker_fpr": DOCKER_KEY_FPR, "rver": rver, "rsha": rsha, "marker": BUILD_MARKER,
-                            "hook_step": GUEST_HOOK_STEP}
+                            "hook_step": GUEST_HOOK_STEP, "cache_step": cache_step()}
     files = [("/opt/ci/build.sh", "0755", script), ("/opt/ci/job-started.sh", "0755", HOOK_JOB_STARTED),
              ("/opt/ci/run-job.sh", "0755", GUEST_RUN_JOB), ("/etc/systemd/system/ci-job.service", "0644", GUEST_UNIT),
              ("/etc/netplan/60-ci.yaml", "0600", NETPLAN)]

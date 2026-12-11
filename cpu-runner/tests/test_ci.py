@@ -1568,13 +1568,53 @@ class TestGuestFiles(unittest.TestCase):
 
     def test_build_script_runs_the_hook_check_before_the_ok_marker(self):
         script = ci.GUEST_BUILD % {"docker_fpr": ci.DOCKER_KEY_FPR, "rver": "1.2.3", "rsha": "0" * 64, "marker": ci.BUILD_MARKER,
-                                   "hook_step": ci.GUEST_HOOK_STEP}
+                                   "hook_step": ci.GUEST_HOOK_STEP, "cache_step": ci.cache_step()}
         self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/ci/job-started.sh", script)
         self.assertLess(script.index("hook missing or not executable"), script.index(ci.BUILD_MARKER))
         self.assertLess(script.index("hook not wired"), script.index(ci.BUILD_MARKER))
         self.assertTrue(script.startswith("#!/bin/bash\nset -euxo pipefail"))             # any failed check ends the build
         ud = ci.build_user_data(ci.RUNNER_VERSION, ci.RUNNER_SHA256)
         self.assertIn("hook not wired", ud)
+
+    def test_tool_cache_step_bakes_the_layout_the_actions_look_up(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        stub, arc = os.path.join(d, "stub"), os.path.join(d, "arc")
+        for p in (stub, arc, os.path.join(d, "opt/actions-runner"), os.path.join(arc, "n/bin"), os.path.join(arc, "c/codeql")):
+            os.makedirs(p, exist_ok=True)
+        open(os.path.join(arc, "n/bin/node"), "w").write("")
+        os.chmod(os.path.join(arc, "n/bin/node"), 0o755)
+        open(os.path.join(arc, "c/codeql/codeql"), "w").write("")
+        subprocess.run(["tar", "cJf", os.path.join(d, "n.tar.xz"), "-C", arc, "n"], check=True)
+        subprocess.run(["tar", "czf", os.path.join(d, "c.tgz"), "-C", os.path.join(arc, "c"), "codeql"], check=True)
+        calls = os.path.join(d, "calls")
+        stubs = {"curl": 'case "$*" in *nodejs.org*) cp "%s/n.tar.xz" "$3";; *) cp "%s/c.tgz" "$3";; esac\n' % (d, d),
+                 "sha256sum": 'grep -q "^[0-9a-f]\\{64\\}  " <<<"$(cat)"\n',
+                 "chown": "exit 0\n", "systemctl": 'echo "systemctl $*" >> "%s"\n' % calls,
+                 "docker": 'echo "docker $*" >> "%s"\n' % calls}
+        for name, body in stubs.items():
+            open(os.path.join(stub, name), "w").write("#!/bin/bash\n" + body)
+            os.chmod(os.path.join(stub, name), 0o755)
+        r = subprocess.run(["bash", "-c", "set -e\n" + ci.cache_step()], capture_output=True, text=True,
+                           env={"PATH": stub + ":" + os.environ["PATH"], "CI_ROOT": d})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tc = os.path.join(d, ci.TOOL_CACHE.lstrip("/"))
+        for ver, _ in ci.NODE_TOOLS:                       # setup-node: <cache>/node/<ver>/x64 + x64.complete
+            self.assertTrue(os.access(os.path.join(tc, "node", ver, "x64/bin/node"), os.X_OK))
+            self.assertTrue(os.path.exists(os.path.join(tc, "node", ver, "x64.complete")))
+        cli = ci.CODEQL_TOOL[0]                            # codeql-action: <cache>/CodeQL/<cli version>/x64/codeql
+        self.assertTrue(os.path.exists(os.path.join(tc, "CodeQL", cli, "x64/codeql/codeql")))
+        self.assertTrue(os.path.exists(os.path.join(tc, "CodeQL", cli, "x64.complete")))
+        self.assertIn("AGENT_TOOLSDIRECTORY=" + ci.TOOL_CACHE, open(os.path.join(d, "opt/actions-runner/.env")).read())
+        self.assertIn("docker pull node:26", open(calls).read())
+        for _, sha in list(ci.NODE_TOOLS) + [(0, ci.CODEQL_TOOL[2])]:
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+
+    def test_build_script_bakes_the_cache_after_the_hook_and_before_the_ok_marker(self):
+        ud = ci.build_user_data(ci.RUNNER_VERSION, ci.RUNNER_SHA256)
+        self.assertLess(ud.index("hook not wired"), ud.index("AGENT_TOOLSDIRECTORY"))   # the hook step writes .env with '>'
+        self.assertLess(ud.index("tool cache incomplete"), ud.index(ci.BUILD_MARKER))
+        self.assertEqual(ud.count("sha256sum -c -"), 1 + len(ci.NODE_TOOLS) + 1)
 
     def test_stale_policy(self):
         now = 10 ** 9

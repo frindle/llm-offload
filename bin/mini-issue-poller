@@ -24,6 +24,14 @@ Rules (all enforced here):
     notified once (same dedupe key as the claude-fix lister's, so one alert). Nothing local ever touches that issue again. The one
     exception is the operator kill switch (mini-submit C3 "auto mode is OFF", MINI_AUTO=off): that only pauses the lane, nothing
     is counted or handed on, the tick stops like a WAIT and one deduped notification goes out;
+  * model choice (owner rule 12-11): config "models" is the owner's ranked list, best first. Before a job is queued the poller
+    looks at what is LOADED now on Ingen and the other two Macs (mac_facts(), the file the queue daemon publishes) and uses
+    the best loaded model; it never swaps one out for a fix. Only when none qualifies does it submit with the best-ranked
+    placeable model, and the queue's Mac router loads it, Ingen first. The log line says "loaded" or "load requested";
+  * daily caps (config "daily_cap" 40, "auto_daily_cap" 10) are runaway ceilings, not pacing;
+  * lane brake: 3 consecutive fix jobs stopped by a guard (loop_detected, repeated_format_error, wall_budget, max_wall_s)
+    pause the poller: nothing new is queued, state "lane_pause" + status.json say so, ONE notification goes out. Any job that
+    finishes normally resets the count. `mini-issue-poller --resume` clears the pause (MINI_AUTO=off keeps working too);
   * try every model first (owner rule 12-03): a job that ran and FAILED (RESULT FAIL, not class=INFRA) is recorded in state "tries"
     and the issue goes back for another try on the next untried candidate (pick_model's order, minus models it failed on).
     local-failed (the paid rung's input) only once no served, profiled, non-excluded model is left untried. Untried models that
@@ -61,14 +69,14 @@ Rules (all enforced here):
     when that checkout is absent. The label, owner-author and daily-cap gates apply to all of them.
 
 State: ~/.ollama-dispatch/issue-poller/  (config.json, state.json, status.json, lock, poller.log). Config example:
-  {"owner": "frindle", "label": "local-fix", "daily_cap": 5,
+  {"owner": "frindle", "label": "local-fix", "daily_cap": 40,
    "models": ["qwen3.6-35b-a3b-vl-mtp-mxfp8"],
    "repos": {"frindle/some-private-repo": {"checkout": "~/dispatch-repos/some-private-repo", "base": "origin/main"}}}
 A repo entry may also carry "remote": true, "remote_python": "3.12", "deps_lock": "<pinned requirements file>": passed to
 mini-auto new as --remote / --remote-python / --deps-lock (the only way the job's tests get dependencies installed: the
 runner's venv comes from the lock, else `-e . pytest`; nothing reads requirements.txt, and nothing installs Node packages).
 
-Usage: mini-issue-poller [--dry-run] [--forget OWNER/REPO#N] [--status]
+Usage: mini-issue-poller [--dry-run] [--forget OWNER/REPO#N] [--status] [--resume]
 Packager (config "packager": "on" by default, "off" only for tests): before mini-auto, each accepted issue goes through
 mini-lane's describe step (judge_describe), which writes the job description; the Qwen coder gets that text only.
   * the judge is the config value "packager_judge" (default "local"): "local" = the lane's default judge through the queue
@@ -118,7 +126,7 @@ MINI_AUTO = (os.environ.get("POLLER_MINI_AUTO") or str(HERE / "mini-auto")).spli
 QUEUE_CLI = (os.environ.get("POLLER_QUEUE_CLI") or f"{sys.executable} {HERE / 'ollama-queue.py'}").split()
 DB_PROBE_CMD = os.environ.get("POLLER_DB_PROBE")
 
-DEFAULTS = {"owner": "frindle", "label": "local-fix", "daily_cap": 5,
+DEFAULTS = {"owner": "frindle", "label": "local-fix", "daily_cap": 40, "auto_daily_cap": 10,
             "models": ["qwen3.6-35b-a3b-vl-mtp-mxfp8"], "repos": {}}
 LABEL_QUEUED, LABEL_REVIEW, LABEL_FAILED = "local-queued", "local-review", "local-failed"
 # The ONLY text this tool ever writes to GitHub.
@@ -271,21 +279,75 @@ def catalog_models(cfg):
     return [str(m) for m in cfg.get("catalog_models") or []]
 
 
+MAC_FACTS_STALE_S = 120.0
+
+
+def mac_facts():
+    """{mac: {"fresh", "loaded", "budget_gb"}} from the file the queue daemon publishes (mr_loaded_export: what its Mac
+    router sees on Ingen and the extra lanes, Sorna and Nublar), {} when it is missing, malformed or older than
+    MAC_FACTS_STALE_S. POLLER_MAC_FACTS (tests) names the file. Read-only; nothing is placed or loaded from here."""
+    try:
+        path = os.environ.get("POLLER_MAC_FACTS")
+        if not path and DB_PROBE_CMD:
+            return {}                                       # test mode without a facts file: no per-Mac view
+        if path:
+            doc = json.loads(Path(path).read_text())
+        else:
+            oq = _load_queue_module()
+            doc = oq.load_wait_state(oq.MR_LOADED_PATH)
+        if not isinstance(doc, dict) or doc.get("version") != 1 or not 0 <= time.time() - float(doc["written_at"]) <= MAC_FACTS_STALE_S:
+            return {}
+        return {str(k): v for k, v in (doc.get("macs") or {}).items() if isinstance(v, dict)}
+    except Exception as e:
+        log(f"mac facts read error ({type(e).__name__})")
+        return {}
+
+
+def loaded_on_macs(facts):
+    """Lower-cased ids loaded right now on any Mac whose facts are fresh."""
+    return {str(x).lower() for v in facts.values() if v.get("fresh") for x in v.get("loaded") or ()}
+
+
+def placeable(model, facts):
+    """True when the router could place `model` for a load: some Mac in `facts` has a budget that holds it (a known size
+    larger than every budget cannot be placed; an unknown size or budget counts as fits). No facts at all = unknown = False,
+    so the poller waits rather than queue blind. The router itself picks the Mac (Ingen first) and enforces the rest."""
+    if not facts:
+        return False
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import queue_mac_router as mr
+        need = mr.model_gb(model)
+    except Exception:
+        need = None
+    buds = [v.get("budget_gb") for v in facts.values()]
+    return need is None or any(not isinstance(b, (int, float)) or b >= need for b in buds)
+
+
 def pick_model(cfg, st=None, tried=()):
-    """-> (model or None, info). Candidates: config "models" first, then any other served model; "exclude_models" skipped;
-    `tried` (models this issue already failed on) skipped; a model without a harness profile is never picked (listed in
-    info["no_profile"], logged once per model per day); each must pass darkbloom_serving().
-    info: served, picked_from (config|served), no_profile, untried_served (served, profiled, not excluded, not tried: the
-    models still owed an attempt), reason (when none)."""
+    """-> (model or None, info). config "models" is the owner's RANKED list, best first. A model is eligible when it is not in
+    "exclude_models", has a harness profile (never picked otherwise; listed in info["no_profile"], logged once per model per
+    day) and was not already tried on this issue. Order: 1. the first eligible model LOADED right now on any Mac (the
+    daemon's per-Mac view, mac_facts(), or Darkbloom serving it here by darkbloom_serving()), ranked models first, then any
+    other loaded one; a loaded model always beats a better-ranked unloaded one, so nothing is swapped out for a fix. 2. none
+    loaded: the best-ranked eligible model (config models, then catalog_models) that placeable() says a Mac can hold; it is
+    submitted as is and the queue's Mac router loads it, Ingen first. None only when nothing can be placed.
+    info: served, loaded, how (loaded|load requested), picked_from (config|served), no_profile, untried_served (served,
+    eligible: the models still owed an attempt), reason (when none)."""
     models = [str(m) for m in cfg.get("models") or []]
     excl = {str(m) for m in cfg.get("exclude_models") or []}
     done = {str(m) for m in tried or ()}
     served = served_models()
-    cands = models + [m for m in served if m not in models]
-    info = {"served": served, "picked_from": None, "no_profile": [], "untried_served": [], "reason": None}
+    facts = mac_facts()
+    loaded = loaded_on_macs(facts)
+    known = {x.lower() for x in models}
+    cands = models + [m for m in dict.fromkeys(served + sorted(loaded)) if m not in models and m.lower() not in known]
+    info = {"served": served, "loaded": sorted(loaded), "how": None, "picked_from": None, "no_profile": [],
+            "untried_served": [], "reason": None}
     skipped = 0
-    pick = None
-    for m in cands:
+    elig = []
+    for m in cands + [c for c in catalog_models(cfg) if c not in cands]:
         if m in excl:
             skipped += 1
             continue
@@ -298,12 +360,17 @@ def pick_model(cfg, st=None, tried=()):
             continue
         if m in done:
             continue
+        elig.append(m)
         if m in served:
             info["untried_served"].append(m)
-        if pick is None and darkbloom_serving(m):
-            pick = m
-            info["picked_from"] = "config" if m in models else "served"
+    pick = next((m for m in elig if m in cands and (m.lower() in loaded or darkbloom_serving(m))), None)
     if pick:
+        info["how"] = "loaded"
+    else:
+        pick = next((m for m in elig if (m in models or m not in cands) and placeable(m, facts)), None)
+        info["how"] = "load requested" if pick else None
+    if pick:
+        info["picked_from"] = "config" if pick in models else "served"
         return pick, info
     if info["no_profile"]:
         info["reason"] = "served but no profile"
@@ -525,7 +592,15 @@ def eligible(issue, cfg, st, repo):
     retrying = bool(((st.get("tries") or {}).get(f"{repo}#{n}") or {}).get("pending"))
     if LABEL_QUEUED in labels and not retrying:           # a retry keeps the label from its first queueing
         return False, "already-queued"
-    if f"{repo}#{n}" in st["jobs"]:
+    key = f"{repo}#{n}"
+    rec = st["jobs"].get(key)
+    if rec:
+        # final-failed and local-failed removed by the owner: a fresh start (old job and tries records dropped here)
+        if rec.get("status") == "failed" and LABEL_FAILED not in labels and not retrying:
+            st["jobs"].pop(key, None)
+            (st.get("tries") or {}).pop(key, None)
+            log(f"{key}: failed earlier, {LABEL_FAILED} removed; eligible again with a fresh record")
+            return True, ""
         return False, "already-tracked"
     return True, ""
 
@@ -1078,8 +1153,12 @@ def stamp_bundle(bundle, jid):
 
 
 # ------------------------------------------------------------------------------------------------ outcomes
+GUARD_RE = re.compile(r"\b(loop_detected|repeated_format_error|wall_budget|max_wall_s)\b")
+GUARD_LIMIT = 3
+
+
 def outcome_of(jid):
-    """'passed' | 'failed' | 'infra' (the RESULT line is class=INFRA: the provider, host or harness stopped it, the model never got
+    """'passed' | 'failed' | 'guard' (failed on a guard stop, GUARD_RE) | 'infra' (the RESULT line is class=INFRA: the provider, host or harness stopped it, the model never got
     a fair try) | 'refused' (the runner's must-not-offload refusal) | None (not finished, or paused). Read through `mini-auto show` (it fetches a finished remote
     job's record); a job with no finished record makes it exit non-zero."""
     try:
@@ -1099,6 +1178,8 @@ def outcome_of(jid):
         return "refused"
     if re.search(r"\bclass=INFRA\b", res):
         return "infra"
+    if GUARD_RE.search(res):
+        return "guard"
     return "failed"
 
 
@@ -1221,6 +1302,20 @@ def escalate_waiting(st, cfg, dry):
         finalize_failed(st, repo, n, key, rec)
 
 
+def guard_brake(st, out, key):
+    """Lane brake: GUARD_LIMIT consecutive guard-stopped jobs set st["lane_pause"] and send one notification; a job that
+    finished normally (passed, failed, refused) resets the count; an infrastructure stop leaves it alone."""
+    if out == "guard":
+        st["guard_streak"] = int(st.get("guard_streak") or 0) + 1
+        if st["guard_streak"] >= GUARD_LIMIT and not st.get("lane_pause"):
+            st["lane_pause"] = {"since": int(time.time()), "after": key}
+            log(f"lane brake: {GUARD_LIMIT} guard stops in a row; paused (--resume clears)")
+            notify(st, f"lane-brake-{st['lane_pause']['since']}", "Local lane paused",
+                   f"{GUARD_LIMIT} fix jobs in a row stopped by a guard; no local jobs start until --resume")
+    elif out != "infra":
+        st["guard_streak"] = 0
+
+
 def report_finished(st, dry):
     cfg = load_config()
     for key, rec in sorted(st["jobs"].items()):
@@ -1241,6 +1336,9 @@ def report_finished(st, dry):
             log(f"{key}: job {rec['job']} finished: {out}")
             if dry:
                 continue
+            guard_brake(st, out, key)
+            if out == "guard":
+                out = "failed"
             if out in ("failed", "infra"):
                 if retry_on_next_model(st, cfg, key, rec, out):
                     continue
@@ -1413,8 +1511,8 @@ def write_status(result, st, cfg, model=None, last_error=None, intake=None, pick
     for rec in st["jobs"].values():
         k = str(rec.get("status") or "?")
         by[k] = by.get(k, 0) + 1
-    d = {"ts": time.time(), "result": result, "wait_since": st.get("wait_since"), "model": model,
-         "accepted_today": accepted_today(st), "daily_cap": int(cfg.get("daily_cap", 5)), "jobs_by_status": by,
+    d = {"ts": time.time(), "result": result, "wait_since": st.get("wait_since"), "lane_pause": st.get("lane_pause"), "model": model,
+         "accepted_today": accepted_today(st), "daily_cap": int(cfg.get("daily_cap", 40)), "jobs_by_status": by,
          "last_error": (str(last_error)[:200] if last_error else None), "intake": intake,
          "served": (pick or {}).get("served", []), "picked_from": (pick or {}).get("picked_from"),
          "served_no_profile": (pick or {}).get("no_profile", []), "issues": issue_tries(st, cfg, pick)}
@@ -1500,6 +1598,10 @@ def _tick(dry, cfg, st, summary):
             summary["errors"].append("claude-fix listing error")
 
     escalate_waiting(st, cfg, dry)                         # before the gate: runs even while nothing is served
+    if st.get("lane_pause"):                               # the lane brake: queue nothing until --resume
+        log("lane paused by the guard-stop brake; nothing enqueued (--resume clears)")
+        summary["paused"] = True
+        return
     model, pick = pick_model(cfg, st)
     summary["pick"] = pick
     if not dry:
@@ -1509,6 +1611,7 @@ def _tick(dry, cfg, st, summary):
         summary["waited"] = True
         return
     summary["model"] = model
+    log(f"model {model} ({pick.get('how')})")
 
     found = search_issues(str(cfg["owner"]), cfg["label"])
     if found is not None:
@@ -1556,9 +1659,9 @@ def _tick(dry, cfg, st, summary):
                 use = detail
             if meta and not retry:                         # filed by the intake: its own smaller cap, a model per fix class
                 auto = st.setdefault("accepted_auto", {})
-                if int(auto.get(today(), 0)) >= int(cfg.get("auto_daily_cap", 2)):
+                if int(auto.get(today(), 0)) >= int(cfg.get("auto_daily_cap", 10)):
                     summary["capped"] = True
-                    log(f"{key}: automatic-issue cap {cfg.get('auto_daily_cap', 2)} reached; left for tomorrow")
+                    log(f"{key}: automatic-issue cap {cfg.get('auto_daily_cap', 10)} reached; left for tomorrow")
                     continue
                 by_class = (cfg.get("class_models") or {}).get(meta.get("error_class"))
                 if by_class:
@@ -1611,6 +1714,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="turn local-fix issues into local mini-swe jobs")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--status", action="store_true", help="print the state and status.json")
+    ap.add_argument("--resume", action="store_true", help="clear the lane brake (3 guard stops in a row)")
     ap.add_argument("--forget", metavar="OWNER/REPO#N", help="drop an issue from the poller's state so it can be tried again")
     a = ap.parse_args(argv)
     HOME.mkdir(parents=True, exist_ok=True)
@@ -1626,6 +1730,11 @@ def main(argv=None):
         if not a.dry_run and not a.forget:
             write_status("locked", load_state(), load_config())
         return 1 if a.forget else 0
+    if a.resume:
+        st = load_state()
+        st["lane_pause"], st["guard_streak"] = None, 0
+        save_state(st)
+        return 0
     if a.forget:
         st = load_state()
         r_, _, n_ = a.forget.rpartition("#")
@@ -1655,7 +1764,7 @@ def main(argv=None):
     try:
         s = tick(dry=a.dry_run)
         st = s.pop("state")
-        result = "wait" if s["waited"] else ("error" if s["errors"] else "ok")
+        result = "paused" if s.get("paused") else "wait" if s["waited"] else ("error" if s["errors"] else "ok")
         err = s["errors"][-1] if s["errors"] else None
     except Exception as e:                                 # the status says so; the next tick starts clean
         log(f"tick error ({type(e).__name__}: {str(e)[:150]})")

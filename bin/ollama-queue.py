@@ -11759,6 +11759,30 @@ def _mr_macs(job, now, state=None):
     return out
 
 
+MR_LOADED_PATH = queue_config.state_dir() / "mac-router-loaded.json"      # per-Mac loaded models, read-only for other processes
+MR_LOADED_EVERY_S = 5.0
+_MR_LOADED_AT = [None]
+
+
+def mr_loaded_export(now=None, path=None, macs=None):
+    """Publish what the Mac router sees right now, for processes that cannot read this daemon's memory (the issue poller
+    picks a model that is already loaded): {"version": 1, "written_at", "macs": {name: {"fresh", "loaded": [ids],
+    "budget_gb"}}}, Ingen first (name "local"). Atomic, at most every MR_LOADED_EVERY_S, never raises."""
+    try:
+        now = time.time() if now is None else now
+        last = _MR_LOADED_AT[0]
+        if path is None and last is not None and 0 <= now - last < MR_LOADED_EVERY_S:
+            return False
+        _MR_LOADED_AT[0] = now
+        macs = _mr_macs({}, now) if macs is None else macs
+        doc = {"version": 1, "written_at": now,
+               "macs": {x["name"]: {"fresh": bool(x.get("fresh")), "loaded": sorted(x.get("loaded") or []),
+                                    "budget_gb": x.get("budget_gb")} for x in macs}}
+        return write_wait_state(doc, path or MR_LOADED_PATH)
+    except Exception:
+        return False
+
+
 def _mr_endpoint(mac, now=None):
     """(base_url, api_key) for a Mac, or (None, None)."""
     if mac == "local":
@@ -19783,6 +19807,7 @@ def cmd_run(args):
                 if mr_reserve_tick(state):         # Mac router: forced load on a reserved Mac, the 1 h alert
                     changed = True
                 mr_pin_tick(state)
+                mr_loaded_export()
                 _ldr = lane_down_resume(state)
                 if _ldr:
                     changed = True

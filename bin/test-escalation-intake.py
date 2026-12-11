@@ -162,7 +162,7 @@ def test_decide():
     chk("back after the cooldown -> file once more", E.decide(r, cfg, st, TODAY)[0] == "file")
     st["fp"][key]["refiled"] = True
     chk("back again after a refile -> a person", E.decide(r, cfg, st, TODAY) == ("notify", "recurred-after-fix"))
-    st = {"fp": {}, "filed": {TODAY.isoformat(): {"_local": 2}}, "issues": {}}
+    st = {"fp": {}, "filed": {TODAY.isoformat(): {"_local": 20}}, "issues": {}}
     chk("daily limit -> wait", E.decide(r, cfg, st, TODAY) == ("wait", "daily-limit"))
     chk("a full local lane leaves the claude lane free", E.decide(report(component="books"), cfg, st, TODAY) == ("file", "claude"))
     st = {"fp": {}, "filed": {TODAY.isoformat(): {"_local": 1, REPO + "#local": 1}}, "issues": {}}
@@ -372,7 +372,7 @@ def test_lane_budgets():
     chk("int cap applies to each lane", E.caps({"daily": 2}, "daily") == {"local": 2, "claude": 2})
     chk("dict cap names the lanes", E.caps({"daily": {"local": 1, "claude": 3}}, "daily") == {"local": 1, "claude": 3})
     chk("a lane left out gets the default", E.caps({"repo_daily": {"claude": 4}}, "repo_daily") == {"local": 1, "claude": 4})
-    chk("junk falls back to the default", E.caps({"daily": "x"}, "daily") == {"local": 2, "claude": 2})
+    chk("junk falls back to the default", E.caps({"daily": "x"}, "daily") == {"local": 20, "claude": 2})
     os.environ["ESCALATION_INTAKE_TOKEN"] = TOK
     for shape in ({"daily": 1, "repo_daily": 1}, {"daily": {"local": 1, "claude": 1}, "repo_daily": {"local": 1, "claude": 1}}):
         base = new_base({**CFG, **shape})
