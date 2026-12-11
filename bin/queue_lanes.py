@@ -318,9 +318,11 @@ def parse_probe(text, status_parser):
     The api key is returned to the caller for in-memory use only."""
     parts, cur = {}, None
     for line in (text or "").splitlines(keepends=True):
-        m = re.match(r"@@(local|loaded|status|ram|autopilot)\s*$", line)
+        m = re.match(r"(.*?)@@(local|loaded|status|ram|autopilot)\s*$", line, re.S)
         if m:
-            cur = m.group(1)
+            if m.group(1) and cur:  # a file without a final newline (Darkbloom's local.json) runs into the next marker
+                parts[cur] += m.group(1)
+            cur = m.group(2)
             parts[cur] = ""
         elif cur:
             parts[cur] += line

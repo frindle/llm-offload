@@ -1,5 +1,6 @@
 """Pure tests for queue_lanes.py (made-up peers, no network, no queue state)."""
 import json
+import re
 import os
 import sys
 import tempfile
@@ -70,6 +71,21 @@ class Extra(unittest.TestCase):
         o = ql.parse_probe("@@status\n\n@@autopilot\n" + json.dumps(ap) + "\n", parse_status)
         self.assertEqual(o["pinned"], ["b", "c", "a"])
         self.assertIsNone(ql.parse_probe("@@autopilot\nnot json\n", parse_status)["pinned"])
+
+    def test_parse_probe_file_without_final_newline(self):
+        # Darkbloom writes local.json with no final newline, so a marker can land at the end of its last line
+        text = ('@@local\n{"port": 8001, "base_url": "http://192.0.2.5:8001/v1", "api_key": "k-test"}@@loaded\n'
+                '{"models": [{"id": "m1"}]}\n@@ram\n103079215104\n\n@@status\nDaemon: running\n')
+        o = ql.parse_probe(text, parse_status)
+        self.assertEqual((o["port"], o["base_url"], o["api_key"], o["loaded"]),
+                         (8001, "http://192.0.2.5:8001/v1", "k-test", ["m1"]))
+
+    def test_probe_script_starts_each_later_marker_on_a_new_line(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "queue-peer-probe.sh")).read()
+        markers = re.findall(r'(echo|printf) "(\\n)?@@(\w+)', src)
+        self.assertEqual([m[2] for m in markers], ["local", "loaded", "ram", "status", "autopilot"])
+        for kind, nl, name in markers[1:]:
+            self.assertEqual((kind, nl), ("printf", "\\n"), name)
 
 
 class Paid(unittest.TestCase):

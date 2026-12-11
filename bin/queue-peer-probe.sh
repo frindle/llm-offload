@@ -75,7 +75,8 @@ except Exception:
 
 probe() {
   echo "@@local"; cat "$D/local.json" 2>/dev/null
-  echo "@@loaded"; cat "$D/loaded-models.json" 2>/dev/null
+  printf "\n@@loaded\n"      # a leading newline: local.json is written without a final one
+  cat "$D/loaded-models.json" 2>/dev/null
   printf "\n@@ram\n"; sysctl -n hw.memsize 2>/dev/null
   printf "\n@@status\n"      # a leading newline: the files above may lack a final one
   local b; b="$(find_bin)" && "$b" status 2>/dev/null
