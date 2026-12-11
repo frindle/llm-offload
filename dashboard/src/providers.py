@@ -200,7 +200,7 @@ def _anthropic(paid, calls):
     return ("ready" if (mac_on or fb_on) else "off"), why, detail
 
 
-_CARDS = (("local", "Local Ollama hosts", ("hosts",), _local), ("darkbloom", "Darkbloom (paid network lane)", ("darkbloom",), _darkbloom),
+_CARDS = (("local", "Local Ollama hosts", ("hosts",), _local), ("darkbloom", "Darkbloom (our Macs, free)", ("darkbloom",), _darkbloom),
           ("anthropic", "Anthropic API", ("paid", "api_calls"), _anthropic))
 
 

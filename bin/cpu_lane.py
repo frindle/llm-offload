@@ -383,6 +383,8 @@ CI_FEED = 20                   # rows in the dashboard feed
 CI_RECENT_MAX = 20             # rows in ci_recent
 CI_ACTIVE_MAX = 200            # rows in ci_active
 CI_ACTIVE_S = 7200             # a queued / running row not updated for this long is a ghost: left out of ci_active, counted as stale
+CI_QUEUED_LIVE_S = 1800        # the runner re-posts every queued job it still sees every 600 s (HEARTBEAT_S), at cap or not: a queued
+                               # row silent for 3 heartbeats is one GitHub finished or cancelled without a final post from the runner
 CI_STALE_MAX_S = 86400           # a ghost older than this is no longer counted as stale
 CI_LABEL_MAX = 100             # branch / workflow / job name
 CI_REASON_MAX = 4000
@@ -1270,7 +1272,7 @@ class Store:
         CI_ACTIVE_MAX; and the VM numbers. Older queued / running rows are ghosts (see ci_report: the runner never
         posts a final state for a job GitHub cancelled while it was queued) and only count as `stale`."""
         now = self.clock()
-        cut = now - CI_ACTIVE_S
+        cut = now - min(CI_ACTIVE_S, CI_QUEUED_LIVE_S)
         try:
             tmo = float(self.runner_config().get("ci_job_timeout_min"))
         except (TypeError, ValueError):
