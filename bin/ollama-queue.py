@@ -10810,7 +10810,8 @@ def _mr_macs(job, now, state=None):
     out.append({"name": "local", "lane": DARKBLOOM_LANE, "fresh": fresh, "takes_private": True,
                 "budget_gb": mr.budget_gb("local", ram_gb=o.get("ram_gb")),
                 "busy": _mr_busy("local", DARKBLOOM_LANE, o, state, now) if fresh else None,
-                "loaded": {str(x).lower() for x in (o.get("loaded") or [])} if fresh else None})
+                "loaded": {str(x).lower() for x in (o.get("loaded") or [])} if fresh else None,
+                "excluded": set()})
     for n in _xl_enabled():
         o = _XL["obs"].get(n) or {}
         fresh = bool(o.get("ok")) and 0 <= now - o.get("at", 0) <= LANE_OBS_MAX_AGE_S
@@ -10819,7 +10820,8 @@ def _mr_macs(job, now, state=None):
                     "budget_gb": mr.budget_gb(n, ram_gb=o.get("ram_gb"), peer_gb=(peers.get(n) or {}).get("budget_gb")),
                     "busy": _mr_busy(n, ql.lane_for_peer(n), o, state, now) if fresh else None,
                     "takes_private": (peers.get(n) or {}).get("private_ok") is True,
-                    "loaded": {str(x).lower() for x in ld} if fresh else None})
+                    "loaded": {str(x).lower() for x in ld} if fresh else None,
+                    "excluded": {mr.model_key(x) for x in (o.get("excluded") or []) if isinstance(x, str)} if fresh else set()})
     return out
 
 
@@ -11026,7 +11028,10 @@ def mr_pin_tick(state, now=None, run=None, threaded=True, path=None):
         with _MR_PINS_LOCK:
             fail = dict(_MR_PINS["fail"])           # after the line above: a vanished pin is not re-sent this same tick
         acts = []
-        for verb, mac, model in mr.pin_step(snap, busy, loaded, foreign, _MR_PINS["last_busy"], now, reserved=reserved):
+        excl = {n: {mr.model_key(x) for x in ((_XL["obs"].get(n) or {}).get("excluded") or []) if isinstance(x, str)}
+                for n in names}
+        for verb, mac, model in mr.pin_step(snap, busy, loaded, foreign, _MR_PINS["last_busy"], now, reserved=reserved,
+                                            excluded=excl):
             key = (mac, mr.model_key(model))
             if key in inflight or float((fail.get(key + (verb,)) or {}).get("until") or 0) > now:
                 continue                                # in flight, or failed lately: backing off
@@ -11141,21 +11146,42 @@ def _mr_restore(state, now):
         ps = state.get("_mr_state")
         if not isinstance(ps, dict):
             return
+        mr = _mr_mod()
         with _MR_LOCK:
             for mac, r in (ps.get("resv") or {}).items():
-                if isinstance(r, dict) and r.get("mk") and r.get("model") and mac not in _MR["resv"]:
-                    _MR["resv"][str(mac)] = {"model": r["model"], "mk": r["mk"], "at": float(r.get("at") or now),
-                                             "fired_at": r.get("fired_at"), "why": r.get("why")}
+                try:
+                    if isinstance(r, dict) and r.get("mk") and r.get("model") and mac not in _MR["resv"]:
+                        # no probe and no launch-loop look yet after a restart: grace before "stale" / "done" may end it
+                        _MR["resv"][str(mac)] = {"model": r["model"], "mk": r["mk"], "at": float(r.get("at") or now),
+                                                 "fired_at": r.get("fired_at"), "why": r.get("why"),
+                                                 "grace_until": now + MR_SEEN_FRESH_S}
+                except (TypeError, ValueError):
+                    pass
             for k, v in (ps.get("rest") or {}).items():
-                if float(v) > now:
-                    _MR["rest"].setdefault(str(k), float(v))
+                try:
+                    if float(v) > now:
+                        _MR["rest"].setdefault(str(k), min(float(v), now + mr.RESERVE_REST_CAP_S))
+                except (TypeError, ValueError):
+                    pass
             for k, v in (ps.get("progress") or {}).items():
-                if 0 < float(v) <= now:
-                    _MR["progress"][str(k)] = max(float(v), float(_MR["progress"].get(str(k)) or 0))
+                try:
+                    if 0 < float(v) <= now:
+                        _MR["progress"][str(k)] = max(float(v), float(_MR["progress"].get(str(k)) or 0))
+                except (TypeError, ValueError):
+                    pass
             for k, v in (ps.get("rest_n") or {}).items():
-                _MR["rest_n"].setdefault(str(k), int(v))
+                try:
+                    _MR["rest_n"].setdefault(str(k), int(v))
+                except (TypeError, ValueError):
+                    pass
     except Exception as e:  # noqa: BLE001
         print(f"[queue] mac-router state restore: {type(e).__name__}", file=sys.stderr)
+
+
+def _mr_corrupt_note():
+    if not _MR.get("corrupt_logged"):
+        _MR["corrupt_logged"] = True
+        print("[queue] mac-router state: a corrupt progress value was skipped (logged once)", file=sys.stderr)
 
 
 def _mr_persist(state, now):
@@ -11170,11 +11196,19 @@ def _mr_persist(state, now):
             oldp = old.get("progress") if isinstance(old.get("progress"), dict) else {}
             prog = {}
             for k, v in _MR["progress"].items():
-                if now - float(v) > 86400:
-                    continue
-                o = oldp.get(k)
-                prog[k] = o if o is not None and 0 <= float(v) - float(o) < MR_PROGRESS_SAVE_S else float(v)
-            new = {"resv": {k: dict(v) for k, v in _MR["resv"].items()},
+                try:
+                    if now - float(v) > 86400:
+                        continue
+                    o = oldp.get(k)
+                    try:
+                        keep = o is not None and 0 <= float(v) - float(o) < MR_PROGRESS_SAVE_S
+                    except (TypeError, ValueError):
+                        keep = False                # a corrupt saved value is overwritten with the live one
+                        _mr_corrupt_note()
+                    prog[k] = o if keep else float(v)
+                except (TypeError, ValueError):
+                    _mr_corrupt_note()              # skip this entry only
+            new = {"resv": {k: {a: b for a, b in v.items() if a != "grace_until"} for k, v in _MR["resv"].items()},
                    "rest": {k: v for k, v in _MR["rest"].items() if v > now},
                    "rest_n": dict(_MR["rest_n"]), "progress": prog}
             alerted = sorted(_mr_alert_key(k) for k in _MR["alerted"])
@@ -11288,7 +11322,8 @@ def mr_reserve_tick(state, now=None, post=None, threaded=True, alert=None, path=
             ron = run_on.get(mk) or {}
             end = mr.reserve_end(r, now, len((demand.get(mk) or {}).get("rows") or []), bool(ron.get(mac)),
                                  any(v for k, v in ron.items() if k != mac), ready(mac, mk),
-                                 bool((byname.get(mac) or {}).get("fresh")))
+                                 bool((byname.get(mac) or {}).get("fresh")),
+                                 mr.model_key(mk) in (byname.get(mac) or {}).get("excluded", ()))
             if end:
                 with _MR_LOCK:
                     if _MR["resv"].get(mac) is r:
@@ -11347,6 +11382,11 @@ def mr_reserve_tick(state, now=None, post=None, threaded=True, alert=None, path=
         # 4. the 1 h alert, once per wait
         with _MR_LOCK:
             resv = dict(_MR["resv"])
+        for j in pend.values():             # rebuilt from the rows' flags: a restart or a gap in the looks loses nothing
+            if isinstance(j.get("mac_router"), dict) and j["mac_router"].get("alerted") and j.get("model"):
+                fmk = mr.model_key(_darkbloom_model(j["model"]))
+                if fmk not in run_on:
+                    _MR["alerted"].add(fmk)
         for mk, d in demand.items():
             if mk in run_on:
                 continue
@@ -11368,9 +11408,11 @@ def mr_reserve_tick(state, now=None, post=None, threaded=True, alert=None, path=
                 if isinstance(j.get("mac_router"), dict) and not j["mac_router"].get("alerted"):
                     j["mac_router"]["alerted"] = True
                     changed = True
+        flagged = {mr.model_key(_darkbloom_model(j["model"])) for j in pend.values()
+                   if isinstance(j.get("mac_router"), dict) and j["mac_router"].get("alerted") and j.get("model")}
         # re-arm: an M job ran on a Mac (its rows lose the flag), or M has no waiting row
         for mk in list(_MR["alerted"]):
-            if mk in run_on or mk not in demand:
+            if mk in run_on or (mk not in demand and mk not in flagged):
                 _MR["alerted"].discard(mk)
         for jid, j in pend.items():
             rec = j.get("mac_router")

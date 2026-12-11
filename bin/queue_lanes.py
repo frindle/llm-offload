@@ -372,6 +372,15 @@ def parse_probe(text, status_parser):
                     if isinstance(x, str) and x and x not in seen:
                         seen.append(x)
             out["pinned"] = seen
+            # .live.placement_exclusions: models Darkbloom refuses to place on this Mac (strings, or objects with a model id)
+            exc = []
+            pe = (ap.get("live") or {}).get("placement_exclusions")
+            for x in pe if isinstance(pe, list) else []:
+                if isinstance(x, dict):
+                    x = x.get("model") or x.get("model_id") or x.get("id")
+                if isinstance(x, str) and x.strip() and x.strip() not in exc:
+                    exc.append(x.strip())
+            out["excluded"] = exc
     except (ValueError, TypeError, AttributeError):
         pass
     out["status"] = status_parser(parts.get("status") or "") or {}

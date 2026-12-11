@@ -10,7 +10,7 @@ EXTRA_DARKBLOOM_LANES order, e.g. Sorna, Nublar):
   a. RESIDENT: a Mac whose probe shows M loaded and that is not busy (own job, unfinished requests, paid work) -> send
      it there, first Mac in order wins. A busy loaded Mac loses to an idle Mac that could load M.
   b. TRY-LOAD: otherwise the Macs whose Darkbloom budget could ever hold M (a Mac that never can, by the model's size
-     or by a "need X GB" it once answered, is skipped), in order. Darkbloom (mode both, me_first false) loads M on
+     or by a "need X GB" it once answered, is skipped), in order. Darkbloom (mode both, me_first true with me_first_idle_minutes 5: it pauses network serving while our requests arrive and returns after 5 idle minutes) loads M on
      demand and evicts only IDLE models; when it cannot it answers HTTP 429 within about a second ("Provider capacity
      is temporarily unavailable", "Insufficient memory (21.1 GB free, need 29.8 GB) and all loaded models are actively
      serving"). That answer is "not now": the next Mac is tried at once and it is NOT a job failure. The try is one
@@ -151,6 +151,14 @@ def loading_expired(entry, now, env=None):
     return now - float((entry or {}).get("at") or 0) > try_timeout_s(env) + LOADING_MARGIN_S
 
 
+def _excluded_keys(mac):
+    """The model keys Darkbloom's placement exclusions refuse on this Mac (mac["excluded"], any iterable of ids)."""
+    try:
+        return {model_key(x) for x in (mac.get("excluded") or ())}
+    except (TypeError, AttributeError):
+        return set()
+
+
 def can_ever_hold(mac, model, needs=None, env=None, now=None):
     """(ok, reason). A Mac can never hold M when M's known size exceeds the Mac's Darkbloom budget. Unknown size: yes."""
     need = model_gb(model, needs, env, mac.get("name"), now)
@@ -202,7 +210,7 @@ def note_cooldown(book, mac, model, now, why, need_gb=None, needs=None):
     return ent
 
 
-def pin_step(pins, busy, loaded, foreign, last_busy, now, idle_s=PIN_IDLE_S, reserved=None):
+def pin_step(pins, busy, loaded, foreign, last_busy, now, idle_s=PIN_IDLE_S, reserved=None, excluded=None):
     """PURE (mutates last_busy). The Autopilot pin actions for the Studios. -> [("pin"|"unpin", mac, model)].
     pins: {mac: {model: {...}}} the pins THIS QUEUE made (the only ones it may ever unpin); busy: {(mac, model_key):
     model} pending/running router jobs per Mac; loaded: {mac: set(model_key)} resident now (fresh probes only);
@@ -210,14 +218,16 @@ def pin_step(pins, busy, loaded, foreign, last_busy, now, idle_s=PIN_IDLE_S, res
     reserved: {mac: model_key} Macs reserved for one model's batch (see the module doc, d.).
     A model is pinned once it is resident where its jobs go (after the first job loaded it); a pin of ours is released
     after idle_s without such a job, and at once (still only with no job of it there) on a Mac reserved for another
-    model, which must drain to load that one. Nothing else is pinned on a reserved Mac. The local Mac is never pinned."""
+    model, which must drain to load that one. Nothing else is pinned on a reserved Mac. The local Mac is never pinned.
+    excluded: {mac: set(model_key)} placement exclusions: such a (Mac, model) is never pinned."""
     out = []
     reserved = reserved or {}
+    excluded = excluded or {}
     for (mac, mk), model in sorted(busy.items()):
         last_busy[(mac, mk)] = now
         if mac == "local" or not PIN_MODEL_RE.match(str(model or "")):
             continue
-        if reserved.get(mac) not in (None, mk):
+        if reserved.get(mac) not in (None, mk) or mk in {model_key(x) for x in (excluded.get(mac) or ())}:
             continue
         mine = {model_key(x) for x in (pins.get(mac) or {})}
         if mk in (loaded.get(mac) or ()) and mk not in mine and mk not in (foreign.get(mac) or ()):
@@ -280,7 +290,7 @@ def reserve_pick(model, macs, now, taken=(), forced_ref=None, refusals=None, nee
             continue
         if private and not m.get("takes_private", False):
             continue
-        if not can_ever_hold(m, model, needs, env, now)[0]:
+        if not can_ever_hold(m, model, needs, env, now)[0] or mk in _excluded_keys(m):
             continue
         if float((forced_ref or {}).get((n, mk)) or 0) > now:
             continue
@@ -290,13 +300,19 @@ def reserve_pick(model, macs, now, taken=(), forced_ref=None, refusals=None, nee
     return min(cands)[-1] if cands else None
 
 
-def reserve_end(resv, now, rows, running_here, running_elsewhere, ready_here, fresh):
+def reserve_end(resv, now, rows, running_here, running_elsewhere, ready_here, fresh, excluded=False):
     """PURE. (code, why) when reservation resv ({"at", ...}) of a Mac for M's batch ends now, else None. code "cap" means
     M then rests RESERVE_REST_S. rows: pending rows of M; running_here / running_elsewhere: M jobs running on that Mac /
-    on another Mac; ready_here: M is resident there or a try loaded it lately; fresh: that Mac has a fresh probe."""
-    if not fresh:
+    on another Mac; ready_here: M is resident there or a try loaded it lately; fresh: that Mac has a fresh probe;
+    excluded: Darkbloom's placement exclusions now refuse M there. A reservation restored after a restart carries
+    "grace_until": until then "no fresh probe" and "the batch is done" do not end it (nothing has been probed or looked at
+    yet)."""
+    grace = now < float(resv.get("grace_until") or 0)
+    if excluded:
+        return "excluded", "Darkbloom excludes the model on that Mac"
+    if not fresh and not grace:
         return "stale", "no fresh probe of that Mac"
-    if not rows and not running_here:
+    if not rows and not running_here and not grace:
         return "done", "the batch is done"
     if now - float(resv.get("at") or now) >= RESERVE_CAP_S:
         return "cap", "the %d min cap is reached" % int(RESERVE_CAP_S // 60)
@@ -367,6 +383,12 @@ def plan(model, macs, now, refusals=None, tries=None, needs=None, private=False,
         n = m["name"]
         if private and not m.get("takes_private", False):
             skipped[n] = "private row: peer needs private_ok"
+            continue
+        if mk in _excluded_keys(m):
+            skipped[n] = "Darkbloom excludes it there (placement exclusion)"
+            held.append(m)                  # a setting that can change: the job waits, it is not failed
+            if pin and n == pin:
+                pin_over = "pinned to %s but Darkbloom excludes it there" % n
             continue
         if reserved.get(n) not in (None, mk):
             skipped[n] = "reserved for the %s batch" % reserved[n]

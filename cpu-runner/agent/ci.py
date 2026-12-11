@@ -27,6 +27,7 @@ ATTEMPTS_MAX = 3                  # failed VMs per job when GitHub still shows i
 LAUNCHES_MAX = 10                 # VMs per job in total; a VM refunded because it ran another job does not count
 SIBLING_REFUNDS_MAX = 256         # refunds per job for VMs that ran a matrix sibling when the run's job count is unknown
 BOUNCES_MAX = 30                  # such refunded VMs per repo per hour; past it CI pauses for that repo until the hour is up
+HEARTBEAT_S = 600                 # a running / queued row is posted again this often (the dashboard drops a silent row as stale)
 BOUNCE_WINDOW_S = 3600
 GONE_TICKS = 3                    # an image file missing on this many ticks in a row is treated as gone (rebuilt); one
                                   # unreadable (EIO, EACCES, EMFILE) this many ticks in a row is passed over for an older one
@@ -1643,6 +1644,21 @@ def remove_made_dir(path, fd, log=None):
 _VM_SEQ = itertools.count()
 
 
+def job_meta(run, job):
+    """{branch, workflow, job} for the dashboard feed, from the run and job objects the poller already read ("" when
+    GitHub's answer does not carry one). Each is cut to 100 characters; the queue scrubs them again."""
+    run, job = run if isinstance(run, dict) else {}, job if isinstance(job, dict) else {}
+
+    def pick(*vals):
+        for v in vals:
+            if isinstance(v, str) and v:
+                return v[:100]
+        return ""
+    return {"branch": pick(job.get("head_branch"), run.get("head_branch")),
+            "workflow": pick(job.get("workflow_name"), run.get("name")),
+            "job": pick(job.get("name"))}
+
+
 class VmRun:
     """One CI job: JIT registration -> VM -> wait -> cleanup. Always cleans up (finally) and always reports.
 
@@ -1651,8 +1667,9 @@ class VmRun:
 
     FILES = ("disk.qcow2", "seed.iso", "serial.log", "qemu.err")
 
-    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None):
+    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None):
         self.svc, self.repo, self.run_id, self.job_id = svc, repo, run_id, job_id
+        self.meta = dict(meta or {})                   # branch / workflow / job name for the feed
         self.seq = next(_VM_SEQ)                       # launch order (a tie for eviction goes to the newest)
         self.evicted = False                           # chosen to be stopped for space
         self.disk_released = False                     # its folder on /run/ci is gone (torn down, maybe still in active)
@@ -1664,9 +1681,20 @@ class VmRun:
         self.state = None
         self.dir = os.path.join(svc.cfg.tmp, "job-%d" % job_id)
         self.dir_fd = None                 # set once this run has made its own folder
+        self.hb = None                     # the heartbeat post in flight (a thread): never two at once, joined before the end row
+        self.hb_at = None                  # when the next `running` heartbeat is due (None until the job has started)
 
     def report(self, state, **kw):
-        self.svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state=state, **kw))
+        self.svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state=state, **dict(self.meta, **kw)))
+
+    def heartbeat(self, now, t0):
+        """Post `running` again every HEARTBEAT_S while the job runs. The post goes out on its own thread: a slow
+        dashboard never holds up the VM's limit / timeout checks."""
+        if self.hb_at is None or now < self.hb_at or (self.hb is not None and self.hb.is_alive()):
+            return
+        self.hb_at = now + HEARTBEAT_S
+        self.hb = threading.Thread(target=self.report, args=("running",), kwargs={"started": t0}, daemon=True)
+        self.hb.start()
 
     def used(self):
         return sum(self.svc.host.used_bytes(os.path.join(self.dir, n)) for n in self.FILES)
@@ -1773,9 +1801,11 @@ class VmRun:
                         rn = svc.gh.runner(self.repo, self.runner_id)
                         if rn is not None and rn.get("busy") and not started:
                             started = True
+                            self.hb_at = now + HEARTBEAT_S
                             self.report("running", started=t0)
                     except GhError as e:
                         svc.log("ci_runner_poll_error", job=self.job_id, error=str(e))
+                self.heartbeat(now, t0)
                 svc.sleep(cfg.tick_s)
             if not stopped:                        # a stopped VM is killed in the finally below
                 rc = self.proc.poll()
@@ -1797,6 +1827,9 @@ class VmRun:
         finally:
             _close_all(fds)
             self.kill()
+            self.hb_at = None
+            if self.hb is not None:
+                self.hb.join(10)                  # the end row must be the last one the dashboard gets
             if state in ("timeout", "failed"):
                 reason = (reason + ("\n" + self._tail() if "\n" not in reason and self.proc is not None else "")).strip()
             ended = svc.clock()
@@ -1888,7 +1921,7 @@ class CiService:
         self.skip_until, self.logged = {}, {}
         self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
         self.serve_seq = 0
-        self.reported_queued = set()
+        self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
         self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
@@ -2184,13 +2217,17 @@ class CiService:
                 if why:
                     self.handled.add(job["id"])
                     self.log("ci_refused", repo=repo, run=run["id"], job=job["id"], run_event=run.get("event"), reason=why)
-                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="refused", reason=why))
+                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="refused", reason=why, **job_meta(run, job)))
                     continue
-                if job["id"] not in self.reported_queued:
-                    self.reported_queued.add(job["id"])
+                with self.lock:
+                    seen = self.reported_queued.get(job["id"])
+                    mine = job["id"] in self.active        # a VM of ours holds it: its own rows say where it is
+                now = self.clock()
+                if seen is None or (not mine and now - seen >= HEARTBEAT_S) or now < seen:
                     if len(self.reported_queued) > 2000:
                         self.reported_queued.clear()
-                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="queued"))
+                    self.reported_queued[job["id"]] = now
+                    self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="queued", **job_meta(run, job)))
                 out.append((run, job))
         for p in [p for p in self.etags if "/repos/%s/" % repo in p and p not in keep]:
             del self.etags[p]
@@ -2489,7 +2526,7 @@ class CiService:
                 free = Once(lambda: self.cap.release(slots))     # the slots go back exactly once, whoever gets there first
                 vm = None
                 try:                                             # from here a failure must give everything back
-                    vm = VmRun(self, repo, run["id"], jid, image, allow, need)
+                    vm = VmRun(self, repo, run["id"], jid, image, allow, need, meta=job_meta(run, job))
                     image = None                                 # the VM owns it now
                     self.active[jid] = vm
                     self.attempts[jid] = self.attempts.get(jid, 0) + 1

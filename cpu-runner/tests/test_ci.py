@@ -462,6 +462,51 @@ class TestPoller(Base):
         self.assertNotIn("If-None-Match", un[0][2])
         self.assertIn("If-None-Match", un[1][2])
 
+    def label(self, run_id, job_id, branch, wf, name):
+        next(r for r in self.gh.runs["owner/proj"] if r["id"] == run_id).update(head_branch=branch, name=wf)
+        next(j for j in self.gh.jobs[run_id] if j["id"] == job_id)["name"] = name
+
+    def test_poll_reports_labels_on_queued_and_refused_rows(self):
+        self.gh.add("owner/proj", 21, 211)
+        self.label(21, 211, "feature/q", "CI", "unit")
+        self.gh.add("owner/proj", 22, 221, event="workflow_run")
+        self.label(22, 221, "feature/r", "Release", "pack")
+        s = self.svc()
+        s.poll()
+        q = [r for r in self.rows if r["job_id"] == 211]
+        f = [r for r in self.rows if r["job_id"] == 221]
+        self.assertEqual([(r["state"], r["branch"], r["workflow"], r["job"]) for r in q], [("queued", "feature/q", "CI", "unit")])
+        self.assertEqual([(r["state"], r["branch"], r["workflow"], r["job"]) for r in f],
+                         [("refused", "feature/r", "Release", "pack")])
+
+    def test_queued_row_is_posted_again_every_heartbeat(self):
+        self.gh.add("owner/proj", 21, 211)
+        self.label(21, 211, "feature/q", "CI", "unit")
+        t = [1000.0]
+        s = self.svc()
+        s.clock = lambda: t[0]
+        s.poll()
+        t[0] += ci.HEARTBEAT_S - 1
+        s.poll()
+        self.assertEqual(self.states(211), ["queued"])                      # not yet due
+        t[0] += 1
+        s.poll()
+        self.assertEqual(self.states(211), ["queued", "queued"])
+        self.assertEqual(self.rows[-1]["branch"], "feature/q")              # the repeat carries the labels too
+        s.poll()
+        self.assertEqual(self.states(211), ["queued", "queued"])
+
+    def test_queued_repost_skips_a_job_our_vm_holds(self):
+        self.gh.add("owner/proj", 21, 211)
+        t = [1000.0]
+        s = self.svc()
+        s.clock = lambda: t[0]
+        s.poll()
+        s.active[211] = types.SimpleNamespace(repo="owner/proj")
+        t[0] += ci.HEARTBEAT_S * 3
+        s.poll()
+        self.assertEqual(self.states(211), ["queued"])
+
     def test_workflow_run_refused_by_the_poller(self):
         self.gh.add("owner/proj", 14, 114, event="workflow_run")
         s = self.svc()
@@ -546,6 +591,18 @@ class TestVm(Base):
         self.assertTrue(s.handled.has(311))
         jit = [c for c in self.gh.calls if c[1].endswith("generate-jitconfig")][0][3]
         self.assertEqual(jit["name"], "unraid-ci-311")
+
+    def test_running_row_is_posted_again_while_the_job_runs(self):
+        old = ci.HEARTBEAT_S
+        ci.HEARTBEAT_S = 0.1
+        self.addCleanup(setattr, ci, "HEARTBEAT_S", old)
+        host = FakeHost(self.cfg)
+        self.run_job(host)
+        st = self.states(311)
+        self.assertEqual(st[:3], ["queued", "booting", "running"])
+        self.assertEqual(st[-1], "done")                                    # the end row is last
+        self.assertGreaterEqual(st.count("running"), 2, st)
+        self.assertTrue(all(r.get("branch") is not None for r in self.rows if r["job_id"] == 311 and r["state"] == "running"))
 
     def test_qemu_flags(self):
         self.run_job()
@@ -1609,6 +1666,31 @@ class TestVmUserPrivileges(Base):
         self.assertEqual((st.st_uid, st.st_mode & 0o777), (0, 0o700))
         self.image = self.make_image("20260103T000000Z")
         self.assertEqual(self.cur(), self.image)
+
+
+class TestFeedFields(unittest.TestCase):
+    def test_job_meta_from_run_and_job(self):
+        run = {"id": 1, "head_branch": "feature/x", "name": "CI"}
+        self.assertEqual(ci.job_meta(run, {"id": 2, "name": "build (3.12)"}),
+                         {"branch": "feature/x", "workflow": "CI", "job": "build (3.12)"})
+        self.assertEqual(ci.job_meta(run, {"head_branch": "b2", "workflow_name": "Release", "name": "j"}),
+                         {"branch": "b2", "workflow": "Release", "job": "j"})
+
+    def test_missing_values_are_empty_and_long_ones_cut(self):
+        self.assertEqual(ci.job_meta({"id": 1}, {"id": 2}), {"branch": "", "workflow": "", "job": ""})
+        self.assertEqual(ci.job_meta(None, {"name": None, "head_branch": 5}), {"branch": "", "workflow": "", "job": ""})
+        self.assertEqual(len(ci.job_meta({}, {"name": "x" * 300})["job"]), 100)
+
+    def test_vmrun_report_carries_them(self):
+        sent = []
+        svc = types.SimpleNamespace(report=sent.append, cfg=types.SimpleNamespace(tmp="/tmp"))
+        vm = ci.VmRun(svc, "example-org/example-repo", 1, 2, meta={"branch": "main", "workflow": "CI", "job": "test"})
+        vm.report("running", started=1.0)
+        self.assertEqual((sent[0]["branch"], sent[0]["workflow"], sent[0]["job"], sent[0]["state"]),
+                         ("main", "CI", "test", "running"))
+        bare = ci.VmRun(svc, "example-org/example-repo", 1, 3)
+        bare.report("done")
+        self.assertNotIn("branch", sent[1])
 
 
 class TestAgentReport(unittest.TestCase):

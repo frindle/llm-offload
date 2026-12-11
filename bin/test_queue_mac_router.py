@@ -188,6 +188,48 @@ class Pure(unittest.TestCase):
         self.assertFalse(mr.enabled({"MAC_ROUTER": "0"}))
 
 
+class Exclusions(unittest.TestCase):
+    """Darkbloom's .live.placement_exclusions: a (Mac, model) it refuses is never pinned, loaded or reserved."""
+    def probe(self, ap):
+        return ql.parse_probe("@@autopilot\n" + json.dumps(ap), lambda t: {})
+
+    def test_parse_strings_objects_and_absence(self):
+        self.assertEqual(self.probe({"live": {"placement_exclusions": ["a-1", " b-2 ", "a-1", 5, ""]}})["excluded"], ["a-1", "b-2"])
+        got = self.probe({"live": {"placement_exclusions": [{"model": "m-1"}, {"model_id": "m-2"}, {"id": "m-3"}, {"x": 1}, None]}})
+        self.assertEqual(got["excluded"], ["m-1", "m-2", "m-3"])
+        self.assertEqual(self.probe({"live": {}})["excluded"], [])
+        self.assertEqual(self.probe({"live": {"placement_exclusions": "nope"}})["excluded"], [])
+
+    def macs(self):
+        ms = MACS(sorna=[BIG], nublar=[BIG])
+        ms[1]["excluded"] = {BIG}
+        return ms
+
+    def test_plan_skips_the_excluding_mac_and_waits_when_all_exclude(self):
+        d = mr.plan(BIG, self.macs(), 100)
+        self.assertEqual((d["action"], d["mac"]), ("go", "nublar"))
+        self.assertIn("excludes", d["skipped"]["sorna"])
+        ms = self.macs()
+        ms[2]["excluded"] = {BIG}
+        d = mr.plan(BIG, ms, 100, pin="sorna")
+        self.assertNotEqual(d["mac"], "sorna")
+        self.assertNotEqual(d["mac"], "nublar")
+        self.assertIn(d["action"], ("wait", "try"))                      # never "go" to an excluding Mac, never a failed job
+        self.assertNotEqual(d["action"], "fail")
+
+    def test_reserve_pick_and_reserve_end_and_pin_step(self):
+        ms = MACS(sorna=[], nublar=[])
+        ms[1]["excluded"] = {BIG}
+        self.assertEqual(mr.reserve_pick(BIG, ms, 100), "nublar")
+        ms[2]["excluded"] = {BIG}
+        self.assertIsNone(mr.reserve_pick(BIG, ms, 100))
+        self.assertEqual(mr.reserve_end({"at": 100}, 101, 3, False, False, False, True, excluded=True)[0], "excluded")
+        self.assertIsNone(mr.reserve_end({"at": 100}, 101, 3, False, False, False, True))
+        busy, loaded = {("alpha", "m1"): "m1"}, {"alpha": {"m1"}}
+        self.assertEqual(mr.pin_step({}, busy, loaded, {}, {}, 100, excluded={"alpha": {"m1"}}), [])
+        self.assertEqual(mr.pin_step({}, busy, loaded, {}, {}, 100, excluded={"beta": {"m1"}}), [("pin", "alpha", "m1")])
+
+
 class Probe(unittest.TestCase):
     def test_probe_script_comes_from_the_shipped_file(self):
         f = Path(HERE) / "queue-peer-probe.sh"
@@ -1159,6 +1201,13 @@ class Item6Pins(Env):
         self.assertEqual(self.tick(self.pend()), [])               # already ours: not pinned twice
         self.assertEqual(len(self.cmds), 1)
 
+    def test_an_excluded_model_is_never_pinned_there(self):
+        m._XL["obs"]["alpha"]["excluded"] = [self.MODEL.upper()]
+        self.assertEqual(self.tick(self.pend()), [])
+        self.assertEqual(self.cmds, [])
+        m._XL["obs"]["alpha"]["excluded"] = []
+        self.assertEqual(self.tick(self.pend()), [("pin", "alpha", self.MODEL)])
+
     def test_local_mac_is_never_pinned(self):
         m._XL["obs"]["local"] = {"at": self.now, "ok": True, "loaded": [self.MODEL], "status": {}, "pinned": []}
         self.assertEqual(self.tick(self.pend("local")), [])
@@ -1234,9 +1283,14 @@ class Item6Pins(Env):
             for _ in range(mr.PIN_GIVE_UP_FAILS + 2):
                 t += mr.PIN_FAIL_CAP_S + 1
                 run([], t)
+                if not m._MR_PINS["book"].get("alpha"):          # the very tick that gave up: its save is not a later one's
+                    self.assertEqual(json.loads(self.path.read_text()).get("alpha", {}), {})
+                    break
         self.assertEqual(len(self.cmds), mr.PIN_GIVE_UP_FAILS)               # gave up after that many failures
         self.assertEqual(m._MR_PINS["book"].get("alpha", {}), {})
         self.assertIn("gave up releasing", buf.getvalue())
+        self.assertNotIn(("alpha", mr.model_key(self.MODEL), "unpin"), m._MR_PINS["fail"])      # its fail entry went too
+        self.assertEqual(json.loads(self.path.read_text()).get("alpha", {}), {})                # and the book was saved
 
     def test_a_mac_that_left_the_lanes_gets_its_pins_released_not_forgotten(self):
         self.book({"alpha": {self.MODEL: {"at": 1}}, "beta": {"m-pin-2": {"at": 1}}})
@@ -1709,13 +1763,13 @@ class Item1Reserve(WiringBase):
         self.assertEqual(m._MR["resv"]["alpha"]["mk"], BIG)
         state = json.loads(json.dumps(state))
         self.restart()
-        self.look(state["jobs"], self.now + 1)
+        m._XL["obs"].clear()                         # a real restart: no probe yet and no row looked at before the first tick
         self.rt(state, self.now + 1)
         self.assertEqual(m._MR["resv"]["alpha"]["mk"], BIG)                  # the same reservation, not a new one
         self.assertEqual(m._MR["resv"]["alpha"]["at"], self.now)
         m._MR["resv"]["alpha"]["at"] = self.now - mr.RESERVE_CAP_S
         self.rt(state, self.now + 2)
-        self.assertEqual(m._MR["resv"], {})
+        self.assertEqual(m._MR["resv"], {})                                  # the cap still applies during the grace
         rest = m._MR["rest"][BIG]
         state = json.loads(json.dumps(state))
         self.restart()
@@ -1724,6 +1778,62 @@ class Item1Reserve(WiringBase):
         self.rt(state, self.now + 100)
         self.assertEqual(m._MR["rest"][BIG], rest)                           # the rest came back
         self.assertEqual(m._MR["resv"], {})                                  # and holds: no reservation while it rests
+
+    def test_a_restored_reservation_ends_as_stale_or_done_once_the_grace_has_passed(self):
+        jobs = [self.row("r1", 600), self.busy_on("alpha")]
+        state = {"jobs": jobs}
+        self.look(jobs)
+        self.rt(state, self.now)
+        state = json.loads(json.dumps(state))
+        self.restart()
+        m._XL["obs"].clear()
+        self.rt(state, self.now + 1)
+        self.assertIn("alpha", m._MR["resv"])
+        self.assertNotIn("grace_until", state["_mr_state"]["resv"]["alpha"])     # the grace is never saved
+        self.rt(state, self.now + 1 + m.MR_SEEN_FRESH_S + 1)
+        self.assertEqual(m._MR["resv"], {})
+
+    def test_the_alerted_flag_is_rebuilt_from_the_rows_after_a_restart_or_a_gap(self):
+        row = self.row("r1", 4000)
+        row["mac_router"]["alerted"] = True
+        jobs = [row]
+        state = {"jobs": jobs}
+        self.restart()                                                       # nothing looked at yet: no demand
+        self.rt(state, self.now)
+        self.assertIn(BIG, m._MR["alerted"])
+        self.assertEqual(state["_mr_alerted"], [m._mr_alert_key(BIG)])       # so the janitor keeps the row open
+        self.assertEqual(self.alerts, [])                                    # and the held row does not alert again
+        self.look(jobs, self.now + 1)
+        m._MR["alerted"].clear()
+        self.rt(state, self.now + 400)                                       # a gap of 2+ min: the row was not looked at
+        self.assertEqual(state["_mr_alerted"], [m._mr_alert_key(BIG)])
+        self.assertEqual(self.alerts, [])
+
+    def test_a_corrupt_saved_progress_is_skipped_per_entry_and_logged_once(self):
+        m._MR.pop("corrupt_logged", None)
+        m._MR["progress"].update({BIG: self.now - 5, "other-model": self.now - 9})
+        state = {"jobs": [], "_mr_state": {"progress": {BIG: "garbage", "other-model": self.now - 500}}}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(m._mr_persist(state, self.now))
+            state["_mr_state"]["progress"][BIG] = "garbage"
+            m._mr_persist(state, self.now + 1)
+        self.assertEqual(state["_mr_state"]["progress"][BIG], self.now - 5)
+        self.assertEqual(state["_mr_state"]["progress"]["other-model"], self.now - 9)
+        self.assertEqual(err.getvalue().count("corrupt progress"), 1)
+        self.assertNotIn("ValueError", err.getvalue())
+        # a corrupt value in the saved state does not stop the rest of the restore either
+        self.restart()
+        state = {"jobs": [], "_mr_state": {"progress": {BIG: "garbage", "o2": self.now - 7}, "rest_n": {"x": "bad", "y": 2}}}
+        self.rt(state, self.now)
+        self.assertEqual((m._MR["progress"].get("o2"), m._MR["rest_n"].get("y")), (self.now - 7, 2))
+
+    def test_a_restored_rest_is_capped(self):
+        self.restart()
+        state = {"jobs": [], "_mr_state": {"rest": {BIG: self.now + 10 * 86400, "short": self.now + 60}}}
+        self.rt(state, self.now)
+        self.assertEqual(m._MR["rest"][BIG], self.now + mr.RESERVE_REST_CAP_S)
+        self.assertEqual(m._MR["rest"]["short"], self.now + 60)
 
     def test_the_alert_key_is_kept_in_the_state_for_the_janitor_and_dropped_when_cleared(self):
         jobs = [self.row("r1", 4000)]
@@ -1757,7 +1867,8 @@ class Item1Reserve(WiringBase):
 
     def cap_once(self, jobs, t, run_big=False):
         """Reserve BIG at t (the Studios are fresh), optionally let a BIG job run, then let the cap pass; -> the rest it got."""
-        state = {"jobs": jobs}
+        state = self.__dict__.setdefault("cst", {})
+        state["jobs"] = jobs
         self.refresh(t)
         self.look(jobs, t)
         self.rt(state, t)
@@ -1776,9 +1887,12 @@ class Item1Reserve(WiringBase):
     def test_a_reservation_with_no_progress_doubles_the_rest_until_a_job_runs(self):
         jobs = [self.row("r1", 600), self.busy_on("alpha")]
         t, rests = self.now, []
-        for _ in range(7):
+        for i in range(7):
             rests.append(self.cap_once(jobs, t))
             t += mr.RESERVE_CAP_S + 2 + rests[-1] + 5
+            if i == 2:                                  # a restart: rest_n is saved and restored, the doubling goes on
+                self.cst = json.loads(json.dumps(self.cst))
+                self.restart()
         self.assertEqual(rests, [600, 1200, 2400, 4800, 7200, 7200, 7200])
         self.assertEqual(self.cap_once(jobs, t, run_big=True), 600)            # a BIG job ran: back to the base rest
         self.assertEqual(m._MR["rest_n"], {})
