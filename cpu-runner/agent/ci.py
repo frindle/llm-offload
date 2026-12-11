@@ -16,6 +16,7 @@ deletes everything. Stdlib only. Design rules this file keeps:
 """
 import itertools, calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pwd, re, secrets, shlex, shutil, signal, socket, stat
 import subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import npmcache
 
 POLL_S = 20
 START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
@@ -148,6 +149,11 @@ class CiCfg:
         self.sandbox_flag = _env("CPU_RUNNER_CI_QEMU_SANDBOX", "on,obsolete=deny,elevateprivileges=deny,spawn=deny")
         self.release = _env("CPU_RUNNER_CI_IMAGE_RELEASE", UBUNTU_RELEASE)
         # Cancel a queued run nobody needs any more (PR closed or moved on, branch moved) instead of giving it a VM.
+        # Shared npm registry cache (agent/npmcache.py): 127.0.0.1:port in the container, reached by guests as 198.51.100.85:port.
+        # port 0 = off. The store is in the root-only state dir (never the job user's cache dir: it would be poisonable).
+        self.npm_port = int(_env("CPU_RUNNER_CI_NPM_PORT", 4873))
+        self.npm_cap_bytes = int(float(_env("CPU_RUNNER_CI_NPM_CACHE_GB", 10)) * (1 << 30))
+        self.npm_dir = os.path.join(self.state_dir, "npm")
         self.skip_superseded = str(_env("CPU_RUNNER_CI_SKIP_SUPERSEDED", "1")).strip().lower() not in ("0", "off", "no", "false")
         self.apply_remote({})
 
@@ -447,11 +453,12 @@ def block_sets(extra=()):
     return v4, v6
 
 
-def nft_ruleset(vm_uid, resolvers, extra=()):
+def nft_ruleset(vm_uid, resolvers, extra=(), npm_port=None):
     """nftables script (one atomic transaction): packets created by the VM user's uid may not reach private, shared,
     link-local, loopback or multicast space (nor `extra`), except DNS (port 53, udp and tcp) to the container's own
     resolvers. Everything else passes. A loopback resolver (Docker's embedded 127.0.0.11) is DNATed to a random port before
-    this hook, so it is matched on the port the guest asked for (`ct original proto-dst`), still port 53 only."""
+    this hook, so it is matched on the port the guest asked for (`ct original proto-dst`), still port 53 only.
+    With `npm_port`, one more accept: tcp to 127.0.0.1 on that port only (the npm cache; QEMU user-net maps 198.51.100.85 to it)."""
     v4 = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv4Address) and not r.is_loopback]
     v6 = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv6Address)]
     lo = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv4Address) and r.is_loopback]
@@ -465,6 +472,8 @@ def nft_ruleset(vm_uid, resolvers, extra=()):
         rules.append("ip6 daddr { %s } tcp dport 53 accept" % ", ".join(v6))
     if lo:
         rules.append("ip daddr { %s } meta l4proto { tcp, udp } ct original proto-dst 53 accept" % ", ".join(lo))
+    if npm_port:
+        rules.append("ip daddr 127.0.0.1 tcp dport %d accept" % int(npm_port))
     rules.append("ip daddr { %s } drop" % ", ".join(b4))
     rules.append("ip6 daddr { %s } drop" % ", ".join(b6))
     body = "\n    ".join(rules)
@@ -551,12 +560,22 @@ def _dns_accept_ok(ex, resolvers):
     return False
 
 
-def nft_listing_ok(text, vm_uid, resolvers=(), extra=()):
+def _npm_accept_ok(ex, port):
+    """The cache's accept, without its verdict: `ip daddr 127.0.0.1 tcp dport <port>`, a single address and a single port."""
+    if len(ex) != 2 or not port:
+        return False
+    a, p = _eq(ex[0]), _eq(ex[1])
+    return (bool(a) and _payload(a[0], "ip", "daddr") and a[1] == "127.0.0.1" and bool(p) and _payload(p[0], "tcp", "dport")
+            and p[1] == int(port) and not isinstance(p[1], bool))
+
+
+def nft_listing_ok(text, vm_uid, resolvers=(), extra=(), npm_port=None):
     """Check `nft -j list table inet ci_vm` for EXACTLY the shape nft_ruleset writes (nft may rewrite set elements, e.g.
     merge fe80::/10 + fec0::/10 + ff00::/8 into one range, so addresses are compared as intervals):
       * chains `out` (filter, hook output) and `vm` (no hook), nothing else;
       * `out` has one rule: `meta skuid == uid` then `jump vm`;
-      * `vm` is: accepts of DNS to the given resolvers only, then `ip daddr {...} drop`, then `ip6 daddr {...} drop`, whose
+      * `vm` is: accepts of DNS to the given resolvers only (plus, when npm_port is set, exactly one accept of tcp to
+        127.0.0.1 on that port, and no such accept otherwise), then `ip daddr {...} drop`, then `ip6 daddr {...} drop`, whose
         sets cover every blocked range. Any other match, verdict, statement or order is refused."""
     try:
         res = {ipaddress.ip_address(str(r)) for r in resolvers}
@@ -576,11 +595,15 @@ def nft_listing_ok(text, vm_uid, resolvers=(), extra=()):
         if (len(ex) != 2 or _eq(ex[0]) != ({"meta": {"key": "skuid"}}, int(vm_uid)) or isinstance(_eq(ex[0])[1], bool)
                 or ex[1] != {"jump": {"target": "vm"}}):
             return False
-        i = 0
+        i, npm_seen = 0, 0
         while i < len(vm_rules) and vm_rules[i] and vm_rules[i][-1] == {"accept": None}:
-            if not _dns_accept_ok(vm_rules[i][:-1], res):
+            if _npm_accept_ok(vm_rules[i][:-1], npm_port):
+                npm_seen += 1
+            elif not _dns_accept_ok(vm_rules[i][:-1], res):
                 return False
             i += 1
+        if npm_seen != (1 if npm_port else 0):
+            return False
         drops = vm_rules[i:]
         if len(drops) != 2:
             return False
@@ -644,12 +667,15 @@ def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MA
     return cmd
 
 
-def seed_files(jit, instance, repo=""):
+def seed_files(jit, instance, repo="", npm_registry=None):
     """Files of the NoCloud seed ISO. The JIT config is in `jit` only; `expect` names the repo the VM was booted for (not
     secret; the guest's job-started hook refuses any other repo, a fork's code and pull_request_target). user-data is empty
     (the base image's own unit reads `jit`, cloud-init is disabled in the base image)."""
-    return {"meta-data": "instance-id: %s\nlocal-hostname: ci\n" % instance, "user-data": "#cloud-config\n{}\n",
-            "jit": jit, "expect": json.dumps({"repo": repo})}
+    files = {"meta-data": "instance-id: %s\nlocal-hostname: ci\n" % instance, "user-data": "#cloud-config\n{}\n",
+             "jit": jit, "expect": json.dumps({"repo": repo})}
+    if npm_registry:                    # only when the host's npm cache answered at launch; absent = the public registry
+        files["npm-registry"] = npm_registry
+    return files
 
 
 def container_cpus(read=None):
@@ -708,6 +734,12 @@ HOOK_JOB_STARTED = r'''#!/bin/bash
 # Second layer behind the host poller. This VM was booted for one repo (/opt/ci/expect, from the seed). GitHub may hand the
 # runner ANY queued job of that repo whose labels it covers (a JIT runner is not bound to one job), which is fine; but a
 # workflow_run, a pull_request_target run or a pull request from a fork never executes here. Fails closed: no expect = refuse.
+# (First, and never able to fail: when the host's npm cache is in use, job containers get it too. The runner's own env is not
+# inherited by a `container:` job, but its $HOME (/github/home) is this folder, which npm reads as the user config.)
+if [ -n "${NPM_CONFIG_REGISTRY:-}" ]; then
+  H="${RUNNER_TEMP:-/opt/actions-runner/_work/_temp}/_github_home"
+  { mkdir -p "$H" && printf 'registry=%s\n' "$NPM_CONFIG_REGISTRY" > "$H/.npmrc"; } 2>/dev/null || true
+fi
 python3 - <<'PY'
 import json, os, sys
 ev = os.environ.get("GITHUB_EVENT_NAME", "")
@@ -749,6 +781,8 @@ if [ -r /mnt/seed/jit ]; then
   [ -r /mnt/seed/expect ] && install -m 0444 -o root /mnt/seed/expect /opt/ci/expect
   # A host-made seed may carry selftest.sh (agent.py ci-check, live tests): it runs instead of the runner. Real job seeds never do.
   [ -r /mnt/seed/selftest.sh ] && cp /mnt/seed/selftest.sh /tmp/selftest.sh
+  NPMR=""
+  [ -r /mnt/seed/npm-registry ] && NPMR=$(head -c 100 /mnt/seed/npm-registry | tr -cd 'A-Za-z0-9:/.-')
   umount /mnt/seed 2>/dev/null
   echo "CI-JOB-START" > /dev/ttyS0
   if [ -r /tmp/selftest.sh ]; then
@@ -757,7 +791,7 @@ if [ -r /mnt/seed/jit ]; then
     systemctl poweroff --no-block
     exit 0
   fi
-  cd /opt/actions-runner && runuser -u runner -- env HOME=/home/runner USER=runner ./run.sh --jitconfig "$JIT"
+  cd /opt/actions-runner && runuser -u runner -- env HOME=/home/runner USER=runner ${NPMR:+NPM_CONFIG_REGISTRY="$NPMR"} ./run.sh --jitconfig "$JIT"
   echo "CI-JOB-END rc=$?" > /dev/ttyS0
 else
   echo "CI-NO-SEED" > /dev/ttyS0
@@ -997,7 +1031,8 @@ class Host:
         if not shutil.which("nft"):
             raise NetRulesError("nft is not installed")
         resolvers, extra = self.resolvers(), self.block_extra()
-        script = nft_ruleset(vm_uid, resolvers, extra)
+        port = getattr(self.cfg, "npm_port", 0) or None
+        script = nft_ruleset(vm_uid, resolvers, extra, port)
         try:
             r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=20)
             if r.returncode != 0:
@@ -1005,7 +1040,7 @@ class Host:
             v = subprocess.run(["nft", "-j", "list", "table", "inet", NFT_TABLE], capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise NetRulesError("nft could not run", type(e).__name__)
-        if v.returncode != 0 or not nft_listing_ok(v.stdout, vm_uid, resolvers, extra):
+        if v.returncode != 0 or not nft_listing_ok(v.stdout, vm_uid, resolvers, extra, port):
             raise NetRulesError("the installed rules do not read back as expected")
 
     def stray_vm_pids(self, uid):
@@ -1801,7 +1836,7 @@ class VmRun:
             if r.returncode != 0:
                 raise RuntimeError("qemu-img failed: " + scrub(r.stderr[-200:]))
             src = os.path.join(self.dir, "seed")
-            write_seed_dir(self.dir_fd, "seed", seed_files(jit, "ci-%d" % self.job_id, self.repo))
+            write_seed_dir(self.dir_fd, "seed", seed_files(jit, "ci-%d" % self.job_id, self.repo, svc.npm_registry()))
             host.build_iso(src, seed)
             jit = None
             _rm_at(self.dir_fd, "seed")            # through the job folder's fd, never by path
@@ -1984,6 +2019,7 @@ class CiService:
         self.runner_sweep_at = 0.0
         self.runners_swept = False
         self.lock_fd = None
+        self.npm = None                   # the shared npm cache (started by loop(), None = off)
 
     # logging and reporting never carry secrets
     def log(self, event, **kw):
@@ -2903,6 +2939,7 @@ class CiService:
     # ---- run loop / shutdown -----------------------------------------------------------------------------------
     def loop(self, stop):
         conf_at = 0.0
+        self.start_npm()
         while not stop.is_set():
             if self.lock_fd is None:
                 try:
@@ -2951,6 +2988,24 @@ class CiService:
     def drain(self):
         self.draining = True
 
+    def start_npm(self):
+        """Start the shared npm cache; any failure only turns it off (guests then use the public registry)."""
+        if not self.cfg.npm_port or self.npm is not None:
+            return
+        try:
+            c = npmcache.NpmCache(self.cfg.npm_dir, self.cfg.npm_port, self.cfg.npm_cap_bytes, log=self.log)
+            c.start()
+            self.npm = c
+            self.log("npm_cache_started", port=self.cfg.npm_port, cap_gb=round(self.cfg.npm_cap_bytes / (1 << 30), 1))
+        except Exception as e:
+            self.log("npm_cache_off", error=type(e).__name__, hint="guests use the public npm registry")
+
+    def npm_registry(self):
+        """Registry URL for one VM's seed: the cache when it is healthy right now, else None (public registry)."""
+        if self.npm is not None and self.npm.healthy():
+            return "http://198.51.100.85:%d/" % self.cfg.npm_port
+        return None
+
     def idle(self):
         with self.lock:
             return not self.active and self.building is None
@@ -2963,6 +3018,8 @@ class CiService:
             vm.abort.set()
         for t in list(self.threads):
             t.join(30)
+        if self.npm is not None:
+            self.npm.stop()
         fd, self.lock_fd = self.lock_fd, None
         if fd is not None:
             os.close(fd)

@@ -40,6 +40,9 @@ if args[0] == "new":
     desc = sys.stdin.read()
     open(d + "/auto.calls", "a").write(json.dumps({"args": args, "stdin": desc}) + "\n")
     name = args[args.index("--name") + 1]
+    if os.environ.get("T_DIE"):
+        print("mini-auto: worktree: /x/issue-priv-9 already exists (HEAD abc; origin/main is def)", file=sys.stderr)
+        sys.exit(1)
     if os.environ.get("T_REFUSE"):
         print("mini-submit: FAIL C3 must-not-offload area: secrets")
         sys.exit(1)
@@ -377,6 +380,32 @@ def main():
     d0 = pm.escalation_desc({"component": "old", "error_class": "parse", "count": 3, "signal": "s", "fields": {}})
     check("escalation desc without a pointer is unchanged in shape", "Start in" not in d0 and "does not recognise" in d0)
     shutil.rmtree(pm_home, ignore_errors=True)
+
+    # a mini-auto die() (no FAIL line) still leaves its reason in the local log
+    e = Env()
+    e.issues([issue(9)])
+    e.run(extra_env={"T_DIE": "1"})
+    check("submit refusal without FAIL logs the last output line", "already exists" in (e.home / "poller.log").read_text())
+
+    # a leftover worktree dir that is not a worktree of the checkout is moved aside, not deleted, and the submit goes ahead
+    e = Env()
+    wt_root = e.t / "wts"
+    (wt_root / "issue-priv-9").mkdir(parents=True)
+    (wt_root / "issue-priv-9" / "keep.txt").write_text("x")
+    e.issues([issue(9)])
+    e.run(extra_env={"MINI_WT_ROOT": str(wt_root)})
+    check("stale worktree moved aside to .stale-1 with its files", (wt_root / "issue-priv-9.stale-1" / "keep.txt").exists()
+          and not (wt_root / "issue-priv-9").exists(), (e.home / "poller.log").read_text())
+    check("stale worktree: the submit still ran", any(c["args"][:1] == ["new"] for c in e.calls("auto.calls")), e.calls("auto.calls"))
+
+    # local-failed removed: the fresh record starts the attempts count over
+    e = Env()
+    e.issues([issue(9)])
+    st = {"jobs": {"frindle/priv#9": {"status": "failed", "name": "issue-priv-9"}}, "attempts": {"frindle/priv#9": 3}}
+    (e.home / "state.json").write_text(json.dumps(st))
+    e.run(extra_env={"T_DIE": "1"})   # this attempt fails, so the count shows: 1 when reset, 4 when carried over
+    check("fresh record resets attempts", json.loads((e.home / "state.json").read_text()).get("attempts", {}).get("frindle/priv#9") == 1,
+          (e.home / "state.json").read_text()[:400])
 
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     return 1 if FAILS else 0

@@ -599,6 +599,8 @@ def eligible(issue, cfg, st, repo):
         if rec.get("status") == "failed" and LABEL_FAILED not in labels and not retrying:
             st["jobs"].pop(key, None)
             (st.get("tries") or {}).pop(key, None)
+            (st.get("attempts") or {}).pop(key, None)
+            (st.get("retry_at") or {}).pop(key, None)
             log(f"{key}: failed earlier, {LABEL_FAILED} removed; eligible again with a fresh record")
             return True, ""
         return False, "already-tracked"
@@ -964,6 +966,7 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
         log(f"{repo}#{n}: queue lookup failed; not submitting a second time")
         return None, False
     co, base = str(Path(rc["checkout"]).expanduser()), rc.get("base") or "origin/main"
+    clear_stale_worktree(name, co)
     meta = escalation_meta(repo, n)
     if meta and (meta.get("fixture") or {}).get("path"):
         try:
@@ -1016,7 +1019,8 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
     m = re.search(r"^job_id:\s*([\w.-]+)\s*$", out, re.M)
     if not m:
         # keep the reason in the LOCAL log only (never on GitHub)
-        why = [ln for ln in out.splitlines() if "FAIL" in ln][:2]
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        why = [ln for ln in lines if "FAIL" in ln][:2] or lines[-2:]   # mini-auto die() lines carry no FAIL
         log(f"{repo}#{n}: submit refused rc={p.returncode} {' | '.join(why)[:300]}")
         return None, ("paused" if is_paused(out) else "refused" if is_refusal(out) else False)
     jid = m.group(1)
@@ -1140,6 +1144,30 @@ def clear_stale_run(name):
         old.rename(runs / f"{name}.attempt-{k}")
     except OSError as e:
         log(f"{name}: stale run dir not moved aside ({type(e).__name__})")
+
+
+def clear_stale_worktree(name, co):
+    """mini-spec refuses an existing <worktree root>/<name> that is not a worktree of the checkout (left by an older clone or
+    checkout path), so every attempt would fail the same way: move it aside to <name>.stale-<k>, never deleted. A worktree
+    of this checkout is left for mini-spec to reuse or refuse."""
+    wt = Path(os.environ.get("MINI_WT_ROOT") or Path.home() / "dispatch-worktrees") / name   # the root mini-spec uses
+    if not wt.exists():
+        return
+    def common(p):
+        r = subprocess.run(["git", "-C", str(p), "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+        return os.path.realpath(os.path.join(p, r.stdout.strip())) if r.returncode == 0 else None
+    if (wt / ".git").exists() and common(wt) and common(wt) == common(co):
+        return
+    k = 1
+    while wt.with_name(f"{name}.stale-{k}").exists():
+        k += 1
+    try:
+        wt.rename(wt.with_name(f"{name}.stale-{k}"))
+    except OSError as e:
+        log(f"{name}: stale worktree not moved aside ({type(e).__name__})")
+        return
+    subprocess.run(["git", "-C", co, "worktree", "prune"], capture_output=True)
+    log(f"{name}: worktree not of this checkout moved aside to {name}.stale-{k}")
 
 
 def stamp_bundle(bundle, jid):
