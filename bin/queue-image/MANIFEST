@@ -173,6 +173,8 @@ digest_stats.py
 docker_update_watch.py
 escalation_intake.py
 issue_poke.py
+prompt-eval.py
+prompt-eval.sh
 prompt-json-runner.py
 plex_glacier_watch.py
 plex_playback.py
