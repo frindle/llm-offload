@@ -20,7 +20,9 @@ Override with $BAKEOFF_ROSTER_ONLY if a future enqueue wants a different scope.
 import argparse, json, os, re, signal, subprocess, sys
 from pathlib import Path
 import urllib.parse
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_here = str(Path(__file__).resolve().parent)
+if _here not in sys.path:
+    sys.path.insert(0, _here)
 import os as _qc_os, sys as _qc_sys
 _qc_dir = _qc_os.path.dirname(_qc_os.path.realpath(__file__))
 if _qc_dir not in _qc_sys.path:

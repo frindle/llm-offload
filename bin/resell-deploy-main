@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""resell-deploy-main [--dry-run]: deploy resell-tracker main as a homelab runner job, if main is ahead of the live app.
+
+Idempotent. Steps: fetch origin/main (read-only use of the checkout), compare with the live version, require green CI
+on main, refuse destructive migrations, de-dupe against the last submit, write the job script to the scratchpad and
+submit it with runner-submit from inside the homelab-dr checkout.
+
+Exit 0: up to date / CI running / already submitted / submitted. Exit 2: HOLD (CI failed or destructive migration).
+Exit 3: could not check (git, network or gh error).
+
+Config (env): RESELL_VERSION_URL (live /api/version URL; or first line of ~/.config/resell-autodeploy/url),
+RESELL_CHECKOUT, HOMELAB_DR, RESELL_REPO, RESELL_SCRATCH, RESELL_STATE.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CHECKOUT = os.environ.get("RESELL_CHECKOUT", os.path.join(HOME, "Desktop/GitHub Projects.nosync/resell-tracker"))
+HOMELAB = os.environ.get("HOMELAB_DR", os.path.join(HOME, "Desktop/GitHub Projects.nosync/homelab-dr"))
+REPO = os.environ.get("RESELL_REPO", "frindle/resell-tracker")
+SCRATCH = os.environ.get("RESELL_SCRATCH", "/private/tmp/claude-501/s/823348069083/scratchpad")
+STATE = os.environ.get("RESELL_STATE", os.path.join(HOME, ".ollama-dispatch/resell-autodeploy.json"))
+LOG_NOTE = "Claude/Agent-Dispatch-Log-2026-12"
+DEDUPE_S = 45 * 60
+OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+DESTRUCTIVE = re.compile(r"DROP |RENAME |ALTER COLUMN .* TYPE|DELETE FROM|(?<!ON )\bUPDATE\s|TRUNCATE", re.I)
+# CodeQL scans are not a deploy gate; on main they can sit queued for hours.
+IGNORED_CHECKS = re.compile(r"^(Analyze \(.*\)|Select languages)$")
+
+JOB_BODY = r'''set -u
+mask() { sed -E 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ip>/g; s#https?://[^ ]*#<url>#g; s#/(mnt|boot|data|state|media|app|tmp|config|proc|home|Users)/[^ ]*#<path>#g; s/\b[0-9a-f]{24,}\b/<hex>/g'; }
+state() { docker inspect -f '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} restarts={{.RestartCount}}' "$1" 2>/dev/null || echo "not found"; }
+waithealthy() { for _ in $(seq 1 24); do s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null); [ "$s" = healthy ] || [ "$s" = none ] && break; sleep 5; done; }
+R=$(docker ps --format '{{.Names}}' | grep -E '^reselling' | head -1)
+D=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "${R:-reselling}" 2>/dev/null)
+[ -n "$D" ] && [ -f "$D/update.sh" ] || D=/mnt/user/appdata/reselling
+[ -f "$D/update.sh" ] || { echo "ABORT: update.sh not found; nothing changed"; exit 1; }
+echo "  before: $(state "${R:-reselling}"), head $(git -C "$D" log --oneline -1 2>/dev/null | cut -c1-7)"
+L=$(mktemp)
+( cd "$D" && timeout 1500 bash ./update.sh ) > "$L" 2>&1
+echo "  update.sh rc=$?  head now $(git -C "$D" log --oneline -1 2>/dev/null | cut -c1-70)"
+grep -E '^=== |Recreated|Started|Error|error|migrat' "$L" | grep -v -i -E 'token|password|secret|key=' | tail -10 | cut -c1-160 | mask | sed 's/^/  | /'
+rm -f -- "$L"
+sleep 30
+R=$(docker ps --format '{{.Names}}' | grep -E '^reselling' | head -1)
+waithealthy "${R:-reselling}"
+echo "  after: $(state "${R:-reselling}")"
+echo "  $WANT in deployed history: $(git -C "$D" merge-base --is-ancestor "$WANT" HEAD 2>/dev/null && echo yes || echo no)"
+[ -n "$R" ] && echo "  start log errors (last 2 min): $(docker logs --since 2m "$R" 2>&1 | grep -c -i -E 'error|exception|migrat.*fail')"
+[ -n "$R" ] && docker logs --since 2m "$R" 2>&1 | grep -i -E 'error|exception|migrat' | grep -v -i -E 'token|password|secret|key=' | tail -6 | cut -c1-140 | mask | sed 's/^/  ! /'
+echo "  orders API http: $(curl -s -o /dev/null -m 60 -w '%{http_code}' -H 'Cookie: resell_uid=1' 'http://127.0.0.1:3000/api/orders?limit=1')"
+echo DONE
+'''
+
+
+def sh(cmd, cwd=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=cwd)
+    return p.returncode, p.stdout, p.stderr
+
+
+def version_url():
+    u = os.environ.get("RESELL_VERSION_URL")
+    if not u:
+        try:
+            with open(os.path.join(HOME, ".config/resell-autodeploy/url")) as f:
+                u = f.readline().strip()
+        except OSError:
+            u = ""
+    return u
+
+
+def http_version(url):
+    req = urllib.request.Request(url, headers={"Cookie": "resell_uid=1"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def git(args, run=sh):
+    return run(["git", "-C", CHECKOUT] + args)
+
+
+def load_state(path=STATE):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(sha, now, path=STATE):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"sha": sha, "submitted_at": now}, f)
+
+
+def ci_status(sha, run=sh):
+    """Returns ("ok"|"running"|"failed"|"error", detail)."""
+    rc, out, err = run(["gh", "api", "--paginate", "repos/%s/commits/%s/check-runs" % (REPO, sha)])
+    if rc != 0:
+        return "error", "gh api rc=%s" % rc
+    runs = []
+    try:
+        # --paginate prints one JSON object per page
+        dec, i, s = json.JSONDecoder(), 0, out
+        while i < len(s):
+            while i < len(s) and s[i].isspace():
+                i += 1
+            if i >= len(s):
+                break
+            obj, i = dec.raw_decode(s, i)
+            runs += obj.get("check_runs", [])
+    except ValueError:
+        return "error", "unreadable check-runs"
+    runs = [r for r in runs if not IGNORED_CHECKS.match(r.get("name", ""))]
+    if not runs:
+        return "running", "no check runs yet"
+    bad = sorted({r.get("name", "?") for r in runs
+                  if r.get("status") == "completed" and r.get("conclusion") not in OK_CONCLUSIONS})
+    if bad:
+        return "failed", ", ".join(bad)
+    if any(r.get("status") != "completed" for r in runs):
+        return "running", ""
+    return "ok", "%d checks" % len(runs)
+
+
+def migration_hold(cur, main, run=sh):
+    """Returns (file, line) of the first destructive statement in new migration files, else None."""
+    rc, out, _ = git(["diff", "--name-only", "--diff-filter=A", "%s..%s" % (cur, main), "--", "prisma/migrations"], run)
+    if rc != 0:
+        return ("?", "git diff failed")
+    for f in out.split():
+        if not f.endswith(".sql"):
+            continue
+        rc, sql, _ = git(["show", "%s:%s" % (main, f)], run)
+        for line in sql.splitlines():
+            if DESTRUCTIVE.search(line):
+                return f, line.strip()[:200]
+    return None
+
+
+def job_script(want, titles):
+    head = "#!/bin/bash\n# lane: ops\n# Deploy reselling main %s (auto, after merge). Same steps as ./update.sh. Changes since the live version:\n" % want
+    head += "".join("#   - %s\n" % t.replace("\n", " ")[:160] for t in titles)
+    return head + "WANT=%s\n" % want + JOB_BODY
+
+
+def vlog(text, run=sh):
+    run([os.path.join(HOME, "bin/vault-log-append"), "--base-note", LOG_NOTE, text])
+
+
+def main(argv=None, run=sh, http=http_version, now=time.time, say=print, state_path=None, scratch=None,
+         sleep=time.sleep):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--wait-min", type=float, default=0,
+                    help="while main CI is running, re-check every 60 s for up to this many minutes")
+    a = ap.parse_args(argv)
+    state_path = state_path or STATE
+    scratch = scratch or SCRATCH
+    rc, _, err = git(["fetch", "-q", "origin", "main"], run)
+    if rc != 0:
+        say("fetch failed rc=%s" % rc)
+        return 3
+    rc, main_sha, _ = git(["rev-parse", "origin/main"], run)
+    main_sha = main_sha.strip()
+    if rc != 0 or not main_sha:
+        say("cannot resolve origin/main")
+        return 3
+    try:
+        cur = http(version_url())["current"]
+    except Exception as e:
+        say("live version unreadable: %s" % type(e).__name__)
+        return 3
+    if git(["merge-base", "--is-ancestor", main_sha, cur], run)[0] == 0:
+        say("up to date")
+        return 0
+    short = main_sha[:7]
+    st, detail = ci_status(main_sha, run)
+    deadline = now() + a.wait_min * 60
+    while st == "running" and now() < deadline:
+        sleep(60)
+        st, detail = ci_status(main_sha, run)
+    if st == "error":
+        say("cannot read CI: %s" % detail)
+        return 3
+    if st == "running":
+        say("main CI running, not deploying yet")
+        return 0
+    if st == "failed":
+        msg = "HOLD resell auto-deploy %s: CI failed on main: %s" % (short, detail)
+        say(msg)
+        vlog(msg, run)
+        return 2
+    hold = migration_hold(cur, main_sha, run)
+    if hold:
+        msg = "HOLD resell auto-deploy %s: destructive migration %s: %s" % (short, hold[0], hold[1])
+        say(msg)
+        vlog(msg, run)
+        return 2
+    prev = load_state(state_path)
+    if prev.get("sha") == main_sha and now() - float(prev.get("submitted_at", 0)) < DEDUPE_S:
+        say("deploy already submitted")
+        return 0
+    rc, logout, _ = git(["log", "--format=%s", "%s..%s" % (cur, main_sha)], run)
+    titles = [l for l in logout.splitlines() if l.strip()]
+    os.makedirs(scratch, exist_ok=True)
+    path = os.path.join(scratch, "deploy-reselling-main-%s.sh" % short)
+    with open(path, "w") as f:
+        f.write(job_script(short, titles))
+    if run(["bash", "-n", path])[0] != 0:
+        say("generated script has a syntax error")
+        return 3
+    say("script: %s (%d changes)" % (path, len(titles)))
+    if a.dry_run:
+        say("dry run: not submitted")
+        return 0
+    rc, out, err = run([os.path.join(HOME, "bin/runner-submit"), "deploy-reselling-main-%s" % short, path,
+                        "deploy reselling main %s" % short], cwd=HOMELAB)
+    if rc != 0:
+        say("runner-submit failed rc=%s" % rc)
+        return 3
+    save_state(main_sha, now(), state_path)
+    say("submitted %s" % out.strip()[-120:])
+    vlog("resell auto-deploy submitted for %s (%d changes)" % (short, len(titles)), run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

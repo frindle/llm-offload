@@ -12,6 +12,7 @@ os.environ["POLLER_HOME"] = str(T / "home")
 (T / "home").mkdir()
 os.environ["POLLER_NOTIFY"] = "true"
 os.environ.pop("POLLER_DB_PROBE", None)
+os.environ["POLLER_MAC_FACTS"] = "/nonexistent/facts.json"
 ld = importlib.machinery.SourceFileLoader("pollerta", str(HERE / "mini-issue-poller"))
 m = importlib.util.module_from_spec(importlib.util.spec_from_loader("pollerta", ld))
 ld.exec_module(m)
@@ -80,8 +81,19 @@ class FakeIntake:
 m._intake = lambda: FakeIntake
 RC = {"checkout": str(T / "co"), "base": "origin/main"}
 m.owner_repos = lambda cfg: {"frindle/priv": RC}
+FAILED_NUMS = set()
+
+
+def _with_failed_label(found):
+    """The fake GitHub shows local-failed on an issue once the poller added it (labels are real state on GitHub)."""
+    return {r: [dict(i, labels=list(i["labels"]) + [{"name": "local-failed"}]) if str(i["number"]) in FAILED_NUMS else i for i in iss]
+            for r, iss in found.items()}
+
+
+_gh0 = m.gh
+m.gh = lambda *a, **k: (FAILED_NUMS.add(a[2]) if a[:2] == ("issue", "edit") and "local-failed" in a else None, _gh0(*a, **k))[1]
 ISSUES = {}
-m.search_issues = lambda owner, label: ISSUES.get(label, {})
+m.search_issues = lambda owner, label: _with_failed_label(ISSUES.get(label, {}))
 m.clear_stale_run = lambda name: None
 SERVED, CATALOG, UP = [], [], set()
 m.served_models = lambda: list(SERVED)
@@ -116,7 +128,7 @@ def reset(cfg=None, n=1, served=("A", "B"), catalog=(), up=None):
          "owner_repos": False, "repos": {"frindle/priv": RC}}
     c.update(cfg or {})
     (T / "home" / "config.json").write_text(json.dumps(c))
-    ISSUES.clear()
+    ISSUES.clear(); FAILED_NUMS.clear()
     ISSUES["local-fix"] = {"frindle/priv": [issue(n)]}
     ISSUES["claude-fix"] = {}
 

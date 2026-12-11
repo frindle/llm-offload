@@ -243,6 +243,8 @@ So the triage-class workflow (G7, TRIAGE.md) is barely used.
 - Unknown root cause (diagnosis without a red repro).
 - Writing the frozen test for the *same* job where local also writes the fix. Never let one model author both the oracle and the answer.
 
+Review-fix mode (`mini-lane run --review-test FILE --review-ids IDS`): the one exception for money and queue code. The rule above exists because in auto mode the local model writes both the test and the fix, so a misread spec passes its own test. In review-fix mode the failing tests were written by a reviewer (another session) and are frozen (the runner's supplied-test path: the model never edits them, run with `--runxfail` for strict xfails), so that reason is gone. Triage has no size floor, and only secrets, keys, credentials, auth, encryption, migrations and the lane's own code stay refused (`AUTO_FORBID_REVIEW`); the job result carries `review_fix: true`, and `opus_recheck_required: true` with the old guard's hit when the usual guard would have refused it, meaning the reviewer re-checks the fix before landing. Auto mode and all other modes keep the rules above unchanged.
+
 ## 5. Quality scorecard and auto-throttle
 
 Compute weekly per family/repo. A new `~/.ollama-dispatch/landed.jsonl` ledger maps job id to merge commit SHA. It is kept outside the repo, so there is no attribution trailer.

@@ -556,6 +556,7 @@ class Wiring(WiringBase):
         lanes, note, ch = self.step(post=post, now=self.now + 2)
         self.assertEqual(lanes, [])                                     # a waiting row gets no lane at all
         self.assertEqual(note["code"], "mac-router-wait")
+        self.assertIsNone(note["waiting_on"]["mac"])                   # no Mac named: nothing is drained for it
         rec = self.job["mac_router"]
         self.assertIn("refused", rec["reason"])
         self.assertEqual(rec["since"], self.now)
@@ -589,6 +590,7 @@ class Wiring(WiringBase):
         self.assertEqual(self.posts, [("http://127.0.0.1:18100/v1/chat/completions", "Bearer k-alpha")])   # alpha load started
         self.assertEqual(lanes, [])
         self.assertIsNotNone(note)
+        self.assertEqual(note["waiting_on"]["mac"], "alpha")      # the wait names the Mac the plan is loading on (the queue drains only that lane)
 
     def test_private_row_skips_a_peer_without_private_ok(self):
         job = dict(self.job, id="j2", runner="docsum_run.py", model="small-model")
@@ -601,6 +603,20 @@ class Wiring(WiringBase):
         self.assertIsNotNone(note)                       # beta has no private_ok: never tried for a private row
         self.assertEqual(len(self.posts), 1)
 
+    def test_a_commitment_held_mac_is_never_chosen_or_loaded_and_never_fails_the_row(self):
+        m._XL["obs"]["local"]["loaded"] = [BIG]          # resident on Ingen, but the commitment holds Ingen's lane
+        job = dict(self.job)
+        lanes, note, ch = m._mac_router_step(job, {"jobs": []}, [LOCAL_URL], self.now, self.post_ok, threaded=False,
+                                             avoid_lanes={m.DARKBLOOM_LANE})
+        self.assertNotIn(LOCAL_URL, lanes)
+        self.assertFalse(any(u.startswith(LOCAL_URL) for u, _ in self.posts))      # no load started on the held Mac
+        every = {m.DARKBLOOM_LANE} | {m._ql().lane_for_peer(n) for n in ("alpha", "beta")}
+        job2 = dict(self.job, id="j2")
+        lanes, note, ch = m._mac_router_step(job2, {"jobs": []}, [LOCAL_URL], self.now, self.post_ok, threaded=False,
+                                             avoid_lanes=every)
+        self.assertEqual(lanes, [])
+        self.assertNotEqual(job2.get("status"), "failed")
+
     def test_prompt_and_unrelated_rows_are_not_touched(self):
         for job in (dict(self.job, host_pref="prompt"), dict(self.job, model=m.BONSAI_MODEL), dict(self.job, host_pref="unraid")):
             self.assertEqual(self.step(job=job), ([LOCAL_URL], None, False))
@@ -608,9 +624,9 @@ class Wiring(WiringBase):
 
     def test_launch_loop_calls_the_router_before_the_lane_checks(self):
         src = Path(HERE, "ollama-queue.py").read_text()
-        i = src.index("_mac_router_step(job, state, _lanes_try)")
+        i = src.index("_mac_router_step(job, state, _lanes_try,")
         self.assertLess(i, src.index("for lane_url in _lanes_try:", i))
-        self.assertIn("extra_lane_launch_wait(lane_url, job=job)", src)
+        self.assertRegex(src, r"extra_lane_launch_wait\(\s*lane_url, job=job")
 
 
 SMALL = "qwen3.8-27b"
@@ -1982,6 +1998,17 @@ class Item4IngenRam(WiringBase):
         self.step(job=dict(self.job, id="j-small", model=SMALL), now=self.now + 1)
         self.assertEqual([u for u, _k in self.posts], [LOCAL_URL + "/v1/chat/completions"])     # SMALL: Ingen first
 
+    def test_loaded_export_publishes_the_per_mac_view(self):
+        import json, tempfile, pathlib
+        p = pathlib.Path(tempfile.mkdtemp()) / "mr.json"
+        macs = [{"name": "local", "fresh": True, "loaded": {"b", "a"}, "budget_gb": 28.0},
+                {"name": "sorna", "fresh": False, "loaded": None, "budget_gb": None}]
+        self.assertTrue(m.mr_loaded_export(self.now, path=p, macs=macs))
+        d = json.loads(p.read_text())
+        self.assertEqual(d["macs"], {"local": {"fresh": True, "loaded": ["a", "b"], "budget_gb": 28.0},
+                                     "sorna": {"fresh": False, "loaded": [], "budget_gb": None}})
+        self.assertEqual(m.load_wait_state(p)["written_at"], self.now)
+
     def test_a_big_ingen_is_not_skipped_for_the_big_model(self):
         self.doc = {"memory": {"total_gb": 137.44}}                  # 128 GiB
         self.local_tick()
@@ -2075,7 +2102,7 @@ class Item6FlagOff(DirectLanBase):
 
     def test_the_launch_loop_only_changes_lanes_with_the_flag_on(self):
         src = Path(HERE, "ollama-queue.py").read_text()
-        i = src.index("_mac_router_step(job, state, _lanes_try)")
+        i = src.index("_mac_router_step(job, state, _lanes_try,")
         blk = src[src.rindex("_mr_active = False", 0, i):src.index("_plex_why = None", i)]
         self.assertIn("if _mr_enabled():", blk)
         self.assertIn("_mr_active = _mr_router_active(job) or _mr_eligible(job)", blk)
@@ -2153,6 +2180,469 @@ class Item6FlagOffMatchesPreRouter(Env):
         out = m._mac_router_step(job, {"jobs": [job]}, list(lanes), 1000.0, post=lambda *a: 1 / 0, threaded=False)
         self.assertEqual(out, (lanes, None, False))
         self.assertNotIn("mac_router", job)
+
+
+
+class BenchOffIngen(WiringBase):
+    """12-10: bench rows (label bakeoff-*) never route to Ingen, so its Darkbloom "you first" mode is not held off the
+    network by a bench stream; real work still goes to Ingen first."""
+    def setUp(self):
+        super().setUp()
+        m._XL["obs"]["local"]["loaded"] = [BIG]
+        m._XL["obs"]["alpha"]["loaded"] = [BIG]
+        self.bench = {"id": "b1", "label": "bakeoff-prr-bench-s1-x-r1", "model": BIG, "host_pref": "studio-db"}
+        m._OWN_ADDRS.update(at=0.0, set=frozenset())
+        self.addCleanup(m._OWN_ADDRS.update, at=0.0, set=frozenset())
+
+    def test_real_work_still_goes_to_ingen_first(self):
+        job = {"id": "r1", "label": "prr-1", "model": BIG, "host_pref": "studio-db"}
+        self.assertEqual(self.step(job=job)[0], [LOCAL_URL])
+
+    def test_bench_row_skips_ingen_even_when_resident_there(self):
+        lanes, note, _ = self.step(job=self.bench)
+        self.assertEqual((lanes, note), (["http://127.0.0.1:18100"], None))
+        self.assertEqual(self.bench["mac_router_last"]["mac"], "alpha")
+
+    def test_bench_row_the_router_does_not_take_still_never_gets_ingen(self):
+        job = dict(self.bench, host_pref=None)          # not router-eligible: the launch loop's strip is the guard
+        lanes = [LOCAL_URL, "http://127.0.0.1:18100"]
+        self.assertEqual(self.step(job=job, lanes=list(lanes))[0], lanes)       # the router leaves the lanes alone ...
+        got = self.step(job=job, lanes=m._mr_bench_strip_local(job, lanes))[0]  # ... so only the strip keeps Ingen out
+        self.assertEqual(got, ["http://127.0.0.1:18100"])
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "0"}):
+            self.assertEqual(self.step(job=job, lanes=m._mr_bench_strip_local(job, lanes))[0], lanes)
+
+    def test_bench_row_waits_rather_than_use_ingen_when_no_studio_has_room(self):
+        def post(url, h, body, t):
+            return 429, CAP
+        m._XL["obs"]["alpha"]["loaded"] = []
+        m._XL["obs"]["local"]["loaded"] = []
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 40}'}):    # Ingen could hold BIG
+            for i in range(3):
+                lanes, note, _ = self.step(job=self.bench, post=post, now=self.now + i)
+            self.assertEqual(lanes, [])
+            self.assertEqual(note["code"], m.BENCH_PEER_WAIT_CODE)
+            self.assertEqual(note["waiting_on"]["kind"], "infra")
+            self.assertNotEqual(self.bench.get("status"), "failed")
+            self.assertTrue(all("19999" not in u for u, _a in self.posts))
+
+    def test_bo_prefix_is_a_bench_row_too(self):
+        self.assertTrue(m._mr_bench_off_local({"label": "bo-fire-1"}))
+        self.assertFalse(m._mr_bench_off_local({"label": "robo-1"}))
+
+    def test_model_that_fits_only_ingen_fails_a_bench_row_with_a_clear_reason(self):
+        m._XL["obs"]["local"]["loaded"] = [BIG]
+        m._XL["obs"]["alpha"]["loaded"] = []
+        env = {"MAC_ROUTER_BUDGET_GB": '{"local": 40, "alpha": 20, "beta": 20}'}
+        with mock.patch.dict(os.environ, env):
+            lanes, note, ch = self.step(job=self.bench)
+            self.assertEqual((lanes, note, ch), ([], None, True))
+            self.assertEqual(self.bench["status"], "failed")           # never an endless wait
+            self.assertEqual(self.bench["terminal_reason"], "bench_no_peer")
+            self.assertIn("bench: no peer Mac can run this model", self.bench["error"])
+            real = {"id": "r1", "label": "prr-1", "model": BIG, "host_pref": "studio-db"}
+            self.assertEqual(self.step(job=real)[0], [LOCAL_URL])      # a real row is unaffected
+            self.assertNotEqual(real.get("status"), "failed")
+        bench2 = dict(self.bench, id="b9", status="pending", terminal_reason=None)
+        with mock.patch.dict(os.environ, dict(env, QUEUE_BENCH_OFF_INGEN="0")):      # off: the old behaviour
+            self.assertEqual(self.step(job=bench2)[0], [LOCAL_URL])
+        # a model no Mac can hold still fails a bench row
+        bench3 = dict(self.bench, id="b8", status="pending", terminal_reason=None)
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 10, "alpha": 20, "beta": 20}'}):
+            self.step(job=bench3)
+            self.assertEqual(bench3["status"], "failed")
+            self.assertEqual(bench3["terminal_reason"], "no_mac_fits")
+
+    def test_explicit_host_pref_url_variants_of_ingen_are_stripped(self):
+        other = "http://127.0.0.1:18100"
+        variants = [LOCAL_URL, LOCAL_URL + "/", LOCAL_URL + "/v1", "http://127.0.0.1:19999/v1/",
+                    m._darkbloom_default_base()]
+        got = m._mr_bench_strip_local(self.bench, variants + [other])
+        self.assertEqual(got, [other])
+        self.assertEqual(m._mr_bench_strip_local({"id": "r", "label": "prr-1"}, variants + [other]), variants + [other])
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "0"}):
+            self.assertEqual(m._mr_bench_strip_local(self.bench, variants + [other]), variants + [other])
+
+    def test_bench_row_is_not_bloom_lane_work_nor_lane_head(self):
+        bench = {"id": "b1", "label": "bakeoff-x", "model": BIG, "status": "pending"}
+        run_b = {"id": "b2", "label": "bo-y", "model": BIG, "status": "running", "lane": m.DARKBLOOM_LANE}
+        real = {"id": "r1", "label": "prr-1", "model": "other-model", "status": "pending"}
+        self.assertEqual(m.bloom_lane_work([bench]), [])
+        self.assertIsNone(m.bloom_lane_head([bench]))
+        self.assertEqual([w[0] for w in m.bloom_lane_work([bench, real])], ["r1"])
+        self.assertEqual(m.bloom_lane_head([bench, real])["id"], "r1")
+        self.assertTrue(m._off_lane(bench))
+        self.assertFalse(m._off_lane(real))
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "0"}):
+            self.assertEqual(len(m.bloom_lane_work([bench, run_b, real])), 3)
+            self.assertFalse(m._off_lane(bench))
+
+    def test_item6_bench_row_running_on_ingen_still_counts_as_ingen_work(self):
+        run_b = {"id": "b2", "label": "bo-y", "model": BIG, "status": "running", "lane": m.DARKBLOOM_LANE}
+        self.assertEqual([w[0] for w in m.bloom_lane_work([run_b])], ["b2"])
+        self.assertFalse(m._off_lane(run_b))
+        self.assertTrue(m._off_lane(dict(run_b, status="pending")))
+
+    def test_item7_scope_scored_arm_auto_author_bo_and_gates_of_bench_arms(self):
+        self.assertTrue(m._mr_bench_off_local({"id": "s", "label": "prr-9", "scored_arm": True}))
+        self.assertTrue(m._mr_bench_off_local({"id": "a", "label": "auto-author-bo-O-x"}))
+        arm = {"id": "arm1", "label": "bakeoff-x", "status": "done"}
+        plain = {"id": "p1", "label": "prr-1", "status": "done"}
+        g1 = {"id": "g1", "label": "gate-arm1", "model": BIG, "status": "pending"}
+        g2 = {"id": "g2", "label": "regate-p1", "model": BIG, "status": "pending"}
+        got = [w[0] for w in m.bloom_lane_work([arm, plain, g1, g2])]
+        self.assertEqual(got, ["g2"])               # the gate of the bench arm is bench work; the other is real
+
+    def test_switch_off_restores_ingen_for_bench(self):
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "0"}):
+            self.assertEqual(self.step(job=self.bench)[0], [LOCAL_URL])
+
+    def test_strip_local_lane_for_router_off_and_error_paths(self):
+        lanes = [LOCAL_URL, "http://127.0.0.1:18100", "http://unraid:11434"]
+        self.assertEqual(m._mr_bench_strip_local(self.bench, lanes), lanes[1:])
+        self.assertEqual(m._mr_bench_strip_local({"id": "r", "label": "prr-1"}, lanes), lanes)
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "off"}):
+            self.assertEqual(m._mr_bench_strip_local(self.bench, lanes), lanes)
+        self.assertEqual(m._mr_bench_strip_local(None, lanes), lanes)
+
+    def test_router_error_path_never_returns_ingen_for_bench(self):
+        lanes = m._mr_bench_strip_local(self.bench, [LOCAL_URL, "http://127.0.0.1:18100"])
+        with mock.patch.object(m, "_mr_macs", side_effect=RuntimeError("boom")):
+            got, note, _ = m._mac_router_step(self.bench, {"jobs": []}, lanes, self.now, self.post_ok, threaded=False)
+        self.assertEqual((got, note), (["http://127.0.0.1:18100"], None))
+
+    def test_reservation_leaves_ingen_out_only_for_bench_only_demand(self):
+        macs = [{"name": "local"}, {"name": "alpha"}, {"name": "beta"}]
+        real = {"id": "r", "label": "prr-1"}
+        self.assertEqual([x["name"] for x in m._mr_reserve_macs(macs, [self.bench, dict(self.bench, id="b2")])],
+                         ["alpha", "beta"])
+        self.assertEqual([x["name"] for x in m._mr_reserve_macs(macs, [self.bench, real])], ["local", "alpha", "beta"])
+        self.assertEqual(m._mr_reserve_macs(macs, []), macs)
+
+
+    def test_item3_local_url_variants_are_ingen_for_strip_and_candidate_lanes(self):
+        peer = "http://127.0.0.1:18100"
+        own = "192.0.2.7"
+        with mock.patch.object(m.socket, "gethostname", return_value="ingen-mac"), \
+                mock.patch.object(m.socket, "getfqdn", return_value="ingen-mac.example"), \
+                mock.patch.object(m.socket, "gethostbyname_ex", return_value=("ingen-mac", [], [own])):
+            for u in ("http://localhost:19999/v1", "http://[::1]:19999", "http://%s:19999/" % own,
+                      "http://ingen-mac:19999/v1/", "127.0.0.1:19999"):
+                self.assertTrue(m._is_local_bloom_url(u), u)
+                self.assertEqual(m._mr_bench_strip_local(self.bench, [u, peer]), [peer], u)
+            self.assertFalse(m._is_local_bloom_url(peer))
+            self.assertFalse(m._is_local_bloom_url("http://198.51.100.4:19999"))
+            job = dict(self.bench, host_pref="http://localhost:19999/v1")
+            self.assertEqual(m._candidate_lanes(job, {}), [])
+
+    def test_item4_bench_row_pinned_to_ingen_url_is_unpinned_and_routed_to_another_mac(self):
+        job = dict(self.bench, host_pref=LOCAL_URL + "/v1")
+        self.assertTrue(m._mr_bench_unpin_local(job))
+        self.assertEqual(job["host_pref"], "auto")
+        self.assertEqual(self.step(job=job, lanes=[])[0], ["http://127.0.0.1:18100"])
+        real = {"id": "r", "label": "prr-1", "host_pref": LOCAL_URL}
+        self.assertFalse(m._mr_bench_unpin_local(real))
+        self.assertEqual(real["host_pref"], LOCAL_URL)
+
+    def _refused_wait_note(self, job):
+        def post(url, h, body, t):
+            return 429, CAP
+        m._XL["obs"]["alpha"]["loaded"] = []
+        m._XL["obs"]["local"]["loaded"] = []
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 10}'}):   # Ingen never fits, peers refuse
+            for i in range(3):
+                lanes, note, _ = self.step(job=job, post=post, now=self.now + i)
+        self.assertEqual(lanes, [])
+        return note
+
+    def test_item5_bench_wait_is_an_infra_wait_so_the_bundle_releases_the_lanes(self):
+        note = self._refused_wait_note(self.bench)
+        self.assertEqual((note["code"], note["waiting_on"]["kind"]), (m.BENCH_PEER_WAIT_CODE, "infra"))
+        rows = [dict(self.bench, bundle="B", status="pending")]
+        pk = lambda j: j.get("bundle")
+        m._INFRA_SEEN.clear()
+        m.infra_seen_update(m._INFRA_SEEN, {"b1": note}, rows)
+        st = m.bundle_commit_status("B", rows, pk, now=self.now, infra_wait=m._infra_wait_live)
+        self.assertEqual((st[0], st[2]), ("waiting", False))     # holds no lane, lease not renewed
+        m._MR["go"]["b1"] = "alpha"                              # a Mac was approved: the wait is over
+        st = m.bundle_commit_status("B", rows, pk, now=self.now, infra_wait=m._infra_wait_live)
+        self.assertEqual((st[0], st[2]), ("working", True))
+        m._MR["go"].clear()
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "0"}):
+            st = m.bundle_commit_status("B", rows, pk, now=self.now, infra_wait=m._infra_wait_live)
+            self.assertEqual((st[0], st[2]), ("working", True))   # switch off: the wait cleared
+        m._INFRA_SEEN.clear()
+
+    def test_real_row_router_wait_keeps_its_code(self):
+        note = self._refused_wait_note({"id": "r1", "label": "prr-1", "model": BIG, "host_pref": "studio-db"})
+        self.assertEqual((note["code"], note["waiting_on"]["kind"]), ("mac-router-wait", "mac-router"))
+
+
+class Cmd(Exception):
+    """Raised by the patched sleep to end cmd_run after one tick."""
+
+
+class BenchCmdRunBase(WiringBase):
+    """Drives one real tick of cmd_run (the daemon loop) with the lane lookups stubbed."""
+    def setUp(self):
+        super().setUp()
+        self.tmpd = Path(tempfile.mkdtemp(prefix="benchrun-", dir=TMP))
+        for k, v in (("STATE_PATH", self.tmpd / "s.json"), ("LOCK_PATH", self.tmpd / "s.lock"),
+                     ("DAEMON_LOCK_PATH", self.tmpd / "d.lock"), ("LOG_DIR", self.tmpd / "logs"),
+                     ("MR_LOADED_PATH", self.tmpd / "mr-loaded.json")):
+            p = mock.patch.object(m, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        m._INFRA_SEEN.clear()
+        self.addCleanup(m._INFRA_SEEN.clear)
+
+    def tick(self, jobs, lanes_for=None, extra=()):
+        m.STATE_PATH.write_text(json.dumps({"jobs": jobs}))
+        def boom(*a, **k):
+            raise Cmd()
+        patches = [mock.patch.object(m.time, "sleep", boom), mock.patch.object(m, "worker", lambda: object()),
+                   mock.patch.object(m, "_candidate_lanes", lanes_for or (lambda j, w: [LOCAL_URL])), *extra]
+        for p in patches:
+            p.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    m.cmd_run(mock.Mock(poll_interval=0))
+                except Cmd:
+                    pass
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        return {j["id"]: j for j in json.loads(m.STATE_PATH.read_text())["jobs"]}
+
+    def bench_row(self, **kw):
+        return dict(self.bench_base, **kw)
+
+    bench_base = {"id": "b1", "label": "bakeoff-x", "model": BIG, "host_pref": "studio-db", "status": "pending",
+                  "created_at": "2026-01-01T00:00:00+00:00", "attempts": 0}
+
+
+class BenchCmdRun(BenchCmdRunBase):
+    def test_cmd_run_unpins_a_bench_row_pinned_to_ingens_url(self):
+        job = self.bench_row(host_pref=LOCAL_URL + "/v1")
+        real = dict(self.bench_base, id="r1", label="prr-1", host_pref=LOCAL_URL)
+        with mock.patch.dict(os.environ, {"MAC_ROUTER": "0"}):
+            out = self.tick([job, real])
+        self.assertEqual(out["b1"]["host_pref"], "auto")
+        self.assertEqual(out["r1"]["host_pref"], LOCAL_URL)
+
+    def test_cmd_run_bench_row_with_no_lane_left_is_an_infra_wait(self):
+        job = self.bench_row()
+        with mock.patch.dict(os.environ, {"MAC_ROUTER": "0"}):
+            out = self.tick([job])                          # router off: only Ingen's lane, stripped -> none left
+        note = m._INFRA_SEEN.get("b1")
+        self.assertEqual(out["b1"]["status"], "pending")
+        self.assertEqual(note and note["code"], m.BENCH_PEER_WAIT_CODE)
+        self.assertIsInstance(note["waiting_on"]["at"], float)                         # stamped for the recheck
+        self.assertEqual(m.infra_wait_recheck(out["b1"], note), note)                  # fresh: still waiting
+
+    def test_recheck_no_lane_note_makes_no_lane_or_host_lookup_and_ages_out(self):
+        job = self.bench_row()
+        t = 1000.0
+        mk = lambda at: m.wait_note(m.BENCH_PEER_WAIT_CODE, "s", "s", {"kind": "infra", "detail": "d", "no_lane": True, "at": at})
+        def boom(*a, **k):
+            raise AssertionError("network/host lookup under the state lock")
+        with mock.patch.object(m, "_candidate_lanes", boom), mock.patch.object(m, "worker", boom), \
+                mock.patch.object(m, "_model_size_cached", boom, create=True):
+            fresh = mk(t - 5)
+            self.assertEqual(m.infra_wait_recheck(job, fresh, now=t), fresh)
+            self.assertIsNone(m.infra_wait_recheck(job, mk(t - m.BENCH_NOLANE_FRESH_S - 1), now=t))   # stale: live work
+            self.assertIsNone(m.infra_wait_recheck(job, m.wait_note(m.BENCH_PEER_WAIT_CODE, "s", "s",
+                              {"kind": "infra", "detail": "d", "no_lane": True}), now=t))              # unstamped: live work
+
+        real = dict(self.bench_base, id="r1", label="prr-1", host_pref="auto")
+        m._INFRA_SEEN.clear()
+        with mock.patch.dict(os.environ, {"MAC_ROUTER": "0"}):
+            self.tick([real], lanes_for=lambda j, w: [])
+        self.assertNotIn("r1", m._INFRA_SEEN)               # a real row keeps host-unavailable (not an infra wait)
+
+    def test_no_lane_stamp_does_not_churn_persisted_wait_state(self):
+        job = dict(self.bench_row(), status="pending")
+        mk = lambda at: m.wait_note(m.BENCH_PEER_WAIT_CODE, "s", "s", {"kind": "infra", "detail": "d", "no_lane": True, "at": at})
+        with mock.patch.object(m, "wait_job_lanes", lambda j, db_only=False: list(m.WAIT_LANES)):
+            s1 = m.build_wait_state([job], {job["id"]: mk(1000.0)}, [job["id"]], {}, None, 1000.0)
+            s2 = m.build_wait_state([job], {job["id"]: mk(1005.0)}, [job["id"]], {}, s1, 1005.0)
+        lane = next(iter(m.WAIT_LANES))
+        r1, r2 = s1["lanes"][lane]["reason"], s2["lanes"][lane]["reason"]
+        self.assertNotIn("at", r2["waiting_on"])                       # the per-tick stamp is not persisted
+        self.assertEqual(r1["sig"], r2["sig"])
+        self.assertEqual(r2["since"], 1000.0)                          # "waiting since" survives the next tick
+        self.assertFalse(m.wait_state_changed(s1, s2, 1005.0))         # no rewrite every tick
+
+    def test_cmd_run_bench_row_only_ingens_prompt_cap_fits_fails_clearly(self):
+        calls = []
+        def size(job, lanes, state):
+            calls.append(list(lanes))
+            return (list(lanes) if LOCAL_URL in lanes and len(lanes) == 1 else [], "prompt too big for the lanes")
+        job = self.bench_row(est_prompt_tokens=999999)
+        real = dict(self.bench_base, id="r1", label="prr-1", est_prompt_tokens=999999)
+        with mock.patch.dict(os.environ, {"MAC_ROUTER": "0"}):
+            kw = dict(lanes_for=lambda j, w: [LOCAL_URL, "http://127.0.0.1:18100"],
+                      extra=[mock.patch.object(m, "size_admit_launch", size),
+                             mock.patch.object(m, "_bench_peers_all_too_small", lambda j, st: True)])
+            out = self.tick([job], **kw)
+            real_out = self.tick([real], **kw)
+        self.assertEqual(out["b1"]["status"], "failed")
+        self.assertEqual(out["b1"]["terminal_reason"], "bench_no_peer")
+        self.assertIn("bench: no peer Mac can run this model", out["b1"]["error"])
+        self.assertEqual(real_out["r1"]["terminal_reason"], "too_big")          # a real row: the old needs-split path
+
+    def test_cmd_run_bench_row_waits_when_a_peer_cap_is_unknown(self):
+        def size(job, lanes, state):
+            return (list(lanes) if LOCAL_URL in lanes and len(lanes) == 1 else [], "prompt too big for the lanes")
+        job = self.bench_row(est_prompt_tokens=999999)
+        env = {"MAC_ROUTER": "0", "EXTRA_DARKBLOOM_LANES": "alpha"}
+        with mock.patch.dict(os.environ, env):
+            out = self.tick([job], lanes_for=lambda j, w: [LOCAL_URL, "http://127.0.0.1:18100"],
+                            extra=[mock.patch.object(m, "size_admit_launch", size),
+                                   mock.patch.object(m, "size_lane_cap", lambda st, lane, now=None: 0)])
+        self.assertEqual(out["b1"]["status"], "pending")                        # unknown cap: wait, never fail
+        self.assertEqual(m._INFRA_SEEN["b1"]["code"], m.BENCH_PEER_WAIT_CODE)
+
+    def test_bench_peers_all_too_small_real_function(self):
+        job = {"id": "b1", "label": "bakeoff-x", "est_prompt_tokens": 5000}
+        caps = {"studio-db-alpha": 1000, "studio-db-beta": 2000}
+        fake = lambda st, lane, now=None: caps.get(lane, 0)
+        with mock.patch.object(m, "size_lane_cap", fake), mock.patch.dict(os.environ, {"EXTRA_DARKBLOOM_LANES": "alpha,beta"}):
+            self.assertTrue(m._bench_peers_all_too_small(job, {}))              # all known and too small: fail
+            caps["studio-db-beta"] = 9000
+            self.assertFalse(m._bench_peers_all_too_small(job, {}))             # a bigger peer exists: wait
+            caps["studio-db-beta"] = 0
+            self.assertFalse(m._bench_peers_all_too_small(job, {}))             # unknown cap: wait
+        with mock.patch.dict(os.environ, {"EXTRA_DARKBLOOM_LANES": ""}):
+            self.assertFalse(m._bench_peers_all_too_small(job, {}))             # no peers: wait
+
+
+class BenchPromote(BenchCmdRunBase):
+    def promote(self, jid):
+        kills = []
+        with mock.patch.object(m.os, "kill", lambda pid, sig: kills.append(pid)), \
+                mock.patch.object(m, "worker", lambda: object()), \
+                mock.patch.object(m, "_candidate_lanes", lambda j, w: [LOCAL_URL]), \
+                mock.patch.object(m, "PROMOTE_REAP_WAIT_S", 0), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                m.promote_job(jid, preempt=True, force=True)
+            except m.QueueActionError:
+                pass
+        return kills, {j["id"]: j for j in json.loads(m.STATE_PATH.read_text())["jobs"]}
+
+    def test_promote_of_a_bench_row_never_pauses_the_job_running_on_ingen(self):
+        running = {"id": "r1", "label": "prr-1", "model": BIG, "status": "running", "lane": m.DARKBLOOM_LANE,
+                   "pid": 424242, "host_pref": "studio-db", "launched_at": "2026-01-01T00:00:00+00:00"}
+        bench = self.bench_row()
+        real = dict(self.bench_base, id="r2", label="prr-2")
+        m.STATE_PATH.write_text(json.dumps({"jobs": [running, bench, real]}))
+        kills, out = self.promote("b1")
+        self.assertEqual(kills, [])
+        self.assertEqual(out["r1"]["status"], "running")
+        kills, out = self.promote("r2")                    # control: a real row does pause it
+        self.assertEqual(kills, [424242])
+
+
+class BenchRound3(WiringBase):
+    def setUp(self):
+        super().setUp()
+        m._OWN_ADDRS.update(at=0.0, set=frozenset())
+        self.addCleanup(m._OWN_ADDRS.update, at=0.0, set=frozenset())
+
+    def test_running_bench_row_on_a_peer_mac_is_off_lane_but_on_ingen_is_not(self):
+        peer = {"id": "b3", "label": "bo-y", "model": BIG, "status": "running", "lane": "xl-alpha"}
+        ingen = dict(peer, id="b4", lane=m.DARKBLOOM_LANE)
+        with mock.patch.object(m, "worker", lambda: mock.Mock(KNOWN_OLLAMA_HOSTS={})):
+            self.assertTrue(m._off_lane(peer))
+            self.assertFalse(m._off_lane(ingen))
+
+    def test_own_addresses_are_looked_up_once_per_five_minutes(self):
+        with mock.patch.object(m.socket, "gethostname", return_value="ingen-mac"), \
+                mock.patch.object(m.socket, "getfqdn", return_value="ingen-mac.example"), \
+                mock.patch.object(m.socket, "gethostbyname_ex", return_value=("ingen-mac", [], ["192.0.2.7"])) as g:
+            for _ in range(5):
+                self.assertTrue(m._is_local_bloom_url("http://192.0.2.7:19999"))
+                self.assertFalse(m._is_local_bloom_url("http://198.51.100.4:19999"))
+            self.assertEqual(g.call_count, 1)
+            m._own_addr_set(time.time() + 301)
+            self.assertEqual(g.call_count, 2)
+
+
+class BenchOffIngenReserve(WiringBase):
+    """The reservation tick with bench rows (label bakeoff-*): Ingen is never picked for bench-only demand, and a
+    reservation of Ingen ends when only bench rows are left."""
+    def setUp(self):
+        super().setUp()
+        self.calls, self.alerts = [], []
+        self.pins_path = Path(TMP) / ("bench-resv-%d.json" % time.monotonic_ns())
+        m._MR_PINS.update(book={}, last_busy={}, inflight=set(), fail={})
+        m._XL["obs"]["local"]["loaded"] = [BIG]
+        patcher = mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 40}'})   # Ingen can hold BIG
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for n in ("alpha", "beta"):
+            m._MR["refused"][(n, BIG)] = {"at": self.now, "next_try_at": self.now + 86400, "fails": 1, "why": "capacity"}
+
+    def tearDown(self):
+        m._MR_PINS.update(book=None, last_busy={}, inflight=set(), fail={})
+        super().tearDown()
+
+    def post(self, url, headers, body, timeout):
+        self.calls.append(url)
+        return 200, "{}"
+
+    def row(self, jid, label, waited):
+        j = {"id": jid, "label": label, "model": BIG, "host_pref": "studio-db", "status": "pending",
+             "mac_router": {"since": self.now - waited}}
+        m._mr_note_seen(j, BIG, {"reason": "waiting"}, self.now)
+        return j
+
+    def rtick(self, jobs, now=None):
+        return m.mr_reserve_tick({"jobs": jobs}, now or self.now, self.post, threaded=False,
+                                 alert=lambda *a, **k: self.alerts.append((a, k)), path=self.pins_path)
+
+    def test_bench_only_demand_never_reserves_ingen_though_it_has_the_model(self):
+        jobs = [self.row("b%d" % i, "bakeoff-x-%d" % i, 700) for i in range(3)]
+        self.rtick(jobs)
+        self.assertNotIn("local", m._MR["resv"])
+        self.assertNotIn(LOCAL_URL + "/v1/chat/completions", self.calls)
+
+    def test_switch_off_bench_only_demand_reserves_ingen_again(self):
+        with mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "0"}):
+            jobs = [self.row("b%d" % i, "bakeoff-x-%d" % i, 700) for i in range(3)]
+            self.rtick(jobs)
+            self.assertIn("local", m._MR["resv"])
+
+    def test_mixed_demand_reservation_of_ingen_ends_when_only_bench_rows_remain(self):
+        real = self.row("r1", "prr-1", 700)
+        jobs = [real] + [self.row("b%d" % i, "bakeoff-x-%d" % i, 700) for i in range(2)]
+        self.rtick(jobs)
+        self.assertIn("local", m._MR["resv"])                 # real work is why Ingen is reserved
+        m._MR["seen"].pop("r1", None)
+        jobs = jobs[1:]                                       # the real row ran and is done
+        for j in jobs:
+            m._mr_note_seen(j, BIG, {"reason": "waiting"}, self.now + 5)
+        self.rtick(jobs, self.now + 5)
+        self.assertNotIn("local", m._MR["resv"])
+
+    def test_bench_rows_do_not_count_toward_forcing_an_ingen_reservation(self):
+        jobs = [self.row("r1", "prr-1", 0)] + [self.row("b%d" % i, "bakeoff-x-%d" % i, 0) for i in range(4)]
+        self.rtick(jobs)                                      # 5 rows, but one is real work
+        self.assertNotIn("local", m._MR["resv"])
+
+
+    def test_item1_reservation_ages_from_oldest_non_bench_row(self):
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 40, "alpha": 40, "beta": 40}'}):
+            self.rtick([self.row("r1", "prr-1", 0), self.row("b1", "bakeoff-x-1", 700)])
+        self.assertNotIn("local", m._MR["resv"])              # one fresh real row: Ingen is not reserved on the bench age
+
+    def test_item2_pick_failing_the_bench_guard_falls_through_to_the_next_mac(self):
+        jobs = [self.row("r1", "prr-1", 0)] + [self.row("b%d" % i, "bakeoff-x-%d" % i, 0) for i in range(4)]
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 40, "alpha": 40, "beta": 40}'}):
+            self.rtick(jobs)
+        self.assertNotIn("local", m._MR["resv"])
+        self.assertTrue({"alpha", "beta"} & set(m._MR["resv"]))   # 5 rows force a batch: the next Mac gets it
 
 
 if __name__ == "__main__":

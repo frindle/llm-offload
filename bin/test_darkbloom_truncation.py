@@ -1,0 +1,173 @@
+"""darkbloom_chat.chat(): a 422 "cut off by max_tokens" gets a real budget raise, no temperature
+retry, and a TruncatedOutput at the ceiling. A fake Darkbloom on 127.0.0.1 answers from a script;
+the key/base come from patched helpers, so no real endpoint or key file is touched.
+
+    python3 -m pytest -q test_darkbloom_truncation.py
+"""
+import http.server
+import json
+import os
+import sys
+import threading
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import darkbloom_chat as dbk
+
+TRUNC = ('{"error":"The output was cut off by max_tokens before the structured (response_format) '
+         'answer was complete. Raise max_tokens or lower the reasoning effort, and retry."}')
+INTERNAL = '{"error":"Internal inference failure."}'
+SCHEMA = {"type": "object", "properties": {"findings": {"type": "array"}}, "required": ["findings"]}
+GOOD = '{"findings": []}'
+MODEL = "unprofiled-model-for-test"     # no profile entry -> fallback: max_tokens 8192, ctx 16384
+
+
+def ok(content, finish="stop"):
+    return (200, json.dumps({"choices": [{"message": {"content": content}, "finish_reason": finish}],
+                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}}))
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    state = {"script": [], "seen": []}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state["seen"].append({"max_tokens": body.get("max_tokens"),
+                                  "temperature": body.get("temperature"),
+                                  "schema": "response_format" in body})
+            code, text = state["script"].pop(0)
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    monkeypatch.setattr(dbk, "base_url", lambda: f"http://127.0.0.1:{srv.server_port}")
+    monkeypatch.setattr(dbk, "_record", lambda: {"api_key": "test-key"})
+    yield state
+    srv.shutdown()
+    srv.server_close()
+
+
+def run(fake, script, user="u" * 3000, **kw):
+    fake["script"][:] = script
+    return dbk.chat("h", MODEL, "s", user, schema=SCHEMA, **kw)
+
+
+def test_budget_raised_x4_and_capped_by_ctx(fake):
+    # prompt estimate 1000 tokens -> ceiling 16384-1000 = 15384 (< 4 x 8192)
+    content, _ = run(fake, [(422, TRUNC), ok(GOOD)])
+    assert content == GOOD
+    assert [s["max_tokens"] for s in fake["seen"]] == [8192, 15384]
+    assert [s["schema"] for s in fake["seen"]] == [True, True]
+
+
+def test_budget_x4_when_room_and_bounded_by_context(fake, monkeypatch):
+    real = dbk._mp.get_profile
+
+    def prof(model, role="author", lane=None, data=None):
+        p = dict(real(model, role, lane, data))
+        p.update(ctx=500000, max_tokens=3000)
+        return p
+    monkeypatch.setattr(dbk._mp, "get_profile", prof)
+    run(fake, [(422, TRUNC), ok(GOOD)])
+    assert [s["max_tokens"] for s in fake["seen"]] == [3000, 12000]
+    fake["seen"].clear()
+    monkeypatch.setattr(dbk._mp, "get_profile", lambda *a, **k: dict(prof(*a, **k), max_tokens=20000))
+    run(fake, [(422, TRUNC), ok(GOOD)])
+    assert [s["max_tokens"] for s in fake["seen"]] == [20000, 80000]     # 4x: above 32768 when ctx has room
+    fake["seen"].clear()
+    monkeypatch.setattr(dbk._mp, "get_profile", lambda *a, **k: dict(prof(*a, **k), max_tokens=20000, ctx=40000))
+    run(fake, [(422, TRUNC), ok(GOOD)])
+    got = [s["max_tokens"] for s in fake["seen"]]
+    assert got[0] == 20000 and 20000 < got[1] <= 40000                    # never past the context window
+
+
+def test_still_truncated_at_raised_budget_raises_truncated_output(fake):
+    with pytest.raises(dbk.TruncatedOutput) as ei:
+        run(fake, [(422, TRUNC), (422, TRUNC)])
+    assert isinstance(ei.value, RuntimeError)
+    assert len(fake["seen"]) == 2          # no third rung, no temperature retry
+
+
+def test_no_room_to_raise_raises_at_once(fake):
+    with pytest.raises(dbk.TruncatedOutput):
+        run(fake, [(422, TRUNC)], user="u" * 45000)     # ceiling ~1400 < the 8192 already asked
+    assert len(fake["seen"]) == 1
+
+
+def test_no_temperature_retry_after_truncation(fake):
+    bad = ok("not json at all", "length")
+    # strict truncated, relaxed refused for another reason, none-rung answer unusable
+    with pytest.raises(dbk.TruncatedOutput):
+        run(fake, [(422, TRUNC), (422, INTERNAL), bad])
+    assert len(fake["seen"]) == 3
+    assert fake["seen"][2]["max_tokens"] == 15384
+
+
+def test_unusable_answer_without_truncation_still_retries_at_temperature(fake):
+    # Control: the same shape with no truncation keeps the temperature>0 retry.
+    with pytest.raises(RuntimeError) as ei:
+        run(fake, [(422, INTERNAL), (422, INTERNAL), ok("not json", "stop"), ok("still not json", "stop")])
+    assert not isinstance(ei.value, dbk.TruncatedOutput)
+    assert str(ei.value).startswith("darkbloom: schema rungs exhausted")
+    assert len(fake["seen"]) == 4
+    assert fake["seen"][3]["temperature"] >= dbk.RETRY_TEMPERATURE
+
+
+def test_other_422_is_unchanged(fake):
+    content, _ = run(fake, [(422, INTERNAL), ok(GOOD)])
+    assert content == GOOD
+    assert [s["max_tokens"] for s in fake["seen"]] == [8192, 16384]      # the old x2 on relaxed
+    fake["seen"].clear()
+    with pytest.raises(RuntimeError) as ei:
+        run(fake, [(422, INTERNAL)] * 3)
+    assert not isinstance(ei.value, dbk.TruncatedOutput)
+    assert str(ei.value).startswith("darkbloom HTTP 422")
+    assert len(fake["seen"]) == 3
+
+
+def test_is_truncation_422():
+    assert dbk.is_truncation_422(422, TRUNC)
+    assert not dbk.is_truncation_422(422, INTERNAL)
+    assert not dbk.is_truncation_422(500, TRUNC)
+
+
+def test_truncation_on_the_last_rung_raises(fake):
+    # "none" is the only rung: there is no later rung to carry a bigger budget
+    with pytest.raises(dbk.TruncatedOutput):
+        run(fake, [(422, TRUNC)], schema_start="none")
+    assert len(fake["seen"]) == 1
+
+
+def test_real_profile_budget_really_raised(fake):
+    # qwen3.6-35b-a3b: profile max_tokens 32768, ctx 131072 -> the retry must exceed 32768
+    # and stay inside ctx minus the prompt estimate (1000 tokens here).
+    fake["script"][:] = [(422, TRUNC), ok(GOOD)]
+    dbk.chat("h", "qwen3.6-35b-a3b", "s", "u" * 3000, schema=SCHEMA)
+    first, second = [s["max_tokens"] for s in fake["seen"]]
+    assert first == 32768
+    assert 32768 < second <= 131072 - 1000
+
+
+def test_stop_finish_after_truncation_still_gets_temperature_retry(fake):
+    # strict truncated, relaxed refused, none-rung answer is "stop" but fails the schema
+    with pytest.raises(RuntimeError) as ei:
+        run(fake, [(422, TRUNC), (422, INTERNAL), ok("not json", "stop"), ok("still not json", "stop")])
+    assert not isinstance(ei.value, dbk.TruncatedOutput)
+    assert len(fake["seen"]) == 4
+    assert fake["seen"][3]["temperature"] >= dbk.RETRY_TEMPERATURE
+
+
+def test_length_finish_without_422_truncation_keeps_retry(fake):
+    # no 422 truncation seen: a "length" finish still gets the repetition-penalty retry
+    content, _ = run(fake, [(422, INTERNAL), (422, INTERNAL), ok("not json", "length"), ok(GOOD)])
+    assert content == GOOD
+    assert len(fake["seen"]) == 4

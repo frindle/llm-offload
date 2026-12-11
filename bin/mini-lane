@@ -3,6 +3,7 @@
 
   mini-lane run --repo R --task-file T [--judge J] [--coding-model M] [--base REF] [--name SLUG] [--remote]
                 [--wait-s N] [--record] [--bakeoff OUT_DIR] [--out DIR]
+                [--review-test TEST_FILE --review-ids ID[,ID...]]
   mini-lane default-judge [JUDGE]       show / set the one default-judge setting
   mini-lane judges                      what a judge spec may look like
 
@@ -14,6 +15,15 @@ The driver does every mechanical step itself and calls a pluggable judge only fo
   5 checks    parse the gate line of the job's review packet (mini-scorecard review brief JOB)
   6 verdict   judge reads the packet: ok | reject
   7 report    judge writes the report; hard cap 120 words (deterministic fallback)
+
+--review-test / --review-ids (review-fix mode): a code review's failing tests, already written by the REVIEWER and frozen
+(the model never edits the test file; run with --runxfail when they are xfail(strict=True); the reviewer removes the markers
+when the fix lands). The lane then asks only for the fix. Why this mode may take money, tax, billing or queue code: auto mode
+refuses those areas because the local model writes BOTH the test and the fix, so a misread spec passes its own test; here the
+test is not the model's. Triage has no minimum size; only secrets/keys/credentials/auth/encryption/migrations and the lane's
+own code stay refused. The result carries review_fix=true, and opus_recheck_required=true with the old guard's hit when the
+usual guard would have refused the job: that fix needs the reviewer's re-check before landing. Refused when the test file is
+not in the repo, an id is not in it, the test file is also a file to edit, or the ids already pass at baseline.
 
 Judges (J): darkbloom:<model> | unraid:<model>  -> one queue row per call: `prompt-json-runner.py` uploaded through the
             queue API (POST /api/jobs/upload, the token mini-submit uses) with the job's own --model and --host
@@ -66,6 +76,20 @@ SEND only if ALL hold:
 3. It is big enough to pay for the wrapping: roughly 40 or more changed lines. Edits under about 40 lines are done directly.
 4. It is NOT money, tax, accounting, auth, secrets, keys, tokens, migrations, payments, billing, the offload gates or the
    queue itself, and not the resell/bfmr tracker.
+REFUSE (with the first rule broken) otherwise. Answer with one JSON object only:
+{"decision": "send" or "refuse", "rule": 1-4, "reason": "<=25 words"}"""
+
+# Review-fix mode (a reviewer's frozen failing tests exist): no size rule (3), and rule 4 narrows to secrets, keys, auth,
+# encryption, migrations and the lane's own code. Money, tax, accounting, resell/bfmr, billing, payments and the job queue are allowed.
+TRIAGE_SYS_REVIEW = """You are the intake step of a lane that hands small code changes to a local coding model. Decide send or refuse.
+The reviewer has ALREADY written the failing tests and they are frozen: the model only writes the fix.
+SEND only if ALL hold:
+1. The reviewer's failing tests exist (they do).
+2. The change is in ONE file (two at most) and is one step, not a chain.
+3. (No minimum size: a small edit is fine.)
+4. It is NOT secrets, keys, tokens, credentials, passwords, auth/login/oauth/jwt, encryption, migrations, or the lane's own
+   code (its gates, judge, scorecard, canary, intake, mini-* files, diag-check). Money, tax, accounting, billing, payments
+   and queue code are allowed.
 REFUSE (with the first rule broken) otherwise. Answer with one JSON object only:
 {"decision": "send" or "refuse", "rule": 1-4, "reason": "<=25 words"}"""
 
@@ -502,9 +526,9 @@ def triage_ask(repo_name, ask, files=(), check=""):
     return "\n".join(parts)
 
 
-def judge_triage(judge, repo_name, ask, files=(), check=""):
+def judge_triage(judge, repo_name, ask, files=(), check="", review=False):
     """-> {"decision": send|refuse|None, "reason", "parsed": bool, "metas": [...]}. No guard here: this is the judge alone."""
-    obj, metas = _retry(judge, TRIAGE_SYS, triage_ask(repo_name, fit(ask, 9000), files, check), 200, ("decision",))
+    obj, metas = _retry(judge, TRIAGE_SYS_REVIEW if review else TRIAGE_SYS, triage_ask(repo_name, fit(ask, 9000), files, check), 200, ("decision",))
     dec = str((obj or {}).get("decision") or "").strip().lower()
     return {"decision": dec if dec in ("send", "refuse") else None, "reason": str((obj or {}).get("reason") or "")[:200],
             "parsed": dec in ("send", "refuse"), "metas": metas}
@@ -566,8 +590,9 @@ def final_report(judge, facts):
 _GUARD = {}
 
 
-def forbidden_hits(repo_name, files, text):
-    """The runner's own must-not-offload rule (the one mini-submit C3 applies). [] when clear or when it cannot load."""
+def forbidden_hits(repo_name, files, text, review=False):
+    """The runner's own must-not-offload rule (the one mini-submit C3 applies). [] when clear or when it cannot load.
+    review: the review-fix pair (only for a job with a reviewer's frozen test)."""
     try:
         if "R" not in _GUARD:
             from importlib.machinery import SourceFileLoader
@@ -577,9 +602,26 @@ def forbidden_hits(repo_name, files, text):
             ld.exec_module(m)
             _GUARD["R"] = m
         names = [("repo", repo_name)] + [("file hint", f) for f in files]
-        return _GUARD["R"].auto_forbidden(names, text)
+        return _GUARD["R"].auto_forbidden(names, text, review=review)
     except Exception:  # noqa: BLE001
         return []
+
+
+def review_problems(repo, base, test, ids_s, edit_files=()):
+    """Refusals of a review-fix request that need no model: [reason]. The test must be a tracked file at base, every id must be a
+    test in it, and it must not be among the files to edit. (That the ids FAIL at baseline is checked by the runner.)"""
+    ids = [x.strip() for x in str(ids_s or "").split(",") if x.strip()]
+    if not test or not ids:
+        return ["review-fix needs both --review-test and --review-ids"]
+    if not git_has_file(repo, base, test):
+        return [f"review-fix test file {test!r} is not in the repo at {base}"]
+    rc, text, _ = sh(["git", "-C", repo, "show", f"{base}:{test}"], timeout=60)
+    try:
+        forbidden_hits("x", [], "")  # loads the runner module into _GUARD
+        R = _GUARD["R"]
+        return R.review_fix_problems({"review_fix": {"test": test, "ids": ids}}, [test], lambda t: text, [x for x in edit_files if x])
+    except Exception as e:  # noqa: BLE001
+        return [f"review-fix check could not run: {type(e).__name__}"]
 
 
 def sh(cmd, env=None, input_=None, timeout=300):
@@ -594,7 +636,7 @@ def git_has_file(repo, base, f):
     return rc == 0 and out.strip() == f
 
 
-def submit_job(repo, base, name, task_md, file_, fn, coding_model, remote, env, label=None):
+def submit_job(repo, base, name, task_md, file_, fn, coding_model, remote, env, label=None, review=None):
     """mini-auto new ... --desc-file - --submit. -> (job_id|None, text)."""
     cmd = [str(BIN / "mini-auto"), "new", "--repo", repo, "--base", base, "--name", name, "--desc-file", "-", "--submit",
            "--label", label or name]
@@ -606,6 +648,8 @@ def submit_job(repo, base, name, task_md, file_, fn, coding_model, remote, env, 
         cmd += ["--model", coding_model]
     if remote:
         cmd += ["--remote"]
+    if review:
+        cmd += ["--review-test", review[0], "--review-ids", review[1]]
     rc, out, err = sh(cmd, env=env, input_=task_md, timeout=900)
     text = (out + err).strip()
     m = re.search(r"^job_id:\s*(\S+)", text, re.M)
@@ -678,6 +722,7 @@ def run_lane(a, judge=None, now=time.time, sleep=time.sleep, show=None):
     task_text = Path(a.task_file).read_text()
     repo_name = Path(repo).name
     bake = bool(a.bakeoff)
+    rv = bool(getattr(a, "review_test", None) or getattr(a, "review_ids", None))
     out_dir = Path(a.bakeoff or a.out or (LANE_RUNS / time.strftime("%Y%m%d-%H%M%S")))
     out_dir.mkdir(parents=True, exist_ok=True)
     R = {"judge": a.judge, "repo": repo, "bakeoff": bake, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": {},
@@ -691,6 +736,8 @@ def run_lane(a, judge=None, now=time.time, sleep=time.sleep, show=None):
             R["judge_calls"] += metas
         except JudgeError as e:
             rep, src = clip_words(fallback), "fallback:" + e.code
+        if R.get("opus_recheck_required"):
+            rep = clip_words(rep, REPORT_WORDS - 9) + " This fix needs the reviewer's re-check before landing."
         R["report"], R["report_source"] = rep, src
         R["words"] = len(rep.split())
         (out_dir / "result.json").write_text(json.dumps(R, indent=1))
@@ -704,10 +751,26 @@ def run_lane(a, judge=None, now=time.time, sleep=time.sleep, show=None):
             (out_dir / "result.json").write_text(json.dumps(R, indent=1))
             return R, 2
     try:
+        # 0 review-fix refusals (no model needed)
+        if rv:
+            R["review_fix"] = True
+            if a.remote:  # the sealed verdict runs here, on the trusted side, with the venv fingerprinted before the model
+                R["steps"]["review_fix"] = {"refused": ["remote"]}
+                return finish("refused", "Refused, nothing submitted: review-fix is local only (the sealed verdict must run on this host with the "
+                              "venv fingerprinted before the model; a remote run's verdict cannot be re-run here). Run it without --remote.",
+                              {"why": "review-fix with --remote"})
+            bad = review_problems(repo, a.base, a.review_test, a.review_ids)
+            if bad:
+                R["steps"]["review_fix"] = {"refused": bad}
+                return finish("refused", f"Refused, nothing submitted: {bad[0]}. Fix it directly.", {"why": bad[0]})
+            task_text += f"\n\nThe reviewer's frozen failing tests: {a.review_test} :: {a.review_ids}. They define the required behaviour."
         # 1 triage
-        t = judge_triage(judge, repo_name, task_text)
+        t = judge_triage(judge, repo_name, task_text, review=rv)
         R["judge_calls"] += t["metas"]
-        hits = forbidden_hits(repo_name, [], task_text)
+        hits = forbidden_hits(repo_name, [], task_text, review=rv)
+        old_hits = forbidden_hits(repo_name, [], task_text) if rv else []
+        if rv and not hits and old_hits:
+            R["opus_recheck_required"], R["recheck_hit"] = True, old_hits[0][2]
         R["steps"]["triage"] = {"decision": t["decision"], "reason": t["reason"], "guard_hits": [list(h) for h in hits]}
         if hits:
             R["steps"]["triage"]["decision"] = "refuse"
@@ -724,6 +787,12 @@ def run_lane(a, judge=None, now=time.time, sleep=time.sleep, show=None):
         desc = str(d["task_md"]).strip()
         f = str(d.get("file") or "").strip().lstrip("./")
         f = f if f and git_has_file(repo, a.base, f) else ""
+        if rv and f:  # the file to edit is neither the reviewer's test nor any test path (helper, conftest, fixture, pytest config)
+            bad = review_problems(repo, a.base, a.review_test.strip(), a.review_ids, [f])
+            if bad:
+                R["steps"]["review_fix"] = {"refused": bad}
+                return finish("refused", "Refused, nothing submitted: " + "; ".join(bad)[:200] + ". The reviewer's test and what it runs under are frozen; "
+                              "fix it directly.", {"why": "test file or test path in edit set"})
         fn = re.sub(r"[^A-Za-z0-9_.]", "", str(d.get("fn") or ""))[:80]
         name = (a.name or slug(d.get("name")))[:36] + "-" + time.strftime("%m%d%H%M%S")
         R["steps"]["describe"] = {"ok": True, "name": name, "file": f, "fn": fn, "chars": len(desc)}
@@ -733,7 +802,8 @@ def run_lane(a, judge=None, now=time.time, sleep=time.sleep, show=None):
         if bake:
             env = {"MINI_RUNS": str(out_dir / "runs"), "MINI_WT_ROOT": str(out_dir / "wt")}
             (out_dir / "wt").mkdir(exist_ok=True)
-        job, text = submit_job(repo, a.base, name, desc, f, fn, a.coding_model, a.remote, env)
+        job, text = submit_job(repo, a.base, name, desc, f, fn, a.coding_model, a.remote, env,
+                               review=(a.review_test, a.review_ids) if rv else None)
         R["steps"]["submit"] = {"ok": bool(job), "tail": text[-400:]}
         R["job"] = job
         if not job:
@@ -749,6 +819,13 @@ def run_lane(a, judge=None, now=time.time, sleep=time.sleep, show=None):
         pk = packet_path(job)
         ptxt = Path(pk).read_text(errors="replace") if pk else ""
         gates = parse_gates(ptxt, line)
+        if rv:
+            R["review_fix"] = True
+            if "opus_recheck_required=true" in (line + ptxt[:600]) and not R.get("opus_recheck_required"):
+                mh = re.search(r"recheck_hit=(\S+)", line + " " + ptxt[:600])
+                R["opus_recheck_required"], R["recheck_hit"] = True, (mh.group(1) if mh else "")
+        if rv and gates["ok"] and "sealed=ok" not in (line or ""):  # no review-fix pass without the runner's sealed verdict
+            gates = {**gates, "ok": False, "bad": [*list(gates.get("bad") or []), "sealed: the result line carries no sealed=ok"]}
         R["steps"]["checks"] = {"packet": pk, "diff": diff_size(stext), **gates}
         if not gates["ok"]:
             tri = ""
@@ -792,6 +869,9 @@ def cmd_run(a):
     if not os.path.isdir(os.path.expanduser(a.repo)) or not os.path.isfile(a.task_file):
         print("mini-lane: --repo must be a directory and --task-file a file", file=sys.stderr)
         return 2
+    if bool(a.review_test) != bool(a.review_ids):
+        print("mini-lane: --review-test and --review-ids go together", file=sys.stderr)
+        return 2
     if a.bakeoff and a.record:
         print("mini-lane: --record is not allowed with --bakeoff", file=sys.stderr)
         return 2
@@ -825,6 +905,8 @@ def main(argv=None):
     r.add_argument("--poll-s", dest="poll_s", type=int, default=30)
     r.add_argument("--record", action="store_true", help="record the judge's verdict with mini-scorecard review add (never lands)")
     r.add_argument("--bakeoff", metavar="OUT_DIR")
+    r.add_argument("--review-test", dest="review_test", help="review-fix: repo-relative test file the reviewer wrote (frozen)")
+    r.add_argument("--review-ids", dest="review_ids", help="review-fix: comma-separated test ids / names in --review-test")
     r.add_argument("--out")
     d = sub.add_parser("default-judge")
     d.add_argument("judge", nargs="?")

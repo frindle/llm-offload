@@ -238,6 +238,7 @@ def main():
     j50 = json.loads((e.home / "state.json").read_text())["jobs"]["frindle/priv#50"]["job"]
     (e.t / f"outcome.{j50}").write_text("FAIL step-1 something /Users/user/secret")
     e.clear()
+    e.issues([issue(50, labels=("local-fix", "local-failed")), issue(51)])    # as GitHub shows it once the poller marked a failure
     mk(e.t / "served", "#!/bin/sh\necho m1\n")           # the one served model was the one that failed: nothing left to try
     e.run(extra_env={"POLLER_SERVED_CMD": str(e.t / "served")})
     words = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]

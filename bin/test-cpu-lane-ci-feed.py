@@ -80,19 +80,19 @@ def main():
     put(13, "done", 50)
     put(14, "failed", 40)
     put(15, "booting", 30)
-    put(16, "queued", 7300)                    # older than 2 h: a ghost
+    put(16, "queued", 1900)                    # silent past CI_QUEUED_LIVE_S (3 runner heartbeats): a ghost
     put(17, "running", 7201, started_age=9000)  # running: the cut-off is timeout + 10 min (10 800 + 600 s), so still live
-    put(18, "queued", 7199)                    # just inside
+    put(18, "queued", 1799)                    # just inside
     put(19, "running", 11401)                  # past the running cut-off: stale
     put(20, "booting", 11401)                  # ditto, booting
     put(21, "queued", 90000)                   # older than 24 h: dropped from the stale count
     put(22, "running", 90000)
     s = st.summary()
     ids = [r["job_id"] for r in s["ci_active"]]
-    check("ci_active: queued within 2 h, running/booting within timeout+10min, oldest first_seen first", ids, [17, 18, 10, 11, 12, 15])
+    check("ci_active: queued within 30 min, running/booting within timeout+10min, oldest first_seen first", ids, [17, 18, 10, 11, 12, 15])
     check("ci_active: same fields as ci", sorted(s["ci_active"][0]), sorted(s["ci"][0]))
     check("ci_vms numbers (booting counts as running; stale only within 24 h)", s["ci_vms"],
-          {"max": 3, "running": 3, "queued": 3, "oldest_queued_s": 7199.0, "stale": 3})
+          {"max": 3, "running": 3, "queued": 3, "oldest_queued_s": 1799.0, "stale": 3})
     st.set_runner_config(ci_job_timeout_min=30)
     check("running cut-off follows ci_job_timeout_min but never below 2 h",
           [r["job_id"] for r in st.summary()["ci_active"] if r["state"] != "queued"], [11, 15])
@@ -111,7 +111,7 @@ def main():
     st3 = cpu_lane.Store(tmp / "cap", clock=lambda: now[0])
     for i in range(250):
         t = now[0]
-        now[0] = 200000.0 - 5000 + i
+        now[0] = 200000.0 - 1000 + i  # within CI_QUEUED_LIVE_S: a silent queued row older than that is a ghost
         st3.ci_report("r1", dict(base, job_id=1000 + i, state="queued"))
         now[0] = t
     s3 = st3.summary()
@@ -144,7 +144,7 @@ def main():
     check("ci_active: oldest waiting first despite re-post", [r["job_id"] for r in st6.ci_active()[0]], [1, 2])
     c6 = sqlite3.connect(str(tmp / "order" / "jobs.sqlite"))
     c6.execute("UPDATE ci_runs SET first_seen=NULL WHERE job_id=2")
-    c6.execute("UPDATE ci_runs SET updated=399000.0 WHERE job_id=2")
+    c6.execute("UPDATE ci_runs SET updated=399200.0 WHERE job_id=2")
     c6.commit()
     c6.close()
     check("ci_active: null first_seen falls back to updated", [r["job_id"] for r in st6.ci_active()[0]], [2, 1])
@@ -157,11 +157,25 @@ def main():
     r = st5.ci_rows()[0]
     check("first_seen survives a re-report", (r["first_seen"], r["updated"]), (500000.0, 505000.0))
     check("oldest_queued_s counts from first_seen", st5.ci_active()[1]["oldest_queued_s"], 5000.0)
-    now[0] += 4000                              # updated 4000 s ago would be live, first_seen 9000 s ago
+    now[0] += 1000                              # re-posted within a heartbeat window: live though first_seen is 6000 s ago
     st5.ci_report("r2", dict(base, job_id=1, state="queued"))
     check("a long wait re-posted stays active, not stale", (len(st5.ci_active()[0]), st5.ci_active()[1]["stale"]), (1, 0))
     st5.ci_report("r2", dict(base, job_id=1, state="running"))
     check("first_seen kept across states", st5.ci_rows()[0]["first_seen"], 500000.0)
+    # 5b. a queued row the runner stopped re-posting (GitHub cancelled or finished it) drops out after CI_QUEUED_LIVE_S;
+    # a running row keeps the longer job-timeout window
+    st7 = cpu_lane.Store(tmp / "ghost", clock=lambda: now[0])
+    now[0] = 700000.0
+    st7.ci_report("r1", dict(base, job_id=1, state="queued"))
+    st7.ci_report("r1", dict(base, job_id=2, state="running"))
+    now[0] += cpu_lane.CI_QUEUED_LIVE_S - 60
+    check("ghost: a queued row inside the heartbeat window is live", sorted(r["job_id"] for r in st7.ci_active()[0]), [1, 2])
+    now[0] += 120
+    act, vms = st7.ci_active()
+    check("ghost: a silent queued row is stale, not queued", ([r["job_id"] for r in act], vms["queued"], vms["stale"]), ([2], 0, 1))
+    check("ghost: the running row stays active", vms["running"], 1)
+    st7.ci_report("r1", dict(base, job_id=1, state="queued"))
+    check("ghost: a re-post brings it back", st7.ci_active()[1]["queued"], 1)
     check("migrate: an old row's first_seen falls back to updated", cpu_lane.Store(old, clock=lambda: now[0]).ci_rows()[0]["first_seen"], 1000.0)
     cols = [x[1] for x in sqlite3.connect(str(old / "jobs.sqlite")).execute("PRAGMA table_info(ci_runs)")]
     check("migrate: first_seen added once", cols.count("first_seen"), 1)

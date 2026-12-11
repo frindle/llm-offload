@@ -34,6 +34,17 @@ def test_resident_here_wins_even_when_this_mac_is_busy():
     assert route(job(), {L: mac([M], [M], load=3), M2: mac([M], [M])})[0] == L
 
 
+def test_resident_here_but_busy_past_the_bound_goes_to_an_idle_remote():
+    macs = {L: mac([M], [M], load=1), M2: mac([], [M], load=0)}
+    assert route(job(waited=R.BUSY_WAIT_S), macs)[0] == M2
+    assert route(job(waited=R.BUSY_WAIT_S - 1), macs)[0] == L            # inside the bound it still waits here
+
+
+def test_resident_here_busy_past_the_bound_with_no_other_mac_able_stays_here():
+    assert route(job(waited=R.BUSY_WAIT_S), {L: mac([M], [M], load=1), M2: mac([], [OTHER])})[0] == L
+    assert route(job(waited=R.BUSY_WAIT_S), {L: mac([M], [M], load=0), M2: mac([], [M])})[0] == L   # idle here: stays
+
+
 def test_resident_on_one_remote_only():
     assert route(job(), {L: mac([], [M]), M2: mac([], []), M3: mac([M], [M])})[0] == M3
 

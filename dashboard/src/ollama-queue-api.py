@@ -6018,8 +6018,7 @@ def _completed_jobs(limit=50):
     (_LIVE_QUEUE_STATUSES); a `done`/`failed`/etc. row flows through to its durable
     verdict like any reaped job, whether or not the daemon has pruned its live
     entry yet."""
-    with q._Locked() as lock:
-        state = lock.load()
+    state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
     live_status_by_id = {j["id"]: str(j.get("status") or "") for j in state["jobs"]}
     out = []
     for r in q._iter_job_results():
@@ -6178,8 +6177,7 @@ def _run_status_jobs(limit=100):
     # auto-author CONCERNS row whose feature already has a running/pending refine
     # stage is an intermediate that a human should NOT have to eyeball.
     try:
-        with q._Locked() as lock:
-            live_labels = _live_queue_labels(lock.load().get("jobs", []))
+        live_labels = _live_queue_labels(q._Locked.read_only().get("jobs", []))
     except Exception:
         live_labels = []
     _annotate_run_groups(rows, live_labels, auto_runs=_auto_run_states(), acted=acted)
@@ -6297,9 +6295,15 @@ def _bundle_verdict_index(rows, view_list):
 
 def _bundle_verdicts_payload(days=None, limit=None):
     """I/O wrapper: the cached /api/runs rows joined to the same cached bundle views
-    the queue panel renders (live + finished page + stalled)."""
+    the queue panel renders (live + finished page + stalled). The joined result is
+    cached too (stale-while-revalidate), so a poll never waits on the inputs' rebuild."""
     days = FINISHED_BUNDLE_DAYS if days is None else days
     limit = FINISHED_BUNDLE_PAGE if limit is None else limit
+    return _cached_response("bundle-verdicts:" + json.dumps([float(days), int(limit)]),
+                            lambda: _bundle_verdicts_build(days, limit), ttl=10, stale=120)
+
+
+def _bundle_verdicts_build(days, limit):
     rows = _cached_response("runs", _run_status_jobs, ttl=10, stale=120)
     live = (_cached_response("bundle-views", _bundle_views, ttl=3, stale=60) or {}).get("views") or {}
     a = {"days": float(days), "limit": int(limit), "offset": 0}
@@ -8156,8 +8160,7 @@ def _bundle_views(state=None, runs_dir=None, chain_dir=None, log_dir=None,
     missing lib or unreadable file yields an empty payload, never a 500."""
     now = time.time() if now is None else now
     if state is None:
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
     try:
         bv, dp = _bundle_view_lib()
     except Exception:
@@ -8334,8 +8337,7 @@ def _finished_bundle_views(days=FINISHED_BUNDLE_DAYS, limit=FINISHED_BUNDLE_PAGE
            "stalled_actionable": 0, "stale_total": 0,
            "superseded": [], "superseded_total": 0}
     if state is None:
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
     try:
         bv, dp = _bundle_view_lib()
     except Exception:
@@ -8481,19 +8483,42 @@ def _finished_bundle_views(days=FINISHED_BUNDLE_DAYS, limit=FINISHED_BUNDLE_PAGE
 
 _RESP_CACHE_GEN = [0]       # bumped by _invalidate_response_cache; a computation that started
 _RESP_REFRESHING = set()    # before a bump never stores its (now stale) value
+# The last value each key produced. It is NOT cleared by _invalidate_response_cache: after a
+# write, a stale-while-revalidate key waits briefly for its rebuild and otherwise serves this
+# copy, instead of every poll parking a request thread on a multi-second (by 2026-12-10, 60s+)
+# /api/runs rebuild until the 48+8 request slots ran out and the whole API answered 503.
+_RESP_LAST = {}
+_RESP_LAST_MAX = 256        # distinct keys kept (bundle-history pages each get one)
+_RESP_DONE = {}             # key -> Event set when its in-flight background rebuild ends
+# How long a poll waits for a rebuild that a write just started before it takes the last copy.
+_RESP_FRESH_WAIT_S = float(os.environ.get("OLLAMA_QUEUE_CACHE_FRESH_WAIT_S", "2"))
+# How long a request with NO copy to fall back on waits for another request's build before
+# it is refused with 503 + Retry-After (instead of holding its slot for the whole build).
+_RESP_WAIT_S = float(os.environ.get("OLLAMA_QUEUE_CACHE_WAIT_S", "5"))
+
+
+class _CacheBusy(Exception):
+    """A cold cached endpoint is being built by another request; answered 503 + Retry-After."""
 
 
 def _cache_store(key, gen, val):
+    now = time.monotonic()
+    if key not in _RESP_LAST and len(_RESP_LAST) >= _RESP_LAST_MAX:
+        _RESP_LAST.clear()
+    _RESP_LAST[key] = (now, val)
     if gen == _RESP_CACHE_GEN[0]:
-        _RESP_CACHE[key] = (time.monotonic(), val)
+        _RESP_CACHE[key] = (now, val)
 
 
 def _refresh_async(key, fn, lock):
-    """One background recompute per key (stale-while-revalidate). Never raises."""
+    """One background recompute per key (stale-while-revalidate). Never raises.
+    -> the Event that is set when that recompute (the new one or the one already
+    running) ends, so a caller can wait a bounded time for it."""
     with _RESP_CACHE_GUARD:
         if key in _RESP_REFRESHING:
-            return
+            return _RESP_DONE.get(key)
         _RESP_REFRESHING.add(key)
+        done = _RESP_DONE[key] = threading.Event()
 
     def _run():
         try:
@@ -8505,8 +8530,10 @@ def _refresh_async(key, fn, lock):
         finally:
             with _RESP_CACHE_GUARD:
                 _RESP_REFRESHING.discard(key)
+            done.set()
 
     threading.Thread(target=_run, name=f"refresh-{key}", daemon=True).start()
+    return done
 
 
 def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
@@ -8515,8 +8542,14 @@ def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
 
     `stale` (seconds) turns on stale-while-revalidate for the slow endpoints: once the
     entry is older than `ttl` but younger than ttl+stale it is served AT ONCE and one
-    background thread recomputes it, so no poll ever waits on a multi-second rebuild
-    (only the very first call, or one after an invalidation, computes inline)."""
+    background thread recomputes it, so no poll ever waits on a multi-second rebuild.
+
+    Past that window, or after an invalidation (a write), a `stale` key that has EVER
+    produced a value starts one background rebuild, waits up to _RESP_FRESH_WAIT_S for
+    it (so a fast build still shows the write on the very next poll) and otherwise
+    serves the last value. Only a key with no value at all computes inline, one caller
+    at a time; the others wait at most _RESP_WAIT_S and then get _CacheBusy (503)
+    rather than each holding a request slot for the whole build."""
     now = time.monotonic()
     hit = _RESP_CACHE.get(key)
     if hit and now - hit[0] < ttl:
@@ -8526,7 +8559,18 @@ def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
     if hit and stale and now - hit[0] < ttl + stale:
         _refresh_async(key, fn, lock)
         return hit[1]
-    with lock:
+    last = _RESP_LAST.get(key)
+    if stale and last is not None:
+        done = _refresh_async(key, fn, lock)
+        if done is not None and done.wait(_RESP_FRESH_WAIT_S):
+            last = _RESP_LAST.get(key) or last
+        return last[1]
+    if not lock.acquire(timeout=_RESP_WAIT_S):
+        last = _RESP_LAST.get(key)
+        if last is not None:
+            return last[1]
+        raise _CacheBusy(key)
+    try:
         hit = _RESP_CACHE.get(key)
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
@@ -8534,6 +8578,8 @@ def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
         val = fn()
         _cache_store(key, gen, val)
         return val
+    finally:
+        lock.release()
 
 
 def _invalidate_response_cache():
@@ -9307,6 +9353,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self):
         try:
             super().handle_one_request()
+        except _CacheBusy:
+            # Raised before any byte of the response was written: refuse like admission does.
+            body = b"busy building this view, retry shortly"
+            self.send_response(503)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Retry-After", str(RETRY_AFTER_S))
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            self.wfile.flush()
+            self.close_connection = True
         finally:
             slot, self._slot = self._slot, None
             if slot is not None:
@@ -9802,8 +9861,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # is a private read: token, or loopback without proxy headers.
         if not self._require_private_read_auth("/api/state"):
             return
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         self._json(state)
 
     def _results(self):
@@ -10159,8 +10217,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._text("not found", 404)
 
     def _build_jobs_payload(self):
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         # The rendered order follows the daemon's OWN focused bundle (read from the
         # same state we just loaded), so a bundle that is first stays first across
         # the gap where its next slice has not been enqueued yet.
@@ -10353,8 +10410,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
     def _livelog(self, job_id):
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         job = next((j for j in state["jobs"] if j["id"] == job_id), None)
         path = _livelog_path(job, job_id)
         if path is None:
@@ -10579,8 +10635,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         whole run dir instead (mini-finish's mirror); 404 when the job's run dir is not under the mini-work root."""
         if not self._require_private_read_auth("job result"):
             return
-        with q._Locked() as lock:
-            state = lock.load()
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
         job = next((j for j in state["jobs"] if str(j.get("id")) == job_id), None)
         if job is None:
             # a finished row is pruned on the next tick: serve it from its never-pruned done.json (2026-11-15)
@@ -10769,9 +10824,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # failed with the real exit code, exactly like every manual `kill`
         # used all night. No direct state edit here, so there's no way for
         # this and the daemon's reap to race into an inconsistent state.
-        with q._Locked() as lock:
-            state = lock.load()
-            job = next((j for j in state["jobs"] if j["id"] == job_id), None)
+        state = q._Locked.read_only()  # pure read: no flock (save() is tmp + atomic replace)
+        job = next((j for j in state["jobs"] if j["id"] == job_id), None)
         if job is None:
             return self._text("job not found", 404)
         if job.get("status") != "running":
@@ -11150,7 +11204,8 @@ def _self_test():
                     return {"jobs": [{"id": "2livejob0002", "status": "running"}]}
 
             orig_locked = q._Locked
-            q._Locked = lambda *a, **k: FakeLock()
+            q._Locked = type("_FakeLocked", (), {"__new__": lambda c, *a, **k: FakeLock(),
+                                                     "read_only": staticmethod(lambda *a, **k: FakeLock().load())})
             try:
                 rows = _completed_jobs()
             finally:
@@ -11190,7 +11245,8 @@ def _self_test():
             ho.signoff_blocks_acting = (lambda jid, label:
                 "REQUIRES sign-off" if jid == "4signoffjob0" else None)
             orig_locked2 = q._Locked
-            q._Locked = lambda *a, **k: FakeLock()
+            q._Locked = type("_FakeLocked", (), {"__new__": lambda c, *a, **k: FakeLock(),
+                                                     "read_only": staticmethod(lambda *a, **k: FakeLock().load())})
             try:
                 runs = _run_status_jobs()
                 run_ids = {r["id"] for r in runs}

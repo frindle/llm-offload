@@ -230,7 +230,7 @@ def main():
         check("5 commitment candidate order excludes gpu-exclusive rows",
               "if not _is_gpu_exclusive_job(_oj)]" in src, True)
         i_gx = src.find("gpu_exclusive_launch_decision(job, state[\"jobs\"])")
-        i_fs = src.find("elif focus_skips_job(job, _pk(job)")
+        i_fs = src.find("_fs_args = (job, _pk(job)")   # the focus skip now takes its arguments as a tuple
         check("5 launch loop: gpu rows take the lane decision INSTEAD of the focus skip",
               0 < i_gx < i_fs, True)
         check("5 a gpu launch never consumes the backfill slot",

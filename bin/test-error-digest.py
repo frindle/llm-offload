@@ -535,11 +535,12 @@ def test_headline_and_sections():
     h = ED.notify_html(rec)
     chk("app needs you: the subject counts and names it, the headline counts it",
         subj == "Unraid Sun Nov 29: 1 thing needs you: Resell" and ">1 thing needs you<" in h, (subj, h[:900]))
-    chk("only its ALERT lines are shown, prefix stripped; its routine lines are only counted",
+    chk("its ALERT lines are shown as actions, prefix stripped; its routine lines follow under its title",
         "Needs you\n\n* Resell [new]\n  BG payout: 1 request voided.\n  BG payout: 2 requests still REQUESTED after 5 days.\n"
-        in t and "Dispute with the group" not in t + h and "2 new orders" not in t + h and "ALERT" not in t + h
-        and "2 routine lines from Resell." in t and "2 routine lines from Resell." in h, t)
-    order = ("Needs you", "1 request voided", "2 requests still REQUESTED", "Not for you", "Full digest")
+        in t and "\nResell\n\n* Dispute with the group: 6 orders\n* 2 new orders\n" in t
+        and "Dispute with the group: 6 orders" in h and "ALERT" not in t + h and "routine line" not in t + h, t)
+    order = ("Needs you", "1 request voided", "2 requests still REQUESTED", "Dispute with the group", "Not for you",
+             "Full digest")
     chk("text and HTML list the same facts in the same order",
         [t.index(x) for x in order] == sorted(t.index(x) for x in order)
         and [h.index(x) for x in order] == sorted(h.index(x) for x in order))
@@ -558,18 +559,26 @@ def test_headline_and_sections():
     quiet = dict(rec, extra=[dict(extra[0], needs_you=False, lines=["3 orders synced"])])
     sq, tq = ED.notify_text(quiet)
     hq = ED.notify_html(quiet)
-    chk("a quiet day: 'nothing needs you' in the subject, a short body, the routine line only counted",
-        sq == "Unraid Sun Nov 29: nothing needs you" and tq.startswith("Nothing needs you.") and "3 orders synced" not in tq
-        and "1 routine line from Resell." in tq and len([x for x in tq.splitlines() if x.strip()]) == 3
+    chk("a quiet day: 'nothing needs you' in the subject, the app's routine line under its title",
+        sq == "Unraid Sun Nov 29: nothing needs you" and tq.startswith("Nothing needs you.") and "* 3 orders synced" in tq
+        and "routine line" not in tq and len([x for x in tq.splitlines() if x.strip()]) == 5
         and ">Nothing needs you<" in hq and ED._C["calm"] in hq, (sq, tq))
+    chk("status pill: N need you vs All clear", ">1 need you</span>" in h and ">All clear</span>" in hq
+        and ">All clear</span>" not in h, (h[:900], hq[:900]))
+    st = {"app": "stats", "title": "Last 24 hours", "needs_you": False, "lines": [
+        "Darkbloom earned $4.20 in 24 h: Ingen $4.20", "Plex: 3 new episodes, 2 new movies"]}
+    hs = ED.notify_html(dict(rec, extra=[st]))
+    chk("stat tiles: a stat with data is a tile, a missing stat (tokens, network, sandbox) is left out, not 0",
+        ">$4.20<" in hs and ">5<" in hs and "Tokens generated" not in hs and "Network down" not in hs
+        and "Sandbox runs" not in hs and ">0<" not in hs, hs[:2500])
     allact = dict(rec, extra=[dict(extra[0], lines=["ALERT one", "ALERT two"])])
     chk("only ALERT lines: no routine count", "routine" not in ED.notify_text(allact)[1])
     hint = dict(rec, extra=[{"app": "bloom", "title": "Darkbloom", "needs_you": True, "lines": [
         "All Macs: 51 paid h of 71 h logged", "Studio: SSD spare 99% close to its 99% threshold (check AppleCare)"]}])
     _, th = ED.notify_text(hint)
-    chk("needs_you without ALERT lines: the lines that ask for something are its actions, the rest are counted",
-        "* Darkbloom [new]\n  Studio: SSD spare 99% close" in th and "paid h" not in th
-        and "1 routine line from Darkbloom." in th, th)
+    chk("needs_you without ALERT lines: the lines that ask for something are its actions, the rest are listed",
+        "* Darkbloom [new]\n  Studio: SSD spare 99% close" in th and "\nDarkbloom\n\n* All Macs: 51 paid h" in th
+        and th.count("SSD spare") == 1, th)
     md = "\n".join(ED.render_extra(extra))
     chk("markdown: bold action lines, then Routine", md.index("**BG payout: 1 request voided.**") < md.index("_Routine_")
         < md.index("- Dispute with the group: 6 orders") and "ALERT" not in md, md)
@@ -631,7 +640,7 @@ def test_notify(base):
             "with its reason, no example line; claude items only counted", "Lutron Pico buttons went silent" in nt
             and "Log line: [Lutron] Failed to re-subscribe" in nt and "* Below its alert bar: Failed Vaultwarden logins" in nt
             and "Failed Vaultwarden logins" in nt and "3 needed" in nt and "incorrect" not in nt
-            and "192.0.2.9" not in nt and "CUDA" not in nt and "1 item for Claude" in nt, nt)
+            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude working on 1" in nt, nt)
         hrec = dict(r)
         hrec["alerts"] = dict(r["alerts"], owner=[dict(r["alerts"]["owner"][0], do="Restart <the> bridge")])
         hrec["extra"] = [{"app": "resell", "title": "Resell", "lines": ["ALERT 2 new <orders>"], "needs_you": True}]
@@ -1500,7 +1509,8 @@ def test_mail_layout():
     chk("day 1: the action is new; the link is spelled out in the text part; routine lines from both apps counted",
         s1 == "Unraid Sat Nov 28: 1 thing needs you: Resell" and "* Resell [new]" in t1
         and "  Open: http://tracker.test/orders?status=partial\n" in t1
-        and "2 routine lines from Resell and Darkbloom." in t1 and "20 h logged" not in t1, t1)
+        and "\nResell\n\n* 4 syncs updated 9 orders\n" in t1 and "\nDarkbloom\n\n* All Macs: 20 h logged\n" in t1
+        and "routine line" not in t1, t1)
     d2 = dict(d1, day="2026-11-29", extra=[app(["ALERT 3 orders in dispute, oldest 41 days. /orders?status=partial",
                                                 "5 syncs updated 9 orders"])])
     d2["before"] = ED.day_keys(d1)
@@ -1510,7 +1520,7 @@ def test_mail_layout():
         and "Still open\n\n* Resell: 3 orders in dispute, oldest 41 days" in t2 and "  Open since Nov 28\n" in t2
         and "Needs you" not in t2, t2)
     chk("... and the HTML twin says the same, calm", ">Nothing needs you<" in ED.notify_html(d2)
-        and "Open since Nov 28" in ED.notify_html(d2))
+        and ">1d</span>" in ED.notify_html(d2))
     d3 = dict(d2, day="2026-11-30", extra=[app(["ALERT 4 orders in dispute, oldest 42 days. /orders?status=partial"])])
     d3["before"] = ED.day_keys(d2)
     s3, t3 = ED.notify_text(d3)
@@ -1579,6 +1589,70 @@ def test_mail_layout():
     chk("the plain-text part has no markup and no ALERT prefix", "<" not in tt and "ALERT" not in tt, tt)
 
 
+class _Lk:
+    """A fake Loki for resolved_items: .lines() returns canned rows or raises."""
+    def __init__(self, rows=(), err=False):
+        self.rows, self.err, self.asked = list(rows), err, []
+
+    def lines(self, c, start, end, cap=None, pattern=None):
+        self.asked.append((c, start, pattern))
+        if self.err:
+            raise ED.LokiError("Loki unreachable (fake)")
+        return [r for r in self.rows if r[0] / 1e9 >= start], False
+
+
+def test_resolved_and_status():
+    none = {"owner": [], "held": [], "claude": [], "new_for_claude": []}
+    ar = ED.load_alerts(BIN / "error_digest_alerts.json")
+    chk("the resell sync rule is one rule per site, each with its own resolved_by",
+        sorted(a["resolved_by"].pattern for a in ar if a["resolved_by"]
+               and "sync" in a["what"]) == [r"\[poll\] amazon sync done", r"\[poll\] walmart sync done"])
+    t0 = ns_at("2026-12-09", 9)
+    item = {"what": "A resell Walmart order sync failed (a login or a bot check may need you)", "route": "owner",
+            "containers": ["reselling-app-1"], "count": 2, "first_ns": t0, "last_ns": t0 + 5, "sample": "x",
+            "do": "Click through."}
+    other = dict(item, what="A resell Amazon order sync failed (a login or a bot check may need you)")
+    # (a) a later matching line resolves it; an earlier one or another site's does not
+    ok = _Lk([(t0 + 10 * 10**9, "[poll] walmart sync done: scraped=3"), (t0 + 20 * 10**9, "[poll] amazon sync done: scraped=1")])
+    eq("(a) resolved_items: a later success line resolves the walmart item only",
+       ED.resolved_items(ok, [item], ar), [item["what"]])
+    eq("(a) ... an earlier success line does not", ED.resolved_items(_Lk([(t0 - 9 * 10**9, "[poll] walmart sync done")]), [item], ar), [])
+    rec = {"day": "2026-12-09", "containers": {}, "alerts": dict(none, owner=[item, other], resolved=[item["what"]])}
+    v = ED.digest_view(rec)
+    _, t = ED.notify_text(rec)
+    chk("(a) the resolved item leaves Needs you and is one 'Resolved since' line; the other stays",
+        [i["title"] for i in v["needs"]] == [other["what"]] and ("Resolved since", item["what"]) in v["since"]
+        and "* Resolved since: " + item["what"] in t and "[new]" in t and t.count(item["what"]) == 1
+        and "Resolved since" in ED.notify_html(rec), t)
+    # (b) Loki raises: kept
+    eq("(b) a Loki error keeps the item", ED.resolved_items(_Lk(err=True), [item], ar), [])
+    # (c) routine lines of an app are shown, once, in both parts
+    ex = [{"app": "bloom", "title": "Darkbloom", "needs_you": True, "lines": [
+        "Fleet: 3 Macs, 20 h logged", "Studio: SSD spare 99% close to its threshold (check it)"]},
+          {"app": "resell", "title": "Resell", "needs_you": False, "lines": ["%d line" % i for i in range(12)]}]
+    rc = {"day": "2026-12-09", "containers": {}, "alerts": dict(none), "extra": ex}
+    _, tc = ED.notify_text(rc)
+    hc = ED.notify_html(rc)
+    chk("(c) routine lines appear in both parts, in app order, under the app's title, capped at 10",
+        "\nDarkbloom\n\n* Fleet: 3 Macs, 20 h logged\n" in tc and tc.index("\nDarkbloom\n") < tc.index("\nResell\n")
+        and "* 9 line" in tc and "* 10 line" not in tc and "Fleet: 3 Macs, 20 h logged" in hc
+        and hc.index("Fleet:") < hc.index("9 line</div>"), tc)
+    chk("(c) a line shown as an action is not repeated as a routine line", tc.count("SSD spare") == 1
+        and hc.count("SSD spare") == 1 and "routine line" not in tc, tc)
+    # (d) the Claude status line
+    d1 = {"day": "2026-12-07", "containers": {}, "alerts": dict(none, claude=[{"what": "K1"}, {"what": "K2"}],
+          new_for_claude=[{"id": "n1", "container": "c", "count": 1, "text": "t"}])}
+    d2 = {"day": "2026-12-08", "containers": {}, "alerts": dict(none, claude=[{"what": "K2"}]), "before": ED.day_keys(d1)}
+    _, t2 = ED.notify_text(d2)
+    chk("(d) Claude working on N", "Claude fixed 2 since" in t2 and ", working on 1" in t2
+        and "for Claude" not in t2 and "cleared" not in t2 and ", working on 1" in ED.notify_html(d2), t2)
+    rl = ED._rest_line({"lines": 5, "containers": 1, "claude": 1, "cleared": 2, "since_wd": "Wed", "held": 0})
+    chk("(d) wins shown: fixed since + still working", "Claude fixed 2 since Wed, working on 1" in rl, rl)
+    old = dict(d2, before={"day": "2026-12-07", "items": {}})
+    to = ED.notify_text(old)[1]
+    chk("(d) an old record without the claude keys: open count only", "Claude working on 1" in to and "cleared" not in to, to)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="ed-test-"))
     lsrv, lbase = serve(FakeLoki)
@@ -1597,6 +1671,7 @@ def main():
         test_cleanup_1129()
         test_headline_and_sections()
         test_mail_layout()
+        test_resolved_and_status()
         test_tick(lbase)
         test_send_past_midnight(lbase)
         test_model_order(lbase)

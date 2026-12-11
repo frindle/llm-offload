@@ -14,6 +14,7 @@ stub = T / "notify"
 stub.write_text('#!/usr/bin/env python3\nimport json, sys\nopen(%r, "a").write(json.dumps(sys.argv[1:]) + "\\n")\n' % str(NOTE))
 stub.chmod(0o755)
 os.environ["POLLER_NOTIFY"] = str(stub)
+os.environ["POLLER_MAC_FACTS"] = "/nonexistent/facts.json"
 ld = importlib.machinery.SourceFileLoader("pollerlf", str(HERE / "mini-issue-poller"))
 m = importlib.util.module_from_spec(importlib.util.spec_from_loader("pollerlf", ld))
 ld.exec_module(m)
@@ -31,10 +32,13 @@ class R:
 
 
 GH = []
+FAILED_NUMS = set()
 
 
 def fake_gh(*a, check=True):
     GH.append(list(a))
+    if a[:2] == ("issue", "edit") and "local-failed" in a:
+        FAILED_NUMS.add(a[2])
     return R()
 
 
@@ -58,8 +62,14 @@ def _pick(cfg, st=None, tried=()):
 
 m.pick_model = _pick
 m.log = lambda msg: None
+def _with_failed_label(found):
+    """The fake GitHub shows local-failed on an issue once the poller added it (labels are real state on GitHub)."""
+    return {r: [dict(i, labels=list(i["labels"]) + [{"name": "local-failed"}]) if str(i["number"]) in FAILED_NUMS else i for i in iss]
+            for r, iss in found.items()}
+
+
 ISSUES = {}
-m.search_issues = lambda owner, label: ISSUES.get(label, {})
+m.search_issues = lambda owner, label: _with_failed_label(ISSUES.get(label, {}))
 RC = {"checkout": str(T / "co"), "base": "origin/main"}
 m.owner_repos = lambda cfg: {"frindle/priv": RC}
 SUBMIT = []
@@ -81,7 +91,7 @@ def reset(cfg=None, issues=()):
          "owner_repos": False, "repos": {"frindle/priv": RC}}
     c.update(cfg or {})
     (T / "home" / "config.json").write_text(json.dumps(c))
-    ISSUES.clear()
+    ISSUES.clear(); FAILED_NUMS.clear()
     ISSUES["local-fix"] = {"frindle/priv": [issue(n) for n in issues]} if issues else {}
     ISSUES["claude-fix"] = {}
 
@@ -250,7 +260,7 @@ check("label created before the first edit", GH.index(mk[0]) < first_edit)
 def status():
     p = T / "home" / "status.json"
     return json.loads(p.read_text()), stat.S_IMODE(p.stat().st_mode)
-KEYS = {"ts", "result", "wait_since", "model", "accepted_today", "daily_cap", "jobs_by_status", "last_error", "intake", "served", "picked_from", "served_no_profile", "issues"}
+KEYS = {"ts", "result", "wait_since", "lane_pause", "model", "accepted_today", "daily_cap", "jobs_by_status", "last_error", "intake", "served", "picked_from", "served_no_profile", "issues"}
 reset(issues=[40])
 run_main()
 d, mode = status()

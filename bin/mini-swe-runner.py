@@ -56,6 +56,8 @@ Self-test: mini-swe-runner.py --self-test (no network, no agent).
 """
 import argparse
 import ast
+import atexit
+import base64
 import bisect
 import codecs
 import difflib
@@ -171,6 +173,68 @@ def _drop_scratch():
         _SCRATCH_DIRS.discard(p)
 
 
+# ---- review-fix confinement (mini_ext/confine.py) ----------------------------------------------------------------------------
+# In a review-fix job every command the model runs (mini's commands), every run of the work dir's code (gates, baselines) and the
+# seal run are confined when the host can: they write only in their own dir and a private temp dir, never work/.git, and every
+# process they leave behind is killed when they end. Linux only (user/mount/pid/net namespaces); elsewhere confine_start() is
+# off and review-fix of money/queue code is refused (auto()).
+_CONFINE = {}    # confine_start(): {"py", "dir" (0700 dir of the config files), "mod"}; empty = commands run unconfined
+_RF_ANCHOR = {}  # the review-fix trust anchor (rf_anchor_stage1/2), held in memory for the whole run
+
+
+def _confine_mod():
+    import importlib.util
+    sp = importlib.util.spec_from_file_location("_mini_confine", str(MINI_EXT / "confine.py"))
+    m = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(m)
+    return m
+
+
+def confine_start():
+    """Confine this run's model commands, runs of the work dir's code and the seal when the host can: -> (on, reason). A real
+    confined probe must pass first. MINI_CONFINE=off keeps it off (tests of the unconfined path)."""
+    if _CONFINE:
+        return True, "confined"
+    if os.environ.get("MINI_CONFINE", "").strip().lower() == "off":
+        return False, "confinement is turned off (MINI_CONFINE=off)"
+    try:
+        m = _confine_mod()
+        ok, why = m.probe(sys.executable)
+    except Exception as e:  # noqa: BLE001 -- a broken helper means no confinement, never a crash
+        return False, f"the confinement helper failed: {type(e).__name__}: {e}"
+    if ok:
+        d = tempfile.mkdtemp(prefix="mini-cf-")
+        atexit.register(shutil.rmtree, d, True)
+        _SCRATCH_DIRS.add(d)
+        _CONFINE.update(py=sys.executable, dir=d, mod=m)
+        print("[mini-runner] review-fix: model commands, runs of its code and the seal run confined (writes only in their own "
+              "dir and a private temp dir, never .git; leftover processes killed)", flush=True)
+    return ok, why
+
+
+def _confine_reads():
+    """Paths under a home dir the confined command may still read (confine.py covers every home with an empty tmpfs): this
+    runner's own dir and, of each anchored interpreter, its dir, venv, prefix and site-packages."""
+    out = [str(Path(__file__).resolve().parent)]
+    if _RF_ANCHOR.get("venv"):
+        out.append(_RF_ANCHOR["venv"])
+    for info in (_RF_ANCHOR.get("pys") or {}).values():
+        out += [os.path.dirname(info.get("argv0") or ""), os.path.dirname(info.get("path") or ""), info.get("base") or "",
+                info.get("prefix") or "", *(info.get("sites") or []), *(info.get("fps") or {})]
+    return [x for x in dict.fromkeys(out) if x]
+
+
+def confine_prefix(write, ro=(), pidns=False, read=None):
+    """argv prefix that runs a command confined to `write` (minus `ro`), or [] when confinement is off. pidns: the light mode
+    mini itself starts in (confine.py's module doc). read: paths under a home dir it may read (default _confine_reads())."""
+    if not _CONFINE:
+        return []
+    m = _CONFINE["mod"]
+    rd = _confine_reads() if read is None else [str(x) for x in read]
+    cfg = m.write_cfg(_CONFINE["dir"], [str(x) for x in write], [str(x) for x in ro], _CONFINE["py"], pidns=pidns, read=rd)
+    return m.prefix(cfg, _CONFINE["py"])
+
+
 def _abort(why):
     """Signal/deadline exit: kill the child trees, drop the key file, one RESULT line, drop scratch copies. Restores nothing in the work dir."""
     _kill_children()
@@ -241,6 +305,7 @@ def _popen(argv, **kw):
 # it, sets litellm.api_key (litellm's OpenAI path falls back to it when no api_key kwarg/env is given), drops
 # the variables, then runs the real `mini` script in-process. Nothing key-bearing reaches config or traj.
 LAUNCH = r'''import os, runpy, sys, types
+sys.path[:] = [x for x in sys.path if x not in ("", ".") and os.path.abspath(x) != os.getcwd()]  # nothing from the work dir
 p = os.environ.pop("MINI_KEY_FILE", None); k = ""
 os.environ.pop("OPENAI_API_KEY", None)
 if p:
@@ -255,13 +320,30 @@ except ImportError:  # self-test stub runs without litellm installed
     litellm = sys.modules["litellm"] = types.ModuleType("litellm")
 litellm.api_key = k or None
 sys.path.insert(0, @MINI_EXT@)  # mini_ext (CtxLitellmModel); sys.path, not an env var: the agent's shell inherits env
-if os.environ.pop("MINI_CHILD_ENV", "") == "minimal":  # opt-in: the model's commands get a fixed allowlist of variables
+if os.environ.pop("MINI_CHILD_ENV", "") == "minimal":  # the model's commands get a fixed allowlist of variables, or mini never runs
     try:
         import child_env
-        if not child_env.install():
+        _ok = child_env.install()
+        if not _ok:
             print("[mini-runner] child env allowlist not installed: this mini has no local._run to wrap", flush=True)
     except Exception as e:
+        _ok = False
         print("[mini-runner] child env allowlist not installed: %s" % e, flush=True)
+    if not _ok:
+        sys.stdout.flush()
+        os._exit(97)
+_cc = os.environ.pop("MINI_CONFINE_CFG", "")
+if _cc:  # review-fix: every command the model runs is confined (mini_ext/confine.py); never run one unconfined
+    try:
+        import confine
+        _ok = confine.install_hook(_cc)
+    except Exception as e:
+        _ok = False
+        print("[mini-runner] confinement not installed: %s" % e, flush=True)
+    if not _ok:
+        print("[mini-runner] confinement not installed: this mini has no local._run or subprocess to wrap", flush=True)
+        sys.stdout.flush()
+        os._exit(97)
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
@@ -632,7 +714,8 @@ def _prepare(cwd, spec):
         shutil.copytree(src, cwd, dirs_exist_ok=True, symlinks=True,
                         ignore=shutil.ignore_patterns(".venv", "__pycache__"))
         link = Path(cwd) / ".venv"
-        if not link.exists() and (Path(src) / ".venv").exists():
+        # never in a review-fix job: a link into the source project's real venv lets the model poison it (the seal uses the venv by path)
+        if not link.exists() and (Path(src) / ".venv").exists() and not (spec.get("no_venv_link") or review_fix_job(spec)):
             link.symlink_to(Path(src) / ".venv")
         if (Path(cwd) / ".git").is_file():
             detach_git(cwd, src)
@@ -1559,15 +1642,29 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
         astate = tempfile.mkdtemp(prefix="anchor-")
         env["ANCHOR_EDIT_STATE"] = astate
         task_text = task_text + anchored_edit_help()
-    if os.environ.get("MINI_CHILD_ENV") == "minimal":
+    if os.environ.get("MINI_CHILD_ENV") == "minimal" or _RF_ANCHOR:  # a review-fix job (its anchor is taken) always runs minimal
         env["MINI_CHILD_ENV"] = "minimal"  # read and removed by the launcher before the model's first command
     else:
         env.pop("MINI_CHILD_ENV", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # the lane's own python runs never write bytecode into a venv (the venv guard counts any new .pyc)
+    env.pop("MINI_CONFINE_CFG", None)
+    launch_cwd, ctmp, outer = cwd, None, []
+    if _CONFINE:  # review-fix: mini starts outside the work dir (nothing of the model's is read as config or imported), each of its
+        # commands is confined to the work dir and a private temp dir (LAUNCH installs the hook or exits 97), and mini itself runs in
+        # its own pid namespace, so nothing the model started outlives the run
+        wd = Path(cwd).resolve()
+        launch_cwd, ctmp = tempfile.mkdtemp(prefix="mini-l-"), tempfile.mkdtemp(prefix="mini-t-")
+        env["TMPDIR"] = ctmp
+        m = _CONFINE["mod"]
+        env["MINI_CONFINE_CFG"] = m.write_cfg(_CONFINE["dir"], [wd, ctmp, *([astate] if astate else [])], [wd / ".git"], _CONFINE["py"],
+                                              read=_confine_reads())
+        traj = Path(traj).resolve()
+        outer = confine_prefix([], pidns=True)
     kdir = None
     if key:
         kdir, env["MINI_KEY_FILE"] = write_key_file(key)
-    proc = _popen(launch_argv(build_argv(model, task_text, traj, cwd, steps, wall, no_think, overlay, _lane_ceiling())), cwd=cwd, env=env, stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace")
+    proc = _popen([*outer, *launch_argv(build_argv(model, task_text, traj, cwd, steps, wall, no_think, overlay, _lane_ceiling()))], cwd=launch_cwd,
+                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace")
     fired = threading.Event()
 
     def kill():
@@ -1635,6 +1732,9 @@ def run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps=None, t
         _SECRET_FILES.discard(kdir)
     if astate:
         shutil.rmtree(astate, ignore_errors=True)
+    for d in (ctmp, launch_cwd if launch_cwd != cwd else None):
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
     ex = exit_status(traj)
     if ex == "ProviderUnavailable":
         raise ProviderDown(f"{tag or 'run'}: the provider stayed unavailable")
@@ -2882,6 +2982,9 @@ def per_test_red_problems(results, spec, text, path, targets=None):
         if n_red < need:
             bad.append(f"only {n_red} test(s) outside GUARDS fail at baseline; need >= {need} that show the bug (guards do not count)")
     names, explicit = declared_tests(text or "", path)
+    if names and review_fix_job(spec):  # the reviewer's file may hold more tests than the ids the job runs: only those are counted
+        want = {str(i).rpartition("::")[2].split("[")[0].strip() for i in spec["review_fix"]["ids"]}
+        names = [n for n in names if n in want]
     if names:
         got = len(results)
         if (explicit and got != len(names)) or (not explicit and got < len(names)):
@@ -3445,6 +3548,10 @@ NO_HACKS = [
     (re.compile(r"__main__"), "references __main__"),
     (re.compile(r"PYTEST_CURRENT_TEST|for test compat|test compatibility", re.I), "test-detection / test-compat code"),
     (re.compile(r"^\s*(?:import|from)\s+(?:unittest|pytest)\b"), "imports a test framework in non-test code"),
+    # reaching the test framework without an import statement, to skip/xfail the reviewer's test from inside the code under test
+    (re.compile(r"\bsys\.modules(?:\s*\[|\.get\s*\()\s*[\"'](?:_?pytest|unittest)\b|__import__\(\s*[\"'](?:_?pytest|unittest)\b"
+                r"|\bimport_module\(\s*[\"'](?:_?pytest|unittest)\b|\b_pytest\b|\bpytest\.(?:skip|xfail|exit|fail|importorskip)\b"
+                r"|\bunittest\.SkipTest\b|\bSkipTest\b"), "reaches the test framework (skip/xfail the test from the code under test)"),
     (re.compile(r"new Error\(\)\.stack|\barguments\.callee\b|\bglobalThis\.\w+\s*=(?!=)|\brequire\.cache\b"), "JS runtime introspection / global write"),
 ]
 
@@ -3784,7 +3891,8 @@ FB_SKIPPED = ("phase A's test gate (red for the right reason per test, target re
 
 
 def fallback_on(spec):
-    return bool(spec.get("direct_fallback")) and os.environ.get("MINI_DIRECT_FALLBACK") != "off"
+    # never in a review-fix job: the fallback writes its own test, and the reviewer's test is frozen (see review_fix_job)
+    return bool(spec.get("direct_fallback")) and os.environ.get("MINI_DIRECT_FALLBACK") != "off" and not review_fix_job(spec)
 
 
 def fallback_prompt(spec, allowed, why, notes, cwd=None):
@@ -4991,12 +5099,24 @@ def fn_scope_check(cwd, spec, allowed, base_texts):
     return True, f"inside target_fn {targets} [{summary}]" + note
 
 
-def _bash(cmd, cwd, env, timeout, wrap=(), on_start=None):
+def _bash(cmd, cwd, env, timeout, wrap=(), on_start=None, extra_write=()):
     """bash -c in its own session (tracked for SIGTERM); the whole tree is killed at the timeout. wrap = argv prefix (the sandbox).
-    on_start(pid) runs once the child exists (the background baselines record it so stop() can kill the run)."""
+    on_start(pid) runs once the child exists (the background baselines record it so stop() can kill the run).
+    Confined (review-fix, confine_start) to cwd minus cwd/.git, a private TMPDIR and extra_write."""
     if timeout is not None and timeout <= 0:
         return 124, "TIMEOUT total deadline reached"
-    p = _popen([*wrap, "bash", "-c", cmd], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    ctmp = None
+    if _CONFINE and cwd:
+        ctmp = tempfile.mkdtemp(prefix="mini-t-")
+        wd = Path(cwd).resolve()
+        env = {**(os.environ if env is None else env), "TMPDIR": ctmp}
+        wrap = (*confine_prefix([wd, ctmp, *extra_write], [wd / ".git"]), *wrap)
+    try:
+        p = _popen([*wrap, "bash", "-c", cmd], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    except BaseException:
+        if ctmp:
+            shutil.rmtree(ctmp, ignore_errors=True)
+        raise
     try:
         if on_start:
             on_start(p.pid)
@@ -5011,6 +5131,8 @@ def _bash(cmd, cwd, env, timeout, wrap=(), on_start=None):
         return 124, f"TIMEOUT {int(timeout)}s"
     finally:
         _CHILDREN.discard(p.pid)
+        if ctmp:
+            shutil.rmtree(ctmp, ignore_errors=True)
 
 
 _MM = []
@@ -5067,7 +5189,8 @@ def run_cmd(cmd, cwd, spec, timeout=None, probe_targets=None, full_reach=False, 
         ct = tempfile.mkdtemp(prefix="mini-ct-")  # under the per-user temp dir: writable inside the sandbox, like cov
         env, wrap, cmd = contain(cmd, cwd, env, ct)
     try:
-        rc, out = _bash(cmd, cwd, env, remaining(timeout or int(spec.get("cmd_timeout", 300))), wrap, on_start=on_start)
+        rc, out = _bash(cmd, cwd, env, remaining(timeout or int(spec.get("cmd_timeout", 300))), wrap, on_start=on_start,
+                        extra_write=[x for x in (cov, ct) if x])
     finally:
         if ct:
             shutil.rmtree(ct, ignore_errors=True)
@@ -6575,6 +6698,10 @@ def fix_gate(cwd, spec, allowed, base_texts, test_sha, base_tests, base_suite, b
     rc, out, reach = run_cmd(spec["test_cmd"], cwd, spec, probe_targets=probe, full_reach=True)
     n = test_count(out)
     g["test_green"] = (rc == 0 and (n is None or base_tests is None or n >= base_tests), f"rc={rc} tests={n} (baseline {base_tests})")
+    if review_fix_job(spec):  # green is not enough: every reviewer id has to be an explicit PASSED (not skipped, xfailed, missing)
+        g["review_ids"] = review_ids_check(out, spec)
+        bad_tp = review_changed_test_paths(cwd, spec)
+        g["review_paths"] = (not bad_tp, f"test path(s) edited: {bad_tp[:6]}" if bad_tp else "no test path edited")
     if ws_clean and g["test_green"][0] and g["test_unchanged"][0]:  # line numbers do not move, so `reach` stays valid
         ws = ws_cleanup(cwd, spec, allowed, base_texts, base_tests, task_text)
         if ws is not None:
@@ -8713,7 +8840,8 @@ def two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
     ends, the background baselines it started are stopped and their copy of the work dir removed."""
     n = len(_BG)
     try:
-        return _two_phase(a, spec, allowed, local, check_only, chain, sub)
+        rc = _two_phase(a, spec, allowed, local, check_only, chain, sub)
+        return RC_FAIL if spec.get("_rf_bad") else rc  # review-fix: the seal refused the result (see review_seal)
     finally:
         while len(_BG) > n:
             _BG.pop().stop()
@@ -8725,7 +8853,10 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
     first = chain is None or chain["first"]
     pfx = f"s{chain['n']}" if chain else ""
 
+    seal = {}  # review-fix: the frozen test's sha and bytes as phase B started (the spec's own, when auto() carried them)
+
     def result(line):
+        line = review_seal(spec, cwd, line, seal)  # review-fix: every ending passes through the seal
         if chain is not None:
             chain["why"] = line
             print(f"[mini-runner] step {chain['n']} result: {line}", flush=True)
@@ -9079,6 +9210,9 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
         print(f"[mini-runner] supplied {tf}: {'ACCEPTED' if not rejected else 'rejected: ' + '; '.join(rejected)}", flush=True)
     else:
         rejected = ["not written yet"]
+    if spec.get("review_fix") and rejected:  # review-fix: the model never writes or rewrites the test; a bad reviewer test ends the job
+        done_line(False, "phase=review-test " + review_test_refusal(rejected, supplied))
+        return RC_FAIL
     if check_only:
         if getattr(a, "probe", False):  # model-free fixture check: can ANY test reach target_fn here?
             bad, info = probe_check(cwd, spec, allowed)
@@ -9103,6 +9237,12 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
                 gates, _ = fix_gate(cwd, spec, allowed, base_texts, tsha, ev.get("tests"), base_suite, base_tc, "", pre)
                 check_mutation(gates, getattr(a, "mutation", False))
                 bad = [f"{k}: {d}" for k, (ok, d) in gates.items() if not ok]
+                if not bad and review_fix_job(spec):  # mini-finish --check: a review-fix candidate is only GREEN when its seal passes
+                    try:
+                        sok, sdet = seal_run(spec, cwd)
+                    except Exception as e:  # noqa: BLE001
+                        sok, sdet = False, f"seal error {type(e).__name__}: {e}"
+                    bad = [] if sok else [f"seal: {sdet}"]
                 print(f"[mini-runner] try-fix: {'GREEN' if not bad else 'RED: ' + ' | '.join(bad)}", flush=True)
                 for k, (ok, d) in gates.items():
                     print(f"[mini-runner]   {k}: {'ok' if ok else 'FAIL'} {d}", flush=True)
@@ -9223,6 +9363,7 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
             style_notes.append(f"test: {st}")
             print(f"[mini-runner] style (test): {st}", flush=True)
     test_sha, test_text = sha(Path(cwd, tf)), Path(cwd, tf).read_text()
+    seal.update(sha=test_sha, bytes=Path(cwd, tf).read_bytes())
     print(f"[mini-runner] test frozen: {tf} sha={test_sha[:12]} reach={ev.get('reach')} tests={ev.get('tests')}", flush=True)
     parked_sha = answers_test_sha(spec) if chain is None else None
     if parked_sha and supplied and parked_sha != test_sha:  # the test must not move while the job waits for its answer
@@ -9923,8 +10064,8 @@ def diagnose(a, spec, local, check_only=False, sub=None):
 
 AUTO_FORBID = re.compile(
     r"secret|keychain|passw|passkey|credential|crypt|oauth|migrat|bfmr|resell|canary|scorecard|diag.check|ollama.queue|queue.events|"
-    r"bloomgauge|payment|payout|billing|invoice|refund|sale.?pric"
-    r"|(?:^|[^a-z0-9])(?:tax(?!on)|pnl|auth(?!or)|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|throttle)", re.I)
+    r"bloomgauge|payment|payout|billing|invoice|refund|sale.?pric|judge(?!ment)|webauthn|hmac|totp|sign.?off|scope.?check|edit.?guard|lane.?remote"
+    r"|(?:^|[^a-z0-9])(?:tax(?!on)|pnl|auth(?!or(?!i[sz]|ity))|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|throttle|land[-_])", re.I)
 AUTO_FORBID_TEXT = re.compile(
     r"\b(?:resell|bfmr|tax(?:es)?|p&l|pnl|auth(?:entication|orization)?|secrets?|keychain|passwords?|passkeys?|credentials?|"
     r"api[ _-]?keys?|(?:api|auth|access|refresh|bearer|session|csrf|id)[ _-]?tokens?|oauth|jwt|login|migrations?|encrypt\w*|decrypt\w*|"
@@ -9937,22 +10078,2002 @@ AUTO_PASS_KEYS = ("env", "keep", "test_attempts", "fix_attempts", "test_steps", 
                   "bg_baseline", "user_view", "direct_fallback", "fallback_steps", "fallback_wall")
 
 
+AUTO_FORBID_REVIEW = re.compile(
+    # review-fix mode (see the comment block below): only secrets / keys / credentials / auth / encryption / migrations and the
+    # lane's own code stay refused. Money, tax, resell, bfmr, billing, payments and the job queue code are allowed there.
+    # auth(?!or(?!i[sz]|ity)): "author" (and authors, authored, authoring) is a name; authorize/authorise/authorization and
+    # authority are auth. hmac/totp/webauthn: what the auth code is made of. signoff, land_*, scope-check, edit_guard, lane_remote
+    # and the other lane files: the lane's own code.
+    r"secret|keychain|passw|passkey|credential|crypt|oauth|migrat|api.?key|private.?key|ssh.?key|canary|scorecard|diag.check|"
+    r"bloomgauge|judge(?!ment)|webauthn|hmac|totp|sign.?off|scope.?check|edit.?guard|lane.?remote"
+    r"|(?:^|[^a-z0-9])(?:auth(?!or(?!i[sz]|ity))|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|land[-_])", re.I)
+AUTO_FORBID_REVIEW_TEXT = re.compile(
+    r"\b(?:auth(?:entication|orization)?|authn|authz|authori[sz]\w*|authenticat\w*|secrets?|keychain|passwords?|passkeys?|credentials?|"
+    r"(?:api|private|ssh|signing|encryption)[ _-]?keys?|(?:api|auth|access|refresh|bearer|session|csrf|id)[ _-]?tokens?|oauth|jwt|login|"
+    r"migrat\w*|encrypt\w*|decrypt\w*|crypto\w*|(?:offload|lane)[ _-]gates?|lane[ _-]judge|judge[sd]?|scorecard|canary|diag[ _-]?check|intake|"
+    r"sign[ _-]?off|scope[ _-]?check|edit[ _-]?guard|lane[ _-]remote|land[ _-]\w+|mini[-_][a-z]+)\b"
+    r"|(?<![a-z0-9])(?:webauthn|hmac|totp|bloom[ _-]?gauge)", re.I)
+
+# Review-fix mode (spec "review_fix": {"test": <repo-relative test file>, "ids": [pytest ids]}). The reason auto mode refuses money
+# code is that the local model writes BOTH the test and the fix, so a misread spec passes its own test. In review-fix mode a
+# reviewer (another session) already wrote the failing tests and the runner freezes them: the model only writes the fix, never the
+# test, so that reason is gone and the narrower AUTO_FORBID_REVIEW pair applies, but only to a job that really has a frozen
+# reviewer test. A fix that the old guard would have refused is flagged opus_recheck_required: the reviewer re-checks it before landing.
+
+
+def review_fix_job(spec):
+    """True only for a spec that names a reviewer test file and at least one test id (the frozen-test condition)."""
+    rf = spec.get("review_fix") if isinstance(spec, dict) else None
+    return (isinstance(rf, dict) and isinstance(rf.get("test"), str) and bool(rf["test"].strip())
+            and isinstance(rf.get("ids"), list) and any(str(i).strip() for i in rf["ids"]))
+
+
+# A path the fix may never touch in a review-fix job: it is the reviewer's test or part of what the test runs under (a helper the
+# test calls, a conftest, a fixture, the pytest config), so editing it could make the frozen test pass without the fix.
+_RV_TEST_DIRS = frozenset({"test", "tests", "testing", "__tests__", "fixture", "fixtures", "__snapshots__", "__mocks__"})
+_RV_TEST_FILES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py", "usercustomize.py"})
+_RV_TEST_NAME = re.compile(r"(?:test_.*|.*_test\.[A-Za-z0-9]+|.*\.(?:test|spec)\.[A-Za-z0-9]+)$", re.I)
+_RV_JUNK = re.compile(r"(?:^|/)(?:__pycache__|\.pytest_cache)(?:/|$)|\.py[co]$")
+
+
+def review_test_path(p):
+    """True for a test path (a tests/ or test/ directory part, test_*.py, *_test.py, *.test.* / *.spec.*, conftest.py, a fixtures/
+    directory, or pytest.ini / tox.ini / setup.cfg / pyproject.toml, whose pytest sections are not told apart: the file counts);
+    False for bytecode and pytest's cache."""
+    q = str(p).replace("\\", "/").strip().lstrip("./")
+    if not q or _RV_JUNK.search(q):
+        return False
+    parts = [x.lower() for x in q.split("/") if x]
+    return (any(x in _RV_TEST_DIRS for x in parts[:-1]) or parts[-1] in _RV_TEST_FILES or bool(_RV_TEST_NAME.match(parts[-1]))
+            or parts[-1] in _RV_TEST_DIRS)
+
+
+def review_changed_test_paths(cwd, spec):
+    """Test paths (review_test_path) changed, deleted or added in the work dir, tracked or not. Not the reviewer's test itself
+    (its sha is checked on its own) and not what the runner drops from the baseline (spec drop)."""
+    unt = untracked_files(cwd)
+    ps = {*changed_files(cwd), *changed_files(cwd, "--cached"), *unt}
+    own = {str(((spec.get("review_fix") or {}).get("test") or "")).strip(), *map(str, spec.get("drop") or [])}
+    # an untracked test path that was already there before the model ran (the job's baseline snapshot) is only a change when its
+    # bytes differ (or it is gone); presence alone is not
+    base = _RF_ANCHOR.get("base_untracked") or {}  # taken before the model ran (rf_anchor_stage1)
+    out = set()
+    for x in ps:
+        if x in base and x in unt:
+            try:
+                if Path(cwd, x).read_bytes() == base64.b64decode(base[x]):
+                    continue
+            except (OSError, ValueError):
+                pass
+        out.add(x)
+    out |= {x for x in base if x not in ps and not Path(cwd, x).exists() and review_test_path(x)}
+    return sorted(x for x in out if review_test_path(x) and x not in own)
+
+
 def _auto_words(s):
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(s or ""))  # checkAuth -> check_Auth, so camelCase names hit the word rules
 
 
-def auto_forbidden(names=(), text=""):
+def auto_forbidden(names=(), text="", review=False):
     """[(what, value, hit)] for must-not-offload hits. names: [(what, repo name | repo-relative path | function name)];
-    text: the description. [] when the job may run."""
+    text: the description. [] when the job may run. review: the job is a review-fix job with a frozen reviewer test
+    (review_fix_job): the narrower AUTO_FORBID_REVIEW pair is used instead of AUTO_FORBID."""
+    name_re, text_re = (AUTO_FORBID_REVIEW, AUTO_FORBID_REVIEW_TEXT) if review else (AUTO_FORBID, AUTO_FORBID_TEXT)
     hits = []
     for what, v in names:
-        m = AUTO_FORBID.search(_auto_words(v)) if v else None
+        m = name_re.search(_auto_words(v)) if v else None
         if m:
             hits.append((what, str(v), m.group(0).strip("_-./ ")))
-    m = AUTO_FORBID_TEXT.search(text or "")
+    m = text_re.search(text or "")
     if m:
         hits.append(("description", m.group(0), m.group(0)))
     return hits
+
+
+def guard_hits(spec, names=(), text=""):
+    """(hits, recheck): hits refuse the job (review-fix rules for a review-fix job, else today's); recheck is the old guard's
+    hits for a review-fix job the narrower guard let through ([] otherwise): the job then says opus_recheck_required."""
+    rv = review_fix_job(spec)
+    hits = auto_forbidden(names, text, review=rv)
+    return hits, (auto_forbidden(names, text) if rv and not hits else [])
+
+
+def review_tail(spec, recheck):
+    """The RESULT-line suffix of a review-fix job: ' review_fix=true' (+ ' opus_recheck_required=true recheck_hit=<hit>')."""
+    if not review_fix_job(spec):
+        return ""
+    t = " review_fix=true"
+    if recheck:
+        t += " opus_recheck_required=true recheck_hit=" + ",".join(re.sub(r"[^\w.-]+", "_", str(h[2]))[:30] for h in recheck[:3])
+    return t
+
+
+def review_fix_problems(spec, files, read, edit_set=()):
+    """Static refusals of a review-fix job (before any model call): [reason]. files: the repo's tracked files; read(path) -> text
+    or None. The test file must be in the repo, every id must exist in it, and the test file must not be in the edit set."""
+    rf = spec.get("review_fix") or {}
+    tf, ids = str(rf.get("test") or "").strip(), [str(i).strip() for i in (rf.get("ids") or []) if str(i).strip()]
+    if not tf or not ids:
+        return ["review-fix needs the reviewer's test file and at least one test id"]
+    if tf not in set(files):
+        return [f"review-fix test file {tf!r} is not a tracked file of the repo"]
+    if tf in {str(x) for x in edit_set}:
+        return [f"review-fix test file {tf!r} is also in the edit set: the reviewer's test is frozen"]
+    tp = sorted({str(x) for x in edit_set if review_test_path(x)})
+    if tp:
+        return [f"review-fix edit set names test path(s) {', '.join(tp[:4])}: the reviewer's test and what it runs under are frozen"]
+    text = read(tf) or ""
+    bad = []
+    for i in ids:
+        fpart, _, rest = i.partition("::")
+        name = rest.split("::")[-1].split("[")[0] if rest else fpart.split("[")[0]
+        if fpart and rest and fpart != tf:
+            bad.append(f"{i} (names another file than {tf})")
+        elif not re.search(r"(?m)^\s*(?:async\s+)?def\s+" + re.escape(name) + r"\b", text):
+            bad.append(f"{i} (no such test in {tf})")
+    return [f"review-fix test id(s) not found: {'; '.join(bad)}"] if bad else []
+
+
+# ---- the sealed verdict (review-fix) -----------------------------------------------------------------------------------------
+# A review-fix PASS is believed only after a seal run built from a trust anchor taken BEFORE the model ran (rf_anchor_stage1, held
+# in memory; rf_anchor_stage2 adds what the diagnosis decides, then the spec's sha): the base commit's blobs read from the object
+# store with git's config, attributes, filters and replace refs off and each checked against its id; the baseline's untracked
+# files; the reviewer's test bytes and ids; the interpreter (realpath and sha256) and the fingerprints of its venv and of every
+# directory on its path the user could write. The seal tree is those bytes plus the model's bytes of the ALLOWED non-test files
+# (regular files read from the work dir, nothing else of it). It runs `python -I -S -B` with an env the seal builds (the spec's
+# env as submitted, minus anything that changes how python or pytest start), confined when the host can (confine_start), and
+# its verdict is pytest's junit report (every reviewer id passed, nothing failed or skipped, the cases exactly the node ids a clean
+# collect run found before the fix was in the tree) plus exit code 0, never stdout. Before any of it, every line the fix changed
+# must pass an allowlist (review_static_problems): imports, attributes and names it may use are listed; anything else is refused.
+SEAL_UNTRACKED_MAX = 8 << 20   # the baseline's untracked files are anchored up to this many bytes (else the job is refused)
+SEAL_FILE_MAX = 8 << 20        # an allowed file of the model's is read up to this size (bigger: FAIL)
+SEAL_JUNIT_MAX = 32 << 20
+SEAL_TIMEOUT_S = 900
+RF_ANCHOR_FILE = "rf-anchor.json"
+RF_LAUNCHED_FILE = "rf-launched"  # beside work/: written before a review-fix launch's model runs (an unconfined re-launch is refused)
+_SEAL_SKIP = ("node_modules", ".venv", ".pytest_cache", "__pycache__", ".git/")
+# the submitted spec's env reaches the seal minus these (python/pytest start-up, loader, shell start-up, paths the seal sets itself)
+_RF_ENV_DROP = re.compile(r"^(?:PYTHON\w*|\w*PYTEST\w*|LD_\w+|DYLD_\w+|PATH|HOME|TMPDIR|TMP|TEMP|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PS4|"
+                          r"PROMPT_COMMAND|GIT_\w+|VIRTUAL_ENV|PIP_\w+|UV_\w+|COV_\w+|COVERAGE_\w+|PYTHONSTARTUP|MINI_\w+)$", re.I)
+_RF_PY_PROBE = ("import json, site, sys\n"
+                "print('RFPY ' + json.dumps({'path': [p for p in sys.path if p], 'sites': site.getsitepackages() if hasattr(site, "
+                "'getsitepackages') else [], 'base': sys.base_prefix, 'prefix': sys.prefix, 'v': list(sys.version_info[:2])}))")
+# The boot (`python -I -S -B -c _RF_BOOT <fd> <tree> <sites>... -- <pytest args>`, a fresh interpreter) reads its job from stdin
+# (mode "collect" or "run"; for _rf_exact the lines each fix file changed), imports pytest before the tree is on sys.path, runs
+# pytest.main and only then sends ONE frame down the pipe fd: "RFSEAL1 <rc> <n>\n" + n bytes + "\nRFSEAL1-END\n" (the junit report,
+# read through an fd the boot opened O_EXCL before pytest ran, or the collected node ids), and ends with os._exit(rc). The frame
+# holds no secret: the parent believes it only when it is all the pipe got, the process's exit code is the frame's rc and the report
+# names exactly the node ids a clean collect run found before the fix was in the tree (seal_verdict). The code under test runs in
+# the same process, so no in-process key could hold: what keeps the fix from writing a frame of its own, ending the process early
+# or patching the runner is the allowlist the fix's changed lines must pass first (review_static_problems).
+_RF_FRAME = b"RFSEAL1"
+_RF_FRAME_END = b"\nRFSEAL1-END\n"
+_RF_BOOT = r'''import os, sys
+_w, _x, _r, _l = os.write, os._exit, os.read, os.lseek
+_RF_D = ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "__bool__", "__len__", "__contains__", "__index__", "__int__",
+         "__float__")
+def _rf_exact(tree, suspect):
+    import os.path as P
+    rng = {P.realpath(P.join(tree, k)): [(int(a), int(b)) for a, b in v] for k, v in suspect.items()}
+    mro_of, dict_of = type.__dict__["__mro__"].__get__, type.__dict__["__dict__"].__get__
+    qual = type.__dict__["__qualname__"].__get__
+    fn_t, plain = type(_rf_exact), (int, float, complex, str, bytes, bool, type(None))
+    seen = {}
+    def code_hit(co):
+        hits = rng.get(P.realpath(co.co_filename))
+        if not hits:
+            return False
+        ls = [co.co_firstlineno] + [ln for _a, _b, ln in co.co_lines() if ln is not None]
+        lo, hi = min(ls), max(ls)
+        return any(a <= hi and lo <= b for a, b in hits)
+    def bad(c):
+        if c not in seen:
+            seen[c] = None
+            d, mf = dict_of(c), None
+            for k in _RF_D:
+                v = d.get(k)
+                if v is None:
+                    continue
+                if type(v) in (staticmethod, classmethod):
+                    v = v.__func__
+                if type(v) is fn_t:
+                    if code_hit(v.__code__):
+                        seen[c] = k
+                        break
+                    continue
+                if mf is None:
+                    m = sys.modules.get(d.get("__module__") if type(d.get("__module__")) is str else "")
+                    f = m.__dict__.get("__file__") if m is not None else None
+                    mf = P.realpath(f) if type(f) is str else ""
+                if mf in rng:
+                    seen[c] = k
+                    break
+        return seen[c]
+    def check(v):
+        todo, n = [(v, 0)], 0
+        while todo and n < 10000:
+            x, dep = todo.pop()
+            n += 1
+            t = type(x)
+            if t in plain:
+                continue
+            if t in (list, tuple, set, frozenset) and dep < 6:
+                todo.extend((e, dep + 1) for e in x)
+                continue
+            if t is dict and dep < 6:
+                for k2, v2 in dict.items(x):
+                    todo += [(k2, dep + 1), (v2, dep + 1)]
+                continue
+            for c in mro_of(t):
+                k = bad(c)
+                if k:
+                    raise AssertionError("seal: a compared value's %s comes from a line the fix changed (%s)" % (k, qual(c)))
+        return v
+    return check
+def _rf_main(fd):
+    import json
+    a = sys.argv[1:]
+    i = a.index("--")
+    tree, sites, args = a[1], a[2:i], a[i + 1:]
+    job = json.loads(sys.stdin.buffer.read(1 << 22) or b"{}")
+    sys.stdin.close()
+    jfd = None
+    if job["mode"] == "run":
+        jfd = os.open(args[args.index("--junitxml") + 1], os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        os.set_inheritable(jfd, False)
+    import builtins, site
+    for d in sites:
+        site.addsitedir(d)
+    builtins.__rf_exact__ = _rf_exact(tree, job.get("suspect") or {})
+    import pytest
+    sys.path.insert(0, tree)
+    ids = []
+    class _Col:
+        def pytest_collection_finish(self, session):
+            ids.extend(str(it.nodeid) for it in session.items)
+    try:
+        rc = int(pytest.main(args, plugins=[_Col()]))
+    except BaseException:
+        rc = 3
+    if jfd is None:
+        return rc, "\n".join(ids).encode("utf-8", "replace")
+    _l(jfd, 0, 0)
+    got, size, cap = [], 0, int(job["cap"])
+    while size <= cap:
+        b = _r(jfd, 1 << 16)
+        if not b:
+            break
+        got.append(b)
+        size += len(b)
+    return rc, b"".join(got)
+def _rf_boot():
+    try:
+        fd = int(sys.argv[1])
+        os.set_inheritable(fd, False)
+        rc, payload = _rf_main(fd)
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except BaseException:
+            pass
+        out = b"RFSEAL1 %d %d\n" % (rc, len(payload)) + payload + b"\nRFSEAL1-END\n"
+        while out:
+            out = out[_w(fd, out):]
+    except BaseException:
+        _x(3)
+    _x(rc if 0 <= rc < 256 else 3)
+_rf_boot()
+'''
+
+
+def _sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _rf_exe(p):
+    """{"path": realpath, "sha": sha256 of its bytes} of an executable file, or None."""
+    rp = os.path.realpath(p) if p else ""
+    if not (rp and os.path.isfile(rp) and os.access(rp, os.X_OK)):
+        return None
+    return {"path": rp, "sha": _sha256_file(rp)}
+
+
+def venv_fingerprint(path):
+    """{"digest", "groups": {name: digest}, "files": n}: every entry under the venv by path and type: a regular file by mode, size and
+    the sha256 of ALL its bytes (any size, any mtime: bytecode included, so a new or changed .pyc of any kind is a change), a symlink
+    by its target, a directory by name and mode (not mtime), anything else by type and mode (never opened: a fifo would block).
+    Groups: pyvenv.cfg, bin, site-packages/<top name>, other."""
+    root, groups, n = os.path.realpath(path), {}, 0
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        rel_d = os.path.relpath(dp, root)
+        dns.sort()
+        for name in sorted(dns + fns):
+            p = os.path.join(dp, name)
+            rel = os.path.join(rel_d, name) if rel_d != "." else name
+            parts = rel.split(os.sep)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            isdir = stat.S_ISDIR(st.st_mode)
+            if "site-packages" in parts[:-1] or (isdir and name == "site-packages"):
+                i = parts.index("site-packages")
+                grp = "site-packages/" + (parts[i + 1] if len(parts) > i + 1 else "")
+            else:
+                grp = parts[0] if parts[0] in ("pyvenv.cfg", "bin", "Scripts") else "other"
+            if isdir:
+                rec = f"{rel}\0d\0{st.st_mode}"
+            elif stat.S_ISLNK(st.st_mode):
+                try:
+                    rec = f"{rel}\0l\0{os.readlink(p)}"
+                except OSError:
+                    rec = f"{rel}\0l\0?"
+            elif stat.S_ISREG(st.st_mode):
+                try:
+                    body = _sha256_file(p)
+                except OSError:
+                    body = "?"
+                rec = f"{rel}\0f\0{st.st_mode}\0{st.st_size}\0{body}"
+            else:
+                rec = f"{rel}\0o\0{st.st_mode}"
+            n += 1
+            groups.setdefault(grp, hashlib.sha256()).update(rec.encode("utf-8", "surrogateescape") + b"\n")
+    gd = {g: h.hexdigest() for g, h in sorted(groups.items())}
+    return {"digest": hashlib.sha256(json.dumps(gd, sort_keys=True).encode()).hexdigest(), "groups": gd, "files": n}
+
+
+def venv_changed(path, before):
+    """[group names] whose fingerprint differs from `before` (a venv_fingerprint dict); [] when it is the same."""
+    now = venv_fingerprint(path)
+    if now["digest"] == before.get("digest"):
+        return []
+    bg, ng = before.get("groups") or {}, now["groups"]
+    return sorted(g for g in {*bg, *ng} if bg.get(g) != ng.get(g)) or ["venv"]
+
+
+_VENV_WATCH = []  # [(venv path, fingerprint taken before the model ran)] of the live lane's source venv
+VENV_BEFORE_FILE = "venv-before.json"  # beside work/: the source venv's fingerprint at the job's FIRST launch (a re-launch compares to it)
+
+
+def venv_watch_start(cwd, vsrc):
+    """The live lane's venv guard, before the model runs: None, or a FAIL line when the venv already differs from the fingerprint this
+    run dir's first launch took (an earlier launch's model wrote it; a re-launch must not take that venv as its new baseline)."""
+    rv = os.path.realpath(vsrc)
+    now = venv_fingerprint(rv)
+    vb = Path(os.path.realpath(cwd)).parent / VENV_BEFORE_FILE
+    try:
+        prev = json.loads(vb.read_text()) if vb.is_file() else {}
+        prev = prev if isinstance(prev, dict) and isinstance(prev.get("fp"), dict) else {}
+    except (OSError, ValueError):
+        prev = {}
+    if prev.get("venv") == rv and prev["fp"].get("digest") != now["digest"]:
+        bg, ng = prev["fp"].get("groups") or {}, now["groups"]
+        bad = sorted(g for g in {*bg, *ng} if bg.get(g) != ng.get(g)) or ["venv"]
+        return (f"FAIL venv-changed the source project's venv changed since this job's first launch ({', '.join(bad[:6])}): an earlier "
+                f"launch's model may have written it, so no verdict against it can be trusted; rebuild the venv, or delete {vb} if you "
+                f"changed it on purpose")
+    if prev.get("venv") != rv:
+        try:
+            vb.write_text(json.dumps({"venv": rv, "fp": now}) + "\n")
+        except OSError:
+            pass
+    _VENV_WATCH.append((rv, now))
+    return None
+
+
+def _venv_guard(rc):
+    """After a run: the source venv (the old work/.venv symlink's target) must be what it was before the model ran."""
+    while _VENV_WATCH:
+        path, before = _VENV_WATCH.pop()
+        try:
+            bad = venv_changed(path, before)
+        except Exception as e:  # noqa: BLE001 -- a fingerprint that cannot be taken again is a change we cannot rule out
+            bad = [f"unreadable ({type(e).__name__})"]
+        if bad:
+            print(f"[mini-runner] the source venv changed during the run ({', '.join(bad[:6])}): the verdict cannot be trusted", flush=True)
+            print("RESULT " + tag_result("FAIL venv-changed the source project's venv was modified during the run: " + ", ".join(bad[:6])), flush=True)
+            return RC_FAIL
+    return rc
+
+
+def _rf_git_env(home):
+    """git with no system, global or user config, no replace objects and no system attributes (the repo's own config is never read
+    at seal time: the seal's GIT_DIR is a fresh one)."""
+    return {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": home, "XDG_CONFIG_HOME": home, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+            "LANG": "C"}
+
+
+def _rf_under(p, root):
+    p, root = os.path.realpath(p), os.path.realpath(root)
+    return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _rf_py_info(argv0, venv=None, fpc=None):
+    """What the seal needs of one interpreter, taken before the model runs: its realpath and sha256, the site-packages dirs it
+    adds, and the fingerprint of every directory on its path the user could write (outside the venv, fingerprinted on its own)."""
+    x = _rf_exe(argv0)
+    if not x:
+        return None
+    # -B: the probe's start-up imports what the venv's .pth files name (uv's _virtualenv, for one); written bytecode would be a change
+    # to the venv fingerprinted just before, and the seal would fail a real fix on a fresh venv
+    r = subprocess.run([argv0, "-I", "-B", "-c", _RF_PY_PROBE], capture_output=True, text=True, timeout=60, cwd="/",
+                       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent", "PYTHONDONTWRITEBYTECODE": "1"})
+    got = next((json.loads(ln[5:]) for ln in r.stdout.splitlines() if ln.startswith("RFPY ")), None)
+    if r.returncode or got is None:
+        return None
+    sites = [d for d in got["sites"] if os.path.isdir(d)]
+    dirs = []
+    own = [got["prefix"]] if got.get("prefix") and got["prefix"] != got["base"] else []  # a venv on PATH: all of it (pyvenv.cfg too)
+    for d in sorted({os.path.realpath(d) for d in [*own, *got["path"], *sites] if os.path.isdir(d)}, key=len):
+        if venv and _rf_under(d, venv):
+            continue
+        if os.access(d, os.W_OK) and not any(_rf_under(d, e) for e in dirs):
+            dirs.append(d)
+    libs = sorted(glob.glob(os.path.join(got["base"], "lib", "libpython*")))
+    fpc = {} if fpc is None else fpc  # dir -> fingerprint, shared by the interpreters of one anchor
+    return {"argv0": str(argv0), **x, "sites": sites, "v": got["v"], "base": got.get("base") or "", "prefix": got.get("prefix") or "", "fps": {d: fpc[d] if d in fpc else fpc.setdefault(d, venv_fingerprint(d)) for d in dirs},
+            "libs": {q: _sha256_file(q) for q in libs if os.path.isfile(q) and os.access(q, os.W_OK)}}
+
+
+def rf_anchor_stage1(wt, spec):
+    """The trust anchor, taken from the source worktree BEFORE any model runs (see the block comment above). Raises ValueError
+    with a plain reason when it cannot be taken (the job is then refused)."""
+    rf = spec["review_fix"]
+    tf = str(rf["test"]).strip()
+    ids = [str(i).strip() for i in rf["ids"] if str(i).strip()]
+    gx = _rf_exe(shutil.which("git") or "")
+    if not gx:
+        raise ValueError("no git executable")
+    home = tempfile.mkdtemp(prefix="rf-g-")
+    try:
+        genv = _rf_git_env(home)
+
+        def gitc(*args):
+            r = subprocess.run([gx["path"], "-C", wt, *args], capture_output=True, env=genv, timeout=300)
+            if r.returncode:
+                raise ValueError(f"git {args[0]}: {r.stderr.decode(errors='replace').strip()[:200]}")
+            return r.stdout
+
+        base = gitc("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        fmt = gitc("rev-parse", "--show-object-format").decode().strip() or "sha1"
+        objects = os.path.realpath(os.path.join(wt, gitc("rev-parse", "--git-common-dir").decode().strip(), "objects"))
+        tree = []
+        for ent in gitc("ls-tree", "-r", "-z", "--full-tree", base).split(b"\0"):
+            if not ent:
+                continue
+            meta, _, path = ent.partition(b"\t")
+            mode, typ, oid = meta.decode().split()
+            if typ == "blob":  # a submodule (commit) is not part of the seal's tree
+                tree.append([mode, oid, os.fsdecode(path)])
+        unt = gitc("ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    untracked, total = {}, 0
+    for raw in unt:
+        ln = os.fsdecode(raw)
+        if not ln or any(k in ln + "/" for k in _SEAL_SKIP) or any(k in ln for k in IGNORE_UNTRACKED if k in ("TASK.md", "verify.sh", "refimpl.py")):
+            continue
+        q = Path(wt, ln)
+        if q.is_symlink() or not q.is_file():
+            continue
+        data = q.read_bytes()
+        total += len(data)
+        if total > SEAL_UNTRACKED_MAX:
+            raise ValueError(f"the baseline's untracked files are over {SEAL_UNTRACKED_MAX >> 20} MB: commit them or remove them first")
+        untracked[ln] = base64.b64encode(data).decode()
+    tp = Path(wt, tf)
+    if tp.is_symlink() or not tp.is_file():
+        raise ValueError(f"the reviewer's test {tf} is not a regular file in the worktree")
+    tb = tp.read_bytes()
+    an = {"wt": os.path.realpath(wt), "git": gx, "base_sha": base, "fmt": fmt, "objects": objects, "tree": tree,
+          "base_untracked": untracked, "test": tf, "ids": ids, "test_sha": hashlib.sha256(tb).hexdigest(),
+          "test_b64": base64.b64encode(tb).decode(), "venv": None, "venv_fp": None, "pys": {},
+          "imports": [str(x).strip() for x in (rf.get("imports") if isinstance(rf.get("imports"), list) else []) if str(x).strip()],
+          "env": {k: str(v) for k, v in (spec.get("env") or {}).items() if isinstance(v, (str, int)) and not _RF_ENV_DROP.match(str(k))}}
+    v = Path(wt, ".venv")
+    if v.exists():
+        rv = os.path.realpath(v)
+        an["venv"], an["venv_fp"] = rv, venv_fingerprint(rv)
+        vp = os.path.join(rv, "bin", "python")
+        info = _rf_py_info(vp, rv) if os.path.exists(vp) else None
+        if info:
+            an["pys"]["venv"] = info
+    seen, fpc = {}, {}
+    for tok in ("python3", "python", *(f"python3.{n}" for n in range(9, 16))):
+        w = shutil.which(tok)
+        if not w:
+            continue
+        w = os.path.abspath(w)  # not its realpath: a venv's python finds its venv by where it is called from
+        if w not in seen:
+            seen[w] = _rf_py_info(w, fpc=fpc)
+        if seen[w]:
+            an["pys"][tok] = seen[w]
+    _RF_ANCHOR.clear()
+    _RF_ANCHOR.update(an)
+    return _RF_ANCHOR
+
+
+def rf_anchor_stage2(run_dir, fspec, py_tok):
+    """After the diagnosis, before the fix model runs: the seal's interpreter (the venv's, else the one py_tok named before the model
+    ran), the allowed files and drops; then fspec is written to run_dir/spec.auto.json and its sha256 anchored, and the anchor goes
+    to run_dir/rf-anchor.json for a later --check-only (mini-finish). -> None, or why the seal could not be set up."""
+    an = _RF_ANCHOR
+    pys = an.get("pys") or {}
+    if an.get("venv"):
+        key = "venv"
+    else:
+        t = str(py_tok or "python3")
+        if os.path.isabs(t):  # an absolute token: the anchored interpreter called by that very path
+            key = next((k for k, v in pys.items() if v["argv0"] == os.path.abspath(t)), None)
+        else:
+            key = os.path.basename(t) if os.path.basename(t) in pys else None
+    if not key or key not in pys:
+        return f"the seal's python {py_tok or 'python3'!r} was not resolved before the model ran"
+    an["py"] = key
+    an["allowed"] = [str(x) for x in fspec.get("allowed") or []]
+    an["drop"] = [str(x) for x in fspec.get("drop") or []]
+    sp = Path(run_dir, "spec.auto.json")
+    data = (json.dumps(fspec, indent=1) + "\n").encode()
+    sp.write_bytes(data)
+    an["spec_sha"] = hashlib.sha256(data).hexdigest()
+    an["spec_path"] = str(sp.resolve())
+    Path(run_dir, RF_ANCHOR_FILE).write_text(json.dumps(an) + "\n")
+    return None
+
+
+def rf_anchor_load(task_file, spec):
+    """--check-only of a review-fix two-phase spec (mini-finish's try-fix): the run's anchor from rf-anchor.json beside the spec, and
+    the spec file must be byte for byte the one the run wrote. -> None (anchor loaded), or why the spec cannot be trusted."""
+    ap = Path(task_file).resolve().parent / RF_ANCHOR_FILE
+    try:
+        an = json.loads(ap.read_text())
+        assert isinstance(an, dict) and an.get("spec_sha") and an.get("tree") is not None
+    except (OSError, ValueError, AssertionError):
+        return f"no trust anchor ({ap.name}) beside the spec: a review-fix job is checked only against the anchor its run took"
+    try:
+        now = _sha256_file(task_file)
+    except OSError:
+        now = None
+    if now != an["spec_sha"]:
+        return "the spec file changed since the run wrote it (its sha256 is not the anchored one)"
+    rf = spec.get("review_fix") or {}
+    if str(rf.get("test") or "").strip() != an.get("test") or [str(i).strip() for i in rf.get("ids") or [] if str(i).strip()] != an.get("ids"):
+        return "the spec's reviewer test or ids are not the anchored ones"
+    _RF_ANCHOR.clear()
+    _RF_ANCHOR.update(an)
+    return None
+
+
+def rf_abs_venv(cmd, venv):
+    """cmd with every `.venv/bin/` (`./`, `../` prefixes too) pointing at the fingerprinted venv by absolute path."""
+    if not cmd or not venv:
+        return cmd
+    return re.sub(r"(?<![\w.\-/])(?:\.\.?/)*\.venv/bin/", lambda m: shlex.quote(str(venv) + "/bin/"), str(cmd))
+
+
+def _seal_pytest_cfg(tree):
+    """The base tree's own pytest config file (the one pytest would pick), else /dev/null."""
+    t = Path(tree)
+    for name, marker in (("pytest.ini", None), ("pyproject.toml", "[tool.pytest"), ("tox.ini", "[pytest]"), ("setup.cfg", "[tool:pytest]")):
+        p = t / name
+        if p.is_file() and (marker is None or marker in p.read_text(errors="replace")):
+            return str(p)
+    return "/dev/null"
+
+
+def _seal_rel_ok(rel):
+    q = str(rel).replace("\\", "/")
+    return bool(q) and not q.startswith("/") and ".." not in q.split("/") and ".git" not in q.split("/") and "\0" not in q
+
+
+def _rf_blobs(an, oids, sink):
+    """Read each blob id in oids with `git cat-file --batch` through a fresh GIT_DIR whose only link to the repo is an alternates
+    file (so no repo config, attributes, hooks, filters or replace refs), check its bytes against its id, then sink(oid, bytes)."""
+    if _rf_exe(an["git"]["path"]) != an["git"]:
+        raise ValueError("the git executable changed since before the model ran")
+    fmt = an.get("fmt") or "sha1"
+    H = hashlib.sha256 if fmt == "sha256" else hashlib.sha1
+    tmp = tempfile.mkdtemp(prefix="rf-g-")
+    try:
+        gd = os.path.join(tmp, "g")
+        os.makedirs(os.path.join(gd, "objects", "info"))
+        os.makedirs(os.path.join(gd, "refs"))
+        Path(gd, "HEAD").write_text("ref: refs/heads/none\n")
+        Path(gd, "config").write_text("[core]\n\trepositoryformatversion = %d\n\tbare = true\n" % (1 if fmt == "sha256" else 0)
+                                      + ("[extensions]\n\tobjectformat = sha256\n" if fmt == "sha256" else ""))
+        Path(gd, "objects", "info", "alternates").write_text(an["objects"] + "\n")
+        p = subprocess.Popen([an["git"]["path"], "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, cwd=tmp, env={**_rf_git_env(tmp), "GIT_DIR": gd})
+        try:
+            for o in dict.fromkeys(oids):
+                p.stdin.write(o.encode() + b"\n")
+                p.stdin.flush()
+                head = p.stdout.readline().decode(errors="replace").split()
+                if len(head) != 3 or head[0] != o or head[1] != "blob":
+                    raise ValueError(f"blob {o} is not in the object store")
+                n = int(head[2])
+                data = p.stdout.read(n)
+                p.stdout.read(1)
+                if len(data) != n or H(b"blob %d\0" % n + data).hexdigest() != o:
+                    raise ValueError(f"blob {o} does not match its id")
+                sink(o, data)
+        finally:
+            p.kill()
+            p.wait()
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _rf_read_regular(root, rel, cap=SEAL_FILE_MAX):
+    """Bytes of root/rel when it is a regular file reached through no symlink (no part of the path), at most cap bytes; None when
+    it does not exist; ValueError otherwise."""
+    rroot = os.path.realpath(root)
+    cur = rroot
+    parts = str(rel).split("/")
+    for i, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{rel} is reached through a symlink")
+        if i < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{rel}: a parent is not a directory")
+    fd = os.open(cur, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{rel} is not a regular file")
+        if st.st_size > cap:
+            raise ValueError(f"{rel} is over {cap >> 20} MB")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(cap + 1)
+    finally:
+        os.close(fd)
+    if len(data) > cap:
+        raise ValueError(f"{rel} is over {cap >> 20} MB")
+    return data
+
+
+# ---- the static check of a review-fix diff ------------------------------------------------------------------------------------
+# An ALLOWLIST over the lines the fix changed (difflib against the base bytes; every line of a new file). Anything it cannot prove
+# allowed is refused:
+# - an import is of __future__, of the stdlib the base file already imported, of the project's own packages (relative imports
+#   too) or of a module the spec declares (review_fix.imports); never of _RF_HARD_DENY, a test module or `*`;
+# - a module is reached only through attributes the check resolves: a curated list (os, sys, io ...), a real public attribute of
+#   a pure stdlib module (re, json ...), a project module's binding found in its source (imports followed), a declared module's
+#   public attribute. A module is never used as a value or rebound, and nothing is stored on one;
+# - no dunder attribute but __init__/__name__/__qualname__/__doc__, no frame, code, process or file-write attribute;
+# - a name is bound in the file or a plain builtin; never getattr/setattr/delattr/vars/globals/locals/eval/exec/compile/open/
+#   __import__/breakpoint/...; hasattr only with a constant public name; type only as type(x);
+# - no dunder def but __init__/__repr__/__str__/__post_init__, no dunder store but __all__/__slots__/__version__ (literal
+#   strings), no class keyword (a metaclass), no module-level name pytest would collect or call (test*, setup*, pytest_* ...);
+# - no string naming the test runner, its report or a denied module or attribute (also when built with + or *).
+# Other files keep a text count (base vs new) of what names the runner or the interpreter's state.
+_RF_HARD_DENY = frozenset({
+    "builtins", "__builtin__", "importlib", "pkgutil", "pydoc", "traceback", "inspect", "ctypes", "gc", "types", "weakref", "atexit",
+    "threading", "multiprocessing", "concurrent", "signal", "subprocess", "posix", "nt", "pty", "fcntl", "mmap", "resource",
+    "faulthandler", "socket", "select", "selectors", "code", "codeop", "bdb", "pdb", "trace", "tracemalloc", "sysconfig", "site",
+    "runpy", "marshal", "pickle", "copyreg", "shelve", "dbm", "cffi", "_pytest", "pytest", "py", "pluggy", "unittest", "doctest",
+    "imp", "zipimport", "linecache", "dis", "opcode", "symtable", "shutil", "tempfile", "asyncio", "webbrowser", "sqlite3", "timeit",
+    "cProfile", "profile", "logging.config", "logging.handlers", "__main__", "junit_xml", "junitparser"})
+_RF_NEVER_NAMES = frozenset({
+    "getattr", "setattr", "delattr", "vars", "globals", "locals", "eval", "exec", "compile", "open", "__import__", "breakpoint",
+    "input", "exit", "quit", "help", "copyright", "credits", "license", "__build_class__", "SystemExit", "KeyboardInterrupt",
+    "BaseException", "GeneratorExit", "BaseExceptionGroup", "memoryview"})
+_RF_NEVER_ATTRS = frozenset({
+    "f_back", "f_locals", "f_globals", "f_builtins", "f_code", "f_trace", "f_lasti", "tb_frame", "tb_next", "tb_lasti", "gi_frame",
+    "gi_code", "gi_yieldfrom", "cr_frame", "cr_code", "cr_await", "ag_frame", "ag_code", "ag_await", "write_bytes", "write_text",
+    "fdopen", "open", "fileno", "mro", "touch", "mkdir", "symlink_to", "hardlink_to", "chmod", "lchmod", "rename", "unlink", "rmdir",
+    "link_to", "modules", "argv", "orig_argv", "settrace", "setprofile", "excepthook", "displayhook", "meta_path", "path_hooks",
+    "path_importer_cache", "system", "popen", "fork", "forkpty", "kill", "killpg", "_exit", "abort", "dup", "dup2", "pipe",
+    "posix_spawn", "posix_spawnp"})
+_RF_PROC_RE = re.compile(r"^(?:exec|spawn)(?:l|v)p?e?$")
+_RF_OK_DUNDER_ATTRS = frozenset({"__init__", "__name__", "__qualname__", "__doc__"})
+_RF_OK_DUNDER_DEFS = frozenset({"__init__", "__repr__", "__str__", "__post_init__"})
+_RF_OK_DUNDER_NAMES = frozenset({"__name__", "__file__", "__doc__"})
+_RF_OK_DUNDER_STORES = frozenset({"__all__", "__slots__", "__version__"})
+_RF_SAFE_BUILTINS = frozenset({
+    "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool", "bytearray", "bytes", "callable", "chr", "classmethod", "complex",
+    "dict", "divmod", "enumerate", "filter", "float", "format", "frozenset", "hasattr", "hash", "hex", "id", "int", "isinstance",
+    "issubclass", "iter", "len", "list", "map", "max", "min", "next", "object", "oct", "ord", "pow", "print", "property", "range",
+    "repr", "reversed", "round", "set", "slice", "sorted", "staticmethod", "str", "sum", "super", "tuple", "type", "zip",
+    "NotImplemented", "Ellipsis", "__debug__", "Exception", "ArithmeticError", "AssertionError", "AttributeError", "BlockingIOError",
+    "BrokenPipeError", "BufferError", "ChildProcessError", "ConnectionAbortedError", "ConnectionError", "ConnectionRefusedError",
+    "ConnectionResetError", "EOFError", "EnvironmentError", "ExceptionGroup", "FileExistsError", "FileNotFoundError",
+    "FloatingPointError", "IOError", "ImportError", "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "LookupError",
+    "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError", "NotImplementedError", "OSError", "OverflowError",
+    "PermissionError", "ProcessLookupError", "RecursionError", "ReferenceError", "RuntimeError", "StopAsyncIteration",
+    "StopIteration", "TimeoutError", "TypeError", "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+    "UnicodeTranslateError", "ValueError", "ZeroDivisionError", "Warning", "UserWarning", "DeprecationWarning",
+    "PendingDeprecationWarning", "RuntimeWarning", "FutureWarning", "SyntaxWarning", "ResourceWarning", "UnicodeWarning",
+    "BytesWarning", "ImportWarning", "EncodingWarning"})
+# the stdlib modules a fix reaches through a fixed list of attributes (a name on the list that is a module goes on as that module)
+_RF_CURATED = {
+    "os": frozenset({"path", "sep", "linesep", "pathsep", "curdir", "pardir", "extsep", "altsep", "devnull", "name", "environ",
+                     "getenv", "getcwd", "fspath", "fsencode", "fsdecode", "listdir", "scandir", "walk", "stat", "lstat", "PathLike",
+                     "cpu_count", "urandom", "strerror", "error", "SEEK_SET", "SEEK_CUR", "SEEK_END", "getpid", "stat_result",
+                     "DirEntry"}),
+    "os.path": frozenset({"abspath", "basename", "commonpath", "commonprefix", "dirname", "exists", "lexists", "expanduser",
+                          "expandvars", "getatime", "getctime", "getmtime", "getsize", "isabs", "isdir", "isfile", "islink", "ismount",
+                          "join", "normcase", "normpath", "realpath", "relpath", "samefile", "split", "splitdrive", "splitext",
+                          "splitroot", "sep", "isjunction"}),
+    "sys": frozenset({"maxsize", "maxunicode", "version_info", "version", "hexversion", "platform", "byteorder", "float_info",
+                      "int_info", "hash_info", "implementation", "getrecursionlimit", "getsizeof", "intern", "getdefaultencoding",
+                      "getfilesystemencoding", "float_repr_style"}),
+    "io": frozenset({"StringIO", "BytesIO", "UnsupportedOperation", "SEEK_SET", "SEEK_CUR", "SEEK_END", "DEFAULT_BUFFER_SIZE"}),
+    "string": frozenset({"ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits", "octdigits", "punctuation",
+                         "printable", "whitespace", "capwords", "Template"}),
+    "functools": frozenset({"reduce", "partial", "partialmethod", "lru_cache", "cache", "cached_property", "wraps", "update_wrapper",
+                            "total_ordering", "cmp_to_key", "singledispatch", "singledispatchmethod"}),
+    "logging": frozenset({"getLogger", "Logger", "LoggerAdapter", "NullHandler", "Formatter", "getLevelName", "debug", "info",
+                          "warning", "warn", "error", "exception", "critical", "fatal", "log", "DEBUG", "INFO", "WARNING", "WARN",
+                          "ERROR", "CRITICAL", "FATAL", "NOTSET"}),
+    "codecs": frozenset({"encode", "decode", "lookup", "getencoder", "getdecoder", "getincrementalencoder", "getincrementaldecoder",
+                         "BOM_UTF8", "BOM_UTF16", "BOM_UTF16_LE", "BOM_UTF16_BE", "BOM_UTF32", "BOM_UTF32_LE", "BOM_UTF32_BE"}),
+    "contextlib": frozenset({"contextmanager", "asynccontextmanager", "suppress", "nullcontext", "closing", "aclosing", "ExitStack",
+                             "AsyncExitStack", "AbstractContextManager", "AbstractAsyncContextManager", "ContextDecorator"}),
+    "time": frozenset({"time", "time_ns", "monotonic", "monotonic_ns", "perf_counter", "perf_counter_ns", "process_time", "sleep",
+                       "strftime", "strptime", "gmtime", "localtime", "mktime", "ctime", "asctime", "struct_time", "timezone",
+                       "altzone", "daylight", "tzname"}),
+    "pathlib": frozenset({"Path", "PurePath", "PurePosixPath", "PureWindowsPath", "PosixPath", "WindowsPath"}),
+    "typing": frozenset({"Any", "Optional", "Union", "List", "Dict", "Tuple", "Set", "FrozenSet", "Iterable", "Iterator", "Sequence",
+                         "MutableSequence", "Mapping", "MutableMapping", "MutableSet", "AbstractSet", "Callable", "TypeVar", "Generic",
+                         "Protocol", "NamedTuple", "TypedDict", "Literal", "Final", "ClassVar", "cast", "overload", "TYPE_CHECKING",
+                         "Type", "Generator", "AsyncGenerator", "AsyncIterator", "AsyncIterable", "Awaitable", "Coroutine",
+                         "Hashable", "Sized", "Collection", "Container", "Reversible", "NoReturn", "Never", "Self", "Annotated",
+                         "AnyStr", "IO", "TextIO", "BinaryIO", "DefaultDict", "Counter", "Deque", "OrderedDict", "ChainMap",
+                         "SupportsInt", "SupportsFloat", "SupportsIndex", "SupportsAbs", "SupportsRound", "runtime_checkable",
+                         "final", "NewType", "ParamSpec", "Concatenate", "TypeAlias", "TypeGuard", "TypeIs", "Unpack", "Required",
+                         "NotRequired", "ReadOnly", "override", "assert_never", "assert_type", "LiteralString", "Pattern", "Match",
+                         "KeysView", "ValuesView", "ItemsView", "ContextManager", "AsyncContextManager", "get_origin", "get_args"}),
+    "dataclasses": frozenset({"dataclass", "field", "fields", "asdict", "astuple", "replace", "is_dataclass", "FrozenInstanceError",
+                              "InitVar", "KW_ONLY", "MISSING", "Field"}),
+    "warnings": frozenset({"warn", "catch_warnings"}),
+}
+# stdlib modules without a way to the interpreter's state: any real public attribute (checked in this process) but the listed ones
+_RF_PURE = frozenset({
+    "re", "json", "math", "cmath", "decimal", "fractions", "numbers", "statistics", "random", "datetime", "calendar", "zoneinfo",
+    "collections", "collections.abc", "itertools", "heapq", "bisect", "array", "copy", "enum", "textwrap", "difflib", "unicodedata",
+    "base64", "binascii", "hashlib", "hmac", "secrets", "uuid", "struct", "zlib", "html", "urllib.parse", "ipaddress", "fnmatch",
+    "glob", "csv", "pprint", "reprlib", "keyword", "graphlib", "colorsys", "shlex", "tomllib", "errno", "stat", "abc", "operator"})
+_RF_PURE_DENY = {"operator": frozenset({"attrgetter", "methodcaller", "setitem", "delitem", "call"}), "abc": frozenset({"ABCMeta"}),
+                 "enum": frozenset({"EnumMeta", "EnumType"})}
+_RF_STD = frozenset(getattr(sys, "stdlib_module_names", ())) | frozenset(sys.builtin_module_names)
+_RF_COLLECTED = re.compile(r"^(?:[tT]est\w*|setup|teardown|(?:setup|teardown)_(?:module|function|method|class)|setUpModule"
+                           r"|tearDownModule|pytest_\w*|pytestmark|collect_ignore\w*)$")
+_RF_BAD_TEXT = re.compile(r"pytest|junit|testcase|testsuite|short test summary|\b\d+\s+(?:passed|failed|error|errors|skipped|xfailed|xpassed)\b"
+                          r"|\b(?:PASSED|FAILED|XPASS|XFAIL|SKIPPED)\b|={5,}|/proc\b|cmdline|rf-seal|RFSEAL|conftest|sitecustomize"
+                          r"|usercustomize|\.pth\b|PYTEST|__pycache__|\.pyc\b")
+_RF_BAD_STR = frozenset({
+    "getattr", "setattr", "delattr", "globals", "locals", "breakpoint", "__import__", "__build_class__", "builtins", "importlib",
+    "pkgutil", "pydoc", "traceback", "inspect", "ctypes", "weakref", "atexit", "threading", "_thread", "multiprocessing",
+    "subprocess", "faulthandler", "tracemalloc", "sysconfig", "marshal", "pickle", "copyreg", "pluggy", "unittest", "doctest",
+    "zipimport", "linecache", "runpy", "codeop", "_posixsubprocess", "_exit", "fdopen", "settrace", "setprofile", "orig_argv",
+    "meta_path", "path_hooks", "path_importer_cache", "excepthook", "displayhook", "f_back", "f_locals", "f_globals", "f_builtins",
+    "f_code", "tb_frame", "tb_next", "gi_frame", "cr_frame", "ag_frame", "gi_code", "resolve_name", "import_module",
+    "StackSummary", "walk_stack", "capture_locals", "_getframe"})
+_RF_BAD_RAW = re.compile(r"\b(?:sys\.(?:argv|orig_argv|modules|exit|_getframe|stdout|stderr|settrace)|os\._exit|builtins|atexit"
+                         r"|pytest|_pytest|junit|__import__|process\.exit|process\.argv|process\.stdout|process\.stderr)\b"
+                         r"|short test summary|\b\d+\s+(?:passed|failed)\b|\b(?:PASSED|FAILED)\b|/proc\b")
+_RF_NL = re.compile(r"\r\n|\r|\n")
+
+
+def _rf_testish_mod(name):
+    parts = [x for x in str(name or "").split(".") if x]
+    return any(x.lower() in _RV_TEST_DIRS or x == "conftest" or _RV_TEST_NAME.match(x + ".py") for x in parts)
+
+
+def _rf_raw_features(text):
+    import collections
+    return collections.Counter(f"text {m.group(0)[:20]!r}" for m in _RF_BAD_RAW.finditer(text))
+
+
+def _rf_dunder(n):
+    return len(n) > 4 and n.startswith("__") and n.endswith("__")
+
+
+def _rf_changed_lines(base_text, new_text):
+    """Sorted 1-based numbers of new_text's lines (python's own line breaks) the fix wrote: inserted or replaced ones and the two
+    next to a deletion; every line when there is no base."""
+    nl = _RF_NL.split(new_text)
+    if base_text is None:
+        return list(range(1, len(nl) + 1))
+    import difflib
+    got = set()
+    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, _RF_NL.split(base_text), nl, autojunk=False).get_opcodes():
+        if tag in ("replace", "insert"):
+            got.update(range(j1 + 1, j2 + 1))
+        elif tag == "delete":
+            got.update((j1, j1 + 1))
+    return sorted(x for x in got if 1 <= x <= len(nl))
+
+
+def _rf_hit(ch, node):
+    """node (with a position) has a line in the sorted changed lines ch."""
+    a = getattr(node, "lineno", None)
+    if a is None:
+        return False
+    a = min([a, *(d.lineno for d in getattr(node, "decorator_list", ()))])
+    b = getattr(node, "end_lineno", None) or a
+    import bisect
+    i = bisect.bisect_left(ch, a)
+    return i < len(ch) and ch[i] <= b
+
+
+def _rf_flat_body(body):
+    """The statements of a module body, through if/try/with/for/while/match blocks (not into defs or classes)."""
+    for st in body:
+        yield st
+        for f in ("body", "orelse", "finalbody"):
+            if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and isinstance(getattr(st, f, None), list):
+                yield from _rf_flat_body(getattr(st, f))
+        for h in getattr(st, "handlers", ()) or ():
+            yield from _rf_flat_body(h.body)
+        for c in getattr(st, "cases", ()) or ():
+            yield from _rf_flat_body(c.body)
+
+
+def _rf_store_names(t):
+    if isinstance(t, ast.Name):
+        return {t.id}
+    if isinstance(t, (ast.Tuple, ast.List)):
+        return set().union(*(_rf_store_names(e) for e in t.elts)) if t.elts else set()
+    if isinstance(t, ast.Starred):
+        return _rf_store_names(t.value)
+    return set()
+
+
+def _rf_chain(node):
+    """(root expression, [attribute names]) of an attribute chain a.b.c."""
+    attrs = []
+    while isinstance(node, ast.Attribute):
+        attrs.append(node.attr)
+        node = node.value
+    return node, attrs[::-1]
+
+
+def _rf_fold(n):
+    """The str a constant expression builds with + and * (or a str constant / an f-string of constants), else None."""
+    if isinstance(n, ast.Constant):
+        return n.value if isinstance(n.value, str) else None
+    if isinstance(n, ast.JoinedStr):
+        parts = [_rf_fold(v) if isinstance(v, ast.Constant) else None for v in n.values]
+        return "".join(parts) if parts and None not in parts else None
+    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+        a, b = _rf_fold(n.left), _rf_fold(n.right)
+        return a + b if a is not None and b is not None else None
+    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult):
+        for s, k in ((n.left, n.right), (n.right, n.left)):
+            v = _rf_fold(s)
+            if v is not None and isinstance(k, ast.Constant) and type(k.value) is int and 0 <= k.value <= 64:
+                return v * k.value
+    return None
+
+
+def _rf_bad_str(v):
+    m = _RF_BAD_TEXT.search(v)
+    if m:
+        return m.group(0)[:20]
+    if v in _RF_BAD_STR or re.split(r"[.:]", v)[0] in _RF_BAD_STR or (_rf_dunder(v) and v != "__main__"):
+        return v[:30]
+    return None
+
+
+class _RfCtx:
+    """What the check resolves names against: the seal tree (read before the fix is in it; the fix's own files from overlay), the
+    project's top-level packages, the declared modules and the stdlib the base file imported."""
+
+    def __init__(self, rel, tree=None, declared=(), base_std=(), overlay=None):
+        self.tree = os.path.realpath(tree) if tree else None
+        self.overlay = {str(k): v for k, v in (overlay or {}).items()}
+        self.declared = frozenset(str(d).strip() for d in declared or () if str(d).strip())
+        self.base_std = frozenset(base_std)
+        self.parsed = {}
+        self.roots = []
+        if self.tree:
+            for r in (self.tree, os.path.join(self.tree, "src"), os.path.dirname(os.path.join(self.tree, rel))):
+                if r not in self.roots and (os.path.isdir(r) or any(self._relof(os.path.join(r, "x")) and k.startswith(self._relof(r) + "/")
+                                                                    for k in self.overlay)):
+                    self.roots.append(r)
+        self.tops = self._tops()
+        self.pkg = self.package_of(os.path.join(self.tree, rel)) if self.tree else None
+
+    def _relof(self, p):
+        return os.path.relpath(p, self.tree) if self.tree and _rf_under(p, self.tree) else None
+
+    def exists(self, p):
+        rel = self._relof(p)
+        if rel is None:
+            return False
+        if rel in self.overlay:
+            return self.overlay[rel] is not None
+        return os.path.isfile(p) and _rf_under(os.path.realpath(p), self.tree)
+
+    def isdir_pkg(self, d):
+        rel = self._relof(d)
+        if rel is None:
+            return False
+        if any(k.startswith(rel + "/") and v is not None and k.endswith(".py") for k, v in self.overlay.items()):
+            return True
+        try:
+            return os.path.isdir(d) and any(n.endswith(".py") for n in os.listdir(d))
+        except OSError:
+            return False
+
+    def _tops(self):
+        tops = set()
+        for r in self.roots:
+            names = set()
+            try:
+                names.update(os.listdir(r))
+            except OSError:
+                pass
+            rr = self._relof(r)
+            for k, v in self.overlay.items():
+                if v is not None and (rr == "." or k.startswith(rr + "/")):
+                    names.add((k if rr == "." else k[len(rr) + 1:]).split("/")[0])
+            for n in names:
+                stem = n[:-3] if n.endswith(".py") else n
+                if not stem.isidentifier() or stem in _RF_STD or stem in _RF_HARD_DENY or _rf_testish_mod(stem):
+                    continue
+                if n.endswith(".py") or self.isdir_pkg(os.path.join(r, n)):
+                    tops.add(stem)
+        return frozenset(tops)
+
+    def package_of(self, p):
+        """The dotted package of the module file p (relative imports resolve against it)."""
+        best = None
+        for r in self.roots:
+            if _rf_under(p, r) and (best is None or len(r) > len(best)) and r != os.path.dirname(p) or best is None and _rf_under(p, r):
+                best = r
+        if best is None:
+            return None
+        parts = os.path.relpath(p, best).split(os.sep)
+        return ".".join(parts[:-1])
+
+    def modfile(self, dotted):
+        sub = dotted.replace(".", "/")
+        for r in self.roots:
+            for c in (os.path.join(r, sub + ".py"), os.path.join(r, sub, "__init__.py")):
+                if self.exists(c):
+                    return c
+        return None
+
+    def parse(self, f):
+        if f not in self.parsed:
+            rel = self._relof(f)
+            try:
+                data = self.overlay[rel] if rel in self.overlay else Path(f).read_bytes()
+                self.parsed[f] = ast.parse(data.decode("utf-8")) if data is not None else None
+            except (OSError, ValueError, SyntaxError, UnicodeDecodeError, MemoryError, RecursionError):
+                self.parsed[f] = None
+        return self.parsed[f]
+
+    def kind(self, dotted):
+        parts = dotted.split(".")
+        pre = [".".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        if any(p in _RF_HARD_DENY for p in pre) or (parts[0].startswith("_") and parts[0] in _RF_STD and parts[0] != "__future__"):
+            return "deny"
+        if _rf_testish_mod(dotted):
+            return "test"
+        if dotted in _RF_CURATED:
+            return "curated"
+        if dotted in _RF_PURE:
+            return "pure"
+        if parts[0] in self.tops:
+            return "project"
+        if any(p in self.declared for p in pre):
+            return "declared"
+        return "other"
+
+    def mod_state(self, dotted):
+        k = self.kind(dotted)
+        if k in ("deny", "test", "other"):
+            return ("no", f"{dotted} ({ {'deny': 'denied module', 'test': 'a test module'}.get(k, 'not an allowed module') })")
+        return ("mod", dotted)
+
+    def attr(self, dotted, name, depth=0):
+        """("mod", dotted) | ("val", None) | ("no", why) for attribute `name` of module `dotted`."""
+        sub = f"{dotted}.{name}"
+        if name == "*":
+            return ("no", f"from {dotted} import *")
+        if _rf_dunder(name) or name in _RF_NEVER_ATTRS or _RF_PROC_RE.match(name):
+            return ("no", sub)
+        k = self.kind(dotted)
+        if k == "curated":
+            if name not in _RF_CURATED[dotted]:
+                return ("no", f"{sub} (not on the allowed list)")
+            return ("mod", sub) if sub in _RF_CURATED or sub in _RF_PURE else ("val", None)
+        if name.startswith("_") and k != "project":
+            return ("no", f"{sub} (private)")
+        if k == "pure":
+            if name in _RF_PURE_DENY.get(dotted, ()):
+                return ("no", sub)
+            if sub in _RF_CURATED or sub in _RF_PURE:
+                return ("mod", sub)
+            try:
+                import importlib
+                v = getattr(importlib.import_module(dotted), name)
+            except Exception:  # noqa: BLE001
+                return ("no", f"{sub} (no such attribute)")
+            if isinstance(v, type(os)):
+                n = getattr(v, "__name__", "")
+                return ("mod", n) if n in _RF_CURATED or n in _RF_PURE else ("no", f"{sub} (the module {n})")
+            return ("val", None)
+        if k == "project":
+            return self.proj_attr(dotted, name, depth)
+        if k == "declared":
+            return ("val", None)
+        return self.mod_state(dotted) if k != "curated" else ("no", sub)
+
+    def proj_attr(self, dotted, name, depth):
+        sub = f"{dotted}.{name}"
+        if depth > 8:
+            return ("no", f"{sub} (import chain too deep)")
+        if _rf_testish_mod(sub):
+            return ("no", f"{sub} (a test module)")
+        if self.modfile(sub) or any(self.isdir_pkg(os.path.join(r, *sub.split("."))) for r in self.roots):
+            return ("mod", sub)
+        f = self.modfile(dotted)
+        tr = self.parse(f) if f else None
+        if tr is None:
+            return ("no", f"{sub} (not found in the project's source)")
+        return self.binding(f, tr.body, name, depth + 1, sub)
+
+    def from_mod(self, f, st):
+        if not st.level:
+            return st.module or None
+        return _rf_rel_mod(self.package_of(f), st.level, st.module)
+
+    def binding(self, f, body, name, depth, label):
+        """The state of module-level name `name` in the module file f (its body parsed)."""
+        found, star = [], False
+        for st in _rf_flat_body(body):
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and st.name == name:
+                found.append(("val", None))
+            elif isinstance(st, ast.Import):
+                for al in st.names:
+                    if (al.asname or al.name.split(".")[0]) == name:
+                        found.append(self.mod_state(al.name if al.asname else al.name.split(".")[0]))
+            elif isinstance(st, ast.ImportFrom):
+                for al in st.names:
+                    if al.name == "*":
+                        star = True
+                    elif (al.asname or al.name) == name:
+                        m = self.from_mod(f, st)
+                        found.append(("no", f"{label} (a relative import out of the project)") if not m else
+                                     ("val", None) if m == "__future__" else self.attr(m, al.name, depth + 1))
+            elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or type(st).__name__ == "TypeAlias":
+                tg = st.targets if isinstance(st, ast.Assign) else [st.name if type(st).__name__ == "TypeAlias" else st.target]
+                if any(name in _rf_store_names(t) for t in tg):
+                    v = getattr(st, "value", None)
+                    found.append(self.expr_state(f, body, v, depth + 1) if v is not None else ("val", None))
+            elif isinstance(st, (ast.For, ast.AsyncFor)) and name in _rf_store_names(st.target):
+                found.append(("val", None))
+            elif isinstance(st, (ast.With, ast.AsyncWith)) and any(it.optional_vars is not None and name in _rf_store_names(it.optional_vars)
+                                                                   for it in st.items):
+                found.append(("val", None))
+        if not found:
+            return ("no", f"{label} ({'a star import' if star else 'not found'} in the project's source)")
+        bad = [s for s in found if s[0] == "no"]
+        if bad:
+            return bad[0]
+        mods = {s[1] for s in found if s[0] == "mod"}
+        if mods and (len(mods) > 1 or any(s[0] == "val" for s in found)):
+            return ("no", f"{label} (bound to a module and to something else)")
+        return ("mod", mods.pop()) if mods else ("val", None)
+
+    def expr_state(self, f, body, v, depth):
+        """The state of an expression assigned at module level in f: a name or attribute chain is followed; anything else is a
+        value unless it names a refused builtin, a dunder or a refused module binding."""
+        if depth > 8:
+            return ("no", "assignment chain too deep")
+        root, attrs = _rf_chain(v)
+        if isinstance(root, ast.Name) and (attrs or v is root):
+            if root.id in _RF_NEVER_NAMES or root.id == "type" or (_rf_dunder(root.id) and root.id not in _RF_OK_DUNDER_NAMES):
+                return ("no", f"{root.id} (in the project's source)")
+            st = self.binding(f, body, root.id, depth + 1, root.id)
+            if st[0] == "no" and "not found" in st[1]:
+                st = ("val", None)  # a builtin or a name the module gets at run time: a plain value
+            for a in attrs:
+                if st[0] == "no":
+                    break
+                if st[0] == "mod":
+                    st = self.attr(st[1], a, depth + 1)
+                elif (_rf_dunder(a) and a not in _RF_OK_DUNDER_ATTRS) or a in _RF_NEVER_ATTRS or _RF_PROC_RE.match(a):
+                    st = ("no", f".{a} (in the project's source)")
+            return st
+        for n in ast.walk(v):
+            if isinstance(n, ast.Name) and (n.id in _RF_NEVER_NAMES or (_rf_dunder(n.id) and n.id not in _RF_OK_DUNDER_NAMES)):
+                return ("no", f"{n.id} (in the project's source)")
+            if isinstance(n, ast.Attribute) and ((_rf_dunder(n.attr) and n.attr not in _RF_OK_DUNDER_ATTRS) or n.attr in _RF_NEVER_ATTRS):
+                return ("no", f".{n.attr} (in the project's source)")
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                st = self.binding(f, body, n.id, depth + 1, n.id)
+                if st[0] == "no" and "not found" not in st[1]:
+                    return st
+        return ("val", None)
+
+
+def _rf_rel_mod(pkg, level, module):
+    """The absolute module of `from <level dots><module> import`, from the importing file's package; None out of the project."""
+    if pkg is None:
+        return None
+    parts = [x for x in pkg.split(".") if x]
+    up = level - 1
+    if up > len(parts):
+        return None
+    parts = parts[:len(parts) - up]
+    full = ".".join(parts + ([module] if module else []))
+    return full or None
+
+
+def _rf_import_ok(ctx, dotted):
+    """None when a changed line may import `dotted` (absolute), else why not."""
+    if dotted == "__future__":
+        return None
+    k = ctx.kind(dotted)
+    if k == "deny":
+        return f"import {dotted} (denied)"
+    if k == "test":
+        return f"import {dotted} (a test module)"
+    if k in ("project", "declared"):
+        return None
+    top = dotted.split(".")[0]
+    if top in _RF_STD:
+        known = top in ctx.base_std or top in ctx.declared or dotted in ctx.declared
+        return None if known else f"import {dotted} (a stdlib module the base file does not import; declare it in review_fix.imports)"
+    return f"import {dotted} (not a project, stdlib or declared module)"
+
+
+def _rf_py_problems(nt, bt, ctx):
+    """[reason] the allowlist refuses on the changed lines of the Python text nt (base text bt or None)."""
+    try:
+        tr = ast.parse(nt)
+    except (SyntaxError, ValueError, MemoryError, RecursionError) as e:
+        return [f"does not parse ({type(e).__name__})"]
+    ch = _rf_changed_lines(bt, nt)
+    if not ch:
+        return []
+    parent = {}
+    for n in ast.walk(tr):
+        for c in ast.iter_child_nodes(n):
+            parent[c] = n
+    bound = set()
+    for n in ast.walk(tr):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            bound.add(n.id)
+        elif isinstance(n, ast.arg):
+            bound.add(n.arg)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(n.name)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            bound.add(n.name)
+        elif isinstance(n, ast.alias):
+            bound.add(n.asname or n.name.split(".")[0])
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            bound.update(n.names)
+        elif type(n).__name__ in ("MatchAs", "MatchStar", "TypeVar", "ParamSpec", "TypeVarTuple") and getattr(n, "name", None):
+            bound.add(n.name)
+        elif type(n).__name__ == "MatchMapping" and getattr(n, "rest", None):
+            bound.add(n.rest)
+    # names bound to a module or to something refused (imports anywhere in the file, and plain aliases of those)
+    states = {}
+    for n in ast.walk(tr):
+        if isinstance(n, ast.Import):
+            for al in n.names:
+                nm = al.asname or al.name.split(".")[0]
+                states.setdefault(nm, []).append(ctx.mod_state(al.name if al.asname else al.name.split(".")[0]))
+        elif isinstance(n, ast.ImportFrom):
+            m = n.module if not n.level else _rf_rel_mod(ctx.pkg, n.level, n.module)
+            for al in n.names:
+                if al.name == "*" or m == "__future__":
+                    continue
+                st = ("no", "a relative import out of the project") if not m else ctx.attr(m, al.name)
+                states.setdefault(al.asname or al.name, []).append(st)
+    for _ in range(4):
+        for n in ast.walk(tr):
+            tg, v = ((n.targets, n.value) if isinstance(n, ast.Assign) else ([n.target], n.value)
+                     if isinstance(n, (ast.AnnAssign, ast.NamedExpr)) and n.value is not None else ((), None))
+            if v is None:
+                continue
+            root, attrs = _rf_chain(v)
+            if not isinstance(root, ast.Name):
+                continue
+            src = _rf_name_state(states, root.id)
+            if root.id in _RF_NEVER_NAMES or root.id == "type":
+                src = ("no", f"an alias of {root.id}")
+            if src is None:
+                continue
+            for a in attrs:
+                if src[0] == "mod":
+                    src = ctx.attr(src[1], a)
+                elif src[0] == "val":
+                    break
+            if src[0] == "val":
+                continue
+            for t in tg:
+                for nm in _rf_store_names(t):
+                    if src not in states.setdefault(nm, []):
+                        states[nm].append(src)
+    probs = []
+
+    def no(why):
+        probs.append(why)
+
+    docs = {id(n.value) for n in ast.walk(tr) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    for n in ast.walk(tr):
+        if not _rf_hit(ch, n):
+            continue
+        p = parent.get(n)
+        if isinstance(n, ast.Import):
+            for al in n.names:
+                why = _rf_import_ok(ctx, al.name)
+                if why:
+                    no(why)
+        elif isinstance(n, ast.ImportFrom):
+            m = n.module if not n.level else _rf_rel_mod(ctx.pkg, n.level, n.module)
+            if not m:
+                no(f"from {'.' * n.level}{n.module or ''} import (out of the project)")
+                continue
+            why = None if n.level else _rf_import_ok(ctx, m)
+            if why:
+                no(why)
+                continue
+            if m == "__future__":
+                continue
+            for al in n.names:
+                st = ctx.attr(m, al.name)
+                if st[0] == "no":
+                    no(f"from {m} import {al.name}: {st[1]}")
+                elif _rf_testish_mod(al.name):
+                    no(f"from {m} import {al.name} (a test module)")
+        elif isinstance(n, ast.Name):
+            st = _rf_name_state(states, n.id)
+            if isinstance(n.ctx, ast.Load):
+                if n.id in _RF_NEVER_NAMES:
+                    no(n.id)
+                elif _rf_dunder(n.id) and n.id not in _RF_OK_DUNDER_NAMES:
+                    no(n.id)
+                elif st is not None and st[0] == "no":
+                    no(f"{n.id}: {st[1]}")
+                elif st is not None and st[0] == "mod" and not (isinstance(p, ast.Attribute) and p.value is n):
+                    no(f"{n.id} (a module used as a value)")
+                elif n.id == "type" and not (isinstance(p, ast.Call) and p.func is n and len(p.args) == 1 and not p.keywords
+                                             and not isinstance(p.args[0], ast.Starred)):
+                    no("type (only as type(x))")
+                elif n.id == "hasattr" and not (isinstance(p, ast.Call) and p.func is n and len(p.args) == 2 and not p.keywords
+                                                and isinstance(p.args[1], ast.Constant) and isinstance(p.args[1].value, str)
+                                                and not p.args[1].value.startswith("_") and p.args[1].value not in _RF_NEVER_ATTRS):
+                    no("hasattr (only with a constant public name)")
+                elif n.id not in bound and n.id not in _RF_SAFE_BUILTINS and n.id not in _RF_OK_DUNDER_NAMES:
+                    no(f"{n.id} (not bound in the file, not an allowed builtin)")
+            else:
+                if st is not None and st[0] != "val":
+                    no(f"{n.id} (rebinds a module or refused name)")
+                if _rf_dunder(n.id) and not (n.id in _RF_OK_DUNDER_STORES and isinstance(p, ast.Assign) and _rf_lit_strs(p.value)):
+                    no(f"{n.id} = ... (a dunder store)")
+        elif isinstance(n, ast.Attribute):
+            if (_rf_dunder(n.attr) and n.attr not in _RF_OK_DUNDER_ATTRS) or n.attr in _RF_NEVER_ATTRS or _RF_PROC_RE.match(n.attr):
+                no(f".{n.attr}")
+                continue
+            root, attrs = _rf_chain(n)
+            rs = _rf_name_state(states, root.id) if isinstance(root, ast.Name) else None
+            if rs is not None and rs[0] == "mod":
+                if not isinstance(n.ctx, ast.Load):
+                    no(f"{root.id}.{'.'.join(attrs)} = ... (a store on a module)")
+                    continue
+                if isinstance(p, ast.Attribute) and p.value is n:
+                    continue  # the outermost attribute of the chain resolves it
+                st = rs
+                for a in attrs:
+                    if st[0] != "mod":
+                        break
+                    st = ctx.attr(st[1], a)
+                if st[0] == "no":
+                    no(st[1])
+                elif st[0] == "mod":
+                    no(f"{st[1]} (a module used as a value)")
+        elif isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load):
+            root = n.value
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            rs = _rf_name_state(states, root.id) if isinstance(root, ast.Name) else None
+            if rs is not None and rs[0] == "mod":
+                no(f"{root.id}[...] = ... (a store on a module)")
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _rf_dunder(n.name) and n.name not in _RF_OK_DUNDER_DEFS:
+                no(f"def {n.name}")
+        elif isinstance(n, ast.ClassDef):
+            if n.keywords:
+                no(f"class {n.name}({', '.join(k.arg or '**' for k in n.keywords)}=...) (a class keyword)")
+        elif type(n).__name__ == "MatchClass":
+            for a in n.kwd_attrs:
+                if _rf_dunder(a) or a in _RF_NEVER_ATTRS:
+                    no(f"case ...({a}=...)")
+        if isinstance(n, (ast.Constant, ast.BinOp, ast.JoinedStr)) and id(n) not in docs:
+            if isinstance(n, ast.Constant) and isinstance(n.value, bytes):
+                m = _RF_BAD_TEXT.search(n.value.decode("latin-1"))
+                if m:
+                    no(f"text {m.group(0)[:20]!r}")
+            else:
+                v = _rf_fold(n)
+                bad = _rf_bad_str(v) if v is not None else None
+                if bad:
+                    no(f"text {bad!r}")
+    for st in _rf_flat_body(tr.body):  # module-level names pytest collects or calls
+        if not _rf_hit(ch, st):
+            continue
+        names = set()
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(st.name)
+        elif isinstance(st, ast.Assign):
+            names = set().union(*(_rf_store_names(t) for t in st.targets))
+        elif isinstance(st, (ast.AnnAssign, ast.AugAssign)):
+            names = _rf_store_names(st.target)
+        elif isinstance(st, (ast.Import, ast.ImportFrom)):
+            names = {al.asname or al.name.split(".")[0] for al in st.names}
+        for nm in sorted(names):
+            if _RF_COLLECTED.match(nm):
+                no(f"{nm} (a module-level name pytest collects or calls)")
+    return list(dict.fromkeys(probs))
+
+
+def _rf_name_state(states, name):
+    got = states.get(name)
+    if not got:
+        return None
+    bad = [s for s in got if s[0] == "no"]
+    if bad:
+        return bad[0]
+    mods = [s for s in got if s[0] == "mod"]
+    return mods[0] if mods else ("val", None)
+
+
+def _rf_lit_strs(v):
+    """v is a str constant, or a tuple/list of them, none of them dunder-shaped."""
+    vals = [v] if isinstance(v, ast.Constant) else list(v.elts) if isinstance(v, (ast.Tuple, ast.List)) else [None]
+    return all(isinstance(x, ast.Constant) and isinstance(x.value, str) and not _rf_dunder(x.value) for x in vals)
+
+
+def review_static_problems(rel, base, new, tree=None, declared=(), overlay=None):
+    """[reason] for one allowed file of a review-fix fix (see the block above). base/new: bytes or None (absent). tree: the seal
+    tree the project's modules resolve in (None: no project module resolves); declared: review_fix.imports; overlay: {rel: bytes or
+    None} of the fix's files not yet written to the tree."""
+    if new is None:
+        return []
+    try:
+        nt = new.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"{rel}: not UTF-8 text"]
+    try:
+        bt = base.decode("utf-8") if base is not None else None
+    except UnicodeDecodeError:
+        bt = None
+    if rel.endswith((".py", ".pyw", ".pyi")):
+        std = set()
+        try:
+            for n in ast.walk(ast.parse(bt)) if bt else ():
+                if isinstance(n, ast.Import):
+                    std.update(al.name.split(".")[0] for al in n.names)
+                elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+                    std.add(n.module.split(".")[0])
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
+            pass
+        ctx = _RfCtx(rel, tree, declared, {s for s in std if s in _RF_STD}, overlay)
+        probs = _rf_py_problems(nt, bt, ctx)
+        return [f"{rel}: not allowed: {'; '.join(probs[:6])}"] if probs else []
+    nc, bc = _rf_raw_features(nt), _rf_raw_features(bt or "")
+    grew = sorted(k for k in nc if nc[k] > bc.get(k, 0))
+    return [f"{rel}: the fix adds {', '.join(grew[:6])} (a fix may not reach the test runner, its report or the interpreter's state)"] if grew else []
+
+
+# ---- the reviewer's test, the seal frame and the verdict -----------------------------------------------------------------------
+_RF_ASSERT_CMP = frozenset({"assertEqual", "assertEquals", "assertNotEqual", "assertNotEquals", "assertIn", "assertNotIn", "assertLess",
+                            "assertLessEqual", "assertGreater", "assertGreaterEqual"})
+
+
+def _rf_literal(n):
+    """n is a literal: a constant, a signed number or a tuple/list/set/dict display of literals."""
+    if isinstance(n, ast.Constant):
+        return True
+    if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)) and isinstance(n.operand, ast.Constant):
+        return type(n.operand.value) in (int, float, complex)
+    if isinstance(n, (ast.Tuple, ast.List, ast.Set)):
+        return all(_rf_literal(e) for e in n.elts)
+    if isinstance(n, ast.Dict):
+        return all(k is not None and _rf_literal(k) for k in n.keys) and all(_rf_literal(v) for v in n.values)
+    return False
+
+
+def _rf_exact_transform(tb):
+    """The reviewer's test bytes with each non-literal operand of a comparison against a literal (in an assert, an assertTrue/False
+    argument or the first two arguments of assertEqual and its kind) wrapped in __rf_exact__(...), which the seal's boot defines: it
+    fails the test when the value's type (or an element's, in a plain list/tuple/set/dict) takes a comparison, truth or length from
+    code on a line the fix changed. Returned unchanged when the bytes are not UTF-8, hold a lone CR or the result does not parse."""
+    try:
+        text = tb.decode("utf-8")
+        if "\r" in text.replace("\r\n", ""):
+            return tb
+        tr = ast.parse(text)
+    except (UnicodeDecodeError, SyntaxError, ValueError, MemoryError, RecursionError):
+        return tb
+    starts = [0] + [i + 1 for i, c in enumerate(tb) if c == 0x0A]
+    wrap = {}
+
+    def add(n):
+        if not _rf_literal(n) and not isinstance(n, ast.Starred) and getattr(n, "end_lineno", None):
+            wrap[id(n)] = n
+
+    def cmp(c):
+        if isinstance(c, ast.Compare) and not all(isinstance(o, (ast.Is, ast.IsNot)) for o in c.ops):
+            ops = [c.left, *c.comparators]
+            if any(_rf_literal(o) for o in ops):
+                for o in ops:
+                    add(o)
+
+    for n in ast.walk(tr):
+        if isinstance(n, ast.Assert):
+            for m in ast.walk(n.test):
+                cmp(m)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            if n.func.attr in ("assertTrue", "assertFalse"):
+                for a in n.args:
+                    for m in ast.walk(a):
+                        cmp(m)
+            elif n.func.attr in _RF_ASSERT_CMP and len(n.args) >= 2 and any(_rf_literal(a) for a in n.args[:2]):
+                for a in n.args[:2]:
+                    add(a)
+    if not wrap:
+        return tb
+    edits = []
+    for n in wrap.values():
+        a = starts[n.lineno - 1] + n.col_offset
+        b = starts[n.end_lineno - 1] + n.end_col_offset
+        edits.append(((a, 1, -b), b"__rf_exact__("))
+        edits.append(((b, 0, -a), b")"))
+    out, at = [], 0
+    for (pos, _k, _o), ins in sorted(edits, key=lambda e: e[0]):
+        out += [tb[at:pos], ins]
+        at = pos
+    out.append(tb[at:])
+    res = b"".join(out)
+    try:
+        ast.parse(res.decode("utf-8"))
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return tb
+    return res
+
+
+def _rf_line_ranges(lines):
+    """[[a, b], ...] of the sorted line numbers, merged into runs."""
+    out = []
+    for x in lines:
+        if out and x == out[-1][1] + 1:
+            out[-1][1] = x
+        else:
+            out.append([x, x])
+    return out
+
+
+def seal_read_frame(blob):
+    """(rc, payload, None) when blob (all the boot sent down its pipe) is exactly one frame "RFSEAL1 <rc> <n>\\n" + n bytes +
+    "\\nRFSEAL1-END\\n", else (None, b"", why)."""
+    m = re.match(rb"RFSEAL1 (-?\d{1,9}) (\d{1,10})\n", blob)
+    if not m:
+        return None, b"", "no seal frame"
+    rc, n = int(m.group(1)), int(m.group(2))
+    body = blob[m.end():]
+    if len(body) != n + len(_RF_FRAME_END) or not body.endswith(_RF_FRAME_END):
+        return None, b"", "a malformed seal frame"
+    payload = body[:n]
+    if _RF_FRAME in payload:
+        return None, b"", "a seal frame inside the frame"
+    return rc, payload, None
+
+
+def _rf_case_key(nodeid):
+    """(classname, name) of pytest's xunit1 junit case for a node id (pytest's mangle_test_address)."""
+    path, br, params = str(nodeid).partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += br + params
+    return ".".join(names[:-1]), names[-1]
+
+
+def seal_verdict(rc, xml, tf, ids, frozen=None):
+    """(ok, detail) from the seal run's exit code and its junit report (xunit1). rc must be 0; the report must be one testsuite whose
+    tests count is its number of cases, with no failure, error or skip; with frozen (the node ids a clean collect run found before
+    the fix was in the tree) its cases are exactly those ids, else none is beyond the reviewer's ids; every reviewer id needs at
+    least one case (classname = the test's dotted path plus its class, name = the function and its parameters) with no failure,
+    error or skipped child. Never reads stdout."""
+    if rc != 0:
+        return False, f"the seal run exited {rc}"
+    if not xml:
+        return False, "the seal run wrote no junit report"
+    raw = xml if isinstance(xml, bytes) else str(xml).encode("utf-8", "replace")
+    if len(raw) > SEAL_JUNIT_MAX:
+        return False, "the seal's junit report is too large"
+    if raw.count(b"<?xml") > 1:
+        return False, "the seal's junit report holds more than one document"
+    import collections
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        return False, f"the seal's junit report does not parse: {e}"
+    suites = [s for s in root.iter("testsuite")]
+    if len(suites) != 1:
+        return False, f"the seal's junit report holds {len(suites)} test suites"
+    cases = [(tc.get("classname") or "", tc.get("name") or "", {ch.tag for ch in tc}) for tc in root.iter("testcase")]
+    s = suites[0]
+    try:
+        counts = {k: int(s.get(k, "-1")) for k in ("tests", "failures", "errors", "skipped")}
+    except ValueError:
+        return False, "the seal's junit report has a bad count"
+    if counts["tests"] != len(cases) or counts["failures"] or counts["errors"] or counts["skipped"]:
+        return False, "the seal's junit counts do not match its cases: " + ", ".join(f"{k}={v}" for k, v in counts.items()) + f" for {len(cases)} case(s)"
+    mod = re.sub(r"\.py$", "", tf).replace("/", ".")
+    if frozen is not None and collections.Counter(_rf_case_key(i) for i in frozen) != collections.Counter((c, n) for c, n, _k in cases):
+        return False, f"the seal's junit cases are not the {len(frozen)} test(s) collected before the fix was in the tree"
+    bad = []
+    wants = []
+    for i in ids:
+        rest = i.split("::", 1)[1] if "::" in i else i
+        parts = rest.split("::")
+        want_cls, want = ".".join([mod, *parts[:-1]]), parts[-1]
+        wants.append((want_cls, want))
+        got = [kids for cls, name, kids in cases if cls == want_cls and (name == want or ("[" not in want and name.startswith(want + "[")))]
+        if not got:
+            bad.append(f"{i}: not in the report")
+        elif any(k & {"failure", "error", "skipped"} for k in got):
+            bad.append(f"{i}: " + ",".join(sorted(set().union(*got) & {"failure", "error", "skipped"})))
+    if frozen is None:
+        extra = [f"{c}::{n}" for c, n, _k in cases
+                 if not any(c == wc and (n == w or ("[" not in w and n.startswith(w + "["))) for wc, w in wants)]
+        if extra:
+            bad.append("cases beyond the reviewer's ids: " + ", ".join(extra[:3]))
+    return (not bad), (f"{len(ids)} id(s) passed (junit)" if not bad else "not passed in the junit report: " + "; ".join(bad[:6]))
+
+
+def _rf_check_pys(an):
+    """[reason] the anchored interpreter, its venv or a writable dir on its path changed since before the model ran."""
+    bad = []
+    info = (an.get("pys") or {}).get(an.get("py") or "")
+    if not info:
+        return ["no anchored python for the seal"]
+    if an.get("venv"):
+        try:
+            ch = venv_changed(an["venv"], an.get("venv_fp") or {})
+        except Exception as e:  # noqa: BLE001
+            ch = [f"unreadable ({type(e).__name__})"]
+        if ch:
+            bad.append("the project's venv changed since before the model ran (" + ", ".join(ch[:6]) + ")")
+    if _rf_exe(info["argv0"]) != {"path": info["path"], "sha": info["sha"]}:
+        bad.append(f"the seal's python {info['argv0']} is not the one anchored before the model ran")
+    for d, fp in (info.get("fps") or {}).items():
+        try:
+            ch = venv_changed(d, fp)
+        except Exception as e:  # noqa: BLE001
+            ch = [f"unreadable ({type(e).__name__})"]
+        if ch:
+            bad.append(f"{d} (on the seal python's path) changed since before the model ran")
+    for q, h in (info.get("libs") or {}).items():
+        try:
+            same = _sha256_file(q) == h
+        except OSError:
+            same = False
+        if not same:
+            bad.append(f"{q} changed since before the model ran")
+    return bad
+
+
+_RF_SNAP_EXT = (".py", ".pyc", ".pth", ".so", ".ini", ".cfg", ".toml")
+
+
+def _rf_tree_snap(tree):
+    """{rel: sha256, or "l" for a symlink} of the seal tree's files that can run or configure pytest. The seal compares it with the
+    files it wrote itself, before and after its run: any other one was written from outside the seal (a process the model left
+    running, when the model could not be confined)."""
+    snap = {}
+    for dp, dns, fns in os.walk(tree, followlinks=False):
+        for n in fns:
+            if n.endswith(_RF_SNAP_EXT):
+                p = os.path.join(dp, n)
+                try:
+                    snap[os.path.relpath(p, tree)] = "l" if os.path.islink(p) else _sha256_file(p)
+                except OSError:
+                    snap[os.path.relpath(p, tree)] = "?"
+    return snap
+
+
+_RF_LIB_EXT = (".so", ".pyd", ".pyc", ".pyo", ".pth", ".dylib", ".dll")
+
+
+def _rf_shadow_problems(tree, tf, got, sites):
+    """[reason] a fix file would load as something else than a module the check read: a compiled module, a .pth or a library, or a
+    NEW top-level module or package (where python looks first: the tree, tree/src, the test's import root) named like a stdlib,
+    site-packages or denied module, or conftest."""
+    roots = [tree, os.path.join(tree, "src")]
+    d = os.path.dirname(os.path.join(tree, tf))
+    while _rf_under(d, tree) and d != tree and os.path.exists(os.path.join(d, "__init__.py")):
+        d = os.path.dirname(d)
+    if d not in roots:
+        roots.append(d)
+    tops = set()
+    for s in sites:
+        try:
+            tops.update(n[:-3] if n.endswith(".py") else n for n in os.listdir(s))
+        except OSError:
+            pass
+    probs = []
+    for rel, data in got.items():
+        if data is None:
+            continue
+        if rel.lower().endswith(_RF_LIB_EXT):
+            probs.append(f"{rel}: a compiled module, .pth or library file")
+            continue
+        p = os.path.join(tree, rel)
+        for r in roots:
+            if not _rf_under(p, r) or p == r:
+                continue
+            top = os.path.relpath(p, r).split(os.sep)[0]
+            stem = top[:-3] if top.endswith(".py") else top
+            if os.path.lexists(os.path.join(r, top)):
+                continue
+            if stem in _RF_STD or stem in tops or stem in _RF_HARD_DENY or stem == "conftest" or stem.split(".")[0] in _RF_HARD_DENY:
+                probs.append(f"{rel}: a new module {stem!r} would shadow an installed one")
+                break
+    return probs
+
+
+def seal_run(spec, cwd):
+    """(ok, detail) of the sealed verdict (see the block comment above). Any problem, including one in the seal itself, is a FAIL.
+    From the spec it takes nothing: tree, test, ids, interpreter, env and allowed files all come from the anchor."""
+    an = _RF_ANCHOR
+    if not an.get("tree") or not an.get("py") or not an.get("spec_sha"):
+        return False, "no trust anchor taken before the model ran: the verdict cannot be sealed"
+    if spec.get("remote"):
+        return False, "a remote run cannot be sealed on the trusted side"
+    sp = an.get("spec_path")
+    try:
+        if not sp or _sha256_file(sp) != an["spec_sha"]:
+            return False, "the job's spec file changed since it was anchored"
+    except OSError:
+        return False, "the job's spec file is gone"
+    tf, ids = an["test"], an["ids"]
+    rf = spec.get("review_fix") or {}
+    if str(rf.get("test") or "").strip() != tf or [str(i).strip() for i in rf.get("ids") or [] if str(i).strip()] != ids:
+        return False, "the run's reviewer test or ids are not the anchored ones"
+    tb = base64.b64decode(an["test_b64"])
+    if not (_seal_rel_ok(tf) and hashlib.sha256(tb).hexdigest() == an["test_sha"]):
+        return False, "the anchored test bytes do not match their sha"
+    bad = _rf_check_pys(an)
+    if bad:
+        return False, "; ".join(bad)[:300]
+    info = an["pys"][an["py"]]
+    root = tempfile.mkdtemp(prefix="rf-seal-")
+    try:
+        if _rf_under(root, Path(cwd).parent):
+            return False, "the seal directory would sit inside the run directory"
+        tree, home, tmpd, jdir = (os.path.join(root, d) for d in ("tree", "home", "tmp", "j" + os.urandom(6).hex()))
+        for d in (tree, home, tmpd, jdir):
+            os.makedirs(d)
+        modes = {}
+        by_oid = {}
+        for mode, oid, rel in an["tree"]:
+            if not _seal_rel_ok(rel):
+                continue
+            by_oid.setdefault(oid, []).append(rel)
+            modes[rel] = mode
+        base_bytes, wrote = {}, {}  # wrote: {rel: sha256 or "l"} of every file the seal itself put in the tree
+        allowed = list(dict.fromkeys(an.get("allowed") or []))
+        drop = set(an.get("drop") or [])
+
+        def sink(oid, data):
+            for rel in by_oid[oid]:
+                dst = Path(tree, rel)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if rel in allowed:
+                    base_bytes[rel] = data
+                if modes[rel] == "120000":  # a symlink only when it stays inside the tree
+                    tgt = os.fsdecode(data)
+                    if not os.path.isabs(tgt) and _rf_under(os.path.join(os.path.dirname(os.path.join(tree, rel)), tgt), tree):
+                        os.symlink(tgt, dst)
+                        wrote[rel] = "l"
+                    continue
+                dst.write_bytes(data)
+                wrote[rel] = hashlib.sha256(data).hexdigest()
+                os.chmod(dst, 0o755 if modes[rel] == "100755" else 0o644)
+
+        try:
+            _rf_blobs(an, list(by_oid), sink)
+        except (OSError, ValueError) as e:
+            return False, f"the base tree cannot be read from the anchor: {e}"
+        for rel, b64 in an["base_untracked"].items():
+            if _seal_rel_ok(rel):
+                dst = Path(tree, rel)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_symlink():
+                    dst.unlink()
+                data = base64.b64decode(b64)
+                dst.write_bytes(data)
+                wrote[rel] = hashlib.sha256(data).hexdigest()
+                if rel in allowed:
+                    base_bytes[rel] = data
+        for rel in drop:
+            if _seal_rel_ok(rel) and (Path(tree, rel).is_symlink() or Path(tree, rel).is_file()):
+                Path(tree, rel).unlink()
+                wrote.pop(rel, None)
+                base_bytes.pop(rel, None)
+        got, probs = {}, []
+        for rel in allowed:
+            if not _seal_rel_ok(rel) or review_test_path(rel) or rel == tf:
+                return False, f"an allowed path is not a plain non-test file: {rel}"
+            try:
+                got[rel] = _rf_read_regular(cwd, rel)
+            except (OSError, ValueError) as e:
+                return False, f"the fix target {rel}: {e}"
+        # the check reads the project's modules from the base tree, the fix's own files from got (not in the tree yet)
+        for rel in allowed:
+            probs += review_static_problems(rel, base_bytes.get(rel), got[rel], tree=tree, declared=an.get("imports") or (), overlay=got)
+        probs += _rf_shadow_problems(tree, tf, got, info.get("sites") or [])
+        if probs:
+            return False, "static check: " + "; ".join(probs)[:300]
+        suspect = {}
+        for rel, data in got.items():
+            if data is not None and rel.endswith(".py"):
+                b = base_bytes.get(rel)
+                bt = b.decode("utf-8", "replace") if b is not None else None
+                suspect[rel] = _rf_line_ranges(_rf_changed_lines(bt, data.decode("utf-8")))
+        tb = _rf_exact_transform(tb)
+        tp = Path(tree, tf)
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        if tp.is_symlink() or tp.exists():
+            tp.unlink()
+        tp.write_bytes(tb)
+        wrote[tf] = hashlib.sha256(tb).hexdigest()
+        cfg = _seal_pytest_cfg(tree)
+        sel = [i if "::" in i else f"{tf}::{i}" for i in ids]
+        junit = os.path.join(jdir, os.urandom(8).hex() + ".xml")
+        common = ["-q", "-p", "no:cacheprovider", "--rootdir", tree, "-c", cfg, "--confcutdir", tree]
+        env = {**an.get("env", {}), "PATH": os.pathsep.join([os.path.dirname(info["argv0"]), "/usr/bin", "/bin"]), "HOME": home,
+               "TMPDIR": tmpd, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "DISPATCH_VERIFY_SANDBOX": "1"}
+        pre = confine_prefix([tree, home, tmpd, jdir])
+
+        def foreign():
+            now = _rf_tree_snap(tree)
+            want = {k: v for k, v in wrote.items() if k.endswith(_RF_SNAP_EXT)}
+            return sorted(k for k in {*want, *now} if want.get(k) != now.get(k))
+
+        def boot(job, args):
+            """(exit code, what the boot sent down its pipe, stdout) of one boot run; None when it timed out."""
+            rfd, wfd = os.pipe()
+            blob = []
+
+            def drain():
+                with os.fdopen(rfd, "rb", closefd=True) as f:
+                    while True:
+                        chunk = f.read(1 << 16)
+                        if not chunk:
+                            return
+                        if sum(map(len, blob)) <= SEAL_JUNIT_MAX + 4096:
+                            blob.append(chunk)
+
+            reader = threading.Thread(target=drain, daemon=True)
+            reader.start()
+            argv = [info["argv0"], "-I", "-S", "-B", "-c", _RF_BOOT, str(wfd), tree, *info.get("sites", []), "--", *args]
+            try:
+                p = _popen([*pre, *argv], cwd=tree, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=False, pass_fds=(wfd,))
+            finally:
+                os.close(wfd)
+            try:
+                out, _ = p.communicate(input=json.dumps({**job, "cap": SEAL_JUNIT_MAX}).encode(), timeout=SEAL_TIMEOUT_S)
+                out = (out or b"").decode("utf-8", "replace")
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                p.communicate()
+                return None
+            finally:
+                _CHILDREN.discard(p.pid)
+            reader.join(10)
+            return p.returncode, b"".join(blob), out
+
+        moved = foreign()
+        if moved:
+            return False, "the seal tree holds files the seal did not write (written from outside it): " + ", ".join(moved[:4])
+        # the node ids the reviewer's selection collects on the base tree, the fix not in it (a fresh process that never ran the fix)
+        frozen = None
+        r = boot({"mode": "collect"}, [*common, "--collect-only", *sel])
+        if r is None:
+            return False, "the seal's collect run timed out"
+        f_rc, f_ids, _f_err = seal_read_frame(r[1])
+        if r[0] == 0 and f_rc == 0 and f_ids:
+            ls = f_ids.decode("utf-8", "replace").split("\n")
+            if all(x.startswith(tf + "::") for x in ls):
+                frozen = ls
+        for rel, data in got.items():
+            dst = Path(tree, rel)
+            if dst.is_symlink() or dst.exists():
+                dst.unlink()
+            wrote.pop(rel, None)
+            if data is not None:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+                wrote[rel] = hashlib.sha256(data).hexdigest()
+                os.chmod(dst, 0o755 if modes.get(rel) == "100755" else 0o644)
+        moved = foreign()
+        if moved:
+            return False, "the seal tree holds files the seal did not write (written from outside it): " + ", ".join(moved[:4])
+        r = boot({"mode": "run", "suspect": suspect},
+                 [*common, "-rA", "--junitxml", junit, "-o", "junit_family=xunit1", "--runxfail", *sel])
+        if r is None:
+            return False, "the seal run timed out"
+        rc, blob, out = r
+        rc_f, xml, err = seal_read_frame(blob)
+        if err:
+            ok, det = False, f"the seal run exited {rc} without a seal frame ({err})"
+        elif rc != (rc_f if 0 <= rc_f < 256 else 3):
+            ok, det = False, f"the seal run exited {rc} but its frame says {rc_f}"
+        else:
+            ok, det = seal_verdict(rc_f, xml, tf, ids, frozen)
+        if not ok and rc != 0:
+            det += ": " + " ".join((out or "").strip().splitlines()[-2:])[:160]
+        moved = foreign()
+        if moved:
+            return False, "the seal tree changed while the seal ran (written from outside it): " + ", ".join(moved[:4])
+        for rel, data in got.items():  # nothing may have changed the model's files while the seal ran
+            try:
+                again = _rf_read_regular(cwd, rel)
+            except (OSError, ValueError):
+                again = b"\0changed"
+            if again != data:
+                return False, f"the fix target {rel} changed while the seal ran"
+        bad = _rf_check_pys(an)
+        if bad:
+            return False, "after the seal run: " + "; ".join(bad)[:280]
+        return ok, det
+    finally:
+        subprocess.run(["chmod", "-R", "u+w", root], capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _rf_linked_parent(cwd, rel):
+    """The first directory on rel's path under cwd (cwd itself excluded) that is a symlink, else None: writing rel through it
+    would land outside the work tree."""
+    cur = Path(cwd)
+    for part in Path(rel).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return str(cur.relative_to(cwd))
+    return None
+
+
+def review_seal(spec, cwd, line, frozen=None):
+    """The final check of a review-fix job: every line a run ends with passes through here (the runner's result()). The reviewer's
+    test is put back from the anchored bytes (else the spec's; frozen = the run's own sha/bytes when neither has them), and a PASS
+    becomes a FAIL (spec _rf_bad, which makes the run's exit code a failure) when the file's sha is not the frozen one, when there
+    is no frozen sha at all, or when any other test path was changed; then only seal_run's verdict counts. Other jobs: unchanged."""
+    if not review_fix_job(spec):
+        return line
+    rf, frozen = spec["review_fix"], frozen or {}
+    tfp = Path(cwd, rf["test"].strip())
+    want = _RF_ANCHOR.get("test_sha") or rf.get("test_sha") or frozen.get("sha")
+    src = _RF_ANCHOR.get("test_b64") or rf.get("test_b64")
+    try:
+        data = base64.b64decode(src) if isinstance(src, str) else frozen.get("bytes")
+    except ValueError:
+        data = frozen.get("bytes")
+    now = hashlib.sha256(tfp.read_bytes()).hexdigest() if tfp.is_file() and not tfp.is_symlink() else None
+    why = []
+    if want is None:
+        why.append("no frozen sha for the reviewer's test")
+    elif now != want:
+        why.append("the reviewer's test file differs from its frozen sha" + ("" if now else " (deleted)"))
+    linked = _rf_linked_parent(cwd, rf["test"].strip())
+    if linked:
+        why.append(f"a parent of the reviewer's test path is a symlink: {linked}")  # nothing is written through it
+    elif data is not None and now != hashlib.sha256(data).hexdigest():
+        if tfp.is_symlink():
+            tfp.unlink()
+        tfp.parent.mkdir(parents=True, exist_ok=True)
+        tfp.write_bytes(data)  # restored from the anchor
+    why += [f"test path edited: {c}" for c in review_changed_test_paths(cwd, spec)]
+    spec.pop("_rf_sealed", None)
+    if why and line.startswith("PASS"):
+        spec["_rf_bad"] = True
+        return ("FAIL mode=two-phase phase=fix review-fix test-changed: " + "; ".join(why))[:400]
+    if line.startswith("PASS"):  # nothing counts but the sealed verdict (see seal_run)
+        try:
+            ok, det = seal_run(spec, cwd)
+        except Exception as e:  # noqa: BLE001 -- a seal that cannot run is a FAIL, never a skip
+            ok, det = False, f"seal error {type(e).__name__}: {e}"
+        if not ok:
+            spec["_rf_bad"] = True
+            return ("FAIL mode=two-phase phase=fix review-fix seal-failed: " + det)[:400]
+        spec["_rf_sealed"] = True
+        line += " sealed=ok"
+    return line
+
+
+def remote_review_problems(spec, files, read, fspec, changed):
+    """[reason] a remote run's result is refused in a review-fix job (the run is untrusted): its edit set or any file it changed or
+    deleted (changed) is a test path, or its test file is not the reviewer's."""
+    rf = spec.get("review_fix") if isinstance(spec.get("review_fix"), dict) else {}
+    bad = review_fix_problems(spec, files, read, [fspec["allowed"][0], *as_list(fspec.get("update_tests"))])
+    bad += [f"the run changed a test path: {x}" for x in sorted(set(changed)) if review_test_path(x)]
+    if str(fspec.get("test_file")) != str(rf.get("test") or "").strip():
+        bad.append("the run's test file is not the reviewer's")
+    return bad
+
+
+_RV_SUMMARY_RE = re.compile(r"^=+ short test summary info =+\s*$", re.M)
+_RV_ROW_RE = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XFAILED|XPASS|XPASSED|SKIPPED|DESELECTED)[ \t]+(\S+)", re.M)
+
+
+def review_ids_check(out, spec):
+    """Gate review_ids: (ok, detail). Every reviewer id needs an explicit PASSED row in the `-rA` summary of the check run (read
+    after the LAST 'short test summary info' header, so a line the code under test prints cannot stand for one); a parametrized id
+    needs all its cases PASSED. A skipped, xfailed, xpassed, deselected, failed or missing id fails."""
+    rf = spec.get("review_fix") or {}
+    tf = str(rf.get("test") or "").strip()
+    ids = [str(i).strip() for i in (rf.get("ids") or []) if str(i).strip()]
+    heads = list(_RV_SUMMARY_RE.finditer(out or ""))
+    rows = _RV_ROW_RE.findall((out or "")[heads[-1].end():]) if heads else []
+    bad = []
+    for i in ids:
+        want = i if "::" in i else f"{tf}::{i}"
+        got = [st for st, nid in rows if nid == want or nid.startswith(want + "[")]
+        if not got or set(got) != {"PASSED"}:
+            bad.append(f"{want}: {','.join(sorted(set(got))) or 'no PASSED row'}")
+    return (not bad), (f"{len(ids)} id(s) PASSED" if not bad else "not an explicit PASSED outcome: " + "; ".join(bad[:6]))
+
+
+def review_test_refusal(rejected, supplied):
+    """Why a review-fix job ends at the frozen test's gate (the model never writes or rewrites that test)."""
+    why = "; ".join(rejected)[:300]
+    if not supplied:
+        return "review-fix refused: the reviewer's test file is missing from the baseline"
+    if any("passes at baseline" in r for r in rejected):
+        return "review-fix refused: the reviewer's ids pass at baseline (nothing to fix): " + why
+    return "review-fix refused: the reviewer's test failed its gate: " + why
+
+
+def review_xfail_ids(test_text, ids):
+    """The reviewer ids (as `file::id` words are built from them) whose test carries an xfail marker: a decorator right above the
+    def, or all of them when the marker is module-wide (pytestmark) or on a class. Those are strict xfail at baseline and XPASS
+    (a failure of the whole-suite run) once the fix lands."""
+    wide = re.search(r"pytestmark\s*=[^\n]*xfail|xfail[^\n]*\n(?:\s*@[^\n]*\n)*\s*class\b", test_text or "")
+    out = []
+    for i in ids:
+        name = i.rpartition("::")[2].split("[")[0]
+        if wide or re.search(r"xfail[^\n]*\n(?:[ \t]*(?:@[^\n]*)?\n)*[ \t]*(?:async\s+)?def\s+" + re.escape(name) + r"\b", test_text or ""):
+            out.append(i)
+    return out
+
+
+def review_fix_cmd(py, test, ids, test_text=""):
+    """The check command: exactly the reviewer's ids (--runxfail when the test carries strict xfail markers)."""
+    sel = [i if "::" in i else f"{test}::{i}" for i in ids]
+    xf = bool(re.search(r"xfail", test_text))
+    # -rA: one PASSED/FAILED/SKIPPED/XFAIL row per test, which review_ids_check reads (a skipped or xfailed id is not green)
+    return f"{py} -m pytest -q -p no:cacheprovider -rA" + (" --runxfail" if xf else "") + " " + " ".join(shlex.quote(x) for x in sel)
 
 
 def auto_repo_names(wt):
@@ -10169,7 +12290,8 @@ def auto_build(ms, wt, run_dir, name, task_path, f, fns):
 
 
 PYTEST_FILE_RE = re.compile(r"(?:test_[^/]*|[^/]*_test)\.py")  # the file names pytest collects by default
-WHOLE_PYTEST_RE = re.compile(r"(\S+) -m pytest -q -p no:cacheprovider")  # mini-spec's whole-pytest-run suite (fullmatch)
+# mini-spec's whole-pytest-run suite (fullmatch), optionally followed by `--deselect <id>` words (group 2: review-fix's, see auto())
+WHOLE_PYTEST_RE = re.compile(r"(\S+) -m pytest -q -p no:cacheprovider((?: --deselect \S+)*)")
 AUTO_UPD_MAX = 3  # existing test files an auto fix may update (update_tests_strict; gate update_flip checks every edit)
 
 
@@ -10228,7 +12350,7 @@ def auto_update_tests(ms, wt, files, f, fns, b, related):
     return out
 
 
-def auto_narrow_suite(ms, wt, files, f, b, first=None, related=None):
+def auto_narrow_suite(ms, wt, files, f, b, first=None, related=None, keep_test=None):
     """spec suite_narrow for auto's whole-pytest-run suite (mini-spec runs everything when more than MAX_SUITE existing test files
     import the target): first (the update_tests), the impact scan's STRONG/MEDIUM tests, then the other pytest files that import
     f, nearest first; at most AUTO_NARROW_MAX. The gate runs it only when the whole suite times out at baseline (run_baselines).
@@ -10237,13 +12359,16 @@ def auto_narrow_suite(ms, wt, files, f, b, first=None, related=None):
     if not m or not f.endswith(".py"):
         return None
     tracked, skip = set(files), {b["tests"][0][1], *(b.get("drop") or [])}
+    if keep_test:  # review-fix: the reviewer's file stays in the narrowed suite (its ids are deselected by the suite's own words)
+        skip.discard(keep_test)
+        first = [keep_test, *(first or [])]
     ok = lambda t: t in tracked and t not in skip and bool(PYTEST_FILE_RE.fullmatch(Path(t).name)) and Path(wt, t).is_file()
     must = [t for t in dict.fromkeys([*(first or []), *_impact_tests(b)]) if ok(t)]
     if len(must) > AUTO_NARROW_MAX:  # every impact test must stay in the gate: past the cap the whole suite stays
         return None
     rel = related if related is not None else _auto_related(ms, wt, files, f)
     sel = [*must, *sorted((t for t in rel if ok(t) and t not in must), key=_near_key(ms, f))][:AUTO_NARROW_MAX]
-    return f"{m.group(1)} -m pytest -q -p no:cacheprovider " + " ".join(shlex.quote(t) for t in sel) if sel else None
+    return f"{m.group(1)} -m pytest -q -p no:cacheprovider{m.group(2)} " + " ".join(shlex.quote(t) for t in sel) if sel else None
 
 
 def auto_diag_lines(dtext, f, fns, wt):
@@ -10429,7 +12554,15 @@ def auto(a, spec, local, check_only=False):
         print("RESULT " + tag_result(f"FAIL bad-spec mode=auto cannot read the task ({type(e).__name__})"), flush=True)
         return RC_FAIL
 
+    recheck = []
+    rfs = None  # review-fix: the trust anchor's stage 1 and whether the model is confined (set below, before any model runs)
+
     def done(line, rc, **kw):
+        if review_fix_job(spec) and line.startswith("PASS") and " sealed=ok" not in line:  # no review-fix PASS without a passing seal
+            line, rc = "FAIL mode=auto phase=fix review-fix seal-missing: the result was never sealed (" + line[:120] + ")", RC_FAIL
+        line += review_tail(spec, recheck)
+        if rfs is not None and not rfs.get("confined"):
+            line += " confined=no"  # the model ran as this user, unconfined: the seal holds only what an unconfined model cannot reach
         if not check_only:
             auto_review(run_dir, cwd, name, desc, line, **kw)
             print(f"[mini-runner] REVIEW packet: {run_dir / 'REVIEW-AUTO.md'}", flush=True)
@@ -10445,9 +12578,32 @@ def auto(a, spec, local, check_only=False):
     raw_hints = [str(h) for h in as_list(spec.get("files")) if str(h).strip()]
     hints = [auto_resolve(h, files) or h for h in raw_hints]
     fn_hint = str(spec["fn"]).split(".")[-1] if spec.get("fn") else None
-    hits = auto_forbidden([("repo", x) for x in auto_repo_names(wt)] + [("file hint", h) for h in hints] + [("function hint", fn_hint)], desc)
+    if spec.get("review_fix"):  # review-fix: the reviewer's test is frozen; refuse a malformed job before any model call
+        bad = review_fix_problems(spec, files, lambda t: Path(wt, t).read_text(errors="replace") if Path(wt, t).is_file() else None)
+        if bad:
+            return done("FAIL bad-spec mode=auto phase=refused " + "; ".join(bad)[:300], RC_FAIL)
+    if review_fix_job(spec):  # the trust anchor, taken now: before any model runs (rf_anchor_stage1); then the model is confined if it can be
+        try:
+            rfs = rf_anchor_stage1(wt, spec)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return done(f"FAIL bad-spec mode=auto phase=refused review-fix cannot take its trust anchor: {e}"[:300], RC_FAIL)
+        rfs["confined"], rfs["confine_why"] = confine_start()
+        mark = Path(run_dir, RF_LAUNCHED_FILE)
+        if not check_only and not rfs["confined"] and mark.exists():
+            return done("FAIL bad-spec mode=auto phase=refused review-fix does not re-launch unconfined: an earlier launch's model ran "
+                        "as this user and may have changed what this launch would take as its trust anchor (PATH, the interpreter, "
+                        f"the venv, the repo's git config); submit a new job ({rfs['confine_why']})"[:400], RC_FAIL)
+        if not check_only:
+            try:
+                mark.write_text(f"{int(time.time())}\n")
+            except OSError:
+                pass
+    hits, rc_hits = guard_hits(spec, [("repo", x) for x in auto_repo_names(wt)] + [("file hint", h) for h in hints] + [("function hint", fn_hint)], desc)
+    recheck.extend(rc_hits)
     if hits:
         return done("FAIL bad-spec mode=auto phase=refused must-not-offload: " + "; ".join(f"{w} {v!r} ({h})" for w, v, h in hits)[:300], RC_FAIL)
+    if rfs and recheck and not rfs["confined"]:
+        return done(f"FAIL bad-spec mode=auto phase=refused review-fix of money/queue code needs the model confined ({rfs['confine_why']})"[:300], RC_FAIL)
     os.environ["MINI_NEEDS_INFO"] = "off"  # one job, one RESULT: no parked questions inside an auto run
     if not check_only:
         install_signal_handlers(total, int(spec.get("deadline_grace", 120)))
@@ -10481,7 +12637,8 @@ def auto(a, spec, local, check_only=False):
         tdp.write_text(auto_diag_task(name, desc, hints, fn_hint))
         dspec = {"mode": "diagnose", "allowed": [], "baseline_from": wt, "task": str(tdp),
                  "timeout": int(min(int(spec.get("diag_timeout", AUTO_DIAG_TIMEOUT)), max(300, deadline - _now() - 1200))),
-                 **{k: spec[k] for k in ("locate", "env", "keep", "diag_steps", "diag_attempts", "diag_wall", "no_think") if k in spec}}
+                 **{k: spec[k] for k in ("locate", "env", "keep", "diag_steps", "diag_attempts", "diag_wall", "no_think") if k in spec},
+                 **({"no_venv_link": True} if rfs else {})}
         st = {}
         rc = diagnose(a, dspec, local, check_only, sub=st)
         rv = run_dir / "REVIEW.md"
@@ -10514,10 +12671,17 @@ def auto(a, spec, local, check_only=False):
     if f not in files:
         return done(f"FAIL mode=auto phase=derive File: {f} is not a tracked file of the repo", RC_FAIL, **kw)
     raw_consts = auto_consts(dtext) if dtext else []
-    hits = auto_forbidden([("diagnosed file", f)] + [("diagnosed function", x) for x in [*fns, *extras]]
-                          + [("diagnosed constant", x) for x in raw_consts])
+    hits, rc_hits = guard_hits(spec, [("diagnosed file", f)] + [("diagnosed function", x) for x in [*fns, *extras]]
+                               + [("diagnosed constant", x) for x in raw_consts])
+    recheck.extend(rc_hits)
     if hits:
         return done("FAIL bad-spec mode=auto phase=refused must-not-offload: " + "; ".join(f"{w} {v!r} ({h})" for w, v, h in hits)[:300], RC_FAIL, **kw)
+    if rfs and recheck and not rfs["confined"]:
+        return done(f"FAIL bad-spec mode=auto phase=refused review-fix of money/queue code needs the model confined ({rfs['confine_why']})"[:300], RC_FAIL, **kw)
+    if spec.get("review_fix"):  # the fix target must not be the frozen reviewer test
+        bad = review_fix_problems(spec, files, lambda t: Path(wt, t).read_text(errors="replace") if Path(wt, t).is_file() else None, [f])
+        if bad:
+            return done("FAIL bad-spec mode=auto phase=refused " + "; ".join(bad)[:300], RC_FAIL, **kw)
     src = Path(wt, f).read_text(errors="replace")
     gone = [x for x in fns if not _defines(src, x)]
     if gone:
@@ -10539,13 +12703,35 @@ def auto(a, spec, local, check_only=False):
     intake = b.get("intake") or {}
     cls, rs = intake.get("class"), intake.get("reasons")
     rs = (rs.get(cls) if isinstance(rs, dict) else rs) or []
+    if rfs and rfs["venv"]:  # review-fix: no .venv link in work/; the model's own runs use the anchored venv by path
+        b["tests"] = [(x, t, rf_abs_venv(c, rfs["venv"])) for x, t, c in b["tests"]]
+        for k in ("suite", "typecheck"):
+            if b.get(k):
+                b[k] = rf_abs_venv(b[k], rfs["venv"])
     _x, tf, tcmd = b["tests"][0]
+    if review_fix_job(spec):  # the reviewer's test is the oracle: no model-written test; same python as the derived command
+        rf = spec["review_fix"]
+        m_py = re.match(r"\s*(\S+)\s+-m\s+pytest\b", str(b.get("suite") or "")) or re.match(r"\s*(\S+)\s+-m\s+pytest\b", tcmd or "")  # the suite's python is the repo's own
+        tf = rf["test"].strip()
+        tcmd = review_fix_cmd(m_py.group(1) if m_py else "python3", tf, [str(i).strip() for i in rf["ids"] if str(i).strip()],
+                              Path(wt, tf).read_text(errors="replace"))
+        b["tests"][0] = (_x, tf, tcmd)
+        seal_py = m_py.group(1) if m_py else "python3"  # rf_anchor_stage2 resolves it against what was anchored before the model ran
+        xf_ids = review_xfail_ids(Path(wt, tf).read_text(errors="replace"), [str(x).strip() for x in rf["ids"] if str(x).strip()])
+        if b.get("suite") and WHOLE_PYTEST_RE.fullmatch(str(b["suite"])) and xf_ids:
+            # What is deselected, and why: ONLY the reviewer's own ids, and only when the test is marked xfail. They are strict xfail
+            # at baseline; after the fix they XPASS, which strict mode reports as a failure of the suite, so those ids (and nothing
+            # else in the file) leave the suite run. The file's other tests stay in it. The form is the one WHOLE_PYTEST_RE
+            # and auto_narrow_suite take.
+            b["suite"] += "".join(" --deselect " + shlex.quote(i if "::" in i else f"{tf}::{i}") for i in xf_ids)
     print(f"[mini-runner] auto derive: target {f}:{','.join(fns)}{' constants ' + ','.join(consts) if consts else ''} test {tf} :: {tcmd} "
           f"suite={b.get('suite') or '-'} typecheck={b.get('typecheck') or '-'} intake={cls} {'; '.join(map(str, rs))[:300]}", flush=True)
     if cls in ("not-local", "needs-stubs"):
         return done(f"FAIL mode=auto phase=derive intake={cls}: {'; '.join(map(str, rs))}"[:600], RC_FAIL, **kw)
     related = _auto_related(ms, wt, files, f) if f.endswith(".py") else {}
-    upd = auto_update_tests(ms, wt, files, f, fns + consts, b, related) if spec.get("auto_update_tests", True) is not False else []
+    # a review-fix job never lets the fix edit an existing test (update_tests): the tests are the reviewer's side
+    upd = (auto_update_tests(ms, wt, files, f, fns + consts, b, related)
+           if spec.get("auto_update_tests", True) is not False and not review_fix_job(spec) else [])
     if upd:
         print(f"[mini-runner] auto: the fix may update existing tests in {', '.join(upd)} (gate update_flip checks each edit)", flush=True)
     (run_dir / "TASK.fix.md").write_text(auto_fix_task(name, desc, secs, f, fns, b, ms, consts, upd=upd))
@@ -10567,23 +12753,36 @@ def auto(a, spec, local, check_only=False):
             print(f"[mini-runner] auto: lines of {f} the diagnosis names as the fault inside {','.join(fns)}: {dl} (a phase A test "
                   "that runs one of them meets the body-coverage floor)", flush=True)
     fspec.update({k: spec[k] for k in AUTO_PASS_KEYS if k in spec})
+    if review_fix_job(spec):  # the frozen reviewer test is not the model's: its own gates (size, asserts, rules) do not apply
+        # the frozen test: the anchored bytes (taken before the model ran); review_seal and seal_run take them from the anchor
+        fspec.update({"review_fix": {**spec["review_fix"], "test_sha": rfs["test_sha"], "test_b64": rfs["test_b64"]},
+                      "no_venv_link": True,
+                      "min_tests": 1, "min_asserts": 0, "min_fn_cov": 0, "test_rules": "off",
+                      "source_checks": "allow", "source_checks_reason": "review-fix: the reviewer's test is frozen and not the lane's to judge", "ground": "off", "user_view": False, "direct_fallback": False})
     if upd:
         fspec["update_tests"], fspec["update_tests_strict"] = upd, True
-    nar = auto_narrow_suite(ms, wt, files, f, b, first=upd, related=related) if fspec.get("suite_cmd") == b.get("suite") else None
+    nar = (auto_narrow_suite(ms, wt, files, f, b, first=upd, related=related, keep_test=tf if review_fix_job(spec) else None)
+           if fspec.get("suite_cmd") == b.get("suite") else None)
     if nar:
         fspec["suite_narrow"] = nar
     if consts:  # the diagnosis's Constant: values: their top-level statements are in fn_scope (cfgkeys 2cdee16a8b71: DEFAULTS)
         fspec["new_names"] = consts
-    mg = auto_mutation_cfg(wt, f, spec)
+    mg = auto_mutation_cfg(wt, f, spec) if not rfs else None  # review-fix: the mutation gate needs a venv link the job does not have
     if mg:
         fspec["mutation_gate"] = mg
     if auto_breadth_retry(mg, spec):
         fspec["breadth_retry"] = True
     if f.endswith(".py") and spec.get("doc_pass") is not False:
         fspec["doc_pass"] = True
-    if spec.get("direct_fallback") is not False:  # stage 22: the spec field is the switch a remote run sees
-        fspec["direct_fallback"] = True
-    (run_dir / "spec.auto.json").write_text(json.dumps(fspec, indent=1) + "\n")
+    if spec.get("direct_fallback") is not False and not review_fix_job(spec):  # stage 22: the spec field is the switch a remote run sees
+        fspec["direct_fallback"] = True  # (never for a review-fix job: the fallback would write its own test)
+    if rfs:  # the seal's interpreter and files, then the spec as written, anchored (its sha) before the fix model runs
+        rfs["money"] = bool(recheck)
+        bad = rf_anchor_stage2(run_dir, fspec, seal_py)
+        if bad:
+            return done(f"FAIL bad-spec mode=auto phase=refused review-fix: {bad}"[:300], RC_FAIL, **kw)
+    else:
+        (run_dir / "spec.auto.json").write_text(json.dumps(fspec, indent=1) + "\n")
     st = {}
     rc = two_phase(a, fspec, [f], local, check_only, sub=st)
     if check_only:
@@ -10969,11 +13168,13 @@ def _remote_fspec(raw, rw, wt, run_dir, remote, files):
     return out, None
 
 
-def _remote_overlay(cwd, man, work, fspec):
+def _remote_overlay(cwd, man, work, fspec, review=False):
     """Land the job's own files of the remote run's changes in the local work dir (just rebuilt from baseline_from) ->
     (violations, notes, infra). violations: local files the run changed, deleted or replaced outside the job's files (the
     local scope refuses them); notes: new files it left that are not landed; infra: why a job file cannot land, else None."""
     mine = {fspec["allowed"][0], fspec["test_file"], *(fspec.get("update_tests") or [])}
+    if review:  # review-fix: the reviewer's test, and any test, stays as it is here; only the fix file lands
+        mine = {fspec["allowed"][0]}
     drop = set(fspec.get("drop") or [])
     modes, viol, notes = man["modes"], [], []
     for rel in sorted(work):
@@ -11040,8 +13241,10 @@ def remote_auto(a, spec):
         print("RESULT " + tag_result(f"FAIL bad-spec mode=auto cannot read the task ({type(e).__name__})"), flush=True)
         return RC_FAIL
 
+    recheck = []
+
     def done(line, rc, **kw):
-        line = _remote_text(line, 2000)
+        line = _remote_text(line, 2000) + review_tail(spec, recheck)
         auto_review(run_dir, cwd, name, desc, line, **kw)
         print(f"[mini-runner] REVIEW packet: {run_dir / 'REVIEW-AUTO.md'}", flush=True)
         print("RESULT " + tag_result(line), flush=True)
@@ -11056,7 +13259,12 @@ def remote_auto(a, spec):
     files = [x for x in git(wt, "ls-files").split("\n") if x]
     hints = [auto_resolve(h, files) or h for h in (str(h) for h in as_list(spec.get("files")) if str(h).strip())]
     fn_hint = str(spec["fn"]).split(".")[-1] if spec.get("fn") else None
-    hits = auto_forbidden([("repo", x) for x in auto_repo_names(wt)] + [("file hint", h) for h in hints] + [("function hint", fn_hint)], desc)
+    if spec.get("review_fix"):  # review-fix's static checks come BEFORE the relaxed guard (as in auto()): a job that fails them is never offloaded
+        bad = review_fix_problems(spec, files, lambda t: Path(wt, t).read_text(errors="replace") if Path(wt, t).is_file() else None, hints)
+        if bad:
+            return done("FAIL bad-spec mode=auto phase=refused " + "; ".join(bad)[:300], RC_FAIL)
+    hits, rc_hits = guard_hits(spec, [("repo", x) for x in auto_repo_names(wt)] + [("file hint", h) for h in hints] + [("function hint", fn_hint)], desc)
+    recheck.extend(rc_hits)
     if hits:
         return done("FAIL bad-spec mode=auto phase=refused must-not-offload: " + "; ".join(f"{w} {v!r} ({h})" for w, v, h in hits)[:300], RC_FAIL)
     if spec.get("diagnose") == "skip" and not (len(hints) == 1 and hints[0] in files and fn_hint):
@@ -11116,7 +13324,9 @@ def remote_auto(a, spec):
     model = a.model or DEFAULT_MODEL
     wall = total + REMOTE_WALL_EXTRA
     allow = max(0, min(REMOTE_HOLD_ALLOW_S, REMOTE_JOB_MAX_S - wall - 600))
-    py_sel = 'PY=/opt/python/bin/python3; [ -x "$PY" ] || PY=python3; '
+    # the runner needs Python 3.12+: a python3 on PATH that is older (the fallback when /opt/python is missing) would die on a parse error
+    py_sel = ('PY=/opt/python/bin/python3; [ -x "$PY" ] || PY=python3; "$PY" -c "import sys; sys.exit(sys.version_info < (3, 12))" || '
+              '{ echo "lane remote: $PY is older than Python 3.12 (the runner needs 3.12+) and /opt/python/bin/python3 is missing on this runner"; exit 1; }; ')
     setup_cmd = (py_sel + 'mkdir -p "$HOME" && ln -sfn "$JOB_TOOLS/bin" "$HOME/bin" && "$PY" "$JOB_TOOLS/bin/lane_remote.py" setup '
                  f"--python={shlex.quote(py)}" + (' --deps-lock="$JOB_TOOLS/lane/deps.lock"' if lock else "")
                  + ' --mini-lock="$JOB_TOOLS/lane/mini.lock"' + (' --tools-lock="$JOB_TOOLS/lane/tools.lock"' if "lane/tools.lock" in tools else ""))
@@ -11166,7 +13376,7 @@ def remote_auto(a, spec):
         phase[0] = "local"
         log.flush()
         try:
-            return _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hints, fn_hint, hint_txt, wall, done)
+            return _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hints, fn_hint, hint_txt, wall, done, recheck)
         except Exception as e:  # noqa: BLE001 -- a bug here must still end in one RESULT line (and never as the model's failure)
             import traceback
             for ln in traceback.format_exc().splitlines():
@@ -11181,7 +13391,7 @@ def remote_auto(a, spec):
             signal.signal(s, h)
 
 
-def _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hints, fn_hint, hint_txt, wall, done):
+def _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hints, fn_hint, hint_txt, wall, done, recheck):
     """remote_auto after the runner job: what came back -> run files, the local work dir and the RESULT line."""
     jid = str(getattr(res, "job_id", None) or "?")
     tag = f" lane=remote:{_remote_text(jid, 12)}"
@@ -11252,9 +13462,15 @@ def _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hi
             pass
     elif spec.get("diagnose") == "skip" and hints:
         kw["target"] = (hints[0], [fn_hint])
+    if fspec and spec.get("review_fix"):  # review-fix: what came back must not touch a test path or name another test (the run is untrusted)
+        rbad = remote_review_problems(spec, files, lambda t: Path(wt, t).read_text(errors="replace") if Path(wt, t).is_file() else None,
+                                      fspec, [*work, *man["deleted"]])
+        if rbad:
+            return done("FAIL bad-spec mode=auto phase=refused " + "; ".join(rbad)[:300] + tag, RC_FAIL, **kw)
     if fspec:  # this host's must-not-offload rules on what the remote run diagnosed (its own check ran there)
-        hits = auto_forbidden([("diagnosed file", fspec["allowed"][0])] + [("diagnosed function", x) for x in as_list(fspec["target_fn"])]
-                              + [("diagnosed constant", x) for x in fspec.get("new_names") or []])
+        hits, rc_hits = guard_hits(spec, [("diagnosed file", fspec["allowed"][0])] + [("diagnosed function", x) for x in as_list(fspec["target_fn"])]
+                                   + [("diagnosed constant", x) for x in fspec.get("new_names") or []])
+        recheck.extend(rc_hits)
         if hits:
             return done("FAIL bad-spec mode=auto phase=refused must-not-offload: "
                         + "; ".join(f"{w} {v!r} ({h})" for w, v, h in hits)[:300] + tag, RC_FAIL, **kw)
@@ -11276,7 +13492,7 @@ def _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hi
                           **({"keep": spec["keep"]} if isinstance(spec.get("keep"), list) else {})})
             cur = _remote_read(cwd, fspec["allowed"][0])
             base_text = cur[0].decode("utf-8", "replace") if cur and cur[0] is not None else ""
-            viol, notes, oinfra = _remote_overlay(cwd, man, work, fspec)
+            viol, notes, oinfra = _remote_overlay(cwd, man, work, fspec, review=review_fix_job(spec))
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             oinfra = f"cannot land the files: {type(e).__name__}: {e}"
         if notes:
@@ -11313,7 +13529,7 @@ def _remote_finish(res, log, stop, spec, name, desc, wt, cwd, run_dir, files, hi
 
 def main(argv=None):
     try:
-        return _main(argv)
+        return _venv_guard(_main(argv))
     except ProviderDown as e:
         return provider_paused(e)
     except PromptTooBig as e:  # the task does not fit the host's prompt cap: slice it or route it to a larger host, never a pause
@@ -11431,6 +13647,8 @@ def validate_spec_job(a):
 
 
 def _main(argv=None):
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"  # nothing the lane runs writes bytecode into a venv (the venv guard counts any new .pyc)
+    sys.dont_write_bytecode = True  # this process too (its lazy imports could share an interpreter with the project)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model")
     ap.add_argument("--host")
@@ -11520,6 +13738,37 @@ def _main(argv=None):
         print(f"[mini-runner] {bad}", flush=True)
         print("RESULT " + tag_result(f"FAIL bad-cwd {bad}"), flush=True)
         return RC_FAIL
+    if review_fix_job(spec) and (spec.get("remote") or chain):
+        # the seal must run on the trusted side with the venv fingerprinted before the model; a remote run's verdict cannot be re-run
+        # here, and a chain's replay bypasses the final result. Refused with one plain line.
+        why = ("review-fix is local only: the sealed verdict must run on this host with the venv fingerprinted before the model, "
+               "and a remote run's verdict cannot be re-run here" if spec.get("remote") else "review-fix does not take a `steps` chain: its verdict is sealed per job")
+        print(f"[mini-runner] {why}", flush=True)
+        print("RESULT " + tag_result(f"FAIL bad-spec mode=auto phase=refused {why}"), flush=True)
+        return RC_FAIL
+    if review_fix_job(spec) and spec.get("mode") == "two-phase":
+        # a review-fix fix spec is written by auto(), which takes its trust anchor before any model runs. On its own it runs only as
+        # mini-finish's --check-only, against the anchor beside it (rf_anchor_load: the spec must be byte for byte the one auto wrote)
+        why = (rf_anchor_load(a.task_file, spec) if a.check_verify and a.task_file else
+               "a review-fix two-phase spec runs only inside its auto job, which takes the trust anchor before the model runs")
+        if not why:
+            on, cwhy = confine_start()
+            if _RF_ANCHOR.get("money") and not on:
+                why = f"review-fix of money/queue code needs the model confined ({cwhy})"
+        if why:
+            print(f"[mini-runner] {why}", flush=True)
+            print("RESULT " + tag_result(f"FAIL bad-spec mode=two-phase phase=refused {why}"), flush=True)
+            return RC_FAIL
+    if not a.check_verify and spec.get("baseline_from") and not review_fix_job(spec):  # the live lane: the source venv must be unchanged by the run
+        try:
+            vsrc = Path(os.path.expanduser(str(spec["baseline_from"])), ".venv")
+            bad = venv_watch_start(a.cwd, vsrc) if vsrc.exists() else None
+        except OSError:
+            bad = None
+        if bad:
+            print(f"[mini-runner] {bad[len('FAIL venv-changed '):]}", flush=True)
+            print("RESULT " + tag_result(bad), flush=True)
+            return RC_FAIL
     if spec.get("remote"):  # the project's code runs on the CPU runner (remote_auto); only an auto job can go there
         if chain or spec.get("mode") != "auto":
             print("RESULT " + tag_result("FAIL bad-spec remote needs mode auto"), flush=True)
@@ -13060,7 +15309,21 @@ def _self_test_direct_fallback():
     assert "direct_fallback" in AUTO_PASS_KEYS and _auto_fallback(Path("/nonexistent-dir")) == ""
 
 
+SELF_TEST_ENDPOINT_VARS = ("QUEUE_ENV_FILE", "QUEUE_AGENT_URL", "DARKBLOOM_API_KEY", "DARKBLOOM_BASE_URL",
+                           "DARKBLOOM_KEY_FROM_ENV", "DARKBLOOM_LANE_FROM_ENV")
+
+
+def _self_test_isolate_endpoint():
+    """The self-test runs against its own fake endpoint (a local.json with a fake key). _read_local lays the real
+    Darkbloom endpoint over local.json from the settings file, the Mac status service and DARKBLOOM_* variables; in the
+    queue container all of them are set, so every e2e case saw the real key, the C0 gate failed and the issue poller
+    failed every issue. The self-test is its own process: drop those layers for it and everything it starts."""
+    for k in SELF_TEST_ENDPOINT_VARS:
+        os.environ.pop(k, None)
+
+
 def self_test():
+    _self_test_isolate_endpoint()
     import tempfile as _tf
     with _tf.TemporaryDirectory() as _d:
         Path(_d, "a.js").write_text("function inPage() { return 1; }\nfunction caller(page) { return page.evaluate(inPage); }\nfunction plain() { return caller(); }\nplain();\n")

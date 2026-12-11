@@ -1581,14 +1581,20 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                 f"CONTEXT: {context}\n\n"
                 f"CHANGE {i} of {len(groups)}:\n\n{body}\n{removal_block}\n\n"
                 f"Report only defects this change introduces.")
-        out = model.chat_json(REVIEW_SYS, user, REVIEW_SCHEMA)
+        try:
+            out = model.chat_json(REVIEW_SYS, user, REVIEW_SCHEMA)
+        except _dbk.TruncatedOutput as _te:
+            # The answer was cut off by max_tokens even at the raised budget: an
+            # unusable answer for this batch, so the per-hunk retry below may run.
+            log(f"  change {i}: output truncated at the token ceiling: {str(_te)[:120]}")
+            out = None
         if out is None and len(group) > 1:
             # A multi-hunk batch is the longest answer the review asks for, so the
             # likeliest to come back truncated or mis-escaped. Re-ask one hunk at a
             # time before giving up on any of it; findings are merged.
             log(f"  change {i}: unusable answer for {len(group)} hunks -- retrying per hunk")
-            merged, failed = [], 0
-            for h in group:
+            merged, failed, _trunc_run = [], 0, 0
+            for _hi, h in enumerate(group):
                 _ub = (f"FILE: {h.path}\nHUNK: {h.header}\n```diff\n{h.text()}\n```")
                 _rm = [r for r in h.removed if r.strip()]
                 _u = (f"STATED INTENT OF THIS CHANGE: {intent}\n\n"
@@ -1599,7 +1605,22 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                           "against it:\n" + "\n".join(f"  - {r.strip()}" for r in _rm))
                          if _rm else "")
                       + "\n\nReport only defects this change introduces.")
-                _o = model.chat_json(REVIEW_SYS, _u, REVIEW_SCHEMA)
+                try:
+                    _o = model.chat_json(REVIEW_SYS, _u, REVIEW_SCHEMA)
+                    _trunc_run = 0
+                except _dbk.TruncatedOutput:
+                    _trunc_run += 1
+                    failed += 1
+                    if _trunc_run >= 2:
+                        # Two truncations in a row: the model needs more tokens than this
+                        # change can get, and every further hunk repeats the same ladder.
+                        _rest = len(group) - _hi - 1
+                        if _rest > 0:
+                            log(f"  model exceeds its token budget on this change -- "
+                                f"skipping the remaining {_rest} hunks")
+                            failed += _rest
+                        break
+                    continue
                 if _o is None:
                     failed += 1
                     continue
@@ -1710,7 +1731,10 @@ def stage_removals(model: Model, hunks: list[Hunk], intent: str, context: str,
                 + "\n".join(f"  - {d}" for d in deleted)
                 + f"\n\nSURROUNDING HUNK for reference:\n```diff\n{h.text()}\n```\n\n"
                 f"What did these deletions remove, and is anything still doing it?")
-        out = model.chat_json(REMOVAL_SYS, user, REVIEW_SCHEMA)
+        try:
+            out = model.chat_json(REMOVAL_SYS, user, REVIEW_SCHEMA)
+        except _dbk.TruncatedOutput:
+            out = None     # cut off at the token ceiling: no output
         if out is None:
             stats["review_parse_fail"] += 1
             continue
@@ -1825,7 +1849,10 @@ def stage_verify(model: Model, findings: list[dict], intent: str,
                 f"  claim: {f['claim']}\n"
                 f"  claimed failure: {f['failure_scenario']}\n\n"
                 f"Is this a real defect introduced by this change?")
-        out = model.chat_json(VERIFY_SYS, user, VERDICT_SCHEMA, num_predict=4000)
+        try:
+            out = model.chat_json(VERIFY_SYS, user, VERDICT_SCHEMA, num_predict=4000)
+        except _dbk.TruncatedOutput:
+            out = None     # cut off at the token ceiling: no output
         if out is None:
             f["verdict"], f["verdict_reason"] = "UNSURE", "verifier output unparseable"
             stats["verify_parse_fail"] += 1
@@ -1989,7 +2016,10 @@ def stage_diagnose(model: Model, symptom: str, code: str, context: str,
                f"numbers; the file is larger than what is shown):\n```\n{shown}\n```"
                if narrowed else f"CODE:\n```\n{shown}\n```")
             + f"\n\nWhat is causing the reported symptom?")
-    out = model.chat_json(DIAGNOSE_SYS, user, DIAGNOSE_SCHEMA)
+    try:
+        out = model.chat_json(DIAGNOSE_SYS, user, DIAGNOSE_SCHEMA)
+    except _dbk.TruncatedOutput:
+        out = None     # cut off at the token ceiling: no output
     if out is None:
         stats["diagnose_parse_fail"] += 1
         return []

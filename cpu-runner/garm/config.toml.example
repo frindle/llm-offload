@@ -1,0 +1,47 @@
+# GARM v0.2.2 config for the Unraid pilot. deploy-pilot.sh copies this to <appdata>/etc/config.toml and fills the two
+# @@...@@ placeholders with random values (generated on first run, kept in <appdata>/etc/secrets, never printed).
+# Paths are the ones INSIDE the garm-pilot sidecar container (see README: appdata is mounted at /etc/garm, /var/lib/garm).
+
+[default]
+# Scale sets use GitHub's message queue (long poll). No webhook is installed or needed, so no inbound path exists.
+enable_webhook_management = false
+
+[logging]
+enable_log_streamer = false
+log_format = "text"
+log_level = "info"
+log_source = false
+
+[metrics]
+enable = false
+
+[jwt_auth]
+secret = "@@JWT_SECRET@@"
+time_to_live = "8760h"
+
+[apiserver]
+  # Loopback INSIDE the sidecar only: nothing is published (no -p) and no other container can reach it. The callbacks come
+  # from the provider inside the sidecar, and every garm-cli call goes through `docker exec <sidecar> garm-cli`.
+  bind = "127.0.0.1"
+  port = 9997
+  use_tls = false
+  [apiserver.webui]
+    enable = false
+
+[database]
+  backend = "sqlite3"
+  # Encrypts the stored credentials (including the GitHub App key GARM keeps). Exactly 32 characters.
+  passphrase = "@@DB_PASSPHRASE@@"
+  [database.sqlite3]
+    db_file = "/var/lib/garm/garm.db"
+
+[[provider]]
+  name = "qemu_unraid"
+  provider_type = "external"
+  description = "QEMU/KVM VMs from the dispatch-cpu-runner layer"
+  [provider.external]
+    interface_version = "v0.1.1"
+    provider_executable = "/opt/garm/providers.d/garm-provider-qemu"
+    config_file = "/etc/garm/garm-provider-qemu.toml"
+    # The provider needs no environment from GARM. (GARM starts it with an almost empty environment; it sets PATH itself.)
+    environment_variables = []

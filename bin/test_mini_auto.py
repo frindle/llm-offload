@@ -21,7 +21,7 @@ _sp.loader.exec_module(R)
 # The stub model: the stage comes from the prompt (phase A says PHASE 1 OF 2, the diagnose contract says cat > DIAGNOSIS.md, the
 # rest is phase B). "@test" in plan A means the derived test file, read from the run dir's spec.auto.json.
 STUB = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import base64, json, os, sys, time
 a = sys.argv; task = a[a.index("-t") + 1]; traj = a[a.index("-o") + 1]
 cwd = next(x.split("=", 1)[1] for x in a if x.startswith("environment.cwd="))
 plan = json.load(open(os.environ["STUB_PLAN"]))
@@ -33,12 +33,29 @@ if isinstance(v, list):  # one entry per attempt of this stage; the last one rep
     n = int(open(cf).read() or 0) if os.path.exists(cf) else 0
     open(cf, "w").write(str(n + 1))
     v = v[min(n, len(v) - 1)]
+try:  # a mini with a local environment (the review-fix tests' fake one): the writes are the model's commands, run through it
+    from minisweagent.environments import local as _local
+except ImportError:
+    _local = None
+v = dict(v)
+cmds = [v.pop(k) for k in ("!run",) if k in v]  # a shell command the model runs after its writes
 for rel, txt in v.items():
     if rel == "@test":
         rel = json.load(open(os.path.join(os.path.dirname(cwd), "spec.auto.json")))["test_file"]
     p = os.path.join(cwd, rel)
+    data = base64.b64decode(txt[4:]) if txt.startswith("b64:") else txt.encode()  # b64: binary content (a .pyc)
+    if _local is not None:
+        b = base64.b64encode(data).decode()
+        _local._run(f"mkdir -p '{os.path.dirname(p) or cwd}' && printf %s '{b}' | base64 -d > '{p}'", cwd, dict(os.environ), 60)
+        continue
     os.makedirs(os.path.dirname(p) or cwd, exist_ok=True)
-    open(p, "w").write(txt)
+    open(p, "wb").write(data)
+for c in cmds:
+    if _local is not None:
+        _local._run(c, cwd, dict(os.environ), 120)
+    else:
+        import subprocess
+        subprocess.run(c, shell=True, cwd=cwd, timeout=120)
 now = int(time.time())
 json.dump({"messages": [{"role": "assistant", "content": "done",
                          "extra": {"response": {"created": now, "usage": {"prompt_tokens": 100, "completion_tokens": 10}}}}]}, open(traj, "w"))

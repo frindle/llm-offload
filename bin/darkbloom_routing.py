@@ -91,9 +91,17 @@ def route_darkbloom(job, macs, now, stale_s=STALE_S, busy_wait_s=BUSY_WAIT_S, bo
     private = bool(job.get("private"))
     fresh = [n for n in REMOTE_LANES if _fresh(macs.get(n), stale_s)]
     remotes = [(n, macs[n]) for n in fresh if not private or macs[n].get("private_ok") is True]
-    # 1. already resident
+    waited = job.get("waited_s")
+    if waited is None and job.get("enqueued_epoch") is not None:
+        waited = now - job["enqueued_epoch"]
+    waited = waited if isinstance(waited, (int, float)) and not isinstance(waited, bool) else 0.0
+    # 1. already resident. Owner rule 2026-12-10: never leave a Mac idle while a job waits, so a resident-but-busy local lane
+    # hands the job to another Mac (resident or selected+fits there) once it has waited busy_wait_s, same as step 2.
     if model in _set(local.get("resident")):
-        return LOCAL_LANE, "resident on this Mac"
+        other = any(model in _set(m.get("resident")) or (model in _set(m.get("selected")) and _fits(m, model))
+                    for _, m in remotes)
+        if not (_load(local) > 0 and waited >= busy_wait_s and other):
+            return LOCAL_LANE, "resident on this Mac"
     if private and fresh and not remotes:
         return LOCAL_LANE, "private row: stays on this Mac (no other Mac is cleared for private rows)"
     res = [(n, m) for n, m in remotes if model in _set(m.get("resident"))]
@@ -101,10 +109,6 @@ def route_darkbloom(job, macs, now, stale_s=STALE_S, busy_wait_s=BUSY_WAIT_S, bo
         n, m = min(res, key=lambda x: (_load(x[1]), -(_free(x[1]) if _free(x[1]) is not None else -1.0)))
         return n, f"resident on {n}"
     # 2. this Mac, loading on demand
-    waited = job.get("waited_s")
-    if waited is None and job.get("enqueued_epoch") is not None:
-        waited = now - job["enqueued_epoch"]
-    waited = waited if isinstance(waited, (int, float)) and not isinstance(waited, bool) else 0.0
     sel_here = model in _set(local.get("selected"))
     why_not = None
     if not sel_here:

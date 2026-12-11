@@ -18,7 +18,7 @@ below, and one hit -> 422 with NOTHING stored. The sender sanitizes; this check 
 Auth: "Authorization: Bearer <ESCALATION_INTAKE_TOKEN>" (env, or the file named by ESCALATION_INTAKE_TOKEN_FILE); the
 token works on this route only. No token configured = 503 (never open). Nothing from a request is logged.
 State: ~/.ollama-dispatch/issue-poller/escalations/ {config.json, state.json, spool/, fixtures/}, 0600 files in 0700 dirs.
-config.json: {"mode": "off" | "dry" | "live" (default off), "min_count": 3, "daily": 2, "repo_daily": 1,
+config.json: {"mode": "off" | "dry" | "live" (default off), "min_count": 3, "daily": {"local": 20, "claude": 2}, "repo_daily": 1,
   "cooldown_days": 7, "sources": {"owner/name": {"components": {"<name>": {"file": "lib/x.ts",
   "fixture_dir": "lib/fixtures/escalations", "lane": "local" | "claude" | "notify", "min_count": 3,
   "files": ["lib/x.ts", "lib/y.ts"], "fn": "parseX", "test": "lib/x.test.ts", "test_cmd": "node --test {test}",
@@ -75,7 +75,8 @@ LABEL_META = {"local-fix": ("0e8a16", "a small local model may fix this"),
               "auto-escalated": ("fbca04", "filed by a running program's own report")}
 FAIL_NOTIFY_AT = 3
 _LABELS_OK = set()          # repos whose three labels are known to exist (per process)
-DEFAULTS = {"mode": "off", "min_count": 3, "daily": 2, "repo_daily": 1, "cooldown_days": 7, "sources": {}}
+DEFAULTS = {"mode": "off", "min_count": 3, "daily": {"local": 20, "claude": 2}, "repo_daily": 1, "cooldown_days": 7,
+            "sources": {}}   # local 20 = a runaway ceiling, not pacing
 REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z")
 NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,47}\Z")
 FP_RE = re.compile(r"\A[0-9a-f]{12,64}\Z")
@@ -427,9 +428,10 @@ def _notify(title, message, key):
 
 def caps(cfg, name):
     """The per-lane caps for "daily" / "repo_daily": an int applies to each lane, a dict names them. -> {lane: int}"""
-    v, default = cfg.get(name), DEFAULTS[name]
+    v, dflt = cfg.get(name), DEFAULTS[name]
     out = {}
     for lane in LANES:
+        default = dflt.get(lane, 0) if isinstance(dflt, dict) else dflt
         x = v.get(lane, default) if isinstance(v, dict) else v
         try:
             out[lane] = max(0, int(x))
