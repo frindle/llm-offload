@@ -70,7 +70,7 @@ RUN (userdel -r node 2>/dev/null || true) && groupadd -g 10001 runner && useradd
 RUN groupadd -g 10002 civm && useradd -u 10002 -g 10002 -M -s /usr/sbin/nologin civm && mkdir -p /run/ci /run/ci-app
 # The agent is baked into the image so "update container" (docker pull) ships new code.
 # Dev-only override: docker-compose.dev.yml bind-mounts ./agent over /opt/runner for hot reload.
-COPY agent/agent.py agent/ci.py /opt/runner/
+COPY agent/agent.py agent/ci.py agent/npmcache.py /opt/runner/
 # The supervising agent stays root ONLY to create the empty network namespace and then
 # drop every capability (setpriv) before executing job code; see README "Isolation".
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 CPU_RUNNER_CACHE=/cache CPU_RUNNER_WORK=/work \

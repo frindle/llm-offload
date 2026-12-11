@@ -1393,7 +1393,9 @@ class TestNet(unittest.TestCase):
         return calls, fake_run
 
     def install(self, fake_run):
-        h = ci.Host(ci.CiCfg("/x", "/y"))
+        cfg = ci.CiCfg("/x", "/y")
+        cfg.npm_port = 0                                   # the recorded listing predates the npm cache accept
+        h = ci.Host(cfg)
         h.resolvers = lambda: RES
         old_w, old_r = ci.shutil.which, ci.subprocess.run
         ci.shutil.which, ci.subprocess.run = (lambda n: "/usr/sbin/nft"), fake_run
@@ -1444,14 +1446,16 @@ ci.subprocess.run = lambda argv, **kw: orig(["/usr/sbin/nft"] + list(argv[1:]) i
 h.install_rules(10002)                                              # installs and reads back: must not raise
 h.install_rules(10002)                                              # a second time replaces atomically
 listing = orig(["/usr/sbin/nft", "-j", "list", "table", "inet", "ci_vm"], capture_output=True, text=True).stdout
-assert ci.nft_listing_ok(listing, 10002, h.resolvers())
-assert not ci.nft_listing_ok(listing, 10009, h.resolvers())
-bad = ci.nft_ruleset(10002, []).replace("172.16.0.0/12, ", "")
-assert bad != ci.nft_ruleset(10002, [])
+assert "tcp dport " + str(cfg.npm_port) + " accept" in ci.nft_ruleset(10002, [], (), cfg.npm_port)
+assert ci.nft_listing_ok(listing, 10002, h.resolvers(), (), cfg.npm_port)       # the REAL nft's form of the npm accept
+assert not ci.nft_listing_ok(listing, 10002, h.resolvers())                      # ...is not accepted when not enabled
+assert not ci.nft_listing_ok(listing, 10009, h.resolvers(), (), cfg.npm_port)
+bad = ci.nft_ruleset(10002, [], (), cfg.npm_port).replace("172.16.0.0/12, ", "")
+assert bad != ci.nft_ruleset(10002, [], (), cfg.npm_port)
 r = orig(["/usr/sbin/nft", "-f", "-"], input=bad, capture_output=True, text=True)
 assert r.returncode == 0, r.stderr
 listing = orig(["/usr/sbin/nft", "-j", "list", "table", "inet", "ci_vm"], capture_output=True, text=True).stdout
-assert not ci.nft_listing_ok(listing, 10002, h.resolvers())
+assert not ci.nft_listing_ok(listing, 10002, h.resolvers(), (), cfg.npm_port)
 print("REAL-NFT-OK")
 """ % os.path.join(ROOT, "agent")
         r = subprocess.run(["unshare", "-Urn", "python3", "-c", code], capture_output=True, text=True, timeout=60)
@@ -2872,6 +2876,7 @@ class TestRulesInstallR3(unittest.TestCase):
     def test_extra_is_installed_and_its_absence_in_the_readback_is_refused(self):
         cfg = ci.CiCfg("/x", "/y")
         cfg.block_extra = ["203.0.113.7"]
+        cfg.npm_port = 0                                   # the recorded listing predates the npm cache accept
         h = ci.Host(cfg)
         h.resolvers = lambda: RES
         listing = json.load(open(os.path.join(ROOT, "tests", "data", "nft-1.0.6-ci_vm.json")))
@@ -4802,6 +4807,77 @@ class TestSupersededRuns(Base):
         with mock.patch.dict(os.environ, {"CPU_RUNNER_CI_SKIP_SUPERSEDED": "0"}):
             self.assertFalse(ci.CiCfg(self.d, self.d).skip_superseded)
         self.assertTrue(ci.CiCfg(self.d, self.d).skip_superseded)
+
+
+class TestNpmCacheEgress(unittest.TestCase):
+    """The one extra accept: tcp to 127.0.0.1:<port> for the npm cache, nothing broader, and the readback demands it exactly."""
+    PORT = 4873
+
+    def base(self):
+        return json.load(open(os.path.join(ROOT, "tests", "data", "nft-1.0.6-ci_vm.json")))
+
+    def with_rule(self, daddr="127.0.0.1", dport=PORT, proto="tcp", before_drop=True):
+        d = self.base()
+        rule = {"rule": {"family": "inet", "table": "ci_vm", "chain": "vm", "handle": 99, "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": daddr}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": dport}},
+            {"accept": None}]}}
+        L = d["nftables"]
+        idx = [k for k, i in enumerate(L) if "rule" in i and i["rule"]["chain"] == "vm"]
+        L.insert(idx[0] if before_drop else idx[-1] + 1, rule)
+        return json.dumps(d)
+
+    def ok(self, text, port=PORT):
+        return ci.nft_listing_ok(text, 10002, RES, (), port)
+
+    def test_ruleset_has_the_rule_before_the_drops_only_when_enabled(self):
+        rs = ci.nft_ruleset(10002, RES, (), self.PORT)
+        self.assertIn("ip daddr 127.0.0.1 tcp dport 4873 accept", rs)
+        self.assertLess(rs.index("tcp dport 4873 accept"), rs.index("drop"))
+        self.assertNotIn("4873", ci.nft_ruleset(10002, RES))
+
+    def test_exact_rule_accepted(self):
+        self.assertTrue(self.ok(self.with_rule()))
+
+    def test_missing_or_unexpected_rule_refused(self):
+        self.assertFalse(self.ok(json.dumps(self.base())))                  # enabled but not installed
+        self.assertFalse(ci.nft_listing_ok(self.with_rule(), 10002, RES))   # installed but not enabled
+
+    def test_broader_rules_refused(self):
+        for name, text in (
+                ("other port", self.with_rule(dport=4874)),
+                ("other loopback address", self.with_rule(daddr="127.0.0.2")),
+                ("whole loopback range", self.with_rule(daddr={"prefix": {"addr": "127.0.0.0", "len": 8}})),
+                ("address set", self.with_rule(daddr={"set": ["127.0.0.1", "127.0.0.2"]})),
+                ("port range", self.with_rule(dport={"range": [4873, 65535]})),
+                ("port set", self.with_rule(dport={"set": [4873, 22]})),
+                ("udp", self.with_rule(proto="udp")),
+                ("LAN address", self.with_rule(daddr="192.0.2.10")),
+                ("after the drops", self.with_rule(before_drop=False))):
+            self.assertFalse(self.ok(text), name)
+
+    def test_second_copy_refused(self):
+        d = json.loads(self.with_rule())
+        L = d["nftables"]
+        i = next(k for k, x in enumerate(L) if "rule" in x and x["rule"]["handle"] == 99)
+        L.insert(i, json.loads(json.dumps(L[i])))
+        self.assertFalse(self.ok(json.dumps(d)))
+
+    def test_install_rules_wires_the_configured_port(self):
+        cfg = types.SimpleNamespace(npm_port=self.PORT, vm_user="x")
+        seen = {}
+
+        def fake_run(argv, **kw):
+            if argv[:2] == ["nft", "-f"]:
+                seen["script"] = kw["input"]
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=self.with_rule(), stderr="")
+        h = ci.Host(cfg)
+        h.resolvers = lambda: RES
+        h.block_extra = lambda: []
+        with mock.patch("shutil.which", return_value="/usr/sbin/nft"), mock.patch("subprocess.run", fake_run):
+            h.install_rules(10002)
+        self.assertIn("tcp dport 4873 accept", seen["script"])
 
 
 if __name__ == "__main__":

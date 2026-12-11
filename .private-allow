@@ -13,3 +13,5 @@ cpu-runner/tests/data/nft-1.0.6-ci_vm.json	10\.0\.0\.0|10\.0\.2\.2|192\.168\.0\.
 bin/test-cpu-lane-ci.py	192\.168\.(001\.001|1\.5)|10\.0\.0\.7\.22	address-scrub test inputs for the CI feed (examples, not hosts)
 bin/offload-repo-sync	a private range's own network address with "len" 16 or shorter \(\{"addr": "10\.0\.0\.0", "len": 8\}\)	docstring example of nft's JSON form of an RFC 1918 range, not a host
 bin/test-offload-repo-sync.py	^ *(e\.add\("plain\.py", 'NETS = \[\{"addr": "10\.0\.0\.0"|check\(all\(x in pub for x in \('\{"addr": "10\.0\.0\.0", "len": 8\})	scrubber test inputs: RFC 1918 range network addresses, not hosts
+cpu-runner/agent/npmcache.py	10\.0\.2\.2	QEMU user-net's fixed in-VM alias for the host loopback (the npm cache address), not a host
+cpu-runner/tests/test_npmcache.py	10\.0\.2\.2	QEMU user-net's fixed in-VM alias for the host loopback (the npm cache address), not a host
