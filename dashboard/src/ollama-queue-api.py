@@ -6297,9 +6297,15 @@ def _bundle_verdict_index(rows, view_list):
 
 def _bundle_verdicts_payload(days=None, limit=None):
     """I/O wrapper: the cached /api/runs rows joined to the same cached bundle views
-    the queue panel renders (live + finished page + stalled)."""
+    the queue panel renders (live + finished page + stalled). The joined result is
+    cached too (stale-while-revalidate), so a poll never waits on the inputs' rebuild."""
     days = FINISHED_BUNDLE_DAYS if days is None else days
     limit = FINISHED_BUNDLE_PAGE if limit is None else limit
+    return _cached_response("bundle-verdicts:" + json.dumps([float(days), int(limit)]),
+                            lambda: _bundle_verdicts_build(days, limit), ttl=10, stale=120)
+
+
+def _bundle_verdicts_build(days, limit):
     rows = _cached_response("runs", _run_status_jobs, ttl=10, stale=120)
     live = (_cached_response("bundle-views", _bundle_views, ttl=3, stale=60) or {}).get("views") or {}
     a = {"days": float(days), "limit": int(limit), "offset": 0}
@@ -8481,19 +8487,42 @@ def _finished_bundle_views(days=FINISHED_BUNDLE_DAYS, limit=FINISHED_BUNDLE_PAGE
 
 _RESP_CACHE_GEN = [0]       # bumped by _invalidate_response_cache; a computation that started
 _RESP_REFRESHING = set()    # before a bump never stores its (now stale) value
+# The last value each key produced. It is NOT cleared by _invalidate_response_cache: after a
+# write, a stale-while-revalidate key waits briefly for its rebuild and otherwise serves this
+# copy, instead of every poll parking a request thread on a multi-second (by 2026-12-10, 60s+)
+# /api/runs rebuild until the 48+8 request slots ran out and the whole API answered 503.
+_RESP_LAST = {}
+_RESP_LAST_MAX = 256        # distinct keys kept (bundle-history pages each get one)
+_RESP_DONE = {}             # key -> Event set when its in-flight background rebuild ends
+# How long a poll waits for a rebuild that a write just started before it takes the last copy.
+_RESP_FRESH_WAIT_S = float(os.environ.get("OLLAMA_QUEUE_CACHE_FRESH_WAIT_S", "2"))
+# How long a request with NO copy to fall back on waits for another request's build before
+# it is refused with 503 + Retry-After (instead of holding its slot for the whole build).
+_RESP_WAIT_S = float(os.environ.get("OLLAMA_QUEUE_CACHE_WAIT_S", "5"))
+
+
+class _CacheBusy(Exception):
+    """A cold cached endpoint is being built by another request; answered 503 + Retry-After."""
 
 
 def _cache_store(key, gen, val):
+    now = time.monotonic()
+    if key not in _RESP_LAST and len(_RESP_LAST) >= _RESP_LAST_MAX:
+        _RESP_LAST.clear()
+    _RESP_LAST[key] = (now, val)
     if gen == _RESP_CACHE_GEN[0]:
-        _RESP_CACHE[key] = (time.monotonic(), val)
+        _RESP_CACHE[key] = (now, val)
 
 
 def _refresh_async(key, fn, lock):
-    """One background recompute per key (stale-while-revalidate). Never raises."""
+    """One background recompute per key (stale-while-revalidate). Never raises.
+    -> the Event that is set when that recompute (the new one or the one already
+    running) ends, so a caller can wait a bounded time for it."""
     with _RESP_CACHE_GUARD:
         if key in _RESP_REFRESHING:
-            return
+            return _RESP_DONE.get(key)
         _RESP_REFRESHING.add(key)
+        done = _RESP_DONE[key] = threading.Event()
 
     def _run():
         try:
@@ -8505,8 +8534,10 @@ def _refresh_async(key, fn, lock):
         finally:
             with _RESP_CACHE_GUARD:
                 _RESP_REFRESHING.discard(key)
+            done.set()
 
     threading.Thread(target=_run, name=f"refresh-{key}", daemon=True).start()
+    return done
 
 
 def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
@@ -8515,8 +8546,14 @@ def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
 
     `stale` (seconds) turns on stale-while-revalidate for the slow endpoints: once the
     entry is older than `ttl` but younger than ttl+stale it is served AT ONCE and one
-    background thread recomputes it, so no poll ever waits on a multi-second rebuild
-    (only the very first call, or one after an invalidation, computes inline)."""
+    background thread recomputes it, so no poll ever waits on a multi-second rebuild.
+
+    Past that window, or after an invalidation (a write), a `stale` key that has EVER
+    produced a value starts one background rebuild, waits up to _RESP_FRESH_WAIT_S for
+    it (so a fast build still shows the write on the very next poll) and otherwise
+    serves the last value. Only a key with no value at all computes inline, one caller
+    at a time; the others wait at most _RESP_WAIT_S and then get _CacheBusy (503)
+    rather than each holding a request slot for the whole build."""
     now = time.monotonic()
     hit = _RESP_CACHE.get(key)
     if hit and now - hit[0] < ttl:
@@ -8526,7 +8563,18 @@ def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
     if hit and stale and now - hit[0] < ttl + stale:
         _refresh_async(key, fn, lock)
         return hit[1]
-    with lock:
+    last = _RESP_LAST.get(key)
+    if stale and last is not None:
+        done = _refresh_async(key, fn, lock)
+        if done is not None and done.wait(_RESP_FRESH_WAIT_S):
+            last = _RESP_LAST.get(key) or last
+        return last[1]
+    if not lock.acquire(timeout=_RESP_WAIT_S):
+        last = _RESP_LAST.get(key)
+        if last is not None:
+            return last[1]
+        raise _CacheBusy(key)
+    try:
         hit = _RESP_CACHE.get(key)
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
@@ -8534,6 +8582,8 @@ def _cached_response(key, fn, ttl=_RESP_CACHE_TTL, stale=0):
         val = fn()
         _cache_store(key, gen, val)
         return val
+    finally:
+        lock.release()
 
 
 def _invalidate_response_cache():
@@ -9307,6 +9357,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self):
         try:
             super().handle_one_request()
+        except _CacheBusy:
+            # Raised before any byte of the response was written: refuse like admission does.
+            body = b"busy building this view, retry shortly"
+            self.send_response(503)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Retry-After", str(RETRY_AFTER_S))
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            self.wfile.flush()
+            self.close_connection = True
         finally:
             slot, self._slot = self._slot, None
             if slot is not None:

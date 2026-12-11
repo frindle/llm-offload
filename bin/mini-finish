@@ -329,6 +329,18 @@ def build_ctx(rec):
     c.work = Path(os.path.expanduser(str(rec["cwd"])))
     c.run_dir = c.work.parent
     c.fdir = c.run_dir / "finish"
+    vb = c.run_dir / "venv-before.json"  # the runner's fingerprint of the project's venv at the job's first launch
+    if vb.is_file() and not rec.get("_remote"):
+        try:
+            vbd = json.loads(vb.read_text())
+            vpath, vfp = str(vbd["venv"]), dict(vbd["fp"])
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Refuse(f"job {c.jid}: cannot read {vb} (the project venv's fingerprint at the job's first launch)")
+        bad = R().venv_changed(vpath, vfp) if Path(vpath).is_dir() else []
+        if bad:
+            raise Refuse(f"job {c.jid}: the project's venv {vpath} changed since the job first ran ({', '.join(bad[:6])}): the job's "
+                         f"model may have written it, so no check against it can be trusted. Rebuild the venv, then resubmit the job "
+                         f"(or delete {vb} if you changed the venv on purpose)")
     c.spec_path = Path(os.path.expanduser(str(rec.get("task_file") or "")))
     c.spec_dir = c.spec_path.parent
     try:
@@ -359,8 +371,20 @@ def build_ctx(rec):
                 fs = RM().xlate(fs, rec)
         except (OSError, ValueError, AssertionError):
             raise Refuse(f"cannot read the auto job's derived two-phase spec {fsp}")
+        if isinstance(fs.get("review_fix"), dict):  # review-fix: only the spec the run wrote and anchored (rf-anchor.json beside it)
+            try:
+                want = json.loads((c.run_dir / "rf-anchor.json").read_text()).get("spec_sha")
+            except (OSError, ValueError, AttributeError):
+                want = None
+            if not want:
+                raise Refuse(f"review-fix job {c.jid} has no trust anchor (rf-anchor.json) beside {fsp.name}: it cannot be checked here")
+            if hashlib.sha256(fsp.read_bytes()).hexdigest() != want:
+                raise Refuse(f"review-fix job {c.jid}: {fsp.name} changed since the run wrote it (its sha256 is not the anchored one); "
+                             f"the job cannot be finished from it")
         c.auto_task, c.spec_path, c.raw = raw.get("task"), fsp, fs
         raw = fs
+    elif isinstance(raw.get("review_fix"), dict):
+        raise Refuse(f"job {c.jid} is a review-fix spec outside its auto job: there is no trust anchor to check it against")
     if raw.get("steps"):
         c.mode = "chain"
     elif raw.get("mode") == "diagnose":

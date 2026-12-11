@@ -578,7 +578,8 @@ def detect_python(wt, F, forced):
             sig.append(f"{c} {sect}")
     py = ".venv/bin/python" if os.access(root / ".venv/bin/python", os.X_OK) else "python3"
     exe = str(root / py) if "/" in py else shutil.which("python3", path=QUEUE_PATH)
-    if not exe or subprocess.run([exe, "-c", "import pytest"], capture_output=True, env={**os.environ, "PATH": QUEUE_PATH}).returncode != 0:
+    if not exe or subprocess.run([exe, "-c", "import pytest"], capture_output=True,  # no bytecode into the repo's venv (the venv guard counts any new .pyc)
+                                 env={**os.environ, "PATH": QUEUE_PATH, "PYTHONDONTWRITEBYTECODE": "1"}).returncode != 0:
         die(f"pytest is not importable with {py} on the queue PATH; install it there (the skeleton and gates need pytest)")
     if forced and forced != "pytest":
         die(f"--runner {forced} is not supported for python (pytest only)")

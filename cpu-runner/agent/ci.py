@@ -15,7 +15,7 @@ deletes everything. Stdlib only. Design rules this file keeps:
     matching the VM user's uid. If the rules cannot be installed the VM is not booted.
 """
 import itertools, calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pwd, re, secrets, shlex, shutil, signal, socket, stat
-import subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 POLL_S = 20
 START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
@@ -147,6 +147,8 @@ class CiCfg:
         self.build_timeout_s = float(_env("CPU_RUNNER_CI_BUILD_TIMEOUT_S", 2400))
         self.sandbox_flag = _env("CPU_RUNNER_CI_QEMU_SANDBOX", "on,obsolete=deny,elevateprivileges=deny,spawn=deny")
         self.release = _env("CPU_RUNNER_CI_IMAGE_RELEASE", UBUNTU_RELEASE)
+        # Cancel a queued run nobody needs any more (PR closed or moved on, branch moved) instead of giving it a VM.
+        self.skip_superseded = str(_env("CPU_RUNNER_CI_SKIP_SUPERSEDED", "1")).strip().lower() not in ("0", "off", "no", "false")
         self.apply_remote({})
 
     def apply_remote(self, conf):
@@ -1923,6 +1925,8 @@ class CiService:
         self.serve_seq = 0
         self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
         self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
+        self.cycle = {}                   # lookups of the current poll cycle (PR heads, branch tips): reset by _poll_state
+        self.verdicts = {}                # run id -> "cancelled" / "denied" / None for the current poll cycle
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
         self.build_request = None         # id of an `agent.py ci-image` request being served
@@ -2180,6 +2184,107 @@ class CiService:
             self.etags[path] = (hd["etag"], d)
         return d
 
+    # ---- superseded runs: cancelled instead of given a VM ---------------------------------------------------------
+    def _lookup(self, key, repo, perms, path):
+        """One GET per poll cycle for `key` -> (status, json); raises GhError when it cannot be asked."""
+        if key not in self.cycle:
+            st, _, d = self.gh.get(repo, perms, path)
+            self.cycle[key] = (st, d)
+        return self.cycle[key]
+
+    def _default_branch(self, repo):
+        st, d = self._lookup(("repo", repo), repo, {"metadata": "read"}, "/repos/%s" % repo)
+        if st == 200 and isinstance(d, dict) and d.get("default_branch"):
+            return d["default_branch"]
+        return None
+
+    @staticmethod
+    def _newer_run(run, recent, event):
+        """True when `recent` holds a run that replaces `run`: same workflow, event and branch, a different head sha, created
+        later, and not one that never ran (cancelled, skipped, startup_failure)."""
+        when = parse_iso(run.get("created_at"))
+        branch = run.get("head_branch")
+        if not (branch and when and run.get("workflow_id") is not None):
+            return False
+        for o in recent:
+            if (o.get("id") != run.get("id") and o.get("event") == event and o.get("workflow_id") == run.get("workflow_id")
+                    and o.get("head_branch") == branch and o.get("head_sha") and o.get("head_sha") != run.get("head_sha")
+                    and o.get("conclusion") not in ("cancelled", "skipped", "startup_failure")
+                    and (parse_iso(o.get("created_at")) or 0) > when):
+                return True
+        return False
+
+    def _why_superseded(self, repo, run, recent):
+        """-> why the run is not needed any more ("closed", "head moved", "newer run", "branch moved"), else None.
+        Anything unclear (missing data, API error) is None: the run is served as before."""
+        ev, sha, branch = run.get("event"), run.get("head_sha"), run.get("head_branch")
+        if not sha:
+            return None
+        if (run.get("run_attempt") or 1) > 1:                   # a manual re-run of an older run: somebody asked for it
+            return None
+        if ev == "pull_request":
+            reasons = []
+            for pr in run.get("pull_requests") or []:
+                num = pr.get("number") if isinstance(pr, dict) else None
+                if not isinstance(num, int):
+                    continue
+                st, d = self._lookup(("pr", repo, num), repo, {"pull_requests": "read"}, "/repos/%s/pulls/%d" % (repo, num))
+                if st != 200 or not isinstance(d, dict):
+                    return None
+                if d.get("state") == "closed" or d.get("merged"):
+                    reasons.append("closed")
+                    continue
+                cur = (d.get("head") or {}).get("sha")
+                if not (cur and cur != sha):
+                    return None                              # this PR is open and current: somebody needs the run
+                reasons.append("head moved")
+            if reasons:
+                if "head moved" in reasons and not self._newer_run(run, recent, "pull_request"):
+                    return None
+                return "head moved" if "head moved" in reasons else "closed"
+            return "newer run" if self._newer_run(run, recent, "pull_request") else None
+        if ev == "push" and branch:
+            default = self._default_branch(repo)
+            if not default or branch == default:
+                return None
+            ref = urllib.parse.quote(branch, safe="/")
+            st, d = self._lookup(("ref", repo, branch), repo, {"contents": "read"}, "/repos/%s/git/ref/heads/%s" % (repo, ref))
+            if st == 200 and isinstance(d, dict):
+                cur = (d.get("object") or {}).get("sha")
+                return "branch moved" if cur and cur != sha and self._newer_run(run, recent, "push") else None
+            if st == 404:                                    # no such branch; a tag push carries its name here too
+                st2, _ = self._lookup(("tag", repo, branch), repo, {"contents": "read"}, "/repos/%s/git/ref/tags/%s" % (repo, ref))
+                return "branch moved" if st2 == 404 and self._newer_run(run, recent, "push") else None
+        return None
+
+    def superseded(self, repo, run, recent):
+        """-> "cancelled" (cancelled now), "denied" (needed to cancel, GitHub said 403) or None (serve it). One lookup and
+        one cancel per run per poll cycle."""
+        if not self.cfg.skip_superseded:
+            return None
+        rid = run["id"]
+        if rid not in self.verdicts:
+            res = None
+            try:
+                why = self._why_superseded(repo, run, recent)
+            except GhError:
+                why = None
+            if why:
+                try:
+                    st, _, _ = self.gh.call(repo, {"actions": "write"}, "POST", "/repos/%s/actions/runs/%d/cancel" % (repo, rid))
+                except GhError as e:
+                    st = e.status
+                if st in (202, 409):                         # 409: it already ended or is ending
+                    self.log("ci_run_superseded", repo=repo, run=rid, reason=why, http=st)
+                    res = "cancelled"
+                elif st == 403:
+                    self.once(("cancel403", repo), "ci_cancel_refused", every=1e18, repo=repo, run=rid, http=403, reason=why,
+                              hint="the App needs Actions: Read and write to cancel superseded runs (or set "
+                                   "CPU_RUNNER_CI_SKIP_SUPERSEDED=0); such runs are skipped, not given a VM")
+                    res = "denied"
+            self.verdicts[rid] = res
+        return self.verdicts[rid]
+
     def scan_repo(self, repo):
         """-> list of (run, job) candidates ours to run; refusals are handled here (logged, reported, remembered)."""
         out = []
@@ -2194,7 +2299,8 @@ class CiService:
         # GitHub's status filter can leave out a run whose own status is still queued: also read the newest runs unfiltered
         up = "/repos/%s/actions/runs?per_page=30" % repo
         keep.add(up)
-        for run in (self._get_etagged(repo, up).get("workflow_runs") or []):
+        recent = list(self._get_etagged(repo, up).get("workflow_runs") or [])      # newest runs of any status
+        for run in recent:
             if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
                 seen.add(run["id"])
                 listed.append(run)
@@ -2219,6 +2325,10 @@ class CiService:
                     self.log("ci_refused", repo=repo, run=run["id"], job=job["id"], run_event=run.get("event"), reason=why)
                     self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="refused", reason=why, **job_meta(run, job)))
                     continue
+                sup = self.superseded(repo, run, recent)
+                if sup:                                  # cancelled: never retried; denied: not retried until a restart
+                    self.handled.add(job["id"], persist=(sup == "cancelled"))
+                    continue
                 with self.lock:
                     seen = self.reported_queued.get(job["id"])
                     mine = job["id"] in self.active        # a VM of ours holds it: its own rows say where it is
@@ -2239,6 +2349,7 @@ class CiService:
     def _poll_state(self):
         cands = []
         now = self.clock()
+        self.cycle, self.verdicts = {}, {}
         with self.lock:                   # a clock set back while running: no wait is ever longer than the window from now
             cap = now + BOUNCE_WINDOW_S
             for d in (self.skip_until, self.bounce_paused):

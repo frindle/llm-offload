@@ -133,6 +133,14 @@ def cmd_new(a):
         spec["locate"] = a.locate
     if a.diagnose:
         spec["diagnose"] = a.diagnose
+    if a.review_test or a.review_ids:
+        ids = [x.strip() for x in (a.review_ids or "").split(",") if x.strip()]
+        if not (a.review_test and ids):
+            die("--review-test and --review-ids go together (a test file and at least one id)", 2)
+        if a.remote:
+            die("review-fix is local only: the sealed verdict must run on this host with the venv fingerprinted before the model, "
+                "and a remote run's verdict cannot be re-run here. Drop --remote.", 2)
+        spec["review_fix"] = {"test": a.review_test.strip(), "ids": ids}
     if a.timeout:
         spec["timeout"] = a.timeout
     if a.remote:
@@ -402,6 +410,8 @@ def main(argv=None):
     n.add_argument("--remote-python", choices=["3.11", "3.12", "3.13"])
     n.add_argument("--deps-lock")
     n.add_argument("--remote-max-calls", type=int)
+    n.add_argument("--review-test", help="review-fix: repo-relative test file the reviewer wrote (frozen; the model never edits it)")
+    n.add_argument("--review-ids", help="review-fix: comma-separated test ids / names in --review-test that must fail now and pass after")
     n.add_argument("--desc-file")
     n.add_argument("--submit", action="store_true")
     n.add_argument("--model", default=MODEL)

@@ -27,3 +27,18 @@ exactly as before. To turn CI on (README "CI jobs in a throwaway VM"), edit the 
 Apply, then `docker exec dispatch-cpu-runner python3 /opt/runner/agent.py ci-check` (all PASS), then list the repos on
 the queue: `cpu_lane.py config ci_repos=owner/name`. To turn CI off again, undo the six edits (or just clear
 `ci_repos` on the queue: the device, RAM disk and mounts are then unused).
+
+## Superseded runs
+
+Before a queued run gets a VM the agent checks whether anyone still needs it, and cancels it
+(`POST /actions/runs/{id}/cancel`) instead when not: a `pull_request` run whose PR is closed or merged or whose head is no
+longer the run's commit (a run without a PR in its payload counts as superseded when a newer run of the same workflow
+exists on the same branch), or a `push` run to a non-default branch whose tip moved or that was deleted. Pushes to the
+default branch, tags, `schedule`, `workflow_dispatch`, `release` and `merge_group` are never skipped, and any lookup
+error means the run is served as before. Each cancel logs one `ci_run_superseded` line (repo, run, reason: `closed`,
+`head moved`, `newer run`, `branch moved`); lookups are made once per run per poll.
+
+The App needs, besides what CI uses already: Pull requests: Read (PR lookup), Contents: Read (branch tip) and
+Actions: Read and write (cancel). If the cancel is answered 403 the agent logs `ci_cancel_refused` once and gives such
+runs no VM (it does not retry until restart); a missing Read permission just makes that lookup count as unclear.
+Turn it off with `CPU_RUNNER_CI_SKIP_SUPERSEDED=0` (env only).

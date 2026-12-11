@@ -230,6 +230,19 @@ def base_man(**over):
 
 # ===================================================================================================================== units
 def units():
+    # 0. _remote_finish is a module-level function: every name it reads must be a parameter, a local, a module global or a builtin
+    # (it once read `recheck`, which belongs to remote_auto, and every remote auto job died with a NameError)
+    with guard("_remote_finish names"):
+        import builtins
+        import symtable
+        src = Path(R.__file__).read_text() if getattr(R, "__file__", None) else Path(T.RUNNER).read_text()
+        top = symtable.symtable(src, "mini-swe-runner.py", "exec")
+        fn = top.lookup("_remote_finish").get_namespace()
+        missing = sorted(sym.get_name() for sym in fn.get_symbols()
+                         if sym.is_global() and not sym.is_assigned() and not hasattr(builtins, sym.get_name()) and not hasattr(R, sym.get_name()))
+        check(not missing, "_remote_finish reads only names it can see", missing)
+        check("recheck" in fn.get_parameters(), "_remote_finish takes recheck as a parameter", fn.get_parameters())
+
     # 1. _remote_text
     with guard("_remote_text"):
         s = R._remote_text("a\nb\rc\x00d e\u200bf\tg" + "x" * 1000)

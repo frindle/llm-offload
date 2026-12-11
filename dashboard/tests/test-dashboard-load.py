@@ -10,7 +10,12 @@ Handler (ThreadingServer on an ephemeral port, slow stand-ins for the expensive 
      returned, and /api/cpu/* (the Unraid runner) keeps its OWN headroom while the dashboard pool is full;
   E. _livelog_path never globs the ~14k-file log dirs per request (indexed; sees new/removed files);
   F. the Unraid runner's constant /api/cpu/* POSTs do not wipe the response cache (they did: every heavy
-     endpoint stayed permanently cold); G. startup priming warms the heavy endpoints one at a time.
+     endpoint stayed permanently cold); G. startup priming warms the heavy endpoints one at a time;
+  H. (2026-12-10 jam: /api/runs took 60s+ to build, every write wiped it, and each poll parked a
+     request thread on the rebuild until all 56 slots were gone) after a write, a slow key serves
+     its last copy at once and rebuilds once in the background, a fast key still shows the write
+     on the next poll, a cold key refuses waiters with a fast 503, writes faster than the build
+     cannot starve it, and /api/bundle-verdicts is itself cached.
 Sandboxed: temp HOME with a copy of the pipeline bin; nothing live is read or written.
 Run: python3 test-dashboard-load.py [--src PATH/ollama-queue-api.py] [--bin PIPELINE_BIN]"""
 import argparse
@@ -137,6 +142,7 @@ def storm(paths):
 
 
 def reset():
+    getattr(api, "_RESP_LAST", {}).clear()
     api._invalidate_response_cache()
     CALLS.clear()
     if hasattr(api, "_API_SLOTS"):
@@ -247,6 +253,103 @@ ok("the server entrypoint starts the priming thread", "target=_prime_caches" in 
 t0 = time.monotonic()
 get("/api/jobs")
 ok("first dashboard poll after priming is a cache hit", time.monotonic() - t0 < 0.2)
+
+print("H. writes vs slow builds: last copy at once, one rebuild, fast 503 when cold, no starvation")
+reset()
+api._RESP_FRESH_WAIT_S = 0.3
+api._RESP_WAIT_S = 0.3
+SEQ = {"fast": 0, "slow": 0}
+
+
+def counter(name, cost):
+    def fn():
+        SEQ[name] += 1
+        n = SEQ[name]
+        time.sleep(cost)
+        return n
+    return fn
+
+
+fast, slowfn = counter("fast", 0.05), counter("slow", 1.0)
+ok("fast key: first call builds", api._cached_response("h-fast", fast, ttl=10, stale=120) == 1)
+api._invalidate_response_cache()
+ok("fast key: the poll after a write shows the rebuilt value",
+   api._cached_response("h-fast", fast, ttl=10, stale=120) == 2)
+ok("slow key: first call builds inline", api._cached_response("h-slow", slowfn, ttl=10, stale=120) == 1)
+api._invalidate_response_cache()
+t0 = time.monotonic()
+v = api._cached_response("h-slow", slowfn, ttl=10, stale=120)
+dt = time.monotonic() - t0
+ok("slow key: the poll after a write gets the last copy (%.2fs)" % dt, v == 1 and dt < 0.6)
+res = [api._cached_response("h-slow", slowfn, ttl=10, stale=120) for _ in range(5)]
+ok("slow key: repeat polls during the rebuild start no second build", SEQ["slow"] == 2, str(SEQ))
+time.sleep(1.2)
+ok("slow key: once the rebuild lands it is served", api._cached_response("h-slow", slowfn, ttl=10, stale=120) == 2)
+
+# writes arriving faster than the build: the cache never holds a value, polls still never wait
+SEQ["slow"] = 0
+reset()
+stop = threading.Event()
+
+
+def writer():
+    while not stop.is_set():
+        api._invalidate_response_cache()
+        time.sleep(0.2)
+
+
+api._cached_response("h-slow", slowfn, ttl=10, stale=120)
+wt = threading.Thread(target=writer, daemon=True)
+wt.start()
+waits, seen = [], set()
+t_end = time.monotonic() + 3.5
+while time.monotonic() < t_end:
+    t0 = time.monotonic()
+    seen.add(api._cached_response("h-slow", slowfn, ttl=10, stale=120))
+    waits.append(time.monotonic() - t0)
+    time.sleep(0.1)
+stop.set()
+wt.join()
+ok("constant writes: no poll waited past the fresh-wait (worst %.2fs)" % max(waits), max(waits) < 0.6)
+ok("constant writes: polls still see newer builds (%s)" % sorted(seen), max(seen) >= 2)
+time.sleep(1.2)
+
+# cold key, no copy anywhere: one request builds, the rest get a FAST 503 + Retry-After
+reset()
+api._run_status_jobs = slow("_run_status_jobs", [])
+_saved_cost, COST = COST, 1.5
+api._API_SLOTS = threading.BoundedSemaphore(12)
+res = storm(["/api/runs"] * 10)
+COST = _saved_cost
+built = [r for r in res if r[0] == 200]
+busy = [r for r in res if r[0] == 503]
+ok("cold /api/runs x10: exactly one request built it (%d x 200)" % len(built), len(built) == 1, str(res))
+ok("cold /api/runs x10: the rest got 503 + Retry-After", len(busy) == 9 and all(r[1] for r in busy), str(res))
+ok("cold /api/runs x10: the 503s were fast (worst %.2fs)" % max((r[2] for r in busy), default=0),
+   bool(busy) and all(r[2] < 0.8 for r in busy))
+ok("cold /api/runs: the next poll is a warm hit", get("/api/runs")[0] == 200)
+free = sum(1 for _ in range(12) if api._API_SLOTS.acquire(blocking=False))
+ok("every slot was returned after the 503s (%d/12 free)" % free, free == 12)
+api._API_SLOTS = threading.BoundedSemaphore(500)
+
+# /api/bundle-verdicts: the join is cached, not recomputed on every poll
+reset()
+_real_idx, IDX = api._bundle_verdict_index, [0]
+
+
+def _idx(rows, views):
+    IDX[0] += 1
+    time.sleep(0.2)
+    return _real_idx(rows, views)
+
+
+api._bundle_verdict_index = _idx
+api._RESP_WAIT_S = 5.0
+res = storm(["/api/bundle-verdicts"] * 20)
+ok("20 concurrent /api/bundle-verdicts -> all 200", all(r[0] == 200 for r in res), str(res[:3]))
+ok("bundle-verdicts join ran <=2 times for 20 polls (ran %d)" % IDX[0], 1 <= IDX[0] <= 2)
+api._bundle_verdict_index = _real_idx
+api._RESP_FRESH_WAIT_S, api._RESP_WAIT_S = 2.0, 5.0
 
 print("E. _livelog_path: no per-request directory glob over the log dirs")
 ld, ll = Path(HOME) / "logs", Path(HOME) / "live"

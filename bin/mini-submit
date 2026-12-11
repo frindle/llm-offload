@@ -267,6 +267,11 @@ def c1_auto(ctx):
         raise Fail("C1", f"auto: diagnose must be \"always\" or \"skip\", got {spec.get('diagnose')!r}", patch_cmd(sp_path, [(["diagnose"], "always")]))
     if spec.get("diagnose") == "skip" and not (len(hints) == 1 and hints[0] in files and fn):
         raise Fail("C1", "auto: diagnose=skip needs exactly one tracked file hint and an fn hint", patch_cmd(sp_path, [(["diagnose"], "always")]))
+    if spec.get("review_fix"):  # review-fix: the reviewer's frozen test must exist, name real tests, and not be editable
+        bad = ctx.R.review_fix_problems(spec, files, lambda t: (Path(_bf) / t).read_text(errors="replace") if (Path(_bf) / t).is_file() else None,
+                                        [h for h in hints if h in files])
+        if bad:
+            raise Fail("C1", "auto: review-fix refused: " + "; ".join(bad)[:300], "pass --review-test (a tracked test file) and --review-ids (tests in it); the test file is never a --file")
     return f"auto: baseline {_bf}, {len(hints)} file hint(s){', fn ' + fn if fn else ''}, diagnose={spec.get('diagnose') or 'always'}"
 
 
@@ -277,10 +282,13 @@ def c3_auto(ctx):
         raise Fail("C3", "auto mode is OFF (MINI_AUTO=off)", "unset MINI_AUTO  # or fix it directly")
     bf, _files, hints, fn, desc = auto_inputs(ctx)
     R = ctx.R
-    hits = R.auto_forbidden([("repo", x) for x in R.auto_repo_names(bf)] + [("file hint", h) for h in hints] + [("function hint", fn)], desc)
+    hits, recheck = R.guard_hits(ctx.spec, [("repo", x) for x in R.auto_repo_names(bf)] + [("file hint", h) for h in hints] + [("function hint", fn)], desc)
     if hits:
         raise Fail("C3", "must-not-offload: " + "; ".join(f"{w} {v!r} ({h})" for w, v, h in hits)[:300],
-                   "fix it directly (Claude writes code in money/auth/secret/migration/gate areas)")
+                   "fix it directly (Claude writes code in secret/auth/migration/gate areas" + ("" if R.review_fix_job(ctx.spec) else ", money and the queue too") + ")")
+    if R.review_fix_job(ctx.spec):
+        return ("review-fix: the reviewer's frozen test is the oracle, the model writes only the fix"
+                + ("; the old guard would refuse this (%s): opus_recheck_required" % ", ".join(str(h[2]) for h in recheck[:3]) if recheck else ""))
     return "auto: no must-not-offload area; the model writes the test and the fix, Claude reviews every result"
 
 

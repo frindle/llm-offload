@@ -4524,5 +4524,245 @@ class TestFairOrder(Base):
                          [("acme/a", 1), ("acme/b", 2), ("acme/b", 25), ("acme/a", 30)])
 
 
+class SupGh(FakeGh):
+    """FakeGh plus the lookups and the cancel call of the superseded-run check."""
+
+    def __init__(self):
+        FakeGh.__init__(self)
+        self.prs = {}                 # number -> {"state", "sha", optional "merged"}
+        self.refs = {}                # branch -> tip sha
+        self.tags = set()
+        self.default = "main"
+        self.pr_status = 200          # status of the PR lookup (500: an API error)
+        self.cancel_status = 202
+        self.cancelled = []
+
+    def add_run(self, repo, run_id, job_id, event, sha="aaa", branch="feat", prs=None, wf=7, created="2026-01-01T00:00:00Z",
+                attempt=None, conclusion=None, status=None):
+        self.add(repo, run_id, job_id, event=event, prs=prs)
+        self.runs[repo][-1].update(head_sha=sha, head_branch=branch, workflow_id=wf, created_at=created)
+        if attempt is not None:
+            self.runs[repo][-1]["run_attempt"] = attempt
+        if conclusion:
+            self.runs[repo][-1].update(conclusion=conclusion, status="completed")
+
+    def __call__(self, method, url, headers, data):
+        p = urlparse(url).path
+        parts = p.strip("/").split("/")
+        if parts[0] == "repos" and len(parts) >= 3:
+            if method == "POST" and p.endswith("/cancel"):
+                self.calls.append((method, p, dict(headers), None))
+                if self.cancel_status in (202, 409):
+                    self.cancelled.append(int(parts[5]))
+                return self.cancel_status, {}, b"{}"
+            if method == "GET" and len(parts) == 3:
+                self.calls.append((method, p, dict(headers), None))
+                return 200, {}, json.dumps({"default_branch": self.default}).encode()
+            if method == "GET" and parts[3] == "pulls":
+                self.calls.append((method, p, dict(headers), None))
+                if self.pr_status != 200:
+                    return self.pr_status, {}, b'{"message":"boom"}'
+                pr = self.prs.get(int(parts[4]))
+                if pr is None:
+                    return 404, {}, b"{}"
+                return 200, {}, json.dumps({"state": pr["state"], "merged": pr.get("merged", False), "head": {"sha": pr["sha"]}}).encode()
+            if method == "GET" and parts[3] == "git" and parts[4] == "ref":
+                self.calls.append((method, p, dict(headers), None))
+                name = "/".join(parts[6:])
+                if parts[5] == "heads" and name in self.refs:
+                    return 200, {}, json.dumps({"object": {"sha": self.refs[name]}}).encode()
+                if parts[5] == "tags" and name in self.tags:
+                    return 200, {}, json.dumps({"object": {"sha": "t"}}).encode()
+                return 404, {}, b"{}"
+        return FakeGh.__call__(self, method, url, headers, data)
+
+
+LATER = "2026-01-01T00:10:00Z"
+
+
+class TestSupersededRuns(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.gh = SupGh()
+        self.gh.prs[5] = {"state": "open", "sha": "aaa"}
+        self.gh.refs["feat"] = "aaa"
+
+    def pr_run(self, rid=11, jid=111, sha="aaa", prs=({"number": 5},), **kw):
+        self.gh.add_run("owner/proj", rid, jid, "pull_request", sha=sha, prs=[dict(x, head={"repo": {"id": 1}}, base={"repo": {"id": 1}}) for x in prs], **kw)
+
+    def ids(self, s):
+        return sorted(j["id"] for _, _, j in s.poll())
+
+    def test_pr_head_moved_is_cancelled_and_gets_no_vm(self):
+        self.pr_run(sha="old")
+        self.pr_run(12, 121, sha="aaa", created=LATER)
+        s = self.svc()
+        self.assertEqual(self.ids(s), [121])
+        self.assertEqual(self.gh.cancelled, [11])
+        self.assertTrue(s.handled.has(111))
+        ev = [l for l in self.logs if l["event"] == "ci_run_superseded"]
+        self.assertEqual((len(ev), ev[0]["repo"], ev[0]["run"], ev[0]["reason"]), (1, "owner/proj", 11, "head moved"))
+        self.assertEqual(self.ids(s), [121])                                 # 11 not retried
+        self.assertEqual(self.gh.cancelled, [11])
+        s2 = self.svc()                                                      # the verdict survives a restart
+        self.assertTrue(s2.handled.has(111))
+
+    def test_closed_pr_is_cancelled(self):
+        self.gh.prs[5]["state"] = "closed"
+        self.pr_run()
+        s = self.svc()
+        self.assertEqual(self.ids(s), [])
+        self.assertEqual(self.gh.cancelled, [11])
+        self.assertEqual([l["reason"] for l in self.logs if l["event"] == "ci_run_superseded"], ["closed"])
+
+    def test_current_head_is_served(self):
+        self.pr_run()
+        self.assertEqual(self.ids(self.svc()), [111])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_no_pr_in_the_run_falls_back_to_a_newer_run_of_the_workflow(self):
+        self.pr_run(11, 111, prs=(), created="2026-01-01T00:00:00Z")
+        self.pr_run(12, 121, prs=(), sha="bbb", created="2026-01-01T00:05:00Z")
+        self.pr_run(13, 131, prs=(), created="2026-01-01T00:09:00Z", wf=8)     # another workflow
+        self.assertEqual(self.ids(self.svc()), [121, 131])
+        self.assertEqual(self.gh.cancelled, [11])
+        self.assertEqual([l["reason"] for l in self.logs if l["event"] == "ci_run_superseded"], ["newer run"])
+
+    def test_push_to_a_moved_or_deleted_branch_is_cancelled(self):
+        self.gh.add_run("owner/proj", 21, 211, "push", sha="old", branch="feat")
+        self.gh.add_run("owner/proj", 22, 221, "push", sha="x", branch="gone")
+        self.gh.add_run("owner/proj", 23, 231, "push", sha="aaa", branch="feat", created=LATER)
+        self.gh.add_run("owner/proj", 24, 241, "push", sha="y", branch="gone", created=LATER)
+        self.assertEqual(self.ids(self.svc()), [231, 241])
+        self.assertEqual(sorted(self.gh.cancelled), [21, 22])
+
+    # ---- review fixes ----
+    def push(self, rid, sha, **kw):
+        self.gh.add_run("owner/proj", rid, rid * 10 + 1, "push", sha=sha, branch="feat", **kw)
+
+    def test_push_moved_without_a_replacement_run_is_served(self):
+        self.gh.refs["feat"] = "new"
+        self.push(21, "old")                                                 # nothing newer at all
+        self.assertEqual(self.ids(self.svc()), [211])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_push_moved_with_newer_run_of_another_workflow_is_served(self):
+        self.gh.refs["feat"] = "new"
+        self.push(21, "old")
+        self.push(22, "new", wf=8, created=LATER)
+        self.assertEqual(self.ids(self.svc()), [211, 221])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_push_moved_with_newer_run_of_same_workflow_is_cancelled(self):
+        self.gh.refs["feat"] = "new"
+        self.push(21, "old")
+        self.push(22, "new", created=LATER)
+        self.assertEqual(self.ids(self.svc()), [221])
+        self.assertEqual(self.gh.cancelled, [21])
+        self.assertEqual([l["reason"] for l in self.logs if l["event"] == "ci_run_superseded"], ["branch moved"])
+
+    def test_multi_pr_run_with_one_open_current_pr_is_served(self):
+        self.gh.prs[6] = {"state": "closed", "sha": "aaa"}
+        self.gh.prs[7] = {"state": "open", "sha": "zzz", "merged": False}
+        self.pr_run(prs=({"number": 6}, {"number": 5}))                      # first closed, second open and current
+        self.pr_run(12, 121, prs=({"number": 7}, {"number": 5}), created=LATER, sha="zzz")   # first moved, second current
+        self.assertEqual(self.ids(self.svc()), [111, 121])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_multi_pr_run_with_every_pr_closed_or_merged_is_cancelled(self):
+        self.gh.prs[6] = {"state": "closed", "sha": "aaa", "merged": True}
+        self.gh.prs[5]["state"] = "closed"
+        self.pr_run(prs=({"number": 6}, {"number": 5}))
+        self.assertEqual(self.ids(self.svc()), [])
+        self.assertEqual(self.gh.cancelled, [11])
+
+    def test_merged_pr_is_cancelled(self):
+        self.gh.prs[5].update(state="open", merged=True)
+        self.pr_run()
+        self.assertEqual(self.ids(self.svc()), [])
+        self.assertEqual(self.gh.cancelled, [11])
+
+    def test_head_moved_without_a_newer_run_is_served(self):
+        self.pr_run(sha="old")
+        self.assertEqual(self.ids(self.svc()), [111])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_rerun_attempt_is_served(self):
+        self.pr_run(sha="old", attempt=2)
+        self.pr_run(12, 121, created=LATER)
+        self.gh.refs["feat"] = "new"
+        self.push(31, "old", attempt=3)
+        self.push(32, "new", created=LATER)
+        self.assertEqual(self.ids(self.svc()), [111, 121, 311, 321])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_newer_run_that_never_ran_or_has_the_same_sha_does_not_replace(self):
+        self.pr_run(prs=(), created="2026-01-01T00:00:00Z")
+        self.pr_run(12, 121, prs=(), sha="bbb", created=LATER, conclusion="cancelled")
+        self.pr_run(13, 131, prs=(), sha="ccc", created=LATER, conclusion="startup_failure")
+        self.pr_run(14, 141, prs=(), sha="ddd", created=LATER, conclusion="skipped")
+        self.pr_run(15, 151, prs=(), sha="aaa", created=LATER)               # same sha
+        self.assertEqual(self.ids(self.svc()), [111, 151])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_push_newer_run_that_never_ran_or_has_the_same_sha_does_not_replace(self):
+        self.gh.refs["feat"] = "new"
+        self.push(21, "old")
+        self.push(22, "new", created=LATER, conclusion="cancelled")
+        self.push(23, "new", created=LATER, conclusion="startup_failure")
+        self.push(24, "old", created=LATER)
+        self.assertEqual(self.ids(self.svc()), [211, 241])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_default_branch_tag_and_other_events_are_never_skipped(self):
+        self.gh.refs["main"] = "new"
+        self.gh.add_run("owner/proj", 31, 311, "push", sha="old", branch="main")
+        self.gh.add_run("owner/proj", 32, 321, "push", sha="old", branch="v1.0")
+        self.gh.tags.add("v1.0")
+        for n, ev in enumerate(("schedule", "workflow_dispatch", "release", "merge_group")):
+            self.gh.add_run("owner/proj", 40 + n, 410 + n, ev, sha="old", branch="feat")
+        self.assertEqual(len(self.ids(self.svc())), 6)
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_lookup_error_launches_as_today(self):
+        self.gh.pr_status = 500
+        self.pr_run(sha="old")
+        self.assertEqual(self.ids(self.svc()), [111])
+        self.assertEqual(self.gh.cancelled, [])
+
+    def test_cancel_403_skips_once_without_crashing_or_looping(self):
+        self.gh.cancel_status = 403
+        self.pr_run(sha="old")
+        self.pr_run(12, 121, created=LATER)
+        self.gh.jobs[11].append({"id": 112, "status": "queued", "labels": ["self-hosted", "linux", "x64", "unraid"]})
+        s = self.svc()
+        self.assertEqual(self.ids(s), [121])
+        self.assertEqual(self.ids(s), [121])
+        self.assertEqual(self.gh.count("POST", "/cancel"), 1)
+        self.assertEqual(len([l for l in self.logs if l["event"] == "ci_cancel_refused"]), 1)
+        self.assertEqual([l for l in self.logs if l["event"] == "ci_run_superseded"], [])
+
+    def test_one_lookup_per_run_per_cycle(self):
+        self.pr_run()
+        self.gh.jobs[11] += [{"id": 112 + i, "status": "queued", "labels": ["self-hosted", "linux", "x64", "unraid"]} for i in range(3)]
+        self.pr_run(12, 121)                                                 # same PR: still one lookup
+        s = self.svc()
+        self.assertEqual(len(s.poll()), 5)
+        self.assertEqual(self.gh.count("GET", "/pulls/5"), 1)
+        s.poll()
+        self.assertEqual(self.gh.count("GET", "/pulls/5"), 2)                # a new cycle asks again
+
+    def test_switch_off_serves_everything(self):
+        self.cfg.skip_superseded = False
+        self.pr_run(sha="old")
+        self.assertEqual(self.ids(self.svc()), [111])
+        self.assertEqual(self.gh.count("GET", "/pulls/"), 0)
+
+    def test_env_switch(self):
+        with mock.patch.dict(os.environ, {"CPU_RUNNER_CI_SKIP_SUPERSEDED": "0"}):
+            self.assertFalse(ci.CiCfg(self.d, self.d).skip_superseded)
+        self.assertTrue(ci.CiCfg(self.d, self.d).skip_superseded)
+
+
 if __name__ == "__main__":
     unittest.main()

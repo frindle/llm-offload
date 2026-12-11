@@ -293,6 +293,26 @@ class ChildEnvTests(unittest.TestCase):
         self.assertIn("MINI_CHILD_ENV", R.LAUNCH)
         self.assertIn("child_env.install()", R.LAUNCH)
 
+    def test_a_forced_minimal_env_that_cannot_install_stops_mini(self):
+        """Fail closed: MINI_CHILD_ENV=minimal and an allowlist that does not install (no local._run, or an error) exits 97
+        before mini runs; mini never runs with the full environment."""
+        R = load_runner()
+        d = Path(tempfile.mkdtemp())
+        mini = d / "mini.py"
+        mini.write_text("import sys\nprint('MINI-RAN')\nsys.exit(0)\n")
+        for body in ("def install():\n    return False\n", "def install():\n    raise RuntimeError('boom')\n"):
+            ext = Path(tempfile.mkdtemp())
+            (ext / "child_env.py").write_text(body)
+            stub = R.LAUNCH.replace("@MINI_EXT@", repr(str(ext)))
+            env = {k: v for k, v in os.environ.items() if k not in ("MINI_KEY_FILE", "MINI_CONFINE_CFG")}
+            r = subprocess.run([sys.executable, "-c", stub, str(mini)], capture_output=True, text=True, timeout=60, cwd=d,
+                               env={**env, "MINI_CHILD_ENV": "minimal"})
+            self.assertEqual(r.returncode, 97, (body, r.stdout, r.stderr))
+            self.assertNotIn("MINI-RAN", r.stdout)
+            self.assertIn("not installed", r.stdout)
+        r = subprocess.run([sys.executable, "-c", stub, str(mini)], capture_output=True, text=True, timeout=60, cwd=d, env=env)
+        self.assertEqual((r.returncode, "MINI-RAN" in r.stdout), (0, True), r.stderr)  # not asked for: mini runs
+
 
 if __name__ == "__main__":
     unittest.main()
