@@ -305,3 +305,125 @@ models:
         {temperature: 1.0, top_p: 0.95, top_k: 64, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
       review:
         {temperature: 1.0, top_p: 0.95, top_k: 64, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "EigenLabs/Ternary-Bonsai-2-9B-MLX-2bit":   # Darkbloom (catalog hf id prism-ml/Ternary-Bonsai-2-9B-mlx-2bit)
+    card: models/prism-ml_Ternary-Bonsai-2-9B-mlx-2bit.md
+    card_sha256: "84a1b99bc32cf994c2d769db6aff58fdb10e3f21f2f1a315996f33205bb52bfd"
+    names: ["ternary-bonsai-2-9b"]
+    backend: darkbloom
+    tool_call_format: qwen3_coder
+    ctx_native: 262144
+    source: "card L93-94 (sampling), L96 (enable_thinking=False switch), L100 (>=8192 output tokens with thinking), L35 (ctx 262K); tool parser: card silent, Qwen3.5-9B backbone family + Darkbloom catalog runtime_parameters tool_call_parser qwen3_5; max_tokens/ctx within catalog (65536/262144)"
+    modes:
+      thinking_coding:   # L93: thinking mode (default)
+        {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 1.0, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: true, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # L94 + L96 (thinking off)
+        {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:            # L94
+        {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "gpt-oss-20b":   # card silent on sampling/ctx: sampling left to Darkbloom's runtime_parameters (temperature 1), see source
+    card: models/openai_gpt-oss-20b.md
+    card_sha256: "03c2fcf292549176757b85c911e7dcf527aef3e4241d64b6caec94af3ecf3ac2"
+    backend: darkbloom
+    tool_call_format: native
+    ctx_native: 131072
+    source: "Darkbloom catalog runtime_parameters (temperature 1; max_context_length 131072, max_output_length 131072); card L147-155 (reasoning level is set via system prompt 'Reasoning: low|medium|high', no enable_thinking switch); card states no sampling values so none are sent"
+    modes:
+      thinking_coding:   # always reasoning; no enable_thinking switch (card L147-155)
+        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      non_thinking:      # no switch; max_tokens >= 16384 so reasoning does not eat the answer
+        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "ternary-bonsai-2-27b":   # Darkbloom (catalog hf id prism-ml/Ternary-Bonsai-2-27B-gguf)
+    card: models/prism-ml_Ternary-Bonsai-2-27B-gguf.md
+    card_sha256: "98f4a6c74b5e88a4039cad9a343269bc458b303accd21ed95bbdac42b387d2c9"
+    backend: darkbloom
+    tool_call_format: qwen3_coder
+    ctx_native: 262144
+    source: "card L106-107 (sampling), L43/L62 (ctx 262K), L116 (xhigh reasoning by default, no off switch documented), L167 (-n 16384 for the thinking trace), L172 (thinks by default); tool parser: card silent, Qwen3.8 family + Darkbloom catalog tool_call_parser qwen3_5; within catalog (max_output 32768, ctx 262144)"
+    modes:
+      thinking_coding:   # L106 (min_p 0.05 is ignored by Darkbloom)
+        {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, presence_penalty: 0.0, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # no off switch in card (L116/L172): thinking stays on, thinking set, max_tokens 16384 per L167
+        {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, presence_penalty: 0.0, repetition_penalty: 1.0, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, presence_penalty: 0.0, repetition_penalty: 1.0, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "EigenLabs/Qwen3.8-27B-4bit-mtp":   # Darkbloom 4-bit MTP build (catalog hf id Qwen/Qwen3.8-27B); same card as the Unraid qwen3.8 entry
+    card: models/Qwen_Qwen3.8-27B.md
+    card_sha256: "57e4bdb258ee1a7d2635c5174ebd4e56abe392505cdb5f8bbb356b0dc4293641"
+    backend: darkbloom
+    tool_call_format: qwen3_coder
+    ctx_native: 262144
+    source: "card L252-253 (sampling), L53 (ctx), L296/L459 (enable_thinking via chat_template_kwargs), L507-512 (output length); within catalog (max_output 131072, ctx 262144)"
+    modes:
+      thinking_coding:   # L252
+        {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: true, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # L253
+        {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "nvidia-nemotron-3.5-lightning":   # thinks by default (card L427): never leave enable_thinking unset
+    card: models/nvidia_NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.md
+    card_sha256: "5d9d96d2f2b154d72625d39628a011e39e0477ffb99e45967eefe4cfd269b928"
+    names: ["nemotron-3.5-lightning"]
+    backend: darkbloom
+    tool_call_format: qwen3_coder
+    ctx_native: 1048576
+    source: "card L58-59 (enable_thinking switch; temperature 1.0, top_p 0.95), L296 (--tool-call-parser qwen3_coder), L53 (ctx up to 1M, 256K single-H100), L427-453 (thinking on/off examples, max_tokens 16000); within catalog (max_output 65536, ctx 262144)"
+    modes:
+      thinking_coding:   # L440-441: T1.0 P0.95, thinking on
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: true, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # L452-454: thinking off
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "nvidia-nemotron-3.5-super":   # Darkbloom hf id nvidia/NVIDIA-Nemotron-3.5-Super-VL is gated (401): card is the public sibling -120B-A12B-BF16 README
+    card: models/nvidia_NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.md
+    card_sha256: "5314d0e464ebb95a4e84a29736b0297a32a0c9eea814a65d8f1791e4cb3f91fb"
+    backend: darkbloom
+    tool_call_format: qwen3_coder
+    ctx_native: 262144
+    source: "card L68-69 (enable_thinking=True/False; text sampling T1.0 P0.95), L410-421 (examples, max_tokens 16384, enable_thinking False disables reasoning), L306 (--tool-call-parser qwen3_coder); ctx_native and ctx are the Darkbloom catalog limit 262144 (card allows up to 1M); max_tokens within catalog (65536/131072)"
+    modes:
+      thinking_coding:   # L410-413
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: true, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # L421: enable_thinking False
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "glm-5.3-flash":   # reasoning_effort (low|high|max, default max) not enable_thinking; not expressible in a profile
+    card: models/zai-org_GLM-5.3-Flash.md
+    card_sha256: "e6c5d41400e28f5a89418a0d15b09b9c113314a7553d40d7d4a8a72fcdb87d02"
+    backend: darkbloom
+    tool_call_format: native
+    ctx_native: 262144
+    source: "card L50 (temperature 1.0, top_p 0.95: the card's evaluation settings, no separate recommended-sampling section), L45 (reasoning_effort low/high/max, default max; no enable_thinking switch); ctx_native/ctx: Darkbloom catalog max_context_length 262144; max_tokens within catalog max_output 65536"
+    modes:
+      thinking_coding:   # default max effort
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # no off switch: max_tokens >= 16384
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "mimo-v2.6-flash-mopd":   # Darkbloom hf id XiaomiMiMo/MiMo-V2.6-Flash-RL
+    card: models/XiaomiMiMo_MiMo-V2.6-Flash-RL.md
+    card_sha256: "6c97b52ac00e81b4b7c82c884a90675222037fbd145d5ccc0bfa50533ceca425"
+    backend: darkbloom
+    tool_call_format: native
+    ctx_native: 1048576
+    source: "card L207 (recommended sampling T1.0 P0.95), L81 (ctx 1M), L185 (--reasoning-parser mimo; no enable_thinking switch documented); ctx within catalog (max_context 1048576, max_output 131072); tool format native (card tool parser 'mimo' L186 has no consumer here)"
+    modes:
+      thinking_coding:   # L207
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # no off switch: max_tokens >= 16384
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
