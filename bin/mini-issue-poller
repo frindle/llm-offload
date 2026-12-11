@@ -966,7 +966,6 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
         log(f"{repo}#{n}: queue lookup failed; not submitting a second time")
         return None, False
     co, base = str(Path(rc["checkout"]).expanduser()), rc.get("base") or "origin/main"
-    clear_stale_worktree(name, co)
     meta = escalation_meta(repo, n)
     if meta and (meta.get("fixture") or {}).get("path"):
         try:
@@ -974,6 +973,7 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
         except Exception as e:
             log(f"{repo}#{n}: sample commit failed ({type(e).__name__})")
             return None, False
+    clear_stale_worktree(name, co, base)
     cmd = [*MINI_AUTO, "new", "--repo", co, "--base", base,
            "--name", name, "--desc-file", "-", "--submit", "--model", model, "--label", name]
     if rc.get("remote"):
@@ -1146,28 +1146,39 @@ def clear_stale_run(name):
         log(f"{name}: stale run dir not moved aside ({type(e).__name__})")
 
 
-def clear_stale_worktree(name, co):
-    """mini-spec refuses an existing <worktree root>/<name> that is not a worktree of the checkout (left by an older clone or
-    checkout path), so every attempt would fail the same way: move it aside to <name>.stale-<k>, never deleted. A worktree
-    of this checkout is left for mini-spec to reuse or refuse."""
+def clear_stale_worktree(name, co, base):
+    """mini-spec reuses an existing <worktree root>/<name> only when it is a clean worktree of the checkout at or behind BASE;
+    anything else (an earlier attempt's commits, a dirty tree, a dir left by another clone) fails every retry the same way.
+    Move it aside to <name>.stale-<k>, never deleted: a worktree of this checkout moves with git and its dispatch/ branch is
+    renamed stale/<name>-<k>, so the earlier attempt's work stays reachable."""
     wt = Path(os.environ.get("MINI_WT_ROOT") or Path.home() / "dispatch-worktrees") / name   # the root mini-spec uses
     if not wt.exists():
         return
+    def g(cwd, *a):
+        r = subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
     def common(p):
-        r = subprocess.run(["git", "-C", str(p), "rev-parse", "--git-common-dir"], capture_output=True, text=True)
-        return os.path.realpath(os.path.join(p, r.stdout.strip())) if r.returncode == 0 else None
-    if (wt / ".git").exists() and common(wt) and common(wt) == common(co):
-        return
+        c = g(p, "rev-parse", "--git-common-dir")
+        return os.path.realpath(os.path.join(p, c)) if c else None
+    same = (wt / ".git").exists() and common(wt) is not None and common(wt) == common(co)
+    head = g(wt, "rev-parse", "HEAD") if same else None
+    if head and not g(wt, "status", "--porcelain") and \
+            subprocess.run(["git", "-C", co, "merge-base", "--is-ancestor", head, base], capture_output=True).returncode == 0:
+        return                                                   # mini-spec reuses it as is or fast-forwards it
     k = 1
     while wt.with_name(f"{name}.stale-{k}").exists():
         k += 1
-    try:
-        wt.rename(wt.with_name(f"{name}.stale-{k}"))
-    except OSError as e:
-        log(f"{name}: stale worktree not moved aside ({type(e).__name__})")
-        return
-    subprocess.run(["git", "-C", co, "worktree", "prune"], capture_output=True)
-    log(f"{name}: worktree not of this checkout moved aside to {name}.stale-{k}")
+    dest = wt.with_name(f"{name}.stale-{k}")
+    if not (same and g(co, "worktree", "move", str(wt), str(dest)) is not None):
+        try:
+            wt.rename(dest)
+        except OSError as e:
+            log(f"{name}: stale worktree not moved aside ({type(e).__name__})")
+            return
+        g(co, "worktree", "prune")
+    if g(co, "rev-parse", "-q", "--verify", f"refs/heads/dispatch/{name}"):
+        g(co, "branch", "-m", f"dispatch/{name}", f"stale/{name}-{k}")   # mini-spec refuses an existing dispatch/<name>
+    log(f"{name}: earlier worktree moved aside to {name}.stale-{k}")
 
 
 def stamp_bundle(bundle, jid):
