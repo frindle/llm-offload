@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""CI panel on the queue dashboard. Runs the page's own JS (ciSummaryText / renderCiPanel / renderCpuQueue and the
+helpers between cpuQueueRows and renderSummary) under node with a stub DOM and the page's real escapeHtml.
+Proves: an old payload (no ci_vms / ci_active) hides the panel and throws nothing; queued + running rows show the right
+times, summary line and links; a script string in branch is escaped; a bad repo gets no link; a queued row waiting
+over 30 min is amber (class held); the Queue count line says "<n> CI waiting" and CI never becomes a GPU/CPU queue row.
+Run: python3 test-dashboard-ci-panel.py [--src PATH]"""
+import importlib.util, json, os, re, subprocess, sys, tempfile
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REAL_HOME = os.environ["HOME"]
+FAILS = []
+DEFAULT_SRC = Path(os.environ.get("DASHBOARD_SRC") or HERE.parent / "src") / "ollama-queue-api.py"
+NOW = 1_800_000_000
+
+
+def check(name, got, want):
+    ok = got == want
+    print(("ok  " if ok else "FAIL") + f": {name}" + ("" if ok else f"  (got {got!r}, want {want!r})"))
+    if not ok:
+        FAILS.append(name)
+
+
+def html_of(src):
+    home = tempfile.mkdtemp(prefix="ci-panel-")
+    os.environ["HOME"] = home
+    os.symlink(os.environ.get("OLLAMA_PIPELINE_BIN", str(Path(REAL_HOME) / "bin")), os.path.join(home, "bin"))
+    ld = SourceFileLoader("qapi_ci", str(src))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("qapi_ci", ld))
+    ld.exec_module(m)
+    return m.FRONTEND_HTML
+
+
+def node(js):
+    out = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+    return json.loads(out.stdout) if out.returncode == 0 else {"err": out.stderr[-600:]}
+
+
+STUB = r"""
+const els = {};
+const mk = (id) => els[id] || (els[id] = {id, textContent: '', hidden: false, innerHTML: '', dataset: {},
+  children: [], appendChild(c){ this.children.push(c); }, addEventListener(){}, querySelectorAll(){ return []; },
+  querySelector(){ return mk(id + '>tbody'); }});
+global.window = {};
+global.document = {getElementById: mk, querySelectorAll: () => [], querySelector: () => null, createElement: () => ({dataset: {}, classList: {add(){}}})};
+"""
+
+
+def row(**kw):
+    r = {"repo": "acme/widgets", "run_id": 111, "job_id": 222, "state": "queued", "started": NOW - 120, "ended": None,
+         "vm_seconds": None, "reason": "", "runner": "ci-runner-1", "updated": NOW - 60,
+         "branch": "main", "workflow": "build", "job": "unit"}
+    r.update(kw)
+    return r
+
+
+def run(src):
+    html = html_of(src)
+    esc = re.search(r"function escapeHtml\(t\) \{.*?\n\}\n", html, re.S)
+    m = re.search(r"const CI_WAIT_AMBER_S.*?\nfunction renderSummary\(", html, re.S)
+    check("ci helpers + escapeHtml present", bool(esc and m), True)
+    if not (esc and m):
+        return
+    cpu = re.search(r"function cpuQueueRows\(d\) \{.*?\nconst CI_WAIT_AMBER_S", html, re.S)
+    code = STUB + esc.group(0) + (cpu.group(0).rsplit("const CI_WAIT_AMBER_S", 1)[0] if cpu else "") \
+        + "const CI_WAIT_AMBER_S" + m.group(0).split("const CI_WAIT_AMBER_S", 1)[1].rsplit("function renderSummary(", 1)[0]
+    # the page wires the poll and the tile
+    for needle in ('id="ciPanel" hidden', "renderCiPanel(d);", "CI waiting"):
+        check(f"page wires {needle}", needle in html, True)
+
+    def go(d, extra="", now=NOW):
+        return node(code + "window.cpuLaneData=" + json.dumps(d) + ";" + extra +
+                    f"renderCiPanel(window.cpuLaneData, {now});"
+                    "console.log(JSON.stringify({hidden: els.ciPanel.hidden, sum: els.ciSummary.textContent, body: els.ciBody.innerHTML,"
+                    "rec: els.ciRecentBody.innerHTML, recHidden: els.ciRecent.hidden}));")
+
+    # 1. old payloads
+    for name, d in (("no CI fields", {"enabled": True, "running": []}), ("empty object", {}),
+                    ("ci rows only, no ci_vms/ci_active", {"ci": [row(state="done")]}),
+                    ("junk types", {"ci_active": "x", "ci_vms": None, "ci": 5})):
+        r = go(d, "els.ciPanel = {hidden: false};els.ciSummary={};els.ciBody={};els.ciRecentBody={};els.ciRecent={};")
+        check(f"old payload ({name}): panel hidden, no throw", r.get("hidden"), True)
+    r = node(code + "renderCiPanel(undefined, 1); renderCiPanel(null); console.log(JSON.stringify({ok: 1}));")
+    check("undefined/null data does not throw", r, {"ok": 1})
+    r = node(code + "window.cpuLaneData={};const n=cpuQueueCounts(window.cpuLaneData);window.lastQueueQ={bundles:1,jobs:1};renderCpuQueue();"
+             "console.log(JSON.stringify(els.activeCount.textContent));")
+    check("old payload: queue line unchanged", r, "1 bundle · 1 job")
+
+    # 2. queued + running
+    d = {"ci_vms": {"max": 4, "running": 1, "queued": 2, "oldest_queued_s": 725, "stale": 3},
+         "ci_active": [row(state="running", job_id=1, started=NOW - 3725, branch="feat/x", job="itest", runner="vm-a"),
+                       row(state="queued", job_id=2, started=NOW - 725, branch="main"),
+                       row(state="queued", job_id=3, started=None, updated=NOW - 45, branch="dev")],
+         "ci": [row(state="done", job_id=9, vm_seconds=312, branch="main"), row(state="failed", job_id=8, vm_seconds=45),
+                row(state="queued", job_id=7), row(state="running", job_id=6)]}
+    r = go(d)
+    check("panel shown", r.get("hidden"), False)
+    check("summary line", r.get("sum"), "VMs 1/4 busy - 2 waiting (oldest 12 min) - 3 stale")
+    b = r.get("body") or ""
+    check("three rows", b.count("<tr"), 3)
+    check("running time 1h 2m", "running 1h 2m" in b, True)
+    check("queued waited 12m and 45s (fallback to updated)", ("waited 12m" in b, "waited 45s" in b), (True, True))
+    check("short repo name, no owner", ("<td>widgets</td>" in b, "acme" in b.replace("https://github.com/acme/widgets", "")), (True, False))
+    check("workflow / job and runner shown", ("build / unit" in b, "build / itest" in b or "itest" in b, "vm-a" in b), (True, True, True))
+    check("job link", 'href="https://github.com/acme/widgets/actions/runs/111/job/2"' in b, True)
+    check("recent list: only done/failed, collapsed details element present",
+          ((r.get("rec") or "").count("<tr"), r.get("recHidden")), (2, False))
+    check("recent row shows VM time", ("5m" in r["rec"], "45s" in r["rec"]), (True, True))
+    check("nothing amber under 30 min", "held" in b, False)
+    r = go({"ci_vms": {"max": 2, "running": 0, "queued": 0, "oldest_queued_s": None, "stale": 0}, "ci_active": []})
+    check("ci_vms present, no rows: shown, no oldest part", (r.get("hidden"), r.get("sum")), (False, "VMs 0/2 busy - 0 waiting - 0 stale"))
+    r = go({"ci_active": [row(state="running")]})
+    check("ci_active without ci_vms: shown, counts from rows", (r.get("hidden"), r.get("sum")), (False, "VMs 1/? busy - 0 waiting - 0 stale"))
+
+    # 3. escaping
+    evil = '<script>alert(1)</script>"\'&<img src=x onerror=1>'
+    r = go({"ci_vms": {"max": 1}, "ci_active": [row(branch=evil, workflow=evil, job=evil, runner=evil, repo="acme/" + evil)],
+            "ci": [row(state="done", branch=evil, job=evil)]})
+    blob = (r.get("body") or "") + (r.get("rec") or "")
+    check("no raw tag survives in branch/workflow/job/runner/repo", ("<script" in blob, "<img" in blob), (False, False))
+    check("branch is escaped text", "&lt;script&gt;alert(1)&lt;/script&gt;" in r["body"], True)
+    check("quotes escaped (no attribute breakout)", ('"\'' in blob, "&quot;" in blob), (False, True))
+
+    # 4. link validation
+    bad = ["acme", "acme/a/b", "acme/wid gets", 'acme/w"x', "<a>/b", "acme/w\nx", "", None, 7, "/x", "a/"]
+    for repo in bad:
+        r = go({"ci_vms": {}, "ci_active": [row(repo=repo)]})
+        check(f"bad repo {repo!r}: no link", "href" in (r.get("body") or ""), False)
+    for k, v in (("run_id", "12x"), ("job_id", "../9"), ("run_id", None), ("job_id", -1), ("job_id", 1.5), ("run_id", "1 2")):
+        r = go({"ci_vms": {}, "ci_active": [row(**{k: v})]})
+        check(f"non-numeric {k}={v!r}: no link", "href" in (r.get("body") or ""), False)
+    r = go({"ci_vms": {}, "ci_active": [row(repo="Acme-Co/my_repo.v2", run_id="55", job_id=66)]})
+    check("good repo + numeric string id: link", 'href="https://github.com/Acme-Co/my_repo.v2/actions/runs/55/job/66"' in r["body"], True)
+    r = go({"ci_vms": {}, "ci_active": [row(repo="acme/x")], "ci": [row(state="failed")]})
+    check("recent row links too", "href=" in r["rec"], True)
+
+    # 5. amber after 30 min (queued only)
+    r = go({"ci_vms": {}, "ci_active": [row(started=NOW - 1800), row(started=NOW - 1801, job_id=5),
+                                         row(state="running", started=NOW - 7000, job_id=6), row(started=NOW - 3600, job_id=7)]})
+    trs = re.findall(r"<tr [^>]*>", r["body"])
+    check("amber only when queued > 30 min (1800 s no, 1801 s yes, long-running no)",
+          ["held" in t for t in trs], [False, True, False, True])
+
+    # 5b. booting shows with the running chip and counts as busy
+    r = go({"ci_vms": {}, "ci_active": [row(state="booting", started=NOW - 90, job_id=31)]})
+    check("booting row: running chip, state text, 'running 1m'", ('chip running">booting' in r["body"], "running 1m" in r["body"]), (True, True))
+    r = go({"ci_active": [row(state="booting"), row(state="running", job_id=3), row(job_id=4)]})
+    check("ci_active without ci_vms: booting counts as busy", r["sum"], "VMs 2/? busy - 1 waiting - 0 stale")
+
+    # 5c. a queued row waited since first_seen (not started / updated)
+    r = go({"ci_vms": {}, "ci_active": [row(first_seen=NOW - 3 * 3600, started=NOW - 60, updated=NOW - 30)]})
+    check("queued waited uses first_seen (3h 0m, amber)", ("waited 3h 0m" in r["body"], "held" in r["body"]), (True, True))
+    r = go({"ci_vms": {}, "ci_active": [row(state="running", first_seen=NOW - 3 * 3600, started=NOW - 600)]})
+    check("running time still counts from started", "running 10m" in r["body"], True)
+
+    # 5e. ci_recent feeds Recent CI even when ci is full of queued rows; without it, ci is filtered
+    qd = [row(state="queued", job_id=500 + i) for i in range(20)]
+    fin = [row(state=s_, job_id=600 + i) for i, s_ in enumerate(["done", "failed", "timeout"])]
+    r = go({"ci_vms": {}, "ci_active": qd[:1], "ci": qd, "ci_recent": fin})
+    check("recent: finished rows from ci_recent with 20 queued rows in ci", (r["rec"].count("<tr"), r["recHidden"]), (3, False))
+    r = go({"ci_vms": {}, "ci_active": qd[:1], "ci": qd + fin})
+    check("recent: no ci_recent falls back to filtering ci", r["rec"].count("<tr"), 3)
+    r = go({"ci_vms": {}, "ci_active": qd[:1], "ci": qd, "ci_recent": "x"})
+    check("recent: junk ci_recent does not throw", r["rec"].count("<tr"), 0)
+    evil = "<img src=x onerror=alert(1)>"
+    r = go({"ci_vms": {}, "ci_active": [], "ci_recent": [row(state="failed", branch=evil, workflow=evil, job=evil)]})
+    check("recent: ci_recent labels escaped", (evil in r["rec"], "&lt;img" in r["rec"]), (False, True))
+
+    # 5d. recent CI lists every finished state, not the unfinished ones
+    r = go({"ci_vms": {}, "ci_active": [], "ci": [row(state=s_, job_id=40 + i) for i, s_ in
+                                                   enumerate(["done", "failed", "timeout", "refused", "queued", "running", "booting"])]})
+    check("recent: done/failed/timeout/refused only", ((r["rec"]).count("<tr"), "timeout" in r["rec"], "refused" in r["rec"],
+                                                       "booting" in r["rec"]), (4, True, True, False))
+
+    # 5e. '.' and '..' are not an owner or a name
+    for repo in ("../x", "./x", "x/..", "x/.", "../.."):
+        r = go({"ci_vms": {}, "ci_active": [row(repo=repo)]})
+        check(f"dot repo {repo!r}: no link", "href" in (r.get("body") or ""), False)
+    r = go({"ci_vms": {}, "ci_active": [row(repo="a.b/c..d")]})
+    check("dots inside a name are fine", "href=" in r["body"], True)
+
+    # 6. queue line
+    dq = {"ci_vms": {"max": 4, "running": 1, "queued": 2}, "ci_active": [row(), row(job_id=3)]}
+    r = node(code + "window.lastQueueQ={bundles:1,jobs:2};window.cpuLaneData=" + json.dumps(dq) + ";renderCpuQueue();"
+             "console.log(JSON.stringify({c: els.activeCount.textContent, e: els.activeEmpty.hidden, n: cpuQueueRows(window.cpuLaneData).length}));")
+    check("queue line mentions 2 CI waiting", r.get("c"), "1 bundle · 2 jobs · 2 CI waiting")
+    check("CI rows are not GPU/CPU queue rows", r.get("n"), 0)
+    r = node(code + "window.lastQueueQ={bundles:0,jobs:0};window.cpuLaneData=" + json.dumps(dq) + ";renderCpuQueue();"
+             "console.log(JSON.stringify({c: els.activeCount.textContent, e: els.activeEmpty.hidden}));")
+    check("only CI waiting: GPU queue still reads empty (CI not mixed in)", r.get("e"), False)
+    r = node(code + "window.lastQueueQ={bundles:1,jobs:1};window.cpuLaneData={ci_vms:{queued:0,running:2,max:4},ci_active:[]};renderCpuQueue();"
+             "console.log(JSON.stringify(els.activeCount.textContent));")
+    check("no queued CI: no CI text", r, "1 bundle · 1 job")
+    r = node(code + "window.cpuLaneData={ci_active:[" + json.dumps(row()) + "," + json.dumps(row(state="running")) + "]};"
+             "console.log(JSON.stringify(ciQueuedCount(window.cpuLaneData)));")
+    check("ci_active only (no ci_vms): count from rows", r, 1)
+
+
+def main():
+    src = Path(sys.argv[sys.argv.index("--src") + 1]) if "--src" in sys.argv else DEFAULT_SRC
+    try:
+        run(src)
+    except Exception as e:
+        import traceback; traceback.print_exc(); FAILS.append(f"crashed: {e}")
+    print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nALL PASSED")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

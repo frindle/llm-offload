@@ -34,6 +34,18 @@ MUTANTS = [
      "`;\n    now.style.cursor = 'pointer';"),
     ("cpu lane data never captured",
      "    window.cpuLaneRunning = d.running || [];\n", ""),
+    ("the row's lane id is not escaped",
+     'data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>: ', 'data-lane="${r.lane}"><span class="lane-name">${escapeHtml(r.name)}</span>: '),
+    ("a lane id with markup gets its own row",
+     "return /^studio-db-[a-z0-9_-]+$/.test(l) ? l : 'studio-db';", "return l.startsWith('studio-db-') ? l : 'studio-db';"),
+    ("every Mac shares one row",
+     "return /^studio-db-[a-z0-9_-]+$/.test(l) ? l : 'studio-db';", "return 'studio-db';"),
+    ("a configured Mac with nothing running has no row",
+     ".concat(Object.keys(LANE_LABELS).filter(k => k.startsWith('studio-db-')))", ""),
+    ("the local Mac's name is not applied",
+     'out["studio-db"] = loc', 'out["studio-db-local"] = loc'),
+    ("job cards show the lane id, not the Mac",
+     "escapeHtml(laneLabel(j.lane || j.host_pref || ''))", "escapeHtml(j.lane || j.host_pref || '')"),
 ]
 
 
@@ -105,6 +117,39 @@ def run(src):
           [("cpu-stage", "lint", "r1", 12, "stage lint")])
     esc = node(pre + "console.log(JSON.stringify(laneNowHtml(laneNowRows([{id:'x',status:'running',lane:'studio-db',label:'<script>',model:'m'}],[],[]))));")
     check("html escapes labels", "<script>" in str(esc), False)
+
+    # One row per Mac, named from the container's environment (2026-12-10: every Mac read "studio-db").
+    env = {"QUEUE_LOCAL_MAC_LABEL": "Main Mac<b>", "EXTRA_DARKBLOOM_LANES": "alpha, beta,bad/name"}
+    os.environ.update(env)
+    try:
+        html2 = html_of(src)
+    finally:
+        for k in env:
+            os.environ.pop(k, None)
+    check("job cards name the Mac", "escapeHtml(laneLabel(j.lane || j.host_pref || ''))" in html2, True)
+    m2 = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html2, re.S)
+    pre2 = pre.replace(m.group(0), m2.group(0))
+    jobs = [{"id": "x1", "status": "running", "lane": "studio-db-alpha", "host_pref": "studio-db", "label": "on-alpha", "model": "m1"},
+            {"id": "x2", "status": "running", "lane": "studio-db", "label": "on-main", "model": "m2"},
+            {"id": "x3", "status": "running", "lane": "studio-db-gamma", "host_pref": "studio-db", "label": "on-gamma", "model": "m3"},
+            {"id": "x4", "status": "pending", "lane": None, "host_pref": "studio-db", "label": "later"}]
+    acts = [{"kind": "gpu", "id": "x1", "host": "studio-db-alpha", "model": "m1", "elapsed_s": 3}]
+    r3 = node(pre2 + "const rows=laneNowRows(" + json.dumps(jobs) + "," + json.dumps(acts) + ",[]);"
+              "console.log(JSON.stringify({rows, html: laneNowHtml(rows), card: laneLabel('studio-db-beta')}));")
+    rows = r3.get("rows") or []
+    check("a row per Mac: local, configured peers, then any other Mac with a job",
+          [(x["lane"], x["name"], len(x["jobs"])) for x in rows],
+          [("studio-db", "Main Macb", 1), ("studio-db-alpha", "Alpha", 1), ("studio-db-beta", "Beta", 0),
+           ("studio-db-gamma", "Gamma", 1), ("unraid", "unraid", 0), ("cpu", "CPU lane", 0)])
+    check("a running job's host is its Mac's name", [x["host"] for r in rows[:4] for x in r["jobs"]], ["Main Macb", "Alpha", "Gamma"])
+    check("an idle Mac says so by name", "Beta</span>: idle" in r3.get("html", ""), True)
+    bad = node(pre2 + "const rs = laneNowRows([{id:'z',status:'running',lane:'studio-db-\\\"><img src=x>',label:'z',model:'m'}],[],[]);"
+               "console.log(JSON.stringify({lanes: rs.map(r => r.lane), local: rs[0].jobs.length,"
+               "html: laneNowHtml([{lane:'x\\\"><img src=x>', name:'n', idle:true, jobs:[]}])}));")
+    check("a lane id outside studio-db-<name> stays on the local row", (any("img" in l for l in bad.get("lanes", [])), bad.get("local")), (False, 1))
+    check("a row's lane id is escaped in the page", "<img" in bad.get("html", "<img"), False)
+    check("names are sanitised and bad peer names skipped", ("<b>" in html2.split("const LANE_LABELS = ")[1][:200],
+          "bad/name" in html2.split("const LANE_LABELS = ")[1][:200]), (False, False))
 
 
 def main():

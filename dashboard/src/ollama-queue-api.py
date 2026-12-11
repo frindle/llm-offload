@@ -1731,6 +1731,9 @@ FRONTEND_HTML = r"""<!doctype html>
   #cpuRunners { margin: 4px 10px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   #cpuRunners .cpu-runner { padding: 1px 0; overflow-wrap: anywhere; }
   #cpuRunners .cpu-runner.held { color: var(--warn); }
+  #ciPanel tr.held td { color: var(--warn); background: var(--warn-bg); }
+  #ciPanel .ci-summary-line { padding: 2px 0; overflow-wrap: anywhere; }
+  #ciPanel td { overflow-wrap: anywhere; }
   .lane-name { font-weight: 650; text-transform: uppercase; font-size: .72rem; letter-spacing: .05em; color: var(--muted); }
   .lane-meta, .lane-line { color: var(--muted); font-variant-numeric: tabular-nums; }
   .now-more { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: .82rem; color: var(--muted); }
@@ -1989,6 +1992,22 @@ FRONTEND_HTML = r"""<!doctype html>
 </tr></thead><tbody></tbody></table>
 </div>
 <div id="cpuWhyLocal"></div>
+</section>
+
+<section class="panel" id="ciPanel" hidden>
+<div class="panel-head"><h2>CI</h2><span class="count" id="ciSummary"></span></div>
+<div class="list tablewrap">
+<table id="ciTable"><thead><tr>
+  <th>state</th><th>repo</th><th>branch</th><th>workflow / job</th><th>time</th><th>runner</th>
+</tr></thead><tbody id="ciBody"></tbody></table>
+</div>
+<details id="ciRecent" hidden><summary id="ciRecentSummary">Recent CI</summary>
+<div class="list tablewrap">
+<table id="ciRecentTable"><thead><tr>
+  <th>state</th><th>repo</th><th>branch</th><th>job</th><th>VM time</th>
+</tr></thead><tbody id="ciRecentBody"></tbody></table>
+</div>
+</details>
 </section>
 
 <div id="livelogBackdrop" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:999;"></div>
@@ -2848,11 +2867,28 @@ function idleWaitText(w, jobs, activeKey, views) {
 // lane -- each with label, model, host, elapsed, bundle and a short live status line; an
 // idle lane says so explicitly ("unraid: idle"). A gpu-exclusive job shows its PHASE.
 const NOW_LANES = [['studio-db', 'studio-db'], ['unraid', 'unraid'], ['cpu', 'CPU lane']];
+// One row per Mac (operator 2026-12-10: every Mac read "studio-db"). The names come from the container's
+// environment (QUEUE_LOCAL_MAC_LABEL for the local lane, EXTRA_DARKBLOOM_LANES for the others), never from this file.
+const LANE_LABELS = __LANE_LABELS__;
+function laneLabel(l) {
+  l = String(l || '');
+  if (Object.prototype.hasOwnProperty.call(LANE_LABELS, l)) return LANE_LABELS[l];
+  const m = /^studio-db-(.+)$/.exec(l);
+  return m ? m[1].charAt(0).toUpperCase() + m[1].slice(1) : l;
+}
+function nowLanes(jobs) {
+  const macs = ['studio-db'].concat(Object.keys(LANE_LABELS).filter(k => k.startsWith('studio-db-')));
+  for (const j of (jobs || [])) {
+    const l = laneOfJob(j);
+    if (l.startsWith('studio-db-') && !macs.includes(l)) macs.push(l);
+  }
+  return macs.map(k => [k, laneLabel(k)]).concat(NOW_LANES.filter(([k]) => k !== 'studio-db'));
+}
 function laneOfJob(j) {
   const l = String(j.lane || j.host_pref || '').toLowerCase();
   if (l.includes('unraid')) return 'unraid';
   if (l === 'cpu' || l.startsWith('cpu')) return 'cpu';
-  return 'studio-db';
+  return /^studio-db-[a-z0-9_-]+$/.test(l) ? l : 'studio-db';
 }
 // "N/M", or "N" for an offload run started without a step limit; '' before the first iteration.
 function iterText(j) {
@@ -2886,13 +2922,14 @@ function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv, api) {
   // cpuLocal: stages running LOCALLY on the Mac (display-only records from cpu_stage; /api/cpu-lane.local_running)
   if (cpuLocal === undefined) cpuLocal = (typeof window !== 'undefined' && window.cpuLaneLocal) || [];
   const by = {};
-  for (const [k] of NOW_LANES) by[k] = [];
+  const lanes = nowLanes(jobs);
+  for (const [k] of lanes) by[k] = [];
   const actOf = id => (acts || []).find(a => a.kind === 'gpu' && a.id === id) || {};
   for (const j of (jobs || [])) {
     if (j.status !== 'running') continue;
     const a = actOf(j.id);
     by[laneOfJob(j)].push({label: a.display || j.label || j.id, model: a.model || j.model || '?',
-      host: a.host || j.lane || j.host_pref || '?', elapsed_s: a.elapsed_s != null ? a.elapsed_s : j.elapsed_s,
+      host: laneLabel(j.lane || a.host || j.host_pref || '?'), elapsed_s: a.elapsed_s != null ? a.elapsed_s : j.elapsed_s,
       bundle: a.group_key || null, line: laneStatusLine(j), id: j.id});
   }
   for (const c of (cpuRunning || [])) {
@@ -2918,7 +2955,7 @@ function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv, api) {
   }
   if (wv === undefined) wv = (typeof queueWait !== 'undefined') ? queueWait : null;
   const cpuPend = (typeof cpuQueueCounts === 'function' && typeof window !== 'undefined') ? cpuQueueCounts(window.cpuLaneData).pending : 0;
-  const out = NOW_LANES.map(([k, name]) => ({lane: k, name, idle: !by[k].length, jobs: by[k],
+  const out = lanes.map(([k, name]) => ({lane: k, name, idle: !by[k].length, jobs: by[k],
     wait: (by[k].length || typeof laneWaitText !== 'function') ? '' : laneWaitText(k, wv, jobs, cpuPend)}));
   if (api === undefined) api = (typeof window !== 'undefined' && window.apiCalls) || null;
   if (api && api.enabled) out.push(apiLaneRow(api));
@@ -2947,8 +2984,8 @@ function autoRunHtml(a) {
 }
 function laneNowHtml(rows) {
   return '<div class="lane-now">' + rows.map(r => {
-    if (r.idle) return `<div class="lane-card idle" data-lane="${r.lane}"><span class="lane-name">${escapeHtml(r.name)}</span>: ${r.wait ? '<span class="lane-wait">' + escapeHtml(r.wait) + '</span>' : 'idle'}</div>`;
-    return r.jobs.map(x => `<div class="lane-card run${x.local ? ' local' : ''}" data-lane="${r.lane}"><span class="lane-name">${escapeHtml(r.name)}</span>`
+    if (r.idle) return `<div class="lane-card idle" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>: ${r.wait ? '<span class="lane-wait">' + escapeHtml(r.wait) + '</span>' : 'idle'}</div>`;
+    return r.jobs.map(x => `<div class="lane-card run${x.local ? ' local' : ''}" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>`
       + ` <b>${escapeHtml(x.label)}</b> <span class="lane-meta">model ${escapeHtml(x.model)} &middot; host ${escapeHtml(x.host)}`
       + ` &middot; ${formatElapsed(x.elapsed_s)}${x.bundle ? ' &middot; bundle ' + escapeHtml(x.bundle) : ''}</span>`
       + ` <span class="lane-line">${escapeHtml(x.line)}</span></div>`).join('');
@@ -3051,6 +3088,89 @@ function cpuPlaceRows(rows, hasHeader) {
   }
   return {nested, cpuOnly, standalone};
 }
+// CI PANEL (display only, from /api/cpu-lane `ci`, `ci_active`, `ci_vms`). Every one of these fields may be missing
+// (older API): nothing here throws and the panel stays hidden. The runner controls every string, so each goes through
+// escapeHtml. Times are epoch seconds. A queued job waiting more than CI_WAIT_AMBER_S is marked amber (class held).
+const CI_WAIT_AMBER_S = 30 * 60;
+const CI_FINISHED = ['done', 'failed', 'timeout', 'refused'];   // every finished state of a CI row
+function ciNum(v) { return typeof v === 'number' && isFinite(v); }
+function ciDur(s) {
+  if (!ciNum(s) || s < 0) return '?';
+  s = Math.round(s);
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm';
+  return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+}
+function ciShortRepo(repo) { const r = String(repo == null ? '' : repo); const i = r.indexOf('/'); return i >= 0 ? r.slice(i + 1) : r; }
+// the job's GitHub URL, only from a well-formed repo and numeric ids; otherwise ''
+function ciJobUrl(r) {
+  r = r || {};
+  if (typeof r.repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(r.repo)) return '';
+  if (r.repo.split('/').some(x => x === '.' || x === '..')) return '';
+  const run = String(r.run_id == null ? '' : r.run_id), job = String(r.job_id == null ? '' : r.job_id);
+  if (!/^[0-9]+$/.test(run) || !/^[0-9]+$/.test(job)) return '';
+  return 'https://github.com/' + r.repo + '/actions/runs/' + run + '/job/' + job;
+}
+// seconds a row has waited (queued) or run (running); null when its timestamps are missing
+function ciRowSecs(r, now) {
+  // a queued row waited since the queue first saw it (first_seen): a re-post or a runner restart does not reset it
+  const t = r.state === 'queued' && ciNum(r.first_seen) ? r.first_seen
+    : ciNum(r.started) ? r.started : (ciNum(r.updated) ? r.updated : null);
+  return t == null ? null : Math.max(0, now - t);
+}
+function ciQueuedCount(d) {
+  d = d || {};
+  const v = d.ci_vms && typeof d.ci_vms === 'object' ? d.ci_vms : null;
+  if (v && ciNum(v.queued)) return v.queued;
+  return Array.isArray(d.ci_active) ? d.ci_active.filter(r => r && r.state === 'queued').length : 0;
+}
+function ciSummaryText(d) {
+  d = d || {};
+  const act = Array.isArray(d.ci_active) ? d.ci_active : [];
+  const v = d.ci_vms && typeof d.ci_vms === 'object' ? d.ci_vms : {};
+  const run = ciNum(v.running) ? v.running : act.filter(r => r && (r.state === 'running' || r.state === 'booting')).length;
+  const q = ciQueuedCount(d);
+  return 'VMs ' + run + '/' + (ciNum(v.max) ? v.max : '?') + ' busy - ' + q + ' waiting'
+    + (ciNum(v.oldest_queued_s) ? ' (oldest ' + Math.floor(v.oldest_queued_s / 60) + ' min)' : '')
+    + ' - ' + (ciNum(v.stale) ? v.stale : 0) + ' stale';
+}
+function ciActiveRowHtml(r, now) {
+  const secs = ciRowSecs(r, now);
+  const queued = r.state === 'queued';
+  const url = ciJobUrl(r);
+  const wj = [r.workflow, r.job].filter(Boolean).map(escapeHtml).join(' / ');
+  const wjc = url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${wj || 'job'}</a>` : wj;
+  const amber = queued && secs != null && secs > CI_WAIT_AMBER_S;
+  return `<tr class="ci-row${amber ? ' held' : ''}" data-state="${escapeHtml(r.state)}"><td><span class="chip ${queued ? 'pending' : 'running'}">${escapeHtml(r.state)}</span></td>`
+    + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${wjc}</td>`
+    + `<td>${queued ? 'waited ' : 'running '}${ciDur(secs)}</td><td>${escapeHtml(r.runner)}</td></tr>`;
+}
+function ciRecentRowHtml(r) {
+  const url = ciJobUrl(r);
+  const job = [r.workflow, r.job].filter(Boolean).map(escapeHtml).join(' / ');
+  const jc = url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${job || 'job'}</a>` : job;
+  return `<tr class="ci-recent-row"><td><span class="chip ${r.state === 'done' ? 'done' : 'failed'}">${escapeHtml(r.state)}</span></td>`
+    + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${jc}</td>`
+    + `<td>${ciNum(r.vm_seconds) ? ciDur(r.vm_seconds) : ''}</td></tr>`;
+}
+function renderCiPanel(d, now) {
+  d = d || {};
+  if (!ciNum(now)) now = Date.now() / 1000;
+  const panel = document.getElementById('ciPanel');
+  if (!panel) return;
+  const act = (Array.isArray(d.ci_active) ? d.ci_active : []).filter(r => r && typeof r === 'object');
+  if (!(d.ci_vms && typeof d.ci_vms === 'object') && !act.length) { panel.hidden = true; return; }
+  panel.hidden = false;
+  document.getElementById('ciSummary').textContent = ciSummaryText(d);
+  document.getElementById('ciBody').innerHTML = act.map(r => ciActiveRowHtml(r, now)).join('');
+  // ci_recent: newest finished rows from the queue; an older queue lacks it, so fall back to filtering `ci`
+  const recSrc = Array.isArray(d.ci_recent) ? d.ci_recent : (Array.isArray(d.ci) ? d.ci : []);
+  const rec = recSrc.filter(r => r && typeof r === 'object' && CI_FINISHED.includes(r.state)).slice(0, 20);
+  const det = document.getElementById('ciRecent');
+  if (det) det.hidden = !rec.length;
+  document.getElementById('ciRecentSummary').textContent = 'Recent CI (' + rec.length + ')';
+  document.getElementById('ciRecentBody').innerHTML = rec.map(ciRecentRowHtml).join('');
+}
 function renderCpuQueue(q) {
   if (q) window.lastQueueQ = q;
   q = window.lastQueueQ || {bundles: 0, jobs: 0};
@@ -3111,7 +3231,8 @@ function renderCpuQueue(q) {
   const n = cpuQueueCounts(d);
   const ac = document.getElementById('activeCount');
   if (ac) ac.textContent = `${q.bundles} bundle${q.bundles === 1 ? '' : 's'} · ${q.jobs} job${q.jobs === 1 ? '' : 's'}`
-    + (n.total ? ` · ${n.total} CPU stage${n.total === 1 ? '' : 's'} (${n.running} running${n.pending ? ', ' + n.pending + ' pending' : ''})` : '');
+    + (n.total ? ` · ${n.total} CPU stage${n.total === 1 ? '' : 's'} (${n.running} running${n.pending ? ', ' + n.pending + ' pending' : ''})` : '')
+    + (ciQueuedCount(d) ? ` · ${ciQueuedCount(d)} CI waiting` : '');
   const ae = document.getElementById('activeEmpty');
   if (ae) ae.hidden = !!(q.bundles || q.jobs || n.total);
   return n;
@@ -3132,7 +3253,7 @@ function renderSummary(jobs, acts, attnStats, q) {
     const j = jobs.find(x => x.id === first.id) || {};
     const meta = [
       `<span>model <b>${escapeHtml(first.model || j.model || '?')}</b></span>`,
-      `<span>host <b>${escapeHtml(first.host || j.lane || j.host_pref || '?')}</b></span>`,
+      `<span>host <b>${escapeHtml(laneLabel(j.lane || first.host || j.host_pref || '?'))}</b></span>`,
       `<span>elapsed <b>${formatElapsed(first.elapsed_s != null ? first.elapsed_s : j.elapsed_s)}</b></span>`,
       waitPhase(j) ? `<span><b>${escapeHtml(outageText(j))}</b></span>` : '',
       (j.tok_s != null && !waitPhase(j)) ? `<span><b>${j.tok_s.toFixed(1)}</b> tok/s</span>` : '',
@@ -3161,7 +3282,7 @@ function renderSummary(jobs, acts, attnStats, q) {
   const drv = driverActiveSlices(bundleViews, jobs);
   document.getElementById('sumQueue').innerHTML = `<div class="k">Queue</div>
     <div class="v">${pend + paused + planned + cpuN.pending}</div>
-    <div class="s">${pend} pending${paused ? ' &middot; ' + paused + ' paused' : ''} &middot; ${planned} planned${cpuN.total ? ' &middot; CPU lane: ' + cpuN.running + ' running' + (cpuN.pending ? ', ' + cpuN.pending + ' pending' : '') : ''}${driverNote(drv.length)}</div>`;
+    <div class="s">${pend} pending${paused ? ' &middot; ' + paused + ' paused' : ''} &middot; ${planned} planned${cpuN.total ? ' &middot; CPU lane: ' + cpuN.running + ' running' + (cpuN.pending ? ', ' + cpuN.pending + ' pending' : '') : ''}${ciQueuedCount(window.cpuLaneData) ? ' &middot; ' + ciQueuedCount(window.cpuLaneData) + ' CI waiting' : ''}${driverNote(drv.length)}</div>`;
   const nA = attnStats.failed + attnStats.parked + attnStats.blocked + (attnStats.stalled || 0);
   const nList = nA - (attnStats.stalled || 0);
   const _hn0 = attnHiddenTotal(attnStats.hidden);
@@ -3477,7 +3598,7 @@ async function refresh() {
     // What used to be six mostly-empty columns: one quiet line under the label.
     const meta = [isGpuJob ? `<b title="Non-LLM job with this lane's GPU to itself: resident Ollama models were unloaded first; gates for the lane run before it">GPU-EXCLUSIVE</b> ${escapeHtml(j.gpu_summary || '')}` : '',
       isGpuJob && j.gpu_wait ? 'waiting: ' + escapeHtml(j.gpu_wait) : '',
-      (j.model && !isGpuJob) ? escapeHtml(j.model) : '', escapeHtml(j.lane || j.host_pref || ''),
+      (j.model && !isGpuJob) ? escapeHtml(j.model) : '', escapeHtml(laneLabel(j.lane || j.host_pref || '')),
       progress ? 'iter ' + progress : '',
       j.phase === 'outage' ? (j.outage_s ? 'outage ' + formatElapsed(j.outage_s) : '') :
         j.phase === 'retrying' ? escapeHtml(outageText(j)) : toks ? toks + ' tok/s' : '',  // the chip says what it waits for
@@ -4896,8 +5017,9 @@ async function refreshCpuLane() {
   try {
     const d = await (await fetch('/api/cpu-lane')).json();
     const panel = document.getElementById('cpuLanePanel');
-    if (!d.enabled) { panel.hidden = true; window.cpuLaneRunning = []; window.cpuLaneData = {}; renderCpuQueue(); return; }
+    if (!d.enabled) { panel.hidden = true; window.cpuLaneRunning = []; window.cpuLaneData = {}; renderCiPanel({}); renderCpuQueue(); return; }
     window.cpuLaneData = d;
+    try { renderCiPanel(d); } catch (e) { /* CI panel is optional */ }
     panel.hidden = false;
     const c = d.counts || {};
     const rn = (d.runners || []).filter(r => r.seen_s_ago < 120).length;
@@ -5084,6 +5206,24 @@ FRONTEND_HTML = FRONTEND_HTML.replace("__PLAN_ALERT_STATUSES__", json.dumps(PLAN
 # page reloads itself once when it sees a version that is not its own.
 FRONTEND_VERSION = hashlib.sha256(FRONTEND_HTML.encode()).hexdigest()[:12]
 FRONTEND_HTML = FRONTEND_HTML.replace("__FRONTEND_VERSION__", json.dumps(FRONTEND_VERSION))
+
+
+def lane_labels(env=None):
+    """{lane: display name} for the Mac lanes: QUEUE_LOCAL_MAC_LABEL names the local lane (studio-db), and each
+    EXTRA_DARKBLOOM_LANES peer its studio-db-<peer> lane, capitalised. Both come from the container's environment."""
+    env = os.environ if env is None else env
+    out = {}
+    loc = re.sub(r"[^\w .-]", "", (env.get("QUEUE_LOCAL_MAC_LABEL") or "")).strip()[:32]
+    if loc:
+        out["studio-db"] = loc
+    for n in re.split(r"[,\s]+", env.get("EXTRA_DARKBLOOM_LANES") or ""):
+        n = n.strip().lower()
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", n):
+            out["studio-db-" + n] = n[:1].upper() + n[1:]
+    return out
+
+
+FRONTEND_HTML = FRONTEND_HTML.replace("__LANE_LABELS__", json.dumps(lane_labels()).replace("<", "\\u003c"))
 
 
 def _tail_progress(log_path):
