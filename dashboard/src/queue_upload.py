@@ -495,6 +495,11 @@ def build_run_tar(job, dest_tar, mini_root, state_dir=None, cap=RESULT_MAX_MB * 
             t = _tail(lp, LOG_TAIL_BYTES)
             if t is not None:
                 recs.append(("_queue/log-tail.txt", t))
+        sp = str(job.get("task_file") or "")
+        # the job's spec sits in mini-runs/, outside the run dir; mini-finish refuses without it (2026-12-11)
+        if sp.endswith(".json") and _inside(Path(mini_root).parent / "mini-runs", sp) and Path(sp).is_file() \
+                and Path(sp).stat().st_size < (1 << 20):
+            recs.append(("_queue/spec.json", Path(sp).read_bytes()))
         for name, data in recs:
             ti = tarfile.TarInfo(name)
             ti.size = len(data)

@@ -156,6 +156,8 @@ def localize(rec, home, fetch):
     merged["cwd"] = str(m / "work")
     if (m / "spec.json").is_file():
         merged["task_file"] = str(m / "spec.json")
+    elif (m / "_queue" / "spec.json").is_file():   # a spec kept outside the run dir: build_run_tar ships it here
+        merged["task_file"] = str(m / "_queue" / "spec.json")
     merged["_mirror"] = str(m)
     return merged
 

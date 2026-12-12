@@ -147,7 +147,16 @@ def run(j):
     return (name if sub == "bin" else sub + "/" + name), rc, tail
 with ThreadPoolExecutor(%(jobs)d) as ex:
     res = list(ex.map(run, jobs))
+# Load flakes: a test that failed beside the others gets one more run alone. Passing alone = flaky (first rc and
+# tail kept for the cause); failing alone stays a failure with the rerun's tail.
+flaky = {}
+for i, (n, rc, t) in enumerate(res):
+    if rc != 0:
+        n2, rc2, t2 = run(jobs[i])
+        if rc2 == 0: flaky[n] = [rc, t]
+        res[i] = (n2, rc2, t2)
 print("GATE-RESULT " + json.dumps({n: [rc, t] for n, rc, t in res}))
+print("GATE-FLAKY " + json.dumps(flaky))
 ''' % {"work": WORK, "py": PY, "timeout": TIMEOUT, "tail": TAIL, "jobs": JOBS,
        # (env var, its value relative to WORK, the path that must have arrived) for the REFS that ship_refs sends
        "refs_env": [("MODEL_CARDS_ROOT", "references", "references/models"),
@@ -175,6 +184,14 @@ def parse_results(out):
         if line.startswith("GATE-RESULT "):
             return {n: (int(v[0]), list(v[1])) for n, v in json.loads(line[len("GATE-RESULT "):]).items()}
     raise GateError("the runner printed no result line")
+
+
+def parse_flaky(out):
+    """{name: (first rc, [first-run tail])} of tests that failed in the parallel pass but passed alone."""
+    for line in reversed((out or "").splitlines()):
+        if line.startswith("GATE-FLAKY "):
+            return {n: (int(v[0]), list(v[1])) for n, v in json.loads(line[len("GATE-FLAKY "):]).items()}
+    return {}
 
 
 def compare(baseline, results):
@@ -291,13 +308,13 @@ def ship_refs():
 
 
 def run_gate(commit, keep, dash_commit="HEAD"):
-    """-> (state, results); state 'ok' | 'hidden'. Raises GateError."""
+    """-> (state, results, flaky); state 'ok' | 'hidden'. Raises GateError."""
     rc, out, err = ssh(HIDDEN_CMD, timeout=60)
     n = hidden_count(out) if rc == 0 else None
     if n is None:
         raise GateError("hidden check failed (ssh %d): %s" % (rc, (err or out).strip()[-200:]))
     if n != 0:
-        return "hidden", None
+        return "hidden", None, {}
     sha = git(BIN, "rev-parse", commit).stdout.decode().strip()
     try:
         ssh("rm -rf %s" % WORK, timeout=120)
@@ -308,7 +325,7 @@ def run_gate(commit, keep, dash_commit="HEAD"):
         rc, out, err = ssh("python3 - ", data=RUNNER.encode(), timeout=3600)
         if rc:
             raise GateError("the test run failed (ssh %d): %s" % (rc, (err or out).strip()[-300:]))
-        return "ok", parse_results(out)
+        return "ok", parse_results(out), parse_flaky(out)
     finally:
         if not keep:
             ssh("rm -rf %s" % WORK, timeout=120)
@@ -340,7 +357,7 @@ def main(argv=None):
         return 2
     t0 = time.time()
     try:
-        state, res = run_gate(a.commit, a.keep, a.dash_commit)
+        state, res, flaky = run_gate(a.commit, a.keep, a.dash_commit)
         sha = git(BIN, "rev-parse", a.commit).stdout.decode().strip()[:12]
     except GateError as e:
         print("test gate error: %s" % e, file=sys.stderr)
@@ -373,10 +390,14 @@ def main(argv=None):
     summary = {"state": "pass" if code == 0 else "fail", "exit": code, "commit": sha, "total": len(rcs),
                "passing": c["passing"], "failing": c["failing"], "new_fail": c["new_fail"],
                "still_fail": c["still_fail"], "fixed": c["fixed"], "new_pass": c["new_pass"],
-               "removed": c["removed"], "seconds": secs}
+               "removed": c["removed"], "flaky": sorted(flaky), "seconds": secs}
     print("test gate %s (%s): %d tests, %d passing, %d failing (%d new, %d known), %d fixed, %ds" % (
         "FAILED" if code else "ok", sha, len(rcs), c["passing"], c["failing"], len(c["new_fail"]),
         len(c["still_fail"]), len(c["fixed"]), secs))
+    for n in sorted(flaky):
+        print("FLAKY (failed in parallel, passed alone): %s (first rc %d)" % (n, flaky[n][0]))
+        for line in flaky[n][1][-TAIL:]:
+            print("  | " + line)
     for n in c["new_fail"]:
         print("\nNEW FAILURE: %s (exit %d)" % (n, rcs[n]))
         for line in tails[n][-TAIL:]:

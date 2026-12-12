@@ -367,6 +367,22 @@ models:
       review:
         {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 65536, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
 
+  qwen4-35b-a3b:   # Darkbloom (served name per card L19; catalog need_gb 39.4); on Isla Sorna + Isla Nublar, not in Ingen's catalog (2026-12-11)
+    card: models/Qwen_Qwen4-35B-A3B.md
+    card_sha256: "eed00fb5a379276532f6441312e56ef0d80d1c51d429e72a1438cec40048db42"
+    names: [qwen4, "qwen4:35b-a3b"]
+    backend: darkbloom
+    tool_call_format: qwen3_coder   # shortcut: card is silent on the tool parser; same family default as Qwen3.8, confirm on the first bake-off run
+    ctx_native: 1048576             # card L68
+    source: "card L116-117 (sampling), L68 (ctx), L123-131 (thinking control: enable_thinking=False == reasoning_effort off), L264-265 (output length); ctx 131072 to match the current lane model"
+    modes:
+      thinking_coding:   # L116
+        {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repetition_penalty: 1.0, max_tokens: 32768, ctx: 131072, enable_thinking: true, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:      # L117
+        {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 131072, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repetition_penalty: 1.0, max_tokens: 32768, ctx: 131072, enable_thinking: false, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
   "nvidia-nemotron-3.5-lightning":   # thinks by default (card L427): never leave enable_thinking unset
     card: models/nvidia_NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.md
     card_sha256: "5d9d96d2f2b154d72625d39628a011e39e0477ffb99e45967eefe4cfd269b928"

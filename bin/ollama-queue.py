@@ -13534,12 +13534,38 @@ def _stranded_pause_apply(job, decision, now_iso=None):
 LANE_FAIL_RESUME_MAX = int(os.environ.get("LANE_FAIL_RESUME_MAX", "8"))
 LANE_FAIL_MIN_IDLE_S = float(os.environ.get("LANE_FAIL_MIN_IDLE_S", "20"))
 LANE_FAIL_RESUME_LOG = LOG_DIR / "lane-failure-auto-resumed.log"
+# MOVE (router on, more than one Mac): a router-placed Darkbloom job whose Mac stays unavailable this long (the runner's
+# MINI_OUTAGE_MAX_S, set at launch) is parked as an infra capacity wait; the watchdog hands it straight back to pending with
+# its lane cleared and that Mac cooled down for the model, so the router places it on a Mac that can run it now (or WAITs).
+# shortcut: the mini runner restarts from step 0 on the new Mac (steps done on the first are lost), upgrade to resume-from-step
+# in the runner if moves of long runs become common.
+MAC_ROUTER_MOVE_AFTER_S = float(os.environ.get("MAC_ROUTER_MOVE_AFTER_S", "300"))
+
+
+def _mr_move_on():
+    """Router on and at least one peer Mac besides the local one. Off or a single Mac: today's behaviour (7-day wait)."""
+    try:
+        return _mr_enabled() and len(_xl_enabled()) >= 1
+    except Exception:
+        return False
+
+
+def _lane_failure_lane_ok(job):
+    """The row's lane (else host_pref) is a Darkbloom one; with the move on, a peer lane (studio-db-<peer>) counts too."""
+    ln = job.get("lane") or job.get("host_pref")
+    return ln in DARKBLOOM_PREFS or (_mr_move_on() and str(ln or "").startswith(_ql().LANE_PREFIX))
+
+
+def _lane_failure_mac(job):
+    """The Mac a paused row ran on ("local" or a peer name), None when unknown."""
+    ln = job.get("lane")
+    return "local" if ln == DARKBLOOM_LANE else _ql().peer_for_lane(ln)
 
 
 def _lane_failure_owns(job):
     """A paused Darkbloom-lane row on chat_request_failed whose budget is not spent."""
     return (job.get("pause_reason") == "chat_request_failed"
-            and (job.get("lane") or job.get("host_pref")) in DARKBLOOM_PREFS
+            and _lane_failure_lane_ok(job)
             and (job.get("lane_fail_resume_count", 0) < LANE_FAIL_RESUME_MAX
                  or str(((job.get("pause_meta") or {}).get("lane_cause")) or "").startswith(CAPACITY_WAIT_CAUSE)))
 
@@ -13558,7 +13584,7 @@ def _darkbloom_health_ok(timeout=4):
 
 
 def _lane_failure_decide(job, idle_s, health_ok, max_resumes=LANE_FAIL_RESUME_MAX,
-                         min_idle_s=LANE_FAIL_MIN_IDLE_S, infeasible=None):
+                         min_idle_s=LANE_FAIL_MIN_IDLE_S, infeasible=None, move=False):
     """PURE. ("skip", why) | ("resume", msg) | ("surface", msg). A COLD_INFEASIBLE_CAUSE pause
     (the worker gave up fast because the model cannot load on this memory) is infra, not a lane
     failure: it waits (skip) while `infeasible` (the cold-gate reason) holds, then resumes without
@@ -13567,7 +13593,7 @@ def _lane_failure_decide(job, idle_s, health_ok, max_resumes=LANE_FAIL_RESUME_MA
         return ("skip", "not a chat_request_failed pause")
     if any(job.get(k) for k in _OPERATOR_STOP_STAMPS) or job.get("user_hold"):
         return ("skip", "operator stop/hold")
-    if (job.get("lane") or job.get("host_pref")) not in DARKBLOOM_PREFS:
+    if not _lane_failure_lane_ok(job):
         return ("skip", "not the Darkbloom lane")
     jid, lbl = job.get("id"), job.get("label")
     n = job.get("lane_fail_resume_count", 0)
@@ -13577,6 +13603,11 @@ def _lane_failure_decide(job, idle_s, health_ok, max_resumes=LANE_FAIL_RESUME_MA
         # NO-SWITCH capacity wait: the provider refused the load because the other slots are serving.
         # Infra, never charged (lane_fail_resume_count untouched, no attempt spent): wait while the gate
         # names a blocker, re-try with bounded backoff, resume once the model is resident / loadable.
+        if move:    # router on: no waiting on this Mac; pending again at once, the router (its cooldown on this Mac) re-places it
+            if idle_s is not None and idle_s < min_idle_s:
+                return ("skip", "just paused")
+            return ("resume", f"[queue] MAC MOVE: {jid} ({lbl}) could not be served by its Mac ({str(cause)[:160]}); "
+                              f"handing it back to the Mac router (infra pause, no resume/attempt budget spent).")
         if infeasible:
             return ("skip", f"waiting for capacity: {infeasible}")
         if idle_s is not None and idle_s < max(min_idle_s, capacity_resume_backoff_s(job.get("capacity_wait_n", 0))):
@@ -13652,7 +13683,8 @@ def _lane_failure_watchdog(now=None, health=None):
                  if j.get("status") == "paused" and j.get("pause_reason") == "chat_request_failed"]
     if not cands:
         return
-    ok = (health or _darkbloom_health_ok)()
+    move = _mr_move_on()
+    ok = True if move else (health or _darkbloom_health_ok)()    # router on: the router's WAIT places it, not one Mac's /health
     with _Locked() as lock:
         state = lock.load()
         changed = False
@@ -13663,12 +13695,19 @@ def _lane_failure_watchdog(now=None, health=None):
             _lc = str(((job.get("pause_meta") or {}).get("lane_cause")) or "")
             if _lc.startswith(COLD_INFEASIBLE_CAUSE):
                 _ci = darkbloom_cold_gate(_darkbloom_model(job.get("model")), now)
-            elif _lc.startswith(CAPACITY_WAIT_CAUSE):
+            elif _lc.startswith(CAPACITY_WAIT_CAUSE) and not move:
                 _dbm = _darkbloom_model(job.get("model"))
                 _ci = darkbloom_cold_gate(_dbm, now)
-            d = _lane_failure_decide(job, _pause_idle_s(job, now), ok, infeasible=_ci)
+            mac = _lane_failure_mac(job)
+            d = _lane_failure_decide(job, _pause_idle_s(job, now), ok, infeasible=_ci, move=move)
             if _lane_failure_apply(job, d):
                 changed = True
+                if move:
+                    job["lane"] = None      # the router re-picks; nothing holds the row to the Mac it left
+                    if mac and _lc.startswith(CAPACITY_WAIT_CAUSE):
+                        with _MR_LOCK:      # that Mac sits this model out for COOLDOWN_S, like a load refusal
+                            _mr_mod().note_cooldown(_MR["refused"], mac, _darkbloom_model(job.get("model")), now,
+                                                    "left after the provider stayed unavailable", None, _MR["needs"])
         if changed:
             lock.save(state)
 
@@ -18536,6 +18575,26 @@ def hold_job(job_id):
     return {"held": job_id}
 
 
+def set_job_model(job_id, model):
+    """Owner ask 2026-12-11 ("try the pending jobs on qwen 4"): switch a not-yet-running job to another model. The launch
+    reads job["model"] when it builds the runner's --model, so a pending/held job simply starts on the new one. Refuses a
+    running or finished job (it already ran on its model)."""
+    model = str(model or "").strip()
+    if not model:
+        raise QueueActionError("model is empty")
+    with _Locked() as lock:
+        state = lock.load()
+        job = next((j for j in state["jobs"] if j.get("id") == job_id), None)
+        if job is None:
+            raise QueueActionError(f"job not found: {job_id}")
+        if job.get("status") not in ("pending", HOLD_STATUS):
+            raise QueueActionError(f"only pending/held jobs can change model (this one is {job.get('status')!r})")
+        old, job["model"] = job.get("model"), model
+        lock.save(state)
+    print(f"[queue] {job_id} ({job.get('label')}) model {old} -> {model}")
+    return {"job": job_id, "from": old, "to": model}
+
+
 def stop_job(job_id):
     """Bug #1 (2026-09-18): sanctioned forceful-stop of a RUNNING job. Before this,
     cancel_job refused running jobs ("must be killed by pid"), forcing a human or
@@ -19245,6 +19304,13 @@ def cmd_stop(args):
         _mark_plan_cancelled_by_id(args.job_id, "ollama-queue.py stop --plan")
     try:
         stop_job(args.job_id)
+    except QueueActionError as e:
+        sys.exit(f"[queue] {e}")
+
+
+def cmd_set_model(args):
+    try:
+        set_job_model(args.job_id, args.model)
     except QueueActionError as e:
         sys.exit(f"[queue] {e}")
 
@@ -20919,6 +20985,8 @@ def cmd_run(args):
                     _env = {**os.environ, "OLLAMA_DISPATCH_VIA_QUEUE": job["id"],
                             "OLLAMA_DISPATCH_ATTEMPT": _att_id}     # conformance records are keyed by (job, attempt)
                     _env.update(job_env_overrides(job))
+                    if _is_mini_runner_job(job) and _mr_move_on() and _mr_eligible(job):   # router-placed: the runner parks after this, the queue moves it; wins over any override (0 would mean 7 days there)
+                        _env["MINI_OUTAGE_MAX_S"] = str(max(1, int(MAC_ROUTER_MOVE_AFTER_S)))
                     _lcap = size_lane_cap(state, _lane_name(chosen)) if _is_mini_runner_job(job) else 0
                     if _lcap:                      # mini starts with its context ceiling at this lane's cap
                         _env["MINI_LANE_PROMPT_CAP"] = str(_lcap)
@@ -25695,6 +25763,11 @@ def main():
                                      "releases it back to pending.")
     hd.add_argument("job_id")
     hd.set_defaults(func=cmd_hold)
+
+    sm = sub.add_parser("set-model", help="Switch a pending/held job to another model (it starts on that one).")
+    sm.add_argument("job_id")
+    sm.add_argument("model")
+    sm.set_defaults(func=cmd_set_model)
 
     rv = sub.add_parser("resolve", help="Clear a HANDLED finished job (failure fixed, "
                         "run reviewed, or gate merged). Like cancel but the worklist verb.")
