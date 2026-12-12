@@ -41,12 +41,12 @@ D0, D1 = ED.day_bounds(DAY)
 T0 = D0 + 13 * 3600                                # 13:00 local on DAY
 
 
-def tl_line(t, ip, state, pos_s, key=SECRET_KEY):
+def tl_line(t, ip, state, pos_s, key=SECRET_KEY, user=None, net="Allowed Network (Subnet)"):
     lt = time.strftime("%b %d, %Y %H:%M:%S", time.localtime(t)) + ".%03d" % int((t % 1) * 1000)
     return (int((t + 0.8) * 1e9),                  # Loki receives it a moment later
-            "%s [1234] DEBUG - Request: [%s:51515 (Allowed Network (Subnet))] GET /:/timeline?key=%%2Flibrary%%2F"
-            "metadata%%2F%s&ratingKey=%s&state=%s&duration=3600000&time=%d&playbackTime=1 (5 live) #1a TLS"
-            % (lt, ip, key, key, state, int(pos_s * 1000)))
+            "%s [1234] DEBUG - Request: [%s:51515 (%s)] GET /:/timeline?key=%%2Flibrary%%2F"
+            "metadata%%2F%s&ratingKey=%s&state=%s&duration=3600000&time=%d&playbackTime=1 (5 live) #1a TLS%s"
+            % (lt, ip, net, key, key, state, int(pos_s * 1000), " GZIP Signed-in Token (%s)" % user if user else ""))
 
 
 def part_line(t, ip, code, nbytes, ms, ext="mkv", closed=True):
@@ -129,6 +129,11 @@ def test_parse():
     m = P.DECISION_RE.search("Request: [2001:db8::5:51515 (Allowed Network)] GET /video/:/transcode/universal/start?x")
     chk("parse: the transcode request regex keeps an IPv6 address whole", m and m.group("ip") == "2001:db8::5",
         m and m.group("ip"))
+    eu = P.parse(*tl_line(T0, LAN, "playing", 10, user="alice", net="Allowed Network (Subnet)"))
+    chk("parse: the signed-in user and local network are read", eu and eu["user"] == "alice" and eu["local"], eu)
+    er = P.parse(*tl_line(T0, WAN, "playing", 10, user="bob", net="Remote"))
+    chk("parse: a non-allowed-network client is remote", er and er["user"] == "bob" and er["local"] is False, er)
+    chk("parse: no user on the line -> None", e["user"] is None and e["local"] is True, e)
     chk("label: a LAN client by address", P.device_label(LAN) == LAN)
     lab = P.device_label(WAN)
     chk("label: anything else hashed, never the address", lab.startswith("remote ") and WAN not in lab, lab)
@@ -321,6 +326,10 @@ def test_render():
         and "1 starved, 0 failed" in md, md)
     nl = P.notify_lines(sm)
     chk("render: the message gets one line per spell", len(nl) == 1 and nl[0].startswith(LAN2), nl)
+    tlu = [(ns, ln.replace(" TLS", " TLS GZIP Signed-in Token (alice)")) for ns, ln in session_with_stalls(LAN2, T0 + 3600, 4, 20)]
+    nlu = P.notify_lines(P.day_summary(FakeLoki(timeline=tlu), DAY))
+    chk("render: the line names the user and local/remote", len(nlu) == 1 and nlu[0].startswith(
+        "alice on " + LAN2 + " (local), "), nlu)
     clean = P.day_summary(FakeLoki(timeline=[tl_line(T0, LAN, "buffering", 0), tl_line(T0 + 2, LAN, "playing", 0),
                                              tl_line(T0 + 12, LAN, "playing", 10)]), DAY)
     md = "\n".join(P.render_section(clean))

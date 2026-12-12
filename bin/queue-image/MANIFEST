@@ -34,6 +34,7 @@ queue_standby.py
 # workers and runners the daemon execs
 bakeoff-runner.py
 code-review-agent.py
+pr-agent-runner.py   # PR-Agent /review runner (bench comparison); runs /opt/pr-agent-venv
 copy-ollama-model-from-unraid.py
 darkbloom-field-probe-runner.py
 darkbloom-field-probe.py

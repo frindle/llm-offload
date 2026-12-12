@@ -22,8 +22,12 @@ copy was moving (plex_glacier_watch.py's samples, in the container only). A one-
 says which way the evidence points; it is a pointer, not proof. (Per-request MB/s is not used: a playing client reads
 an open range at its own pace, so a slow rate is normal there.)
 
-No titles and no item ids leave this module: items are only told apart internally. LAN clients are shown by address,
-others as "remote <hash>". Read-only: it only queries Loki.
+Who: the digest is private to the owner (stored by the queue, emailed only to them), so a spell names the signed-in
+Plex user and whether the client is on the local network ("Allowed Network" in the request line) or remote, next to
+the client address (LAN) or "remote <hash>". Plex's log carries no device name and no title (only a numeric
+ratingKey), so those need the Plex API or Tautulli, which this module does not call. Unknown parts are left out.
+Code and tests stay generic (this file is public): fake users, devices and documentation IPs only.
+Read-only: it only queries Loki.
 
   python3 plex_playback.py show [--day YYYY-MM-DD]                 the section for a day (default yesterday)
   python3 plex_playback.py scan --from YYYY-MM-DD [--to YYYY-MM-DD]  one line per day and every spell (back-test)
@@ -54,7 +58,8 @@ SYSLOG_LOOKBACK_S = 4 * 86400
 
 TIMELINE_Q = '{job="files",app="plex"} |~ "Request: \\\\[[^]]+\\\\] GET /:/timeline\\\\?"'
 LINE_RE = re.compile(r"^(?P<lt>[A-Z][a-z]{2} \d{1,2}, \d{4} \d\d:\d\d:\d\d(?:\.\d+)?)?.*?Request: \[(?P<ip>[0-9a-fA-F.:]+):\d+"
-                     r"[^\]]*\] GET /:/timeline\?(?P<q>\S+)")
+                     r"(?P<net>[^\]]*)\] GET /:/timeline\?(?P<q>\S+)(?P<tail>.*)")
+USER_RE = re.compile(r"Signed-in Token \((?P<u>[^)]+)\)")
 
 
 def _ip(s):
@@ -106,7 +111,9 @@ def parse(loki_ns, line):
         return None
     key = _param(q, "ratingKey") or _param(q, "key") or ""
     return {"t": _line_time(m.group("lt"), int(loki_ns) / 1e9), "ip": _ip(m.group("ip")), "state": state, "pos": pos,
-            "item": hashlib.sha1(key.encode()).hexdigest()[:8]}
+            "item": hashlib.sha1(key.encode()).hexdigest()[:8],
+            "user": (USER_RE.search(m.group("tail")) or [None, None])[1],
+            "local": "Allowed Network" in m.group("net")}
 
 
 def device_label(ip):
@@ -193,7 +200,8 @@ def summarize(events_by_ip):
         plays = sum(1 for w in ws if w["kind"] == "start") or len({e["item"] for e in evs if e["state"] == "playing"})
         k = {kind: [w for w in ws if w["kind"] == kind] for kind in ("start", "seek", "stall")}
         out[device_label(ip)] = {
-            "ip": ip, "plays": plays, "play_min": round(play_seconds(evs) / 60.0),
+            "ip": ip, "user": next((e["user"] for e in reversed(evs) if e.get("user")), None),
+            "local": evs[-1].get("local"), "plays": plays, "play_min": round(play_seconds(evs) / 60.0),
             "stalls": len(k["stall"]), "stall_s": round(sum(w["secs"] for w in k["stall"])),
             "blips": sum(1 for w in ws if w["kind"] == "blip"),
             "seeks": len(k["seek"]), "slow_seeks": sum(1 for w in k["seek"] if w["secs"] > SLOW_SEEK_S),
@@ -361,7 +369,7 @@ def day_summary(loki, day, evidence=True):
         for sp in d["spells"]:
             others = sorted(o for o, od in devs.items() if o != label and any(
                 w["kind"] == "stall" and sp["start"] - 60 <= w["t"] <= sp["end"] + 60 for w in od["_waits"]))
-            rec = dict(sp, device=label)
+            rec = dict(sp, device=label, user=d["user"], local=d["local"])
             if evidence:
                 try:
                     if busy_iv is None:
@@ -432,8 +440,11 @@ def notify_lines(sm):
     """Short lines for the daily message: only spells (nothing when playback was clean)."""
     out = []
     for s in (sm or {}).get("spells") or []:
-        out.append("%s %s-%s: %d stalls, %ss; points to %s" % (s["device"], _hm(s["start"]), _hm(s["end"]),
-                                                               s["stalls"], s["stall_s"], s.get("verdict", "?")))
+        who = "%s on %s" % (s["user"], s["device"]) if s.get("user") else s["device"]
+        if s.get("local") is not None:
+            who += " (%s)" % ("local" if s["local"] else "remote")
+        out.append("%s%s %s-%s: %d stalls, %ss; points to %s" % (who, "," if who != s["device"] else "", _hm(s["start"]), _hm(s["end"]),
+                                                                 s["stalls"], s["stall_s"], s.get("verdict", "?")))
     return out
 
 

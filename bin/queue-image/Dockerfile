@@ -81,6 +81,13 @@ RUN uv venv /opt/repo-toolchain/difvenv --python 3.12 \
     && chmod -R a+rX /opt/uv-python /opt/repo-toolchain \
     && rm /tmp/requirements-difvenv.txt
 
+# PR-Agent (pr-agent-runner.py) in its own venv, so its pins (litellm, pydantic, langfuse, opentelemetry) cannot touch the
+# queue's packages. Python 3.13 from the uv install above (PR-Agent needs >=3.12). The runner starts it with a minimal
+# environment and a socket guard; the import check also proves the bundled tokenizer files are present (no download).
+RUN uv venv /opt/pr-agent-venv --python 3.13 \
+    && UV_PYTHON_DOWNLOADS=never uv pip install --python /opt/pr-agent-venv/bin/python --no-cache "pr-agent==0.51.0" \
+    && LITELLM_LOCAL_MODEL_COST_MAP=True /opt/pr-agent-venv/bin/python -c "import pr_agent.cli, pr_agent.algo.token_handler, tiktoken; tiktoken.get_encoding('o200k_base')"
+
 # The unprivileged user. Unraid's default owner of appdata is 99:100 (nobody:users). GID 100 already
 # exists in Debian (users), so reuse a group when the GID is taken.
 RUN (getent group "${PGID}" >/dev/null || groupadd -g "${PGID}" queue) \

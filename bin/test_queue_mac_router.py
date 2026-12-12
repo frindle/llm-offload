@@ -698,9 +698,19 @@ class Fix1Pure(unittest.TestCase):
         mr.note_refusal(book, "nublar", SMALL, 100, CAP)
         self.assertEqual(mr.plan(SMALL, macs, 110, refusals=book)["mac"], "sorna")   # the idle one refused
 
-    def test_loaded_and_free_beats_ingen_with_room(self):
+    def test_ingen_with_room_beats_a_studio_that_has_it_loaded(self):
         d = mr.plan(SMALL, MACS(sorna=[SMALL]), 100)
+        self.assertEqual((d["action"], d["mac"]), ("try", "local"))
+        book = {}
+        mr.note_refusal(book, "local", SMALL, 100, CAP)                 # Ingen's 429 falls through to the resident Studio
+        d = mr.plan(SMALL, MACS(sorna=[SMALL]), 110, refusals=book)
         self.assertEqual((d["action"], d["mac"], d["tier"]), ("go", "sorna", "resident"))
+        d = mr.plan(SMALL, [busy_mac("local"), mac("sorna", [SMALL])], 100)   # own work on Ingen: the Studio keeps it
+        self.assertEqual((d["action"], d["mac"]), ("go", "sorna"))
+
+    def test_reserve_pick_prefers_ingen_when_it_can_hold(self):
+        self.assertEqual(mr.reserve_pick(SMALL, MACS(sorna=[SMALL]), 100), "local")
+        self.assertEqual(mr.reserve_pick(BIG, MACS(sorna=[BIG]), 100), "sorna")
 
     # item 4: budgets, learned needs, fail
     def test_budget_from_probe_ram_minus_headroom_with_overrides(self):
