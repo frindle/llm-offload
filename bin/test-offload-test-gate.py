@@ -27,6 +27,8 @@ ok(G.hidden_count("0\n") == 0 and G.hidden_count(" 3 ") == 3, "hidden count pars
 ok(G.hidden_count("") is None and G.hidden_count("ls: error") is None, "hidden count garbage -> None")
 r = G.parse_results('noise\nGATE-RESULT {"t.py": [1, ["x", "y"]], "u.py": [0, []]}\n')
 ok(r == {"t.py": (1, ["x", "y"]), "u.py": (0, [])}, "parse results")
+ok(G.parse_flaky('GATE-RESULT {}\nGATE-FLAKY {"a.py": [124, ["x"]]}\n') == {"a.py": (124, ["x"])}
+   and G.parse_flaky("GATE-RESULT {}") == {}, "parse_flaky reads the flaky line, empty when absent")
 try:
     G.parse_results("nothing"); ok(False, "missing result line must raise")
 except G.GateError:

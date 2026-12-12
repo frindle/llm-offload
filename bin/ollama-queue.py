@@ -18575,6 +18575,26 @@ def hold_job(job_id):
     return {"held": job_id}
 
 
+def set_job_model(job_id, model):
+    """Owner ask 2026-12-11 ("try the pending jobs on qwen 4"): switch a not-yet-running job to another model. The launch
+    reads job["model"] when it builds the runner's --model, so a pending/held job simply starts on the new one. Refuses a
+    running or finished job (it already ran on its model)."""
+    model = str(model or "").strip()
+    if not model:
+        raise QueueActionError("model is empty")
+    with _Locked() as lock:
+        state = lock.load()
+        job = next((j for j in state["jobs"] if j.get("id") == job_id), None)
+        if job is None:
+            raise QueueActionError(f"job not found: {job_id}")
+        if job.get("status") not in ("pending", HOLD_STATUS):
+            raise QueueActionError(f"only pending/held jobs can change model (this one is {job.get('status')!r})")
+        old, job["model"] = job.get("model"), model
+        lock.save(state)
+    print(f"[queue] {job_id} ({job.get('label')}) model {old} -> {model}")
+    return {"job": job_id, "from": old, "to": model}
+
+
 def stop_job(job_id):
     """Bug #1 (2026-09-18): sanctioned forceful-stop of a RUNNING job. Before this,
     cancel_job refused running jobs ("must be killed by pid"), forcing a human or
@@ -19284,6 +19304,13 @@ def cmd_stop(args):
         _mark_plan_cancelled_by_id(args.job_id, "ollama-queue.py stop --plan")
     try:
         stop_job(args.job_id)
+    except QueueActionError as e:
+        sys.exit(f"[queue] {e}")
+
+
+def cmd_set_model(args):
+    try:
+        set_job_model(args.job_id, args.model)
     except QueueActionError as e:
         sys.exit(f"[queue] {e}")
 
@@ -25736,6 +25763,11 @@ def main():
                                      "releases it back to pending.")
     hd.add_argument("job_id")
     hd.set_defaults(func=cmd_hold)
+
+    sm = sub.add_parser("set-model", help="Switch a pending/held job to another model (it starts on that one).")
+    sm.add_argument("job_id")
+    sm.add_argument("model")
+    sm.set_defaults(func=cmd_set_model)
 
     rv = sub.add_parser("resolve", help="Clear a HANDLED finished job (failure fixed, "
                         "run reviewed, or gate merged). Like cancel but the worklist verb.")

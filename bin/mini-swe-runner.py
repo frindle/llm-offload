@@ -3710,6 +3710,8 @@ NO_HACKS = [
                 r"|\bimport_module\(\s*[\"'](?:_?pytest|unittest)\b|\b_pytest\b|\bpytest\.(?:skip|xfail|exit|fail|importorskip)\b"
                 r"|\bunittest\.SkipTest\b|\bSkipTest\b"), "reaches the test framework (skip/xfail the test from the code under test)"),
     (re.compile(r"new Error\(\)\.stack|\barguments\.callee\b|\bglobalThis\.\w+\s*=(?!=)|\brequire\.cache\b"), "JS runtime introspection / global write"),
+    # an escalation sample's redaction tokens never occur in real input: code that matches them only fits the fixture (12-12 rejects)
+    (re.compile(r"<(?:w|money)>"), "matches a sample's redaction placeholder"),
 ]
 
 
@@ -14350,7 +14352,8 @@ def _self_test_gates_v2():
         Path(d, "m.py").write_text(fixed)
         assert no_hacks_check(d, sp, ["m.py"], {"m.py": base})[0]
         for hack in ("    sys._getframe(1).f_globals['r'] = h\n", "    globals()['r'] = h\n", "    import __main__\n",
-                     "    if os.environ.get('PYTEST_CURRENT_TEST'): return 1\n", "    x = 1  # for test compat\n", "    open('test_m.py')\n"):
+                     "    if os.environ.get('PYTEST_CURRENT_TEST'): return 1\n", "    x = 1  # for test compat\n", "    open('test_m.py')\n",
+                     "    if '<w>' in text: return 1\n"):
             Path(d, "m.py").write_text(fixed.replace("    _save()\n", "    _save()\n" + hack))
             assert not no_hacks_check(d, sp, ["m.py"], {"m.py": base})[0], hack
         Path(d, "m.py").write_text(fixed.replace("    _save()\n", "    sys._getframe(1)\n"))

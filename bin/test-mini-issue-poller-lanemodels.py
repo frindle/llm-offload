@@ -211,5 +211,18 @@ ISSUES["local-fix"] = {"frindle/priv": [issue(1)]}
 tick()
 check("failed + local-failed removed: picked again, old tries dropped", SUBMITS == ["A"] and K not in (m.load_state().get("tries") or {}), str(SUBMITS))
 
+# 7. class_models: an intake-filed issue runs on its class's model, and waits (never falls back) when that model is not loaded
+FakeIntake.meta_for = staticmethod(lambda *a, **k: {"error_class": "parse"})
+reset({"models": ["A", "B"], "class_models": {"parse": ["B"]}}, loaded={"ingen": ["A", "B"]})
+tick()
+check("class model loaded: submitted on it", SUBMITS == ["B"], str(SUBMITS))
+reset({"models": ["A", "B"], "class_models": {"parse": "B"}}, loaded={"ingen": ["A"]})
+tick()
+check("class model not loaded but placeable: submitted on it (router loads it), not on loaded A", SUBMITS == ["B"], str(SUBMITS))
+reset({"models": ["A", "B"], "class_models": {"parse": "B"}}, loaded=None)
+tick()
+check("class model neither loaded nor placeable: waits, no fallback", SUBMITS == [], str(SUBMITS))
+FakeIntake.meta_for = staticmethod(lambda *a, **k: None)
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nALL PASS")
 sys.exit(1 if FAILS else 0)
