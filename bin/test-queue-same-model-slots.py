@@ -405,10 +405,44 @@ chk("6 a mini job records its speed (under its own key, never the worker baselin
 q._XL["obs"]["peerx"] = {"at": time.time(), "ok": True, "loaded": [M], "status": {"unfinished": 1, "usable_gb": 40.0, "default_cap": 4}}
 minirun = [{"id": "m", "model": M, "status": "running", "runner": "/x/mini-swe-runner.py", "launched_epoch": time.time() - 900}]
 g = q.lane_same_model_gate(job, "studio-db-peerx", "peerx", minirun, cfg, speed_state=SS())
-chk("6 a running mini job (900 s old) denies by NAME (no live speed source), not by accident", (g[0], "no live speed source" in g[1]), (False, True))
-g = q.lane_same_model_gate(dict(job, runner="/x/mini-swe-runner.py"), "studio-db-peerx", "peerx", run, cfg, speed_state=SS())
-chk("6 a mini candidate is excluded from overlap admission explicitly", (g[0], "no live speed source" in g[1]), (False, True))
-chk("6 a default-worker job has a speed source", q._no_speed_source({"model": M}), False)
+chk("6 a running mini job with no runner baseline denies by the baseline rule (worker job joining)", (g[0], "no solo speed baseline" in g[1]), (False, True))
+# --- 6b. runner jobs share under their own "runner" key
+def SSr(level=3, base=(5.0, 5.0, 5.0), worker=True, hold=0):
+    k = {q.speed_key("peerx", M, "runner"): {"base": list(base), "level": level, "good": 0, "hold_until": hold}}
+    if worker:
+        k[q.speed_key("peerx", M)] = {"base": [100.0] * 3, "level": 3, "good": 0, "hold_until": 0}
+    return {"keys": k, "events": [], "jobs": {}}
+rj = dict(job, runner="/x/mini-swe-runner.py")
+pj = dict(job, runner="/x/prompt-json-runner.py")
+rrun = [{"id": "m", "model": M, "status": "running", "runner": "/x/mini-swe-runner.py", "launched_epoch": time.time() - 900}]
+g = q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr())
+chk("6b runner allowed at its learned level (no live check on the running runner job)", g[0], True)
+chk("6b prompt runner allowed too", q.lane_same_model_gate(pj, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr())[0], True)
+g = q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr(base=()))
+chk("6b runner denied without a runner baseline", (g[0], "no solo speed baseline" in g[1]), (False, True))
+chk("6b worker baseline does not stand in for the runner's", q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr(base=(), worker=True))[0], False)
+chk("6b runner at level 1 denied", q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr(level=1))[0], False)
+g = q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr(level=1, hold=time.time() + 600))
+chk("6b a hold after a slow runner sample says cooling down", (g[0], "cooling down" in g[1]), (False, True))
+for nm in ("bakeoff-runner.py", "gpu-exclusive-runner.py", "prr-bench.py", "prompt-eval-runner.py"):
+    g = q.lane_same_model_gate(dict(job, runner="/x/" + nm), "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr())
+    chk(f"6b {nm} candidate never shares", (g[0], "never shares" in g[1]), (False, True))
+    g = q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", [dict(rrun[0], runner="/x/" + nm)], cfg, speed_state=SSr())
+    chk(f"6b a running {nm} is never joined", (g[0], "never shares" in g[1]), (False, True))
+# a bench runner's finish never builds a baseline
+q.speed_note_finish(dict(done_job("bench1", {"1": 100}, "tok_s=5.0 decode_tok_s=None", runner="/x/bakeoff-runner.py")), LOCAL, cfg2, now=301.0)
+chk("6b a bench runner's speed is never recorded", "bench1" in q.speed_state_load()["jobs"], False)
+# mixed lane: each job uses its own kind's key
+chk("6b mixed: plain candidate joins a runner (worker key + runner key both ok)", q.lane_same_model_gate(job, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr())[0], True)
+g = q.lane_same_model_gate(job, "studio-db-peerx", "peerx", rrun, cfg, speed_state=SSr(worker=False))
+chk("6b mixed: plain candidate denied when the plain key has no baseline", (g[0], "no solo speed baseline" in g[1]), (False, True))
+chk("6b mixed: runner candidate joins a plain job (plain job keeps its live check)", q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", run, cfg, speed_state=SSr())[0], True)
+slowp = [{"id": "r1", "model": M, "status": "running", "log_path": mklog(50.0)}]
+chk("6b mixed: a slow plain job still denies a runner candidate", q.lane_same_model_gate(rj, "studio-db-peerx", "peerx", slowp, cfg, speed_state=SSr())[0], False)
+# prompt jobs are busy-lane candidates now
+pjob = {"id": "p", "model": M, "status": "pending", "host_pref": "prompt", "runner": str(Path.home() / "bin" / "prompt-json-runner.py")}
+chk("6b prompt job is a busy-lane candidate", q.same_model_busy_candidate(pjob, LOCAL, q._lane_name("studio-db"), [dict(rrun[0], lane="studio-db")], cfg), True)
+chk("6b a default-worker job has a speed source", q._no_speed_source({"model": M}), False)
 
 # --- 8. speed state of the wrong shape
 bad = Path(HOME) / "badstate.json"

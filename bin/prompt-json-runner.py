@@ -85,6 +85,21 @@ def clean_images(raw):
     return out[:MAX_IMAGES]
 
 
+# Totals of this process's model calls, printed once as the worker-style USAGE SUMMARY line the queue's speed guard reads.
+USAGE = {"pt": 0, "ct": 0, "secs": 0.0, "dec": 0.0, "calls": 0}
+
+
+def usage_line():
+    """The final 'USAGE SUMMARY' line (same fields as the worker's), or None when no call was timed. n/a = unknown."""
+    u = USAGE
+    if not u["calls"] or u["secs"] <= 0:
+        return None
+    tok = "%.1f" % (u["ct"] / u["secs"]) if u["ct"] > 0 else "n/a"
+    dec = "%.1f" % (u["ct"] / u["dec"]) if u["ct"] > 0 and u["dec"] > 0 else "n/a"
+    return ("[worker] USAGE SUMMARY: prompt_tokens=%s completion_tokens=%s tok_s=%s decode_tok_s=%s calls=%s"
+            % (u["pt"] if u["pt"] > 0 else "n/a", u["ct"] if u["ct"] > 0 else "n/a", tok, dec, u["calls"]))
+
+
 def ollama_chat(base, model, num_ctx, system, user, want_json, max_tokens, timeout=600, images=None):
     body = {"model": model, "stream": False, "keep_alive": "5m", "think": False,
             "options": {"temperature": 0, "num_ctx": num_ctx, "num_predict": max_tokens},
@@ -96,8 +111,14 @@ def ollama_chat(base, model, num_ctx, system, user, want_json, max_tokens, timeo
         req = urllib.request.Request(base + "/api/chat", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
+            t1 = time.time()
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
+            USAGE["calls"] += 1
+            USAGE["secs"] += time.time() - t1
+            USAGE["pt"] += int(d.get("prompt_eval_count") or 0)
+            USAGE["ct"] += int(d.get("eval_count") or 0)
+            USAGE["dec"] += float(d.get("eval_duration") or 0) / 1e9
             return (d.get("message") or {}).get("content") or ""
         except urllib.error.HTTPError as e:
             # a model without thinking support refuses the field: once more without it
@@ -114,6 +135,8 @@ def darkbloom_chat(host, model, system, user, want_json, max_tokens, images=None
             {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (i["mime"], i["b64"])}} for i in images]
     content, _finish = dbk.chat(host, model, system, user, schema=({"type": "object"} if want_json else None),
                                 temperature=0, max_tokens=max_tokens, role="review")
+    st = dbk.stats()      # per-process totals (this runner is its own process)
+    USAGE.update(pt=st["prompt_tokens"], ct=st["completion_tokens"], secs=st["seconds"], calls=st["calls"])
     return content or ""
 
 
@@ -255,6 +278,7 @@ def paid_marker_done(cwd, jid, rec):
 def run(a, call=None, paid_opener=None, paid_alert=None):
     """-> the result record (also written). `call(system, user)` and `paid_opener(req, timeout=)` are injectable."""
     t0 = time.time()
+    USAGE.update(pt=0, ct=0, secs=0.0, dec=0.0, calls=0)
     jid = Path(a.cwd).name
     prev = finished_paid(a.cwd)
     if prev is not None:
@@ -333,6 +357,9 @@ def run(a, call=None, paid_opener=None, paid_alert=None):
     rec["seconds"] = round(time.time() - t0, 1)
     write_result(a.cwd, rec)
     paid_marker_done(a.cwd, jid, rec)
+    ul = usage_line()
+    if ul:
+        print(ul, flush=True)
     emit("%s: %s, %d chars in, %d chars out, %d attempt(s), %.0fs" % (
         jid, "ok" if rec["ok"] else rec["error"], len(system) + len(text), len(raw or ""), rec["attempts"],
         rec["seconds"]))
