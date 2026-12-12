@@ -1878,6 +1878,7 @@ class VmRun:
         self.report("running", started=t0)
         if other is not None and other is not self:
             return
+        svc._watch(self.repo, self.run_id, self.job_id, self.meta)    # whoever runs A, its row is finished from GitHub
         try:
             st = svc.gh.job(self.repo, self.job_id).get("status")
         except GhError:
@@ -2044,6 +2045,7 @@ class VmRun:
             with svc.lock:
                 for k in [k for k, v in svc.claims.items() if v is self]:
                     del svc.claims[k]
+                svc.watch.pop(self.row_job_id, None)       # its own end row below covers the job it ran
             vm_s = round(ended - vm_t0, 1) if vm_t0 else 0.0
             self.state = state
             svc.log("ci_vm_end", job=self.job_id, repo=self.repo, state=state, vm_seconds=vm_s, reason=scrub(reason, 200))
@@ -2092,31 +2094,11 @@ class VmRun:
 
 
 # ----------------------------------------------------------------------------------------------- service
-def fair_iter(cands, served, held=None):
-    """Water-fill the candidates (repo, run, job) across repos, lazily. Every pick takes the repo with the lowest (VMs it holds
-    right now + VMs picked for it earlier in this tick, least recently served (never served first; `served` maps repo ->
-    launch sequence number), id of its oldest job) and hands out that repo's oldest remaining job, so several slots freed in
-    one tick still end level. The caller sends back False when the pick did not gain the repo a VM (the job was already
-    taken): that repo's count stays what it was for the next pick."""
-    held = held or {}
-    by = {}
-    for c in sorted(cands, key=lambda c: c[2]["id"]):
-        by.setdefault(c[0], []).append(c)
-    nxt = dict.fromkeys(by, 0)           # repo -> index of its oldest unpicked job
-    gained = {}                          # repo -> VMs picked for it this tick
-    while by:
-        r = min(by, key=lambda r: (held.get(r, 0) + gained.get(r, 0), served.get(r, 0), by[r][nxt[r]][2]["id"]))
-        c = by[r][nxt[r]]
-        nxt[r] += 1
-        if nxt[r] >= len(by[r]):
-            del by[r]
-        if (yield c) is not False:
-            gained[r] = gained.get(r, 0) + 1
-
-
-def fair_order(cands, served, held=None):
-    """The whole water-fill order as a list (every pick counted as a launched VM): see fair_iter."""
-    return list(fair_iter(cands, served, held))
+def fair_order(cands):
+    """Push-FIFO: every repo's queued jobs in one list, oldest push (the run's created_at) first, then run id, then job id,
+    so one push is run through before the next one starts. A candidate that cannot start for its own reason is skipped by
+    the caller; only a shared shortage (slots, disk, image) ends the tick."""
+    return sorted(cands, key=lambda c: (parse_iso(c[1].get("created_at")) or 0, c[1].get("id") or 0, c[2]["id"]))
 
 
 class CiService:
@@ -2139,6 +2121,7 @@ class CiService:
         self.claims = {}                  # job id -> the VM whose runner took it though it was booted for another (memory only)
         self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
         self.serve_seq = 0
+        self.watch = {}                     # job id -> a queued/running row we posted that no VM of ours holds (settled from GitHub)
         self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
         self.hosted_seen = {}               # GitHub-hosted job id -> {repo, run_id, state, at, meta}: display rows only, never a VM
         self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
@@ -2566,6 +2549,7 @@ class CiService:
                 with self.lock:
                     seen = self.reported_queued.get(job["id"])
                     mine = job["id"] in self.active        # a VM of ours holds it: its own rows say where it is
+                self._watch(repo, run["id"], job["id"], job_meta(run, job))
                 now = self.clock()
                 if seen is None or (not mine and now - seen >= HEARTBEAT_S) or now < seen:
                     if len(self.reported_queued) > 2000:
@@ -2600,8 +2584,46 @@ class CiService:
         kw = {"started": parse_iso(job.get("started_at"))} if state == "running" and parse_iso(job.get("started_at")) else {}
         self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state=state, hosted=True, **dict(meta, **kw)))
 
+    def _watch(self, repo, run_id, jid, meta):
+        """Remember a row we posted as queued/running; settle_rows finishes it if its job ends up on a runner that is not ours."""
+        now = self.clock()
+        with self.lock:
+            w = self.watch.get(jid)
+            if w is None and len(self.watch) < 2000:
+                w = self.watch[jid] = dict(repo=repo, run_id=run_id, meta=meta, next=0, deadline=now + self.cfg.timeout_min * 60)
+            if w is not None:
+                w["seen"] = self.tick_n                # still in the queued list this tick: nothing to settle
+
+    def settle_rows(self):
+        """Finish the rows of jobs that left the queue without a VM of ours holding them (a runner of ours was handed another
+        job, so this one ran elsewhere): ask GitHub at most once a minute per job until it is completed, give up at the job
+        timeout. Runs on the loop thread, no new thread."""
+        now = self.clock()
+        with self.lock:
+            items = list(self.watch.items())
+            live = set(self.active) | set(self.claims)
+        for jid, w in items:
+            if now > w["deadline"]:
+                self.watch.pop(jid, None)
+                continue
+            if jid in live or w.get("seen", -9) >= self.tick_n - 1 or now < w["next"]:
+                continue
+            w["next"] = now + 60
+            try:
+                j = self.gh.job(w["repo"], jid)
+            except GhError:
+                continue
+            if j.get("status") != "completed":
+                continue
+            self.watch.pop(jid, None)
+            ok = j.get("conclusion") in ("success", "neutral", "skipped")
+            kw = {"started": parse_iso(j.get("started_at"))} if parse_iso(j.get("started_at")) else {}
+            self.report(dict(repo=w["repo"], run_id=w["run_id"], job_id=jid, state="done" if ok else "failed",
+                             ended=parse_iso(j.get("completed_at")) or now,
+                             reason="" if ok else "GitHub: %s" % str(j.get("conclusion"))[:40], **dict(w["meta"], **kw)))
+
     def poll(self):
-        return fair_order(*self._poll_state())
+        return fair_order(self._poll_state())
 
     def _poll_state(self):
         cands = []
@@ -2625,12 +2647,7 @@ class CiService:
                                      "or the App is not installed on it); skipped for 10 minutes")
                 else:
                     self.once(("err", repo), "ci_poll_error", every=60, repo=repo, error=str(e))
-        with self.lock:
-            served = dict(self.served)
-            held = {}
-            for vm in self.active.values():
-                held[vm.repo] = held.get(vm.repo, 0) + 1
-        return cands, served, held
+        return cands
 
     # ---- launching ---------------------------------------------------------------------------------------------
     def share_usable(self):
@@ -3045,6 +3062,7 @@ class CiService:
             self.once("unwired", "ci_not_configured", repos=cfg.repos,
                       hint="CI repos are set on the queue but the App id / installation id / key file are missing on this runner")
             return
+        self.settle_rows()
         if not self.share_usable():
             return                                   # no polling while the images share is missing
         self.ensure_image()
@@ -3063,15 +3081,8 @@ class CiService:
         with self.lock:
             if self._gate() == "image build":
                 return
-        order = fair_iter(*self._poll_state())
-        pick = next(order, None)
-        while pick is not None:
-            seq = self.serve_seq
+        for pick in fair_order(self._poll_state()):
             if not self.launch(*pick):
-                break
-            try:                                     # an already-taken job started no VM: its repo gained nothing
-                pick = order.send(self.serve_seq != seq)
-            except StopIteration:
                 break
 
     # ---- overload relief and recovery (every MONITOR_S; auto mode) -----------------------------------------------
