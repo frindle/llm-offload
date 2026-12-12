@@ -578,6 +578,10 @@ def is_excluded(repo, cfg):
     return str(repo).lower() in full
 
 
+# Extension site drivers (sync/fetch runs) follow the tracker's signed plans: a site change is fixed in the plan, not in code.
+PLAN_DRIVEN = re.compile(r"ext-(sync|fetch)-")
+
+
 def eligible(issue, cfg, st, repo):
     """(ok, why-not). Owner-authored, labelled, not already queued/tracked, repo not excluded."""
     n = issue.get("number")
@@ -589,6 +593,9 @@ def eligible(issue, cfg, st, repo):
     labels = {(lb.get("name") if isinstance(lb, dict) else str(lb)) for lb in (issue.get("labels") or [])}
     if cfg["label"] not in labels:
         return False, "no-label"
+    comp = re.search(r"^- component: (\S+)", str(issue.get("body") or ""), re.M)
+    if comp and PLAN_DRIVEN.match(comp.group(1)):  # the extension runs these sites from signed plans: the fix goes in the plan
+        return False, "plan-driven"
     retrying = bool(((st.get("tries") or {}).get(f"{repo}#{n}") or {}).get("pending"))
     if LABEL_QUEUED in labels and not retrying:           # a retry keeps the label from its first queueing
         return False, "already-queued"

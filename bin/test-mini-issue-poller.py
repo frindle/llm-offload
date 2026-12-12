@@ -309,6 +309,9 @@ def main():
           ("homelab-database", "homelab-dr", "obsidian-vault-backup", "briefd-knowledge", "claude-plans")))
     check("exclude is case-insensitive and owner-scoped", pm.is_excluded("Frindle/Claude-Plans", cfgd) and not pm.is_excluded("other/claude-plans", cfgd))
     check("normal repo not excluded", not pm.is_excluded("frindle/priv", cfgd))
+    check("eligible skips a plan-driven extension site error",
+          pm.eligible(issue(2, body="- component: ext-sync-costco\n- seen: 1 times"), {**cfgd, "label": "local-fix"}, {"jobs": {}}, "frindle/x") == (False, "plan-driven"))
+    check("eligible keeps other components", pm.eligible(issue(3, body="- component: order-email"), {**cfgd, "label": "local-fix"}, {"jobs": {}}, "frindle/x")[1] != "plan-driven")
     check("eligible refuses an excluded repo", pm.eligible(issue(1), {**cfgd, "label": "local-fix"}, {"jobs": {}}, "frindle/homelab-dr") == (False, "excluded-repo"))
     check("exclude_repos config replaces the default", not pm.is_excluded("frindle/homelab-dr", {**cfgd, "exclude_repos": ["x"]}) and pm.is_excluded("frindle/x", {**cfgd, "exclude_repos": ["x"]}))
     e = Env()
