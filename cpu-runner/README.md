@@ -194,8 +194,8 @@ Setup (owner, once):
    for (the seed carries it), and the build fails if the hook is not installed and executable. A JIT runner is not
    bound to one job: GitHub may hand it any queued job of that repo whose labels it covers, which the hook allows. After
    each VM the agent re-checks the booted job and, if still queued, launches again (at most 3 failed VMs, 10 in all; a
-   VM that ran a job of another run or another repo is refunded and does not count, but at most 30 of those an hour per
-   repo are allowed: past that CI waits for that repo until the hour is up, one `ci_repo_bounce_paused` line; a VM that
+   VM that ran a job of another run or another repo is refunded and does not count, but at most 200 of those an hour per
+   repo are allowed (in a burst nearly every VM runs some other queued job of the repo, which is still its work): past that CI waits for that repo until the hour is up, one `ci_repo_bounce_paused` line; a VM that
    ran a matrix sibling of the same run is refunded too (attempt and launch) and is no bounce, so a big matrix cannot
    strand a job; those refunds are capped per job at the run's job count, past which a sibling counts as an ordinary
    launch). The bounce counts and the

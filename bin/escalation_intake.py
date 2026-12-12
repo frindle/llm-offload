@@ -400,8 +400,9 @@ def issue_text(rec, comp=None):
     fixture = ""
     if rec.get("fixture"):
         dest = fixture_dest(comp or {}, rec)
-        fixture = "- sample: a sanitized one is attached to the fix job (synthetic values only)%s\n" % (
-            ", committed at `%s`" % dest if dest else "")
+        # The sample stays on the queue host: the local lane commits it into its fix branch, the claude lane fetches it.
+        fixture = "- sample: a sanitized one is stored with the report on the queue host (synthetic values only)%s\n" % (
+            "; the fix commits it at `%s`" % dest if dest else "")
     where = ""
     if comp is not None:
         p = effective_pointer(comp, rec)

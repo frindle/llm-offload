@@ -615,7 +615,7 @@ def test_pointer():
     chk("issue body: files, function, step, test with its command, expected",
         "`src/ok.ts`" in body and "`src/a.ts`" in body and "`runThing`" in body and "node --test test/a.test.ts" in body
         and "The page is read and saved." in body, body)
-    chk("issue body: sample path", "committed at `test/fixtures/escalations/%s-notice.txt`" % FP[:12] in body, body)
+    chk("issue body: sample path", "the fix commits it at `test/fixtures/escalations/%s-notice.txt`" % FP[:12] in body, body)
     meta = E.meta_for(REPO, 51, base)
     ptr = meta["pointer"]
     chk("record has the effective pointer", ptr["files"] == ["src/ok.ts", "src/a.ts", "src/b.ts"] and ptr["fn"] == "runThing"

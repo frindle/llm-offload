@@ -27,7 +27,9 @@ REFUSED_EVENTS = ("pull_request_target", "workflow_run")     # workflow_run: its
 ATTEMPTS_MAX = 3                  # failed VMs per job when GitHub still shows it queued after our VM ended
 LAUNCHES_MAX = 10                 # VMs per job in total; a VM refunded because it ran another job does not count
 SIBLING_REFUNDS_MAX = 256         # refunds per job for VMs that ran a matrix sibling when the run's job count is unknown
-BOUNCES_MAX = 30                  # such refunded VMs per repo per hour; past it CI pauses for that repo until the hour is up
+BOUNCES_MAX = 200                 # such refunded VMs per repo per hour; past it CI pauses for that repo until the hour is up.
+                                  # A repo-scoped JIT VM that bounced still ran a queued job of the same repo, so in a burst
+                                  # nearly every VM bounces: 30 paused a 40-run burst for an hour. 200 is above any real hourly throughput.
 HEARTBEAT_S = 600                 # a running / queued row is posted again this often (the dashboard drops a silent row as stale)
 BOUNCE_WINDOW_S = 3600
 GONE_TICKS = 3                    # an image file missing on this many ticks in a row is treated as gone (rebuilt); one
