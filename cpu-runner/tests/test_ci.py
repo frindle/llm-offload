@@ -4037,7 +4037,8 @@ class TestStateFilesR6(Base):
 
     def test_C14_the_bounce_list_is_capped_when_loaded(self):
         now = time.time()
-        self.put(ci.BOUNCE_FILE, json.dumps({"bounces": {"owner/proj": [now - 50 + i for i in range(50)]}}))
+        n = ci.BOUNCES_MAX + 50
+        self.put(ci.BOUNCE_FILE, json.dumps({"bounces": {"owner/proj": [now - n + i for i in range(n)]}}))
         s = self.svc()
         self.assertEqual(len(s.bounces["owner/proj"]), ci.BOUNCES_MAX)
         self.assertEqual(s.bounces["owner/proj"][-1], now - 1)               # the newest kept

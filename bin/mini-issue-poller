@@ -466,6 +466,15 @@ def list_issues(repo, label):
     return d if isinstance(d, list) else []
 
 
+def open_pr_closes(repo, n):
+    """Numbers of the open PRs that say they close repo#n (GitHub leaves closed PRs out of this list); [] when unknown."""
+    try:
+        p = gh("issue", "view", str(int(n)), "-R", repo, "--json", "closedByPullRequestsReferences", check=False)
+        return [r.get("number") for r in (json.loads(p.stdout or "{}").get("closedByPullRequestsReferences") or [])]
+    except Exception:                                      # gh down or slow: queue as before
+        return []
+
+
 def search_issues(owner, label):
     """One call for every open labelled issue of the owner: -> {repo: [issue, ...]}, or None when the search failed."""
     try:
@@ -1722,6 +1731,11 @@ def _tick(dry, cfg, st, summary):
                     if use is None:                        # no class model loaded or placeable: wait, never fall back
                         summary["skipped"]["class-model-not-serving"] = summary["skipped"].get("class-model-not-serving", 0) + 1
                         continue
+            prs = open_pr_closes(repo, issue["number"])
+            if prs:                                        # an open PR already fixes it: a local run would only duplicate it
+                summary["skipped"]["open-pr"] = summary["skipped"].get("open-pr", 0) + 1
+                log(f"{key}: open PR #{prs[0]} already closes it; not queued")
+                continue
             if dry:
                 log(f"{key}: would submit on {use}")
                 continue
