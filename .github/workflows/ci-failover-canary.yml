@@ -4,7 +4,7 @@ on:
 permissions: {}
 jobs:
   canary:
-    runs-on: [self-hosted, unraid]
+    runs-on: [self-hosted, unraid, "job-${{ github.run_id }}-${{ github.run_attempt }}-canary-0"]
     timeout-minutes: 5
     steps:
       - run: echo "canary ran on the self-hosted runner"
