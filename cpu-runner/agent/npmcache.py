@@ -322,9 +322,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(size))
                 self.end_headers()
                 if body:
+                    c.count(served_bytes=size)              # before the write: a client may read stats as soon as it has the body
                     with open(p, "rb") as f:
                         shutil.copyfileobj(f, self.wfile, 1 << 20)
-                    c.count(served_bytes=size)
             finally:
                 if not stored:
                     os.unlink(p)
@@ -347,7 +347,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if body:
-            self.wfile.write(data)
             self.owner.count(served_bytes=len(data))
+            self.wfile.write(data)
 
     do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = lambda self: self.send_error(405)
