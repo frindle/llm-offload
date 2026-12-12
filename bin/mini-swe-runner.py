@@ -10063,11 +10063,13 @@ def diagnose(a, spec, local, check_only=False, sub=None):
 # the description's words (AUTO_FORBID_TEXT). mini-submit runs the same check at the door.
 
 AUTO_FORBID = re.compile(
-    r"secret|keychain|passw|passkey|credential|crypt|oauth|migrat|bfmr|resell|canary|scorecard|diag.check|ollama.queue|queue.events|"
+    r"secret|keychain|passw|passkey|credential|crypt|oauth|migrat|bfmr|canary|scorecard|diag.check|ollama.queue|queue.events|"
     r"bloomgauge|payment|payout|billing|invoice|refund|sale.?pric|judge(?!ment)|webauthn|hmac|totp|sign.?off|scope.?check|edit.?guard|lane.?remote"
-    r"|(?:^|[^a-z0-9])(?:tax(?!on)|pnl|auth(?!or(?!i[sz]|ity))|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|throttle|land[-_])", re.I)
+    r"|(?:^|[^a-z0-9])(?:tax(?!on)|pnl|auth(?!or(?!i[sz]|ity))|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|throttle|land[-_]|books/)", re.I)
+# "resell" is a repo name, not an area (2026-12-11: the local fixer takes resell-tracker and its extension): its money code stays
+# refused by path and words (bfmr, payment, payout, refund, invoice, billing, sale price, tax, pnl, books/).
 AUTO_FORBID_TEXT = re.compile(
-    r"\b(?:resell|bfmr|tax(?:es)?|p&l|pnl|auth(?:entication|orization)?|secrets?|keychain|passwords?|passkeys?|credentials?|"
+    r"\b(?:bfmr|tax(?:es)?|p&l|pnl|auth(?:entication|orization)?|secrets?|keychain|passwords?|passkeys?|credentials?|"
     r"api[ _-]?keys?|(?:api|auth|access|refresh|bearer|session|csrf|id)[ _-]?tokens?|oauth|jwt|login|migrations?|encrypt\w*|decrypt\w*|"
     r"payments?|payouts?|billing|invoices?|refunds?|sale[ _-]?price)\b", re.I)
 AUTO_TIMEOUT = 5400       # whole job (diagnose + test + fix); the two-phase stage gets what is left, at most its own default
