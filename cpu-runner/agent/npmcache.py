@@ -1,6 +1,6 @@
 """Read-through npm registry cache for the CI virtual machines (stdlib only, one thread inside the agent process).
 
-Guests reach it as http://198.51.100.85:<port>/ (QEMU user-net maps that address to the host's loopback). Every package version
+Guests reach it as http://10.0.2.2:<port>/ (QEMU user-net maps that address to the host's loopback). Every package version
 is downloaded from the public registry once and kept in ONE store shared by all repos and jobs.
 
 Trust model: only GET/HEAD; the upstream is fixed (https://registry.npmjs.org) and only a validated package name / tarball
@@ -61,7 +61,7 @@ def _read_capped(resp, cap):
 
 
 class NpmCache:
-    def __init__(self, root, port, cap_bytes=10 << 30, public_base="http://198.51.100.85", log=None, stats_every=300,
+    def __init__(self, root, port, cap_bytes=10 << 30, public_base="http://10.0.2.2", log=None, stats_every=300,
                  upstream=UPSTREAM, ttl=PACKUMENT_TTL, clock=time.time):
         self.root, self.port, self.cap = root, int(port), int(cap_bytes)
         self.public_base = public_base.rstrip("/")

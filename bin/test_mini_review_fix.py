@@ -81,11 +81,11 @@ class Guard(unittest.TestCase):
             self.assertEqual(R.auto_forbidden([], t, review=True), [], t)
 
     def test_auto_mode_unchanged(self):
-        for n in ("resell-tracker", "bfmr_sync.py", "billing.py", "refund.py", "ollama-queue.py", "queue_events.py", "sale_price",
+        for n in ("app/books/page.tsx", "bfmr_sync.py", "billing.py", "refund.py", "ollama-queue.py", "queue_events.py", "sale_price",
                   "computeTax", "payments/charge.py", "invoice_total", "secrets.py", "checkAuth", "migrations/1.py", "mini-lane",
                   "gates.py", "bloomgauge", "canary.py", "intake.py", "throttle.py", "pnl.py", "scorecard.py"):
             self.assertTrue(R.auto_forbidden(names(n), ""), n)
-        for t in ("fix the refund total", "tax rounding", "billing run", "pay the invoice", "resell price", "p&l", "api key"):
+        for t in ("fix the refund total", "tax rounding", "billing run", "pay the invoice", "sale price", "p&l", "api key"):
             self.assertTrue(R.auto_forbidden([], t), t)
         self.assertEqual(R.auto_forbidden(names("utils.py"), "rename a variable"), [])
         self.assertEqual([h[0] for h in R.auto_forbidden([("repo", "billing")], "")], ["repo"])

@@ -149,7 +149,7 @@ class CiCfg:
         self.sandbox_flag = _env("CPU_RUNNER_CI_QEMU_SANDBOX", "on,obsolete=deny,elevateprivileges=deny,spawn=deny")
         self.release = _env("CPU_RUNNER_CI_IMAGE_RELEASE", UBUNTU_RELEASE)
         # Cancel a queued run nobody needs any more (PR closed or moved on, branch moved) instead of giving it a VM.
-        # Shared npm registry cache (agent/npmcache.py): 127.0.0.1:port in the container, reached by guests as 198.51.100.85:port.
+        # Shared npm registry cache (agent/npmcache.py): 127.0.0.1:port in the container, reached by guests as 10.0.2.2:port.
         # port 0 = off. The store is in the root-only state dir (never the job user's cache dir: it would be poisonable).
         self.npm_port = int(_env("CPU_RUNNER_CI_NPM_PORT", 4873))
         self.npm_cap_bytes = int(float(_env("CPU_RUNNER_CI_NPM_CACHE_GB", 10)) * (1 << 30))
@@ -458,7 +458,7 @@ def nft_ruleset(vm_uid, resolvers, extra=(), npm_port=None):
     link-local, loopback or multicast space (nor `extra`), except DNS (port 53, udp and tcp) to the container's own
     resolvers. Everything else passes. A loopback resolver (Docker's embedded 127.0.0.11) is DNATed to a random port before
     this hook, so it is matched on the port the guest asked for (`ct original proto-dst`), still port 53 only.
-    With `npm_port`, one more accept: tcp to 127.0.0.1 on that port only (the npm cache; QEMU user-net maps 198.51.100.85 to it)."""
+    With `npm_port`, one more accept: tcp to 127.0.0.1 on that port only (the npm cache; QEMU user-net maps 10.0.2.2 to it)."""
     v4 = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv4Address) and not r.is_loopback]
     v6 = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv6Address)]
     lo = [str(r) for r in resolvers if isinstance(r, ipaddress.IPv4Address) and r.is_loopback]
@@ -3003,7 +3003,7 @@ class CiService:
     def npm_registry(self):
         """Registry URL for one VM's seed: the cache when it is healthy right now, else None (public registry)."""
         if self.npm is not None and self.npm.healthy():
-            return "http://198.51.100.85:%d/" % self.cfg.npm_port
+            return "http://10.0.2.2:%d/" % self.cfg.npm_port
         return None
 
     def idle(self):

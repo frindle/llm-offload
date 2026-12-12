@@ -578,6 +578,10 @@ def is_excluded(repo, cfg):
     return str(repo).lower() in full
 
 
+# Extension site drivers (sync/fetch runs) follow the tracker's signed plans: a site change is fixed in the plan, not in code.
+PLAN_DRIVEN = re.compile(r"ext-(sync|fetch)-")
+
+
 def eligible(issue, cfg, st, repo):
     """(ok, why-not). Owner-authored, labelled, not already queued/tracked, repo not excluded."""
     n = issue.get("number")
@@ -589,6 +593,9 @@ def eligible(issue, cfg, st, repo):
     labels = {(lb.get("name") if isinstance(lb, dict) else str(lb)) for lb in (issue.get("labels") or [])}
     if cfg["label"] not in labels:
         return False, "no-label"
+    comp = re.search(r"^- component: (\S+)", str(issue.get("body") or ""), re.M)
+    if comp and PLAN_DRIVEN.match(comp.group(1)):  # the extension runs these sites from signed plans: the fix goes in the plan
+        return False, "plan-driven"
     retrying = bool(((st.get("tries") or {}).get(f"{repo}#{n}") or {}).get("pending"))
     if LABEL_QUEUED in labels and not retrying:           # a retry keeps the label from its first queueing
         return False, "already-queued"
@@ -599,6 +606,8 @@ def eligible(issue, cfg, st, repo):
         if rec.get("status") == "failed" and LABEL_FAILED not in labels and not retrying:
             st["jobs"].pop(key, None)
             (st.get("tries") or {}).pop(key, None)
+            (st.get("attempts") or {}).pop(key, None)
+            (st.get("retry_at") or {}).pop(key, None)
             log(f"{key}: failed earlier, {LABEL_FAILED} removed; eligible again with a fresh record")
             return True, ""
         return False, "already-tracked"
@@ -971,6 +980,7 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
         except Exception as e:
             log(f"{repo}#{n}: sample commit failed ({type(e).__name__})")
             return None, False
+    clear_stale_worktree(name, co, base)
     cmd = [*MINI_AUTO, "new", "--repo", co, "--base", base,
            "--name", name, "--desc-file", "-", "--submit", "--model", model, "--label", name]
     if rc.get("remote"):
@@ -1016,7 +1026,8 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
     m = re.search(r"^job_id:\s*([\w.-]+)\s*$", out, re.M)
     if not m:
         # keep the reason in the LOCAL log only (never on GitHub)
-        why = [ln for ln in out.splitlines() if "FAIL" in ln][:2]
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        why = [ln for ln in lines if "FAIL" in ln][:2] or lines[-2:]   # mini-auto die() lines carry no FAIL
         log(f"{repo}#{n}: submit refused rc={p.returncode} {' | '.join(why)[:300]}")
         return None, ("paused" if is_paused(out) else "refused" if is_refusal(out) else False)
     jid = m.group(1)
@@ -1140,6 +1151,41 @@ def clear_stale_run(name):
         old.rename(runs / f"{name}.attempt-{k}")
     except OSError as e:
         log(f"{name}: stale run dir not moved aside ({type(e).__name__})")
+
+
+def clear_stale_worktree(name, co, base):
+    """mini-spec reuses an existing <worktree root>/<name> only when it is a clean worktree of the checkout at or behind BASE;
+    anything else (an earlier attempt's commits, a dirty tree, a dir left by another clone) fails every retry the same way.
+    Move it aside to <name>.stale-<k>, never deleted: a worktree of this checkout moves with git and its dispatch/ branch is
+    renamed stale/<name>-<k>, so the earlier attempt's work stays reachable."""
+    wt = Path(os.environ.get("MINI_WT_ROOT") or Path.home() / "dispatch-worktrees") / name   # the root mini-spec uses
+    if not wt.exists():
+        return
+    def g(cwd, *a):
+        r = subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+    def common(p):
+        c = g(p, "rev-parse", "--git-common-dir")
+        return os.path.realpath(os.path.join(p, c)) if c else None
+    same = (wt / ".git").exists() and common(wt) is not None and common(wt) == common(co)
+    head = g(wt, "rev-parse", "HEAD") if same else None
+    if head and not g(wt, "status", "--porcelain") and \
+            subprocess.run(["git", "-C", co, "merge-base", "--is-ancestor", head, base], capture_output=True).returncode == 0:
+        return                                                   # mini-spec reuses it as is or fast-forwards it
+    k = 1
+    while wt.with_name(f"{name}.stale-{k}").exists():
+        k += 1
+    dest = wt.with_name(f"{name}.stale-{k}")
+    if not (same and g(co, "worktree", "move", str(wt), str(dest)) is not None):
+        try:
+            wt.rename(dest)
+        except OSError as e:
+            log(f"{name}: stale worktree not moved aside ({type(e).__name__})")
+            return
+        g(co, "worktree", "prune")
+    if g(co, "rev-parse", "-q", "--verify", f"refs/heads/dispatch/{name}"):
+        g(co, "branch", "-m", f"dispatch/{name}", f"stale/{name}-{k}")   # mini-spec refuses an existing dispatch/<name>
+    log(f"{name}: earlier worktree moved aside to {name}.stale-{k}")
 
 
 def stamp_bundle(bundle, jid):

@@ -980,13 +980,13 @@ def host():
             check(not c.calls, f"{name}: the job is not submitted", len(c.calls))
             verdict(c, 1, has=(has,), cls="SPEC", tag=False)
 
-    resell = root / "resell-mini"
-    shutil.copytree(REPO, resell, symlinks=True)
+    bfmr = root / "bfmr-mini"
+    shutil.copytree(REPO, bfmr, symlinks=True)
     pre_case("emptydesc", "the task (description) is empty", desc="")
     pre_case("notroot", "baseline_from must be the root of a git worktree", {"baseline_from": str(REPO / "lib")})
     pre_case("loginform", "must-not-offload", desc="Fix the login form: it rejects valid passwords when the user types a trailing space.\n")
     pre_case("tokenhint", "must-not-offload", {"files": ["lib/token.js"]})
-    pre_case("resellrepo", "must-not-offload", {"baseline_from": str(resell)})
+    pre_case("bfmrrepo", "must-not-offload", {"baseline_from": str(bfmr)})
     pre_case("skipnofn", "diagnose=skip needs", {"diagnose": "skip"})
     pre_case("remotestr", "remote must be an object", {"remote": "yes"})
     pre_case("py310", "remote.python must be one of", {"remote": {"python": "3.10"}})  # 3.11 became valid with stage 27b (9b45773)

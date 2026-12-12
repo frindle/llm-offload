@@ -263,12 +263,12 @@ def need(cond, msg, r=None):
 
 def units():
     f = R.auto_forbidden
-    for n in ("lib/author.js", "authorName", "tokenize", "Tokenizer", "taxonomy.py", "gateway.js", "src/price.js", "bloomctl", "plexrepo"):
+    for n in ("lib/author.js", "authorName", "tokenize", "Tokenizer", "taxonomy.py", "gateway.js", "src/price.js", "bloomctl", "plexrepo", "resell-tracker", "resell-tracker-extension"):
         need(not f([("x", n)]), f"forbid: {n} allowed")
-    for n in ("checkAuth", "refreshToken", "lib/token.js", "calcTax", "mini-swe-runner.py", "gate.py", "resell-tracker", "bfmrJoin",
+    for n in ("checkAuth", "refreshToken", "lib/token.js", "calcTax", "mini-swe-runner.py", "gate.py", "lib/books/bank/service.ts", "bfmrJoin",
               "salePrice", "keychain_get", "db/migrations/1.sql", "ollama-queue.py", "bloomgauge-control"):
         need(bool(f([("x", n)])), f"forbid: {n} refused")
-    need(not f([], "the tokenizer splits tokens wrong") and bool(f([], "the API token is logged")) and bool(f([], "BFMR dedup is off")),
+    need(not f([], "resell-tracker: the order page crashes") and not f([], "the tokenizer splits tokens wrong") and bool(f([], "the API token is logged")) and bool(f([], "BFMR dedup is off")),
          "forbid: description words")
     files = ["lib/price.js", "src/lib/price.js", "lib/cart.js"]
     need(R.auto_resolve("lib/cart.js", files) == "lib/cart.js" and R.auto_resolve("`./lib/cart.js:4-6`", files) == "lib/cart.js",
@@ -722,9 +722,9 @@ def main():
         # 4. refusals before any model call: description words, repo name, hint names
         r, res, run, st, _ = run_case(root, "ref-desc", repo, plan, desc="The login page keeps the password field filled after logout.\n")
         need(res and "phase=refused must-not-offload" in res[0] and "class=SPEC" in res[0] and st == [], f"description refused ({res})", r)
-        rrepo = mkrepo(root, "resell-mini")
+        rrepo = mkrepo(root, "bfmr-mini")
         r, res, run, st, _ = run_case(root, "ref-repo", rrepo, plan)
-        need(res and "phase=refused" in res[0] and "resell" in res[0] and st == [], f"repo name refused ({res})", r)
+        need(res and "phase=refused" in res[0] and "bfmr" in res[0] and st == [], f"repo name refused ({res})", r)
         r, res, run, st, _ = run_case(root, "ref-hint", repo, plan, {"files": ["lib/token.js"]})
         need(res and "phase=refused" in res[0] and "token" in res[0] and st == [], f"file hint refused ({res})", r)
 

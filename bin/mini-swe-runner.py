@@ -1459,14 +1459,20 @@ _WRITE_RES = (re.compile(r"\btee\b"), re.compile(r"\b(?:cp|mv|install)\s"), re.c
               re.compile(r"open\([^)]*,\s*['\"][wax]b?\+?['\"]|write_text\(|write_bytes\(|writeFile(?:Sync)?\(|appendFile(?:Sync)?\("))
 
 
+def writes_file(command):
+    """True iff the command redirects into a file, tees, cp/mv's, sed -i's or writes a file from python/node (heredoc bodies ignored)."""
+    c = command or ""
+    stripped = _HEREDOC_RE.sub(lambda m: "<<" + m.group(2) + "\n", c)
+    return bool(_REDIR_RE.search(stripped)) or any(r.search(c) for r in _WRITE_RES)
+
+
 def staged_write(command, allowed):
     """True iff this command WRITES a file toward an allowed file: it names an allowed file (or its basename) and writes (redirect, tee, cp/mv,
     sed -i, python/node file writes) -- an in-place edit, a `head/tail ALLOWED > /tmp/x` or `cp ALLOWED ALLOWED.bak` staging step -- or it is a
     heredoc/script body of >= FF_STAGE_LINES lines redirected into a file (a rewrite staged under /tmp). Pure reads (cat, nl, sed -n, grep) are not."""
     c = command or ""
     stripped = _HEREDOC_RE.sub(lambda m: "<<" + m.group(2) + "\n", c)  # redirects inside the body (`=>`, `>`) are code, not shell
-    writes = bool(_REDIR_RE.search(stripped)) or any(r.search(c) for r in _WRITE_RES)
-    if not writes:
+    if not writes_file(c):
         return False
     if any(f in c or Path(f).name in c for f in allowed):
         return True
@@ -1565,6 +1571,156 @@ def make_watch(phase, spec, cwd, base=None, test_sha=None):
     return watch
 
 
+# ---- step-limit progress: carry notes, progress-gated extension (2026-12-11, job a75886afc6d9: A1, A2 and F all ended LimitsExceeded) ----
+# mini cannot raise its step limit in place, so an extension is a continuation run: a fresh context in the same work tree with the
+# carry note and +EXT_STEPS steps. At most EXT_MAX of them, never past 2x the base; every extend/deny decision is logged.
+EXT_STEPS, EXT_MAX, EXT_WINDOW, EXT_WALL_LEFT = 15, 2, 10, 0.25
+_READ_VERBS = {"cat", "head", "tail", "nl", "less", "bat", "sed", "grep", "rg", "ls", "find", "wc", "git"}
+_ERR_RE = re.compile(r"(?i)error|\bnot ok\b|✖|\bfail|cannot find|ERR_")
+
+
+def _segments(cmd):
+    c = re.sub(r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)+", "", cmd or "")
+    for seg in re.split(r"&&|;|\|", c):
+        try:
+            tk = shlex.split(seg)
+        except ValueError:
+            tk = seg.split()
+        if tk:
+            yield tk
+
+
+def read_targets(cmd):
+    """None when the command is not a pure read (a write, or a verb that is not a reader); else [(file, 'a-b' or '')] it read."""
+    if writes_file(cmd):
+        return None
+    out = []
+    for tk in _segments(cmd):
+        if tk[0] not in _READ_VERBS or (tk[0] == "git" and (len(tk) < 2 or tk[1] not in ("show", "log", "diff", "grep"))):
+            return None
+        if tk[0] in ("ls", "find", "git"):
+            continue
+        args = [a for a in tk[1:] if not a.startswith("-")]
+        if tk[0] in ("grep", "rg") or (tk[0] == "sed" and "-n" in tk):
+            args = args[1:]  # the pattern / the sed script is not a file
+        rng = ""
+        if tk[0] == "sed":
+            m = re.match(r"(\d+)(?:,(\d+))?p", next((a for a in tk[1:] if re.match(r"\d+(?:,\d+)?p", a)), ""))
+            rng = f"{m.group(1)}-{m.group(2) or m.group(1)}" if m else ""
+        elif tk[0] in ("head", "tail"):
+            m = re.search(r"-n?\s*(\d+)", " ".join(tk[1:]))
+            rng = (f"1-{m.group(1)}" if tk[0] == "head" else f"last {m.group(1)}") if m else ""
+        out += [(a, rng) for a in args if re.search(r"[./]", a) and not re.fullmatch(r"\d+(,\d+)?p?", a)]
+    return out
+
+
+def first_error_line(out):
+    for ln in (out or "").splitlines():
+        if _ERR_RE.search(ln) and not re.search(r"(?i)\bfail(?:ed|ing)?\s+0\b|\b0 fail", ln):
+            return ln.strip()[:160]
+    return ""
+
+
+def carry_note(steps, spec, allowed, limit=15):
+    """<= `limit` lines for the next attempt, built from the trajectory alone: files read (with line ranges), the last test command
+    and the first error line it printed, files written. [] when the trajectory shows none of it."""
+    reads, writes, last_test = {}, [], None
+    names = [spec.get("test_file"), *allowed]
+    for c, o in steps:
+        rt = read_targets(c)
+        if rt:
+            for f, r in rt:
+                reads.setdefault(f, [])
+                if r and r not in reads[f]:
+                    reads[f].append(r)
+        elif rt is None and writes_file(c):
+            hit = [n for n in names if n and (n in c or Path(n).name in c)] or [m.group(1) for m in _REDIR_RE.finditer(c)][:1]
+            writes += [h for h in hit if h not in writes]
+        if ran_test_cmd([(c, o)], spec):
+            last_test = (c, o)
+    lines = []
+    if reads:
+        lines.append("Already read (do not read again): " + "; ".join(f"{f} {', '.join(r)}".strip() for f, r in list(reads.items())[:8]))
+    if last_test:
+        e = first_error_line(last_test[1])
+        lines.append(f"Last test command: `{_squash(last_test[0])[:140]}` -> " + (f"first error: {e}" if e else "no error line printed"))
+    if writes:
+        lines.append("Already written (still in the tree): " + ", ".join(writes[:6]))
+    return (["Notes from your previous attempt, which ran out of steps (the tree is as it left it):", *lines][:limit]) if lines else []
+
+
+def ext_decision(hist, done, base, trip, wall_frac, spec, allowed):
+    """(extra_steps, reason): whether an attempt that ended on its step limit gets another EXT_STEPS. hist: every (command, output) step
+    of the attempt so far, `done` extensions used, `base` the base step limit, `trip` usage.trip, wall_frac the share of the wall cap left.
+    Denied past EXT_MAX, at the 2x ceiling, after a fail-fast/mutation_recovery trip, with < EXT_WALL_LEFT of the wall left, when the
+    last EXT_WINDOW steps only re-read files already read, or when they show no progress (a new or changed write to an allowed file,
+    a test whose first error line changed, or a test that went from erroring to running)."""
+    if trip and not str(trip).startswith("limit:"):
+        return 0, f"deny: a guard ended the run ({str(trip)[:80]})"
+    if done >= EXT_MAX:
+        return 0, f"deny: {EXT_MAX} extensions already used"
+    n = min(EXT_STEPS, base - EXT_STEPS * done)  # base + 15*done steps used; the ceiling is 2 x base
+    if n <= 0:
+        return 0, f"deny: the ceiling of 2x {base} steps is reached"
+    if wall_frac < EXT_WALL_LEFT:
+        return 0, f"deny: only {wall_frac:.0%} of the wall cap is left"
+    cut = max(0, len(hist) - EXT_WINDOW)
+    win, seen, seen_cmds = hist[cut:], {f for c, _ in hist[:cut] for f, _r in (read_targets(c) or [])}, {_squash(c) for c, _ in hist[:cut]}
+    repeats = 0
+    for c, _ in win:
+        rt = read_targets(c)
+        if rt is not None and (all(f in seen for f, _r in rt) if rt else _squash(c) in seen_cmds):
+            repeats += 1
+        seen |= {f for f, _r in (rt or [])}
+        seen_cmds.add(_squash(c))
+    if win and repeats == len(win):
+        return 0, f"deny: the last {len(win)} steps only re-read files already read"
+    why, earlier = None, {_squash(c) for c, _ in hist[:cut]}
+    for c, _ in win:
+        if writes_file(c) and staged_write(c, [spec.get("test_file"), *allowed]) and _squash(c) not in earlier:
+            why = "a new write to an allowed file"
+            break
+        earlier.add(_squash(c))
+    runs = [(i, o) for i, (c, o) in enumerate(hist) if ran_test_cmd([(c, o)], spec)]
+    for k in range(1, len(runs)):
+        if why or runs[k][0] < cut:
+            continue
+        if test_count(runs[k][1]) is not None and test_count(runs[k - 1][1]) is None:
+            why = "the test went from erroring to running"
+        elif first_error_line(runs[k][1]) != first_error_line(runs[k - 1][1]):
+            why = "the first error line of the test output changed"
+    if not why:
+        return 0, f"deny: no progress in the last {len(win)} steps"
+    return n, f"extend +{n}: {why}"
+
+
+def run_mini_ext(model, task_text, traj, cwd, env, key, budget, usage, steps=None, tag="", wall=None, spec=None, allowed=(), **kw):
+    """run_mini, and when the attempt ends on its step limit (LimitsExceeded) and ext_decision allows it, a continuation run in the same
+    work tree: fresh context, the carry note, EXT_STEPS more steps, the wall left. Returns (log of every run joined, fired of the last).
+    usage.note: the carry note when the attempt still ended on its limit (the next attempt's prompt gets it), else None.
+    shortcut: the continuation is a fresh context (mini cannot resume), and the wall left is wall-clock, which counts provider waits
+    mini excludes, so it only ever denies sooner; upgrade when mini grows an in-place limit raise."""
+    usage.note, t0, hist, done, logs = None, time.time(), [], 0, []
+    log, fired = run_mini(model, task_text, traj, cwd, env, key, budget, usage, steps, tag=tag, wall=wall, **kw)
+    logs.append(log)
+    while steps and spec is not None and not fired and exit_status(traj) == "LimitsExceeded":
+        hist += traj_steps(traj)
+        frac = max(0.0, (wall - (time.time() - t0)) / wall) if wall else 1.0
+        n, why = ext_decision(hist, done, steps, usage.trip, frac, spec, allowed)
+        print(f"[mini-runner] {tag} step limit: {why}", flush=True)
+        if not n:
+            break
+        done += 1
+        shutil.copy(traj, Path(traj).with_name(f"{Path(traj).stem}.x{done}.json"))
+        extra = "\n".join(carry_note(hist, spec, allowed)) + f"\n(You have {n} more steps: write or fix, do not explore again.)\n"
+        log, fired = run_mini(model, task_text + "\n\n" + extra, traj, cwd, env, key, budget, usage, n, tag=f"{tag}x{done}",
+                              wall=int(wall - (time.time() - t0)) if wall else None, **kw)
+        logs.append(log)
+    if exit_status(traj) == "LimitsExceeded" and spec is not None:
+        usage.note = "\n".join(carry_note(hist + traj_steps(traj), spec, allowed)) or None
+    return "".join(logs), fired
+
+
 # ---- draft nudge: a short runner line on the latest observation while the file the phase must write is still unwritten ----------
 # 2026-11-05 real-issue bench (sqlmeta r1 and loguru r1 phase A, cfnlint r1 and sqlmeta r2 diagnose): attempts read code until the
 # step cap or the fail-fast and never wrote the file their prompt told them to draft early; that budget line sat thousands of tokens
@@ -1602,6 +1758,7 @@ def test_draft(cwd, spec, tf, skel):
 class Usage:
     def __init__(self):
         self.rows, self.secs, self.ctx, self.trip = [], 0, [], None  # trip: why the last run_mini ended early
+        self.note = None  # run_mini_ext: the carry note of an attempt that ended on its step limit
 
     def summary(self):
         pt, ct = sum(r[1] for r in self.rows), sum(r[2] for r in self.rows)
@@ -7213,6 +7370,57 @@ def skeleton(cwd, spec, allowed):
     return None
 
 
+def preflight_test_cmd(cwd, spec, allowed, run=None):
+    """Before phase A: run the spec's test_cmd once on the untouched tree with the skeleton test in place. A node test_cmd that does not
+    reach the runner's test summary (test_count is None: module resolution, syntax, a missing file) falls back to the repo's own runner:
+    package.json scripts.test with its glob narrowed to the one test file, the test moved into the directory the glob names. The skeleton
+    is rewritten at the new place and the swap is made in `spec` (test_file, test_cmd). Returns (status, text): "ok" / "skip" (not a node
+    test), "swapped" (text says how), or "fail" (no repo runner, or it does not run either: the job ends before any model step).
+    shortcut: node only (package.json scripts.test with one glob token); other languages keep the spec's command."""
+    run = run or run_cmd
+    tf = spec["test_file"]
+    if lang_of(tf) != "node" or not Path(cwd, tf).is_file():
+        return "skip", ""
+    rc, out, _ = run(spec["test_cmd"], cwd, spec, timeout=90)
+    if test_count(out) is not None:
+        return "ok", ""
+    why = first_error_line(out) or f"rc={rc}, no test summary"
+    try:
+        scripts = json.loads(Path(cwd, "package.json").read_text()).get("scripts") or {}
+        tc = scripts["test"]
+        tk = shlex.split(tc)
+    except (OSError, ValueError, KeyError, TypeError):
+        return "fail", f"test command does not run ({why}) and the repo has no package.json scripts.test"
+    gi = [i for i, t in enumerate(tk) if "*" in t]
+    if not gi:
+        return "fail", f"test command does not run ({why}) and scripts.test `{tc}` names no test glob"
+    ntf = str(Path(os.path.dirname(tk[gi[0]]) or ".", Path(tf).name)).removeprefix("./")
+    cmd = " ".join(shlex.quote(ntf if i == gi[0] else t) for i, t in enumerate(tk) if i not in gi[1:])  # one glob becomes the one file
+    old = Path(cwd, tf)
+    new_spec = {**spec, "test_file": ntf, "test_cmd": cmd}
+    skel = skeleton(cwd, new_spec, allowed)
+    if skel is None:
+        return "fail", f"test command does not run ({why}); no skeleton for {ntf}"
+    Path(cwd, ntf).parent.mkdir(parents=True, exist_ok=True)
+    Path(cwd, ntf).write_text(skel)
+    rc2, out2, _ = run(cmd, cwd, spec, timeout=90)
+    if test_count(out2) is None:
+        Path(cwd, ntf).unlink(missing_ok=True)
+        return "fail", f"test command does not run: `{spec['test_cmd']}` ({why}) and the repo's own `{cmd}` ({first_error_line(out2) or f'rc={rc2}'}) both fail before a test result"
+    sa = Path(cwd).parent / "spec.auto.json"  # mini-auto lands the files this names, so it must name the moved test
+    if sa.is_file():
+        if (Path(cwd).parent / RF_ANCHOR_FILE).is_file():  # a sealed review-fix spec is byte-anchored: never rewritten
+            Path(cwd, ntf).unlink(missing_ok=True)
+            return "fail", f"test command does not run ({why}); a sealed review-fix spec cannot move its test to {ntf}"
+        sd = json.loads(sa.read_text())
+        sd.update(test_file=ntf, test_cmd=cmd)
+        sa.write_text(json.dumps(sd, indent=1) + "\n")
+    if old.resolve() != Path(cwd, ntf).resolve():
+        old.unlink(missing_ok=True)
+    spec["test_file"], spec["test_cmd"] = ntf, cmd
+    return "swapped", f"test_cmd `{tc}` -> `{cmd}`, test_file {tf} -> {ntf} (the spec's `{_squash(why)[:100]}`)"
+
+
 def probe_test(cwd, spec, allowed):
     """A throwaway test for --probe: load every allowed module of the test's language, call each target_fn with no
     arguments (python: None for each required one) inside try/catch (load errors are printed as PROBE-LOAD so the crash gate sees them), then fail with
@@ -9205,6 +9413,15 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
     if skel_txt is not None:
         Path(cwd, tf).write_text(skel_txt)
         print(f"[mini-runner] wrote test skeleton {tf} ({len(skel_txt.splitlines())} lines)", flush=True)
+        pf, pf_why = preflight_test_cmd(cwd, spec, allowed)
+        if pf == "fail":
+            print(f"[mini-runner] test-command preflight: {pf_why}", flush=True)
+            result(f"FAIL {pf_why}"[:600])
+            return RC_FAIL
+        if pf == "swapped":
+            tf = spec["test_file"]
+            skel_txt = Path(cwd, tf).read_text()
+            print(f"[mini-runner] test-command preflight swapped the runner: {pf_why}", flush=True)
     if supplied:
         rejected, ev = test_gate(cwd, spec, allowed)
         print(f"[mini-runner] supplied {tf}: {'ACCEPTED' if not rejected else 'rejected: ' + '; '.join(rejected)}", flush=True)
@@ -9310,9 +9527,9 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
         prior = None if rejected == ["not written yet"] else rejected
         print(f"[mini-runner] phase A attempt {tries}", flush=True)
         traj = run_dir / f"{Path(cwd).name}.{pfx}A{tries}.traj.json"
-        log, _ = run_mini(model, prefix + phase_a_prompt(spec, allowed, prior, skel=bool(skel_txt) and prior is None, cwd=cwd) + "--- TASK.md ---\n" + task_md, traj,
+        log, _ = run_mini_ext(model, prefix + phase_a_prompt(spec, allowed, prior, skel=bool(skel_txt) and prior is None, cwd=cwd) + "--- TASK.md ---\n" + task_md, traj,
                           cwd, env, key, t_start + budget_a - _now(), usage, spec.get("test_steps", 30), tag=f"{pfx}A{tries}",
-                          wall=int(spec.get("test_wall", 600)), watch=make_watch("A", spec, cwd, {tf: skel_txt}),
+                          wall=int(spec.get("test_wall", 600)), watch=make_watch("A", spec, cwd, {tf: skel_txt}), spec=spec, allowed=[tf],
                           no_think=no_think_for(spec, "A"), overlay=TEST_OVERLAY, draft=test_draft(cwd, spec, tf, bool(skel_txt)))
         last_msg = final_message(traj)
         revert_bytecode(cwd)
@@ -9330,7 +9547,7 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
         rejected, ev = test_gate(cwd, spec, allowed, ground="soft" if tries >= int(spec.get("test_attempts", 2)) else "hard",
                                  fix_runner=True)
         if usage.trip and rejected:
-            rejected = [usage.trip, *rejected]  # the next attempt's prompt says why the last one was cut short
+            rejected = [usage.trip, *([usage.note] if usage.note else []), *rejected]  # the next attempt's prompt says why the last one was cut short
         if stray or extra:
             print(f"[mini-runner] phase A touched other files (reverted): {stray + extra}", flush=True)
         print(f"[mini-runner] phase A gate: {'ACCEPTED' if not rejected else 'REJECTED: ' + '; '.join(rejected)}", flush=True)
@@ -9400,8 +9617,8 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
         traj = run_dir / f"{Path(cwd).name}.{pfx}B{tries}.traj.json"
         base_ready(wait=False)
         hint = bg.suite_hint() if bg else ((spec["_suite_secs"], True) if "_suite_secs" in spec else None)
-        log, _ = run_mini(model, prefix + phase_b_prompt(spec, allowed, test_text, prior, cwd=cwd, cleaned=cleaned, suite_hint=hint) + "--- TASK.md ---\n" + task_md,
-                          traj, cwd, env, key, left, usage, spec.get("fix_steps", 45), tag=f"{pfx}B{tries}",
+        log, _ = run_mini_ext(model, prefix + phase_b_prompt(spec, allowed, test_text, prior, cwd=cwd, cleaned=cleaned, suite_hint=hint) + "--- TASK.md ---\n" + task_md,
+                          traj, cwd, env, key, left, usage, spec.get("fix_steps", 45), tag=f"{pfx}B{tries}", spec=spec, allowed=allowed,
                           wall=failfast_wall(spec, int(spec.get("fix_wall", 900))), watch=make_watch("B", spec, cwd, {f: (Path(cwd, f).read_text(errors="replace") if Path(cwd, f).is_file() else None) for f in base_texts}, test_sha=test_sha),
                           no_think=no_think_for(spec, "B"))
         last_msg = final_message(traj)
@@ -9426,6 +9643,8 @@ def _two_phase(a, spec, allowed, local, check_only=False, chain=None, sub=None):
         prior = [f"{k}: {d}" for k, (ok, d) in gates.items() if not ok]
         if usage.trip and prior:
             prior.insert(0, usage.trip)
+            if usage.note:
+                prior.insert(1, usage.note)
         if ni and prior:  # a rejected question counts as a normal failed attempt; the next prompt says why
             prior.insert(0, f"needs-info question rejected: {ni[1]}")
         print(f"[mini-runner] phase B gate: {'GREEN' if not prior else 'RED: ' + ' | '.join(prior)}", flush=True)
@@ -10063,11 +10282,13 @@ def diagnose(a, spec, local, check_only=False, sub=None):
 # the description's words (AUTO_FORBID_TEXT). mini-submit runs the same check at the door.
 
 AUTO_FORBID = re.compile(
-    r"secret|keychain|passw|passkey|credential|crypt|oauth|migrat|bfmr|resell|canary|scorecard|diag.check|ollama.queue|queue.events|"
+    r"secret|keychain|passw|passkey|credential|crypt|oauth|migrat|bfmr|canary|scorecard|diag.check|ollama.queue|queue.events|"
     r"bloomgauge|payment|payout|billing|invoice|refund|sale.?pric|judge(?!ment)|webauthn|hmac|totp|sign.?off|scope.?check|edit.?guard|lane.?remote"
-    r"|(?:^|[^a-z0-9])(?:tax(?!on)|pnl|auth(?!or(?!i[sz]|ity))|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|throttle|land[-_])", re.I)
+    r"|(?:^|[^a-z0-9])(?:tax(?!on)|pnl|auth(?!or(?!i[sz]|ity))|token(?!i[sz])|jwt|login|gates?(?:[^a-z]|$)|mini[-_]|intake|throttle|land[-_]|books/)", re.I)
+# "resell" is a repo name, not an area (2026-12-11: the local fixer takes resell-tracker and its extension): its money code stays
+# refused by path and words (bfmr, payment, payout, refund, invoice, billing, sale price, tax, pnl, books/).
 AUTO_FORBID_TEXT = re.compile(
-    r"\b(?:resell|bfmr|tax(?:es)?|p&l|pnl|auth(?:entication|orization)?|secrets?|keychain|passwords?|passkeys?|credentials?|"
+    r"\b(?:bfmr|tax(?:es)?|p&l|pnl|auth(?:entication|orization)?|secrets?|keychain|passwords?|passkeys?|credentials?|"
     r"api[ _-]?keys?|(?:api|auth|access|refresh|bearer|session|csrf|id)[ _-]?tokens?|oauth|jwt|login|migrations?|encrypt\w*|decrypt\w*|"
     r"payments?|payouts?|billing|invoices?|refunds?|sale[ _-]?price)\b", re.I)
 AUTO_TIMEOUT = 5400       # whole job (diagnose + test + fix); the two-phase stage gets what is left, at most its own default

@@ -3814,13 +3814,18 @@ def parse_live_tokps(text, n=LIVE_SPEED_CALLS):
     return toks / secs if toks > 0 and secs > 0 else None
 
 
-def speed_guard_decision(guard, job_model, running, ratio_min):
+def _guard_key(model, runner=False):
+    """Key of a model's entry in the speed-guard maps: runner jobs keep their own baseline/level (speed_key kind)."""
+    return str(_darkbloom_model(model) or model or "").lower() + ("|runner" if runner else "")
+
+
+def speed_guard_decision(guard, job_model, running, ratio_min, job_runner=False):
     """PURE. May a job on `job_model` join `running` [{id, model}] on one Mac? guard = {levels:
     {model_lc: level}, baselines: {model_lc: tok/s|None}, live: {job id: tok/s|None}}. Every involved
     model needs a baseline (else solo) and a learned level >= running+1, and every running job must
     be at >= ratio_min of its model's solo baseline right now. Unknown -> deny."""
-    jm = str(_darkbloom_model(job_model) or job_model or "").lower()
-    ms = {jm} | {str(_darkbloom_model(r.get("model")) or r.get("model") or "").lower() for r in running}
+    jm = _guard_key(job_model, job_runner)
+    ms = {jm} | {_guard_key(r.get("model"), r.get("runner")) for r in running}
     n = len(running) + 1
     for m in sorted(ms):
         if (guard.get("baselines") or {}).get(m) is None:
@@ -3831,7 +3836,11 @@ def speed_guard_decision(guard, job_model, running, ratio_min):
             return False, (f"learned level for {m.rsplit('/', 1)[-1]} is {lv} (need {n})"
                            + (f", cooling down after a slow job" if hold else ""))
     for r in running:
-        m = str(_darkbloom_model(r.get("model")) or r.get("model") or "").lower()
+        if r.get("runner"):
+            # shortcut: a running runner job has no live per-call speed; the level drop after a slow finished sample
+            # plus the doubling hold is its guard. Upgrade when runners log per-call speed.
+            continue
+        m = _guard_key(r.get("model"))
         sp = (guard.get("live") or {}).get(r.get("id"))
         base = (guard.get("baselines") or {}).get(m)
         if sp is None or not base:
@@ -3866,7 +3875,7 @@ def same_model_slot_decision(job, running, cfg, lane, st=None, kv_need_gb=None, 
     if job.get("gpu_exclusive") or any(r.get("gpu_exclusive") for r in running):
         return False, f"{lane}: GPU-exclusive job -- never shares"
     if job.get("no_speed_source") or any(r.get("no_speed_source") for r in running):
-        return False, f"{lane}: a job kind with no live speed source (runner job) runs alone -- never shares"
+        return False, f"{lane}: a runner that is not a sharing runner (bench / bakeoff / exclusive / other) runs alone -- never shares"
     if len(running) + 1 > limit:
         return False, f"{lane}: {len(running)} running, same_model_slots={limit} reached"
     if not st or st.get("unfinished") is None:
@@ -3890,7 +3899,8 @@ def same_model_slot_decision(job, running, cfg, lane, st=None, kv_need_gb=None, 
         return False, (f"{lane}: {usable:g} GB usable < KV {kv_need_gb:g} GB + reserve "
                        f"{reserve:g} GB")
     if guard is not None:
-        ok, why = speed_guard_decision(guard, model, running, float(cfg.get("min_speed_ratio", 0.9)))
+        ok, why = speed_guard_decision(guard, model, running, float(cfg.get("min_speed_ratio", 0.9)),
+                                       job_runner=bool(job.get("runner")))
         if not ok:
             return False, f"{lane}: {why}"
     return True, (f"{lane}: {len(running) + 1}/{limit} slots, "
@@ -3902,7 +3912,7 @@ def same_model_busy_candidate(job, lane_url, name, jobs, cfg):
     for `job` (same_model_slots > 1, lane runs something, not a prompt job) instead of
     skipping it; the lane's own rule (lane_same_model_gate) then decides."""
     try:
-        if _is_prompt_job(job) or int(cfg.get("same_model_slots", 1) or 0) <= 1:
+        if int(cfg.get("same_model_slots", 1) or 0) <= 1:
             return False
         if not (_extra_lane_route(lane_url) is not None
                 or (_darkbloom_url() is not None and lane_url == _darkbloom_url())):
@@ -3948,7 +3958,8 @@ def lane_same_model_gate(job, lane_name, peer, running_here, cfg, now=None, spee
         except Exception:
             kv = None
         run = [{"id": r.get("id"), "model": _darkbloom_model(r.get("model")),
-                "gpu_exclusive": _is_gpu_exclusive_job(r), "no_speed_source": _no_speed_source(r)}
+                "gpu_exclusive": _is_gpu_exclusive_job(r), "no_speed_source": _no_speed_source(r),
+                "runner": _shares_as_runner(r)}
                for r in running_here]
         # our own jobs on the lane, from the queue's state (not the peer status): always added to the in-flight count
         # and the memory use (no "the status already counts them" assumption: it cannot be proven)
@@ -3968,24 +3979,37 @@ def lane_same_model_gate(job, lane_name, peer, running_here, cfg, now=None, spee
         ss = speed_state if speed_state is not None else speed_state_load()
         guard = {"levels": {}, "baselines": {}, "hold": {},
                  "live": {r["id"]: _live_job_tokps(x) for r, x in zip(run, running_here)}}
-        for m in {str(mdl or "").lower()} | {str(r["model"] or "").lower() for r in run}:
-            rec = ss["keys"].get(speed_key(peer, m)) or {}
+        for m in {_guard_key(mdl, _shares_as_runner(job))} | {_guard_key(r["model"], r["runner"]) for r in run}:
+            rec = ss["keys"].get(speed_key(peer, m.split("|")[0], "runner" if m.endswith("|runner") else "")) or {}
             guard["levels"][m] = speed_level(rec)
             guard["baselines"][m] = speed_baseline(rec)
             guard["hold"][m] = now < float(rec.get("hold_until") or 0)
         return same_model_slot_decision(
-            {"model": mdl, "gpu_exclusive": _is_gpu_exclusive_job(job), "no_speed_source": _no_speed_source(job)},
+            {"model": mdl, "gpu_exclusive": _is_gpu_exclusive_job(job), "no_speed_source": _no_speed_source(job),
+             "runner": _shares_as_runner(job)},
             run, cfg, lane_name, st, kv, resident=resident, guard=guard,
             own_n=own_n, own_gb=own_gb)
     except Exception as e:  # noqa: BLE001
         return False, f"{lane_name}: same-model slot check error {type(e).__name__}"
 
 
+# Runners that print a final worker-style "USAGE SUMMARY" line, so their finished jobs build a speed baseline and
+# may share a lane. Every other runner (bakeoff, prr-bench, prompt-eval, gpu-exclusive, ...) measures speed or owns
+# the GPU and never shares: an explicit allowlist, so a new runner runs alone until it is added here.
+SHARING_RUNNERS = ("mini-swe-runner.py", "prompt-json-runner.py")
+
+
+def _shares_as_runner(job):
+    """True for a runner job whose runner is in SHARING_RUNNERS (never a gpu-exclusive row)."""
+    return (bool((job or {}).get("runner"))
+            and os.path.basename(str(job["runner"])) in SHARING_RUNNERS and not _is_gpu_exclusive_job(job))
+
+
 def _no_speed_source(job):
-    """True for a job kind that logs no live per-call speed (anything with its own runner: mini-swe, bakeoff, ...):
-    the speed guard cannot verify it, so it is excluded from overlap admission explicitly and runs alone. Only the
-    default worker's 'generated N tokens in Xs (Y tok/s)' lines are a live source."""
-    return bool((job or {}).get("runner"))
+    """True for a job with its own runner that may NOT share (bench, bakeoff, exclusive, any runner not in
+    SHARING_RUNNERS): no usable speed source, so it is excluded from overlap admission explicitly and runs alone.
+    A sharing runner has no LIVE per-call speed either, but its finished USAGE SUMMARY feeds the 'runner' baseline."""
+    return bool((job or {}).get("runner")) and not _shares_as_runner(job)
 
 
 def lane_conc_step(jobs, now):
@@ -4080,7 +4104,7 @@ def lanes_idle_first(job, lanes, jobs, cfg):
     """A lane this job would only OVERLAP on (busy Darkbloom lane, same_model_slots > 1) goes after every lane that
     is free for it, whatever order the list came in (stable otherwise). Applied once after all routing."""
     try:
-        if int(cfg.get("same_model_slots", 1) or 0) <= 1 or _is_prompt_job(job):
+        if int(cfg.get("same_model_slots", 1) or 0) <= 1:
             return list(lanes)
         return sorted(lanes, key=lambda u: bool(same_model_busy_candidate(job, u, _lane_name(u), jobs, cfg)))
     except Exception:
@@ -4203,7 +4227,7 @@ def speed_note_finish(job, lane_url, cfg=None, now=None):
     only per lane_conc_sample (time-weighted over its wall time); a mixed job is not evidence."""
     try:
         peer = _lane_peer(lane_url)
-        if peer is None:
+        if peer is None or _no_speed_source(job):   # a bench / exclusive runner's speed is never a baseline
             return None
         tps = None
         for lp in (job.get("live_log_path"), job.get("log_path")):
@@ -4220,7 +4244,7 @@ def speed_note_finish(job, lane_url, cfg=None, now=None):
             return None
         ss = speed_state_load()
         ev = speed_record_finish(ss, peer, job.get("model"), job.get("id"), tps, n, now, cfg, label=peer,
-                                 kind="runner" if _no_speed_source(job) else "")
+                                 kind="runner" if job.get("runner") else "")
         speed_state_save(ss)
         if ev:
             print(f"[queue] speed guard: {ev['text']}")

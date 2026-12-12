@@ -423,10 +423,13 @@ def scrub_text(text, cfg):
     return MAC.sub(mac, IPV4.sub(ip, text))
 
 
-def scrub_tree(root, cfg):
-    """Rewrite file contents and names under root. Returns (files changed, files renamed)."""
+def scrub_tree(root, cfg, keep=()):
+    """Rewrite file contents and names under root, except files matching a keep glob (runtime files: they passed the
+    scan unscrubbed, and rewriting a .private-allow'd address in them breaks the image). Returns (changed, renamed)."""
     changed = renamed = 0
     for p in files(root):
+        if any(fnmatch.fnmatchcase(p.relative_to(root).as_posix(), g) for g in keep):
+            continue
         t = text_of(p)
         if t is not None:
             new = scrub_text(t, cfg)
@@ -635,7 +638,7 @@ def sync(args, opts):
                 report(found, "RUNTIME")
                 die("runtime check: %d private-info finding(s) in files machines run; fix them at the source "
                     "(scrubbing would break the image); nothing copied or committed" % len(found))
-        changed, renamed = scrub_tree(stage, cfg)
+        changed, renamed = scrub_tree(stage, cfg, keep=runtime or ())
         found = scan_tree(stage, cfg, pallow) + [("(repo) " + r, ln, k) for r, ln, k in
                                                  (scan_tree(native, cfg, pallow) if native.exists() else [])]
         if found:

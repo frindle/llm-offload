@@ -5,6 +5,7 @@ JSON back) and the daemon's routing for them (free lanes only, loaded Darkbloom 
 Temp dirs, a fake queue lock and an injected model call; no network, no queue.
   python3 test-prompt-jobs.py      prints ALL PASS / N FAILED (rc 0 / 1)
 """
+import re
 import argparse
 import contextlib
 import importlib.util
@@ -220,6 +221,13 @@ def t_sweep():
 def t_runner():
     R = load("pj_runner", "prompt-json-runner.py")
     os.environ["PROMPT_JOB_RETRY_S"] = "0"
+    chk("usage line: nothing timed -> none", R.usage_line() is None)
+    R.USAGE.update(pt=10, ct=50, secs=2.0, dec=1.0, calls=1)
+    ul = R.usage_line()
+    chk("usage line fields", ul == "[worker] USAGE SUMMARY: prompt_tokens=10 completion_tokens=50 tok_s=25.0 decode_tok_s=50.0 calls=1", ul)
+    chk("usage line matches the queue's parser", re.search(r"USAGE SUMMARY:.*?tok_s=([\d.]+|n/a|None) decode_tok_s=([\d.]+|n/a|None)", ul).groups() == ("25.0", "50.0"))
+    R.USAGE.update(pt=0, ct=0, secs=2.0, dec=0.0, calls=1)
+    chk("usage line: unknown values are n/a", "completion_tokens=n/a tok_s=n/a decode_tok_s=n/a" in R.usage_line())
 
     def go(answers, task=None):
         d = Path(tempfile.mkdtemp(prefix="pjr-"))

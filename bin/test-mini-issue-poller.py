@@ -40,6 +40,9 @@ if args[0] == "new":
     desc = sys.stdin.read()
     open(d + "/auto.calls", "a").write(json.dumps({"args": args, "stdin": desc}) + "\n")
     name = args[args.index("--name") + 1]
+    if os.environ.get("T_DIE"):
+        print("mini-auto: worktree: /x/issue-priv-9 already exists (HEAD abc; origin/main is def)", file=sys.stderr)
+        sys.exit(1)
     if os.environ.get("T_REFUSE"):
         print("mini-submit: FAIL C3 must-not-offload area: secrets")
         sys.exit(1)
@@ -306,6 +309,9 @@ def main():
           ("homelab-database", "homelab-dr", "obsidian-vault-backup", "briefd-knowledge", "claude-plans")))
     check("exclude is case-insensitive and owner-scoped", pm.is_excluded("Frindle/Claude-Plans", cfgd) and not pm.is_excluded("other/claude-plans", cfgd))
     check("normal repo not excluded", not pm.is_excluded("frindle/priv", cfgd))
+    check("eligible skips a plan-driven extension site error",
+          pm.eligible(issue(2, body="- component: ext-sync-costco\n- seen: 1 times"), {**cfgd, "label": "local-fix"}, {"jobs": {}}, "frindle/x") == (False, "plan-driven"))
+    check("eligible keeps other components", pm.eligible(issue(3, body="- component: order-email"), {**cfgd, "label": "local-fix"}, {"jobs": {}}, "frindle/x")[1] != "plan-driven")
     check("eligible refuses an excluded repo", pm.eligible(issue(1), {**cfgd, "label": "local-fix"}, {"jobs": {}}, "frindle/homelab-dr") == (False, "excluded-repo"))
     check("exclude_repos config replaces the default", not pm.is_excluded("frindle/homelab-dr", {**cfgd, "exclude_repos": ["x"]}) and pm.is_excluded("frindle/x", {**cfgd, "exclude_repos": ["x"]}))
     e = Env()
@@ -322,7 +328,7 @@ def main():
     subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
     (work / "a.txt").write_text("a\n")
     subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], check=True)
+    subprocess.run(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "x"], check=True)
     src.parent.mkdir(parents=True)
     subprocess.run(["git", "clone", "-q", "--bare", str(work), str(src)], check=True)
     subprocess.run(["git", "-C", str(src), "config", "uploadpack.allowFilter", "true"], check=True)
@@ -346,7 +352,7 @@ def main():
     e.clear()
     (work / "b.txt").write_text("b\n")
     subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "y"], check=True)
+    subprocess.run(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "y"], check=True)
     subprocess.run(["git", "-C", str(work), "push", "-q", str(src), "main"], check=True)
     e.issues([issue(111)])
     e.run(extra_env=env2)
@@ -377,6 +383,57 @@ def main():
     d0 = pm.escalation_desc({"component": "old", "error_class": "parse", "count": 3, "signal": "s", "fields": {}})
     check("escalation desc without a pointer is unchanged in shape", "Start in" not in d0 and "does not recognise" in d0)
     shutil.rmtree(pm_home, ignore_errors=True)
+
+    # a mini-auto die() (no FAIL line) still leaves its reason in the local log
+    e = Env()
+    e.issues([issue(9)])
+    e.run(extra_env={"T_DIE": "1"})
+    check("submit refusal without FAIL logs the last output line", "already exists" in (e.home / "poller.log").read_text())
+
+    # a leftover worktree dir that is not a worktree of the checkout is moved aside, not deleted, and the submit goes ahead
+    e = Env()
+    wt_root = e.t / "wts"
+    (wt_root / "issue-priv-9").mkdir(parents=True)
+    (wt_root / "issue-priv-9" / "keep.txt").write_text("x")
+    e.issues([issue(9)])
+    e.run(extra_env={"MINI_WT_ROOT": str(wt_root)})
+    check("stale worktree moved aside to .stale-1 with its files", (wt_root / "issue-priv-9.stale-1" / "keep.txt").exists()
+          and not (wt_root / "issue-priv-9").exists(), (e.home / "poller.log").read_text())
+    check("stale worktree: the submit still ran", any(c["args"][:1] == ["new"] for c in e.calls("auto.calls")), e.calls("auto.calls"))
+
+    # an earlier attempt's worktree of the checkout (commits past main) moves with git, its branch renamed; a clean one at main stays
+    def git(*a):
+        return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout.strip()
+    for diverged in (True, False):
+        e = Env()
+        co, wt_root = e.t / "checkout", e.t / "wts"
+        git("init", "-q", "-b", "main", str(co))
+        git("-C", str(co), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base")
+        git("-C", str(co), "update-ref", "refs/remotes/origin/main", "HEAD")
+        wt = wt_root / "issue-priv-9"
+        git("-C", str(co), "worktree", "add", "-q", "-b", "dispatch/issue-priv-9", str(wt), "HEAD")
+        if diverged:
+            git("-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "attempt 1")
+        e.issues([issue(9)])
+        e.run(extra_env={"MINI_WT_ROOT": str(wt_root)})
+        moved = wt_root / "issue-priv-9.stale-1"
+        branches = git("-C", str(co), "branch", "--format=%(refname:short)").split()
+        if diverged:
+            check("diverged worktree moved aside as a valid worktree, branch renamed, commit kept",
+                  not wt.exists() and git("-C", str(moved), "log", "-1", "--format=%s") == "attempt 1"
+                  and "stale/issue-priv-9-1" in branches and "dispatch/issue-priv-9" not in branches, (branches, (e.home / "poller.log").read_text()[-600:]))
+        else:
+            check("clean worktree at main is left for mini-spec to reuse", wt.exists() and not moved.exists()
+                  and "dispatch/issue-priv-9" in branches, branches)
+
+    # local-failed removed: the fresh record starts the attempts count over
+    e = Env()
+    e.issues([issue(9)])
+    st = {"jobs": {"frindle/priv#9": {"status": "failed", "name": "issue-priv-9"}}, "attempts": {"frindle/priv#9": 3}}
+    (e.home / "state.json").write_text(json.dumps(st))
+    e.run(extra_env={"T_DIE": "1"})   # this attempt fails, so the count shows: 1 when reset, 4 when carried over
+    check("fresh record resets attempts", json.loads((e.home / "state.json").read_text()).get("attempts", {}).get("frindle/priv#9") == 1,
+          (e.home / "state.json").read_text()[:400])
 
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     return 1 if FAILS else 0
