@@ -211,10 +211,24 @@ class CiCfg:
 
 
 # ------------------------------------------------------------------------------------------ job classification
+# the per-job label a workflow may add: job-<run_id>-<run_attempt>-<job key>-<matrix index>. GitHub gives a job only to a
+# runner whose labels cover all of its labels, so a VM minted with this label can run that one job and no other.
+# The tail after run_id/attempt is only checked for safe characters: a context that comes out empty must not strand a job.
+JOB_LABEL_RE = re.compile(r"job-[0-9]{1,20}-[0-9]{1,6}-[a-z0-9_-]{1,80}")
+
+
+def job_label(labels, label):
+    """The one per-job label of a job that is ours (as GitHub spelled it), or None. Call after labels_ours."""
+    extra = [str(x) for x in (labels or []) if str(x).lower() not in set(SAFE_BASE_LABELS) | {label}]
+    return extra[0] if len(extra) == 1 and JOB_LABEL_RE.fullmatch(extra[0].lower()) else None
+
+
 def labels_ours(labels, label):
-    """A job is ours only if it asks for `label` and every label is one of self-hosted/linux/x64/<label>."""
+    """A job is ours only if it asks for `label` and every label is one of self-hosted/linux/x64/<label>, plus at most
+    one well-formed per-job label (JOB_LABEL_RE)."""
     ls = {str(x).lower() for x in (labels or [])}
-    return label in ls and ls <= set(SAFE_BASE_LABELS) | {label}
+    extra = ls - (set(SAFE_BASE_LABELS) | {label})
+    return label in ls and (not extra or (len(extra) == 1 and JOB_LABEL_RE.fullmatch(next(iter(extra))) is not None))
 
 
 def run_refusal(repo, run):
@@ -1758,8 +1772,9 @@ class VmRun:
 
     FILES = ("disk.qcow2", "seed.iso", "serial.log", "qemu.err")
 
-    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None):
+    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None, job_label=None):
         self.svc, self.repo, self.run_id, self.job_id = svc, repo, run_id, job_id
+        self.job_label = job_label                     # set: the runner is minted with it, so it can only take this job
         self.meta = dict(meta or {})                   # branch / workflow / job name for the feed
         # the feed row this VM reports on: the job it was booted for until its runner is seen running another one
         # (GitHub hands a JIT runner ANY queued job of the repo); job_id stays the internal key (folder, runner name, active)
@@ -1884,7 +1899,8 @@ class VmRun:
             if self.image is None or self.image.fd is None:
                 raise RuntimeError("no verified base image handed over")
             ids = host.ids() if host.root else None
-            self.runner_id, jit = svc.gh.jit(self.repo, "%s%d" % (RUNNER_NAME_PREFIX, self.job_id), cfg.labels)
+            self.runner_id, jit = svc.gh.jit(self.repo, "%s%d" % (RUNNER_NAME_PREFIX, self.job_id),
+                                       cfg.labels + ([self.job_label] if self.job_label else []))
             svc.log("ci_jit", job=self.job_id, repo=self.repo, runner=self.runner_id)
             # root-only: qemu reaches its files through fds, never by path. A name already taken is never adopted.
             self.dir, self.dir_fd = make_private_dir(cfg.tmp, "job-%d" % self.job_id, svc.log)
@@ -2786,7 +2802,8 @@ class CiService:
                 free = Once(lambda: self.cap.release(slots))     # the slots go back exactly once, whoever gets there first
                 vm = None
                 try:                                             # from here a failure must give everything back
-                    vm = VmRun(self, repo, run["id"], jid, image, allow, need, meta=job_meta(run, job))
+                    vm = VmRun(self, repo, run["id"], jid, image, allow, need, meta=job_meta(run, job),
+                               job_label=job_label(job.get("labels"), self.cfg.label))
                     image = None                                 # the VM owns it now
                     self.active[jid] = vm
                     self.attempts[jid] = self.attempts.get(jid, 0) + 1

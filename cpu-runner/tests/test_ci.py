@@ -330,6 +330,24 @@ class TestClassification(unittest.TestCase):
         self.assertFalse(L([], "unraid"))
         self.assertTrue(L(["self-hosted", "linux", "x64", "boxy"], "boxy"))
 
+    def test_job_label(self):
+        L, J = ci.labels_ours, ci.job_label
+        good = "job-123456789-1-test-0"
+        base = ["self-hosted", "linux", "x64", "unraid"]
+        self.assertTrue(L(base + [good], "unraid"))
+        self.assertTrue(L(["unraid", good.upper()], "unraid"))                   # GitHub labels are case-blind
+        self.assertEqual(J(base + [good], "unraid"), good)
+        self.assertIsNone(J(base, "unraid"))                                     # no extra label: today's behaviour
+        for ok in ("job-1-1-test-", "job-1-1-diff-coverage-3"):                  # an empty matrix index still binds
+            self.assertEqual(J(base + [ok], "unraid"), ok)
+        for bad in ("job-1-1-", "jobs-1-1-test-0", "job-a-1-test-0", "job-1-1-te st-0",
+                    "job-1-1-te;st-0", "job-1-1-" + "a" * 90 + "-0", "gpu", "job-1-1-test-0\n"):
+            self.assertFalse(L(base + [bad], "unraid"), bad)
+            self.assertIsNone(J(base + [bad], "unraid"), bad)
+        self.assertFalse(L(base + [good, "job-123456789-1-other-0"], "unraid"))  # at most one extra label
+        self.assertFalse(L(base + [good, "gpu"], "unraid"))
+        self.assertFalse(L(["self-hosted", good], "unraid"))                     # still must ask for us
+
     def test_refusals(self):
         R = ci.run_refusal
         self.assertIsNone(R("o/r", {"event": "push", "head_repository": {"full_name": "o/r"}}))
@@ -404,6 +422,13 @@ class TestGitHub(Base):
         self.assertEqual(c[3], {"name": "unraid-ci-7", "runner_group_id": 1, "work_folder": "_work",
                                 "labels": ["self-hosted", "linux", "x64", "unraid"]})
         self.assertEqual(c[2]["Authorization"], "Bearer " + FAKE_TOKEN)
+
+    def test_jit_labels_with_job_label(self):
+        gh = ci.GitHub(self.cfg, http=self.gh)
+        lab = "job-9-1-test-0"
+        gh.jit("owner/proj", "unraid-ci-8", self.cfg.labels + [lab])
+        c = [c for c in self.gh.calls if c[1].endswith("generate-jitconfig")][0]
+        self.assertEqual(c[3]["labels"], ["self-hosted", "linux", "x64", "unraid", lab])
 
 
 class TestPoller(Base):

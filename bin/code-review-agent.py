@@ -1433,7 +1433,9 @@ or state, and the specific wrong outcome.
   NOT_A_DEFECT -- the code is actually correct, the two forms are equivalent, \
 the concern is about pre-existing code rather than this change, the "problem" is \
 style, or the failure scenario does not actually follow from the code shown.
-  UNSURE       -- deciding needs information not present here.
+  UNSURE       -- deciding needs information not present here (code outside \
+this hunk, how callers use it). When the hunk alone cannot settle the finding, the \
+verdict is UNSURE, not NOT_A_DEFECT.
 
 **Fill in "probe" FIRST, before deciding.** Use the identifiers, values and \
 commands from THIS hunk -- naming anything that does not appear in the code above \
@@ -1482,10 +1484,7 @@ you probed is between a correct and a broken target, not between old and new \
 code. If every wrong implementation you can name makes the test go red, it is \
 NOT_A_DEFECT. A test asserting on the query object the code built, alongside \
 assertions that drive the real symbol and check its output, is NOT a defect: \
-shape assertions are only a defect when they are all there is.
-
-NOT_A_DEFECT is the most useful verdict you can return and you should expect to \
-return it often."""
+shape assertions are only a defect when they are all there is."""
 
 DIAGNOSE_SYS = """You are diagnosing a reported problem from code alone. You \
 cannot run anything, so do not propose "add logging and see" -- reason from what \
