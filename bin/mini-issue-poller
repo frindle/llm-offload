@@ -961,6 +961,12 @@ def ensure_checkout(repo, rc):
     return True
 
 
+def needs_macos(co):
+    """The queue and the CPU runner are Linux: a Swift package or an Xcode project cannot be built or tested by any local job."""
+    co = Path(co)
+    return (co / "Package.swift").is_file() or any(co.glob("*.xcodeproj"))
+
+
 def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
     """Run mini-auto new ... --submit. -> (job_id or None, ok). ok: True = enqueued; False = a transient failure (the caller
     retries on a later tick; a job already enqueued under this issue's label by an earlier unrecorded submit is adopted: found by
@@ -975,6 +981,9 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
     if not ensure_checkout(repo, rc):
         log(f"{repo}#{n}: no checkout")
         return None, False
+    if needs_macos(Path(str(rc["checkout"])).expanduser()):  # before the packager call: no local check could ever pass
+        log(f"{repo}#{n}: macOS-only repo (Swift/Xcode); no local job can build or test it")
+        return None, "refused"
     name = job_name(repo, n)
     jid, known = adopt_or_clear(name)
     if jid:                    # an earlier submit enqueued this job but the poller never recorded it: track it, never enqueue a second
@@ -1039,7 +1048,7 @@ def submit_issue(repo, rc, issue, model, judge=None, fetch=None):
         # keep the reason in the LOCAL log only (never on GitHub)
         lines = [ln for ln in out.splitlines() if ln.strip()]
         why = [ln for ln in lines if "FAIL" in ln][:2] or lines[-2:]   # mini-auto die() lines carry no FAIL
-        log(f"{repo}#{n}: submit refused rc={p.returncode} {' | '.join(why)[:300]}")
+        log(f"{repo}#{n}: submit refused rc={p.returncode} {' | '.join(why)[:800]}")
         return None, ("paused" if is_paused(out) else "refused" if is_refusal(out) else False)
     jid = m.group(1)
     stamp_bundle(name, jid)
@@ -1750,7 +1759,7 @@ def _tick(dry, cfg, st, summary):
                 return
             rec = {"job": None, "name": job_name(repo, issue["number"]), "queued": now_str(), **({"retry": True} if retry else {})}
             if ok == "refused":                            # final for the local lane, handed to claude-fix; the cap is not spent
-                log(f"{key}: refused by the must-not-offload gate; handed to claude-fix")
+                log(f"{key}: refused for the local lane (must-not-offload or macOS-only); handed to claude-fix")
                 if retry:
                     st["tries"][key]["pending"] = False
                 finalize_handoff(st, repo, issue["number"], key, rec, refund=False)

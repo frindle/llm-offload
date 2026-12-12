@@ -477,7 +477,9 @@ def c5(ctx):
     cmd, rc, out = run_runner(ctx, [])
     wipe_workdir(ctx)
     if rc != 0:
-        raise Fail("C5", f"runner --check-only rc={rc}: {out.strip()[-500:]}", " ".join(shlex.quote(c) for c in cmd[:3]) + " --cwd <empty dir> --task-file " + str(ctx.spec_path))
+        # one line, so mini-auto and the poller (which keep only FAIL lines) still carry the end of the output: the real error
+        tail = " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())[-500:]
+        raise Fail("C5", f"runner --check-only rc={rc}: {tail}", " ".join(shlex.quote(c) for c in cmd[:3]) + " --cwd <empty dir> --task-file " + str(ctx.spec_path))
     return "runner --check-only ok; work dir wiped"
 
 

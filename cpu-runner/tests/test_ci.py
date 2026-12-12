@@ -59,6 +59,7 @@ class FakeGh:
         self.runner_alive = {}
         self.fail_jit = False
         self.busy = True
+        self.job_runner = {}                 # job id -> name of the runner GitHub says took it
         self.runner_status = {}              # runner id -> "online"/"offline" (default online)
         self.delete_422 = 0                  # the next N DELETEs answer 422 (GitHub still thinks the runner runs a job)
         self.keep_queued = False             # True: a deleted runner leaves its job queued (a foreign job took the VM)
@@ -98,7 +99,8 @@ class FakeGh:
                     doc["total_count"] = self.total or len(js)
                 return self._etagged(headers, path, doc)
             if len(parts) == 6 and parts[4] == "jobs":
-                return 200, {}, json.dumps({"id": int(parts[5]), "status": self.job_status.get(int(parts[5]), "queued")}).encode()
+                return 200, {}, json.dumps({"id": int(parts[5]), "status": self.job_status.get(int(parts[5]), "queued"),
+                                                                 "runner_name": self.job_runner.get(int(parts[5]))}).encode()
             if parts[4:] == ["runners", "generate-jitconfig"]:
                 if self.fail_jit:
                     return 403, {}, b'{"message":"Resource not accessible by integration"}'
@@ -572,11 +574,14 @@ class TestPoller(Base):
 
 
 class TestVm(Base):
-    def run_job(self, host=None, **kw):
+    def run_job(self, host=None, other=None, **kw):
+        """other: after the launch GitHub shows job 311 running on the runner of that name."""
         self.gh.add("owner/proj", 31, 311)
         s = self.svc(host)
         cands = s.poll()
         self.assertTrue(s.launch("owner/proj", cands[0][1], cands[0][2]))
+        if other:
+            self.gh.job_status[311], self.gh.job_runner[311] = "in_progress", other
         self.wait_idle(s)
         return s
 
@@ -687,6 +692,68 @@ class TestVm(Base):
         self.assertIsNotNone(host.procs[0].poll())                           # the VM was killed
         self.assertEqual(self.gh.runner_alive, {})
         self.assertEqual(os.listdir(self.cfg.tmp), [])
+
+    def test_idle_vm_is_reaped_when_another_runner_took_its_job(self):
+        ci.IDLE_GRACE_S = 0.1
+        self.addCleanup(setattr, ci, "IDLE_GRACE_S", 90)
+        self.gh.busy = False
+        host = self.host = FakeHost(self.cfg, mode="hang")
+        self.run_job(host, other="unraid-ci-999")
+        row = [r for r in self.rows if r["job_id"] == 311][-1]
+        self.assertIn("idle", row["reason"])
+        self.assertNotIn("no job started", row["reason"])
+        self.assertIsNotNone(host.procs[0].poll())
+        self.assertEqual(self.gh.runner_alive, {})
+        self.assertEqual(self.cap.released, 2)                               # slots back exactly once
+
+    def test_idle_reap_keeps_a_vm_whose_job_is_still_queued_or_its_own(self):
+        ci.IDLE_GRACE_S = 0.05
+        self.addCleanup(setattr, ci, "IDLE_GRACE_S", 90)
+        self.cfg.start_deadline_s = 0.5
+        self.gh.busy = False
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.run_job(self.host, other="unraid-ci-311")                       # our own runner has it
+        row = [r for r in self.rows if r["job_id"] == 311][-1]
+        self.assertIn("no job started", row["reason"])
+
+    def _switch_setup(self, a_status):
+        """VM booted for job 311 (run 31); GitHub shows its runner running job 322 (run 32) and 311 as a_status."""
+        self.gh.add("owner/proj", 31, 311)
+        self.gh.add("owner/proj", 32, 322, run_status="in_progress")
+        self.gh.jobs[32][0]["runner_name"] = "unraid-ci-311"
+        s = self.svc(self.host)
+        cands = [c for c in s.poll() if c[2]["id"] == 311]
+        self.assertTrue(s.launch("owner/proj", cands[0][1], cands[0][2]))
+        self.gh.job_status[311] = a_status
+        self.wait_idle(s)
+        return s
+
+    def test_vm_that_ran_another_job_reports_that_job(self):
+        self._switch_setup("in_progress")
+        self.assertEqual(self.states(311), ["queued", "booting"])            # not touched while it runs elsewhere
+        self.assertEqual(self.states(322)[-2:], ["running", "done"])
+        self.assertEqual([r["run_id"] for r in self.rows if r["job_id"] == 322], [32, 32, 32])
+        self.assertTrue([l for l in self.logs if l["event"] == "ci_vm_job_switch" and l["job"] == 311 and l["ran"] == 322])
+
+    def test_vm_that_ran_another_job_puts_a_still_queued_one_back_to_queued(self):
+        self._switch_setup("queued")
+        self.assertEqual(self.states(311), ["queued", "booting", "queued"])
+        self.assertEqual(self.states(322)[-2:], ["running", "done"])
+
+    def test_idle_reaped_vm_does_not_overwrite_the_vm_that_claimed_its_job(self):
+        ci.IDLE_GRACE_S = 0.1
+        self.addCleanup(setattr, ci, "IDLE_GRACE_S", 90)
+        self.gh.busy = False
+        self.host = FakeHost(self.cfg, mode="hang")
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc(self.host)
+        s.claims[311] = object()                                             # another VM runs 311
+        cands = s.poll()
+        self.assertTrue(s.launch("owner/proj", cands[0][1], cands[0][2]))
+        self.gh.job_status[311], self.gh.job_runner[311] = "in_progress", "unraid-ci-999"
+        self.wait_idle(s)
+        self.assertEqual(self.states(311), ["queued"])                       # no booting/timeout row from the reaped VM
+        self.assertIsNotNone(self.host.procs[0].poll())
 
     def test_job_timeout(self):
         self.cfg.timeout_min = 0.005
@@ -1727,7 +1794,7 @@ class TestFeedFields(unittest.TestCase):
 
     def test_vmrun_report_carries_them(self):
         sent = []
-        svc = types.SimpleNamespace(report=sent.append, cfg=types.SimpleNamespace(tmp="/tmp"))
+        svc = types.SimpleNamespace(report=sent.append, lock=threading.Lock(), claims={}, cfg=types.SimpleNamespace(tmp="/tmp"))
         vm = ci.VmRun(svc, "example-org/example-repo", 1, 2, meta={"branch": "main", "workflow": "CI", "job": "test"})
         vm.report("running", started=1.0)
         self.assertEqual((sent[0]["branch"], sent[0]["workflow"], sent[0]["job"], sent[0]["state"]),

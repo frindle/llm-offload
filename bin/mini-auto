@@ -335,6 +335,27 @@ def cmd_land(a):
 
 
 # ---------------------------------------------------------------------------------------------------- review
+def close_draft_pr(label, run=subprocess.run):
+    """On a reject, close the issue poller's open draft PR for this job (head branch issue-<n>), so a rejected fix does not sit
+    open as if awaiting review. Best effort: "owner/repo#n" when it closed one, else "" (not a poller job, no draft, gh failed)."""
+    m = re.fullmatch(r"issue-(.+)-(\d+)", str(label or ""))
+    if not m:
+        return ""
+    try:
+        p = run(["gh", "search", "prs", f"head:issue-{m.group(2)}", "--state", "open", "--author", "@me", "--json",
+                 "repository,number,isDraft"], capture_output=True, text=True, timeout=60)
+        hit = next((r for r in json.loads(p.stdout or "[]")
+                    if r.get("isDraft") and (r.get("repository") or {}).get("name") == m.group(1)), None)
+        if not hit:
+            return ""
+        repo = hit["repository"]["nameWithOwner"]
+        c = run(["gh", "pr", "close", str(int(hit["number"])), "-R", repo, "--comment", "Rejected in review; the issue stays open."],
+                capture_output=True, text=True, timeout=60)
+        return f"{repo}#{hit['number']}" if c.returncode == 0 else ""
+    except Exception:                                      # gh missing, slow or odd output: the verdict is already recorded
+        return ""
+
+
 def cmd_review(a):
     """Verdict + land in one step, so reviewing a pass costs the session one call (the event already carried the packet)."""
     rec, run, work, spec = resolve(a.job)
@@ -365,6 +386,9 @@ def cmd_review(a):
             fs = json.loads((run / "spec.auto.json").read_text())
         except (OSError, ValueError):
             fs = {}
+        pr = "" if a.dry_run else close_draft_pr(rec.get("label"))
+        if pr:
+            print(f"closed the poller's draft PR {pr}")
         print(f"rejected: nothing landed; never land it as is. Fix it yourself: the model's test and fix are in {work} "
               f"(git -C {work} diff HEAD; new test {fs.get('test_file', '?')}; test: {fs.get('test_cmd', '?')})")
         return 0

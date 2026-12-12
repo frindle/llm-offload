@@ -219,6 +219,8 @@ ALLOWED_RUNNERS = {
     # 2026-11-16: prompt jobs (prompt_jobs.py, POST /api/prompt-jobs): one app prompt, the model's JSON back, on a free
     # lane only (see PROMPT JOBS). Prints only ids/sizes/codes.
     str(Path.home() / "bin" / "prompt-json-runner.py"),
+    # 2026-12-12: PR-Agent /review on one diff, in its own venv with a socket guard (PR-review bench comparison).
+    str(Path.home() / "bin" / "pr-agent-runner.py"),
 }
 # RESOLVED FORMS TOO (2026-10-06, found by pipeline-canary.py): enqueue compares
 # Path(--runner).resolve() against these Path.home() strings, so a HOME that has a
@@ -3996,7 +3998,7 @@ def lane_same_model_gate(job, lane_name, peer, running_here, cfg, now=None, spee
 # Runners that print a final worker-style "USAGE SUMMARY" line, so their finished jobs build a speed baseline and
 # may share a lane. Every other runner (bakeoff, prr-bench, prompt-eval, gpu-exclusive, ...) measures speed or owns
 # the GPU and never shares: an explicit allowlist, so a new runner runs alone until it is added here.
-SHARING_RUNNERS = ("mini-swe-runner.py", "prompt-json-runner.py")
+SHARING_RUNNERS = ("mini-swe-runner.py", "prompt-json-runner.py", "code-review-agent.py")
 
 
 def _shares_as_runner(job):
@@ -11751,7 +11753,7 @@ def _mr_busy(name, lane, o, state, now):
         return "%d unfinished request(s)" % n
     cd = float(os.environ.get("EXTRA_LANE_PAID_COOLDOWN_S") or _ql().PAID_COOLDOWN_S)
     pa = _XL["paid_at"].get(name, 0)
-    if pa and 0 <= now - pa < cd:
+    if name != "local" and pa and 0 <= now - pa < cd:    # Ingen: paid work never counts (Darkbloom me_first pauses it)
         return "paid work %ds ago" % int(now - pa)
     return None
 

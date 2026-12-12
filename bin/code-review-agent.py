@@ -69,6 +69,18 @@ def log(msg: str) -> None:
     print(f"[review {now()}] {msg}", flush=True)
 
 
+def usage_line(usage: list, secs: float) -> str | None:
+    """Worker-style USAGE SUMMARY line the queue's speed guard and dashboard parse; None when no call was timed.
+    Measured only: n/a where a response reported no token counts. Wall seconds include prefill."""
+    if not usage or secs <= 0:
+        return None
+    pt = sum(u["prompt_tokens"] for u in usage)
+    ct = sum(u["completion_tokens"] for u in usage)
+    return ("[worker] USAGE SUMMARY: prompt_tokens=%s completion_tokens=%s tok_s=%s decode_tok_s=n/a "
+            "tok_s_basis=wall-incl-prefill calls=%d"
+            % (pt or "n/a", ct or "n/a", "%.1f" % (ct / secs) if ct > 0 else "n/a", len(usage)))
+
+
 _WS = re.compile(r"\s+")
 
 
@@ -2531,6 +2543,9 @@ def main() -> int:
         "ref_budget": REF_BUDGET,
         "schema_start": model.schema_start, "reasoning_effort": model.reasoning_effort,
     }, indent=2))
+    _ul = usage_line(model.usage, model.total_s)
+    if _ul:
+        print(_ul, flush=True)
     log(f"done in {elapsed:.0f}s -> {outdir/'report.md'}")
     return 0
 

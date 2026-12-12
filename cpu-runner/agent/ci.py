@@ -19,6 +19,7 @@ import subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, u
 import npmcache
 
 POLL_S = 20
+IDLE_GRACE_S = 90                 # a VM whose own job another runner took, and that has not started a job, is stopped after this
 START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
 SAFE_BASE_LABELS = ("self-hosted", "linux", "x64")
 FORK_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_run")
@@ -370,6 +371,21 @@ class GitHub:
         if st != 200 or not isinstance(d, dict):
             raise GhError(st, "runner list refused")
         return d.get("runners") or []
+
+    def job_on_runner(self, repo, runner_name):
+        """-> (run, job) of the in-progress job that runs on the runner of that name, or None (not found yet)."""
+        perms = {"metadata": "read"}
+        st, _, d = self.get(repo, perms, "/repos/%s/actions/runs?status=in_progress&per_page=30" % repo)
+        if st != 200 or not isinstance(d, dict):
+            raise GhError(st, "run list refused")
+        for run in d.get("workflow_runs") or []:
+            st, _, jd = self.get(repo, perms, "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100" % (repo, run["id"]))
+            if st != 200 or not isinstance(jd, dict):
+                raise GhError(st, "job list refused")
+            for j in jd.get("jobs") or []:
+                if isinstance(j, dict) and j.get("runner_name") == runner_name:
+                    return run, j
+        return None
 
     def job(self, repo, job_id):
         st, _, d = self.get(repo, {"metadata": "read"}, "/repos/%s/actions/jobs/%d" % (repo, job_id))
@@ -1745,6 +1761,10 @@ class VmRun:
     def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None):
         self.svc, self.repo, self.run_id, self.job_id = svc, repo, run_id, job_id
         self.meta = dict(meta or {})                   # branch / workflow / job name for the feed
+        # the feed row this VM reports on: the job it was booted for until its runner is seen running another one
+        # (GitHub hands a JIT runner ANY queued job of the repo); job_id stays the internal key (folder, runner name, active)
+        self.row_run_id, self.row_job_id, self.row_meta = run_id, job_id, self.meta
+        self.switched, self.switch_tries = False, 0
         self.seq = next(_VM_SEQ)                       # launch order (a tie for eviction goes to the newest)
         self.evicted = False                           # chosen to be stopped for space
         self.disk_released = False                     # its folder on /run/ci is gone (torn down, maybe still in active)
@@ -1760,7 +1780,44 @@ class VmRun:
         self.hb_at = None                  # when the next `running` heartbeat is due (None until the job has started)
 
     def report(self, state, **kw):
-        self.svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state=state, **dict(self.meta, **kw)))
+        if not self.switched:                          # another VM runs the job this one was booted for: never overwrite its row
+            with self.svc.lock:
+                c = self.svc.claims.get(self.job_id)
+            if c is not None and c is not self:
+                return
+        self.svc.report(dict(repo=self.repo, run_id=self.row_run_id, job_id=self.row_job_id, state=state,
+                             **dict(self.row_meta, **kw)))
+
+    def _try_switch(self, t0):
+        """The runner is busy: find which job it runs. If that is not the one this VM was booted for, move the feed row to
+        it (and put the booted-for job back to queued when nobody has it). Called up to 5 times until GitHub answers."""
+        svc = self.svc
+        self.switch_tries += 1
+        try:
+            hit = svc.gh.job_on_runner(self.repo, "%s%d" % (RUNNER_NAME_PREFIX, self.job_id))
+        except GhError:
+            hit = None
+        if hit is None:
+            return
+        self.switch_tries = 99                           # answered: no more tries
+        run, job = hit
+        jid = job.get("id")
+        if not isinstance(jid, int) or jid == self.job_id:
+            return
+        with svc.lock:
+            svc.claims[jid] = self
+            other = svc.claims.get(self.job_id)
+            self.row_run_id, self.row_job_id, self.row_meta, self.switched = run.get("id"), jid, job_meta(run, job), True
+        svc.log("ci_vm_job_switch", job=self.job_id, ran=jid)
+        self.report("running", started=t0)
+        if other is not None and other is not self:
+            return
+        try:
+            st = svc.gh.job(self.repo, self.job_id).get("status")
+        except GhError:
+            return
+        if st == "queued":
+            svc.report(dict(repo=self.repo, run_id=self.run_id, job_id=self.job_id, state="queued", **self.meta))
 
     def heartbeat(self, now, t0):
         """Post `running` again every HEARTBEAT_S while the job runs. The post goes out on its own thread: a slow
@@ -1874,10 +1931,17 @@ class VmRun:
                     next_poll = now + cfg.runner_poll_s
                     try:
                         rn = svc.gh.runner(self.repo, self.runner_id)
-                        if rn is not None and rn.get("busy") and not started:
-                            started = True
-                            self.hb_at = now + HEARTBEAT_S
-                            self.report("running", started=t0)
+                        if rn is not None and rn.get("busy"):
+                            if self.switch_tries < 5:
+                                self._try_switch(t0)
+                            if not started:
+                                started = True
+                                self.hb_at = now + HEARTBEAT_S
+                                if not self.switched:
+                                    self.report("running", started=t0)
+                        elif not started and now - vm_t0 >= IDLE_GRACE_S and self._job_taken_elsewhere():
+                            state, reason, stopped = "timeout", "idle: its job ran on another runner and this one got none", True
+                            break
                     except GhError as e:
                         svc.log("ci_runner_poll_error", job=self.job_id, error=str(e))
                 self.heartbeat(now, t0)
@@ -1909,10 +1973,20 @@ class VmRun:
                 reason = (reason + ("\n" + self._tail() if "\n" not in reason and self.proc is not None else "")).strip()
             ended = svc.clock()
             self._cleanup()
+            with svc.lock:
+                for k in [k for k, v in svc.claims.items() if v is self]:
+                    del svc.claims[k]
             vm_s = round(ended - vm_t0, 1) if vm_t0 else 0.0
             self.state = state
             svc.log("ci_vm_end", job=self.job_id, repo=self.repo, state=state, vm_seconds=vm_s, reason=scrub(reason, 200))
             self.report(state, started=t0, ended=ended, vm_seconds=vm_s, reason=reason)    # svc.report scrubs every row
+
+    def _job_taken_elsewhere(self):
+        """True only when GitHub shows this VM's own job started or finished on a runner that is not ours (so no queued job
+        is left for this VM). Anything unclear (still queued, no runner name yet) keeps the VM. Raises GhError."""
+        j = self.svc.gh.job(self.repo, self.job_id)
+        name = j.get("runner_name")
+        return j.get("status") != "queued" and bool(name) and name != "%s%d" % (RUNNER_NAME_PREFIX, self.job_id)
 
     def _tail(self):
         out = tail_lines(os.path.join(self.dir, "serial.log"), 40)
@@ -1994,6 +2068,7 @@ class CiService:
         self.draining = False
         self.etags = {}                   # url -> (etag, json)
         self.skip_until, self.logged = {}, {}
+        self.claims = {}                  # job id -> the VM whose runner took it though it was booted for another (memory only)
         self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
         self.serve_seq = 0
         self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
