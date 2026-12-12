@@ -774,6 +774,28 @@ check("14 kill switch CPU_LANE_SUBPKG_GUARD=0 restores the old host-only verdict
 _w = subpkg_repo("sp_other", "const fs = require('node:fs');\n", SUBBLK + "cat /Users/someone/secret.txt\n")
 _o, _y = cs.eligibility(_w, "bash verify.sh", caps=CAPS)
 check("14 a host path OUTSIDE the guard block still forces local", (not _o) and "host-only" in _y, _y)
+# 15 unborn HEAD / non-repo: not eligible, never a "lane precheck error" (was "fatal: Needed a single revision")
+for _nm, _init in (("unborn", True), ("norepo", False)):
+    _w = TMP / ("snapless-" + _nm)
+    _w.mkdir()
+    if _init:
+        sh("git", "init", "-q", "-b", "main", cwd=_w)
+    (_w / "package.json").write_text("{}\n")
+    (_w / "package-lock.json").write_text("{}\n")
+    (_w / "verify.sh").write_text("#!/bin/bash\nexit 0\n")
+    reset()
+    r = cs.run_stage(str(_w), "bash verify.sh", 60, "fb-" + _nm, "b15", LOCAL)
+    check("15 %s tree: local, ineligible, no precheck error" % _nm,
+          r.ran_on == "local" and r.why.startswith("ineligible:") and "precheck" not in r.why and calls["submit"] == 0, (r.why, calls))
+# 16 a module host_tools() ships ($HOME/bin) is not "missing from the runner image"
+_w = TMP / "py-shipped"
+_w.mkdir()
+sh("git", "init", "-q", "-b", "main", cwd=_w)
+(_w / "a.py").write_text("import dispatch_harness_gates\n")
+sh("git", "add", "-A", cwd=_w)
+sh("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "b", cwd=_w)
+_ok, _why = cs._python_stage_check(str(_w), {}, None, {"python": cs._host_python_minor(), "py_modules": []})
+check("16 dispatch_harness_gates is shipped, not reported missing", _ok and "does not carry" not in _why, _why)
 print()
 print("CPU_STAGE_TEST_OK" if all(RESULTS) else "CPU_STAGE_TEST_FAILED (%d of %d failed)" % (RESULTS.count(False), len(RESULTS)))
 sys.exit(0 if all(RESULTS) else 1)

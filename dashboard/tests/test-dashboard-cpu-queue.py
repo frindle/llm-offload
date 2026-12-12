@@ -40,8 +40,8 @@ MUTANTS = [
     ("summary never renders the cpu rows",
      "  renderCpuQueue(q);\n", ""),
     ("cpu poll never renders the cpu rows",
-     "      (j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    renderCpuQueue();\n",
-     "      (j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n"),
+     "      tb.appendChild(tr);\n    });\n    renderCpuQueue();\n",
+     "      tb.appendChild(tr);\n    });\n"),
     ("cpu data never captured", "    window.cpuLaneData = d;\n", ""),
     ("count line omits CPU stages", "(n.total ? ` · ${n.total} CPU stage", "(false ? ` · ${n.total} CPU stage"),
     ("queue tile ignores cpu pending", "pend + paused + planned + cpuN.pending", "pend + paused + planned"),
@@ -149,7 +149,7 @@ def run(src):
     m = re.search(r"function cpuQueueRows\(d\) \{.*?\nfunction renderSummary\(", html, re.S)
     check("cpu queue helpers present", bool(m), True)
     for needle in ("renderCpuQueue(q);", "window.cpuLaneData = d;", "id=\"cpuQueue\"", "pend + paused + planned + cpuN.pending",
-                   "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    renderCpuQueue();\n",
+                   "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    collapseRepeats(laneRows)",
                    "cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active ("):
         check(f"page wires {needle}", needle in html, True)
     if not m:

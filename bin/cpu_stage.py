@@ -65,6 +65,9 @@ _TOOL_FILES = ("verify-relevance.py", "pgrun.py", "source_text_harness.py", "pla
                # equivalent survivor stayed counted and a correct fixture read 'low' (cardBonuses-v2
                # 964c4a833b82, gate relevance ran path=runner). Keep in sync: test-cpu-stage-ships-vr-imports.py
                "mutant_sweep.py",
+               # python projects import it by name from ~/bin (stdlib-only); without it the lane marked them
+               # "imports dispatch_harness_gates, which the runner image does not carry"
+               "dispatch_harness_gates.py",
                # parity: stages that shell out to the GPU runner by path
                "gpu-exclusive-runner.py")
 _TS_FILES = ("ts-mutator/ts-parse.mjs", "ts-mutator/ts-mutator.mjs")
@@ -387,9 +390,20 @@ def _git(wt, *args, env=None):
     return r.stdout
 
 
+class SnapshotUnavailable(RuntimeError):
+    """The tree cannot be snapshotted because it is not a git repo or has no commit yet: not eligible, not an error."""
+
+
 def snapshot(wt):
     """HEAD sha + hash of (tracked + untracked non-ignored) changes, via a throwaway index --
     the same view cpu_job.make_payload ships. Never touches the real index."""
+    # Resolve first: `rev-parse --verify HEAD` on an unborn HEAD dies with "Needed a single revision".
+    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--is-inside-work-tree"], capture_output=True,
+                      timeout=120).returncode:
+        raise SnapshotUnavailable("not a git repository")
+    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                      capture_output=True, timeout=120).returncode:
+        raise SnapshotUnavailable("no commit yet to snapshot")
     head = _git(wt, "rev-parse", "--verify", "HEAD").decode().strip()
     with tempfile.TemporaryDirectory() as td:
         env = dict(os.environ, GIT_INDEX_FILE=os.path.join(td, "idx"))
@@ -601,7 +615,8 @@ def _python_stage_check(wt, texts, cwd_rel, caps):
     need = python_third_party_imports(wt, texts, cwd_rel)
     if need is None:
         return False, "python project: cannot determine its third-party imports on this host"
-    missing = sorted(need - set(caps.get("py_modules") or ()))
+    shipped = {Path(n).stem for n in _TOOL_FILES if n.endswith(".py") and (HERE / n).is_file()}
+    missing = sorted(need - set(caps.get("py_modules") or ()) - shipped)
     if missing:
         return False, "python project imports %s, which the runner image does not carry (offline)" % ", ".join(missing[:8])
     implied = implied_runtime_missing(wt, need, set(caps.get("py_modules") or ()))
@@ -1035,6 +1050,8 @@ def run_stage(wt, cmd, timeout_s, stage, bundle_id, local_fn, *, tools=None, env
             why = "no CPU runner online"
         else:
             snap0 = snapshot(wt)
+    except SnapshotUnavailable as e:
+        why = "ineligible: " + str(e)
     except Exception as e:                               # noqa: BLE001
         why = "lane precheck error: %s: %s" % (type(e).__name__, e)
     if why is None:

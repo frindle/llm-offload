@@ -2049,6 +2049,9 @@ FRONTEND_HTML = r"""<!doctype html>
       <thead><tr><th>Started</th><th>Run</th><th>Model</th><th>State</th><th>Cost</th><th>Tokens in / out</th><th>Took</th></tr></thead>
       <tbody id="apiCallsBody"></tbody>
     </table></div>
+    <details class="fin" id="apiCallsOlder" hidden><summary id="apiCallsOlderSum"></summary>
+      <div class="tablewrap"><table style="width:auto"><tbody id="apiCallsOlderBody"></tbody></table></div>
+    </details>
   </div>
   <div>   <!-- Loaded right now -->
     <!-- Moved INSIDE this flex row 2026-09-26 (was stacked full-width below it):
@@ -3134,7 +3137,11 @@ function ciSummaryText(d) {
     + (ciNum(v.oldest_queued_s) ? ' (oldest ' + Math.floor(v.oldest_queued_s / 60) + ' min)' : '')
     + ' - ' + (ciNum(v.stale) ? v.stale : 0) + ' stale';
 }
-function ciActiveRowHtml(r, now) {
+// Optional `ci_hosted`: queued/running jobs on GitHub-hosted runners (same row shape as ci_active). Absent = none known.
+function ciHostedRows(d) {
+  return (d && Array.isArray(d.ci_hosted) ? d.ci_hosted : []).filter(r => r && typeof r === 'object' && (r.state === 'queued' || r.state === 'running'));
+}
+function ciActiveRowHtml(r, now, hosted) {
   const secs = ciRowSecs(r, now);
   const queued = r.state === 'queued';
   const url = ciJobUrl(r);
@@ -3143,7 +3150,38 @@ function ciActiveRowHtml(r, now) {
   const amber = queued && secs != null && secs > CI_WAIT_AMBER_S;
   return `<tr class="ci-row${amber ? ' held' : ''}" data-state="${escapeHtml(r.state)}"><td><span class="chip ${queued ? 'pending' : 'running'}">${escapeHtml(r.state)}</span></td>`
     + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${wjc}</td>`
-    + `<td>${queued ? 'waited ' : 'running '}${ciDur(secs)}</td><td>${escapeHtml(r.runner)}</td></tr>`;
+    + `<td>${queued ? 'waited ' : 'running '}${ciDur(secs)}</td><td>${escapeHtml(r.runner)} <span class="ci-where" style="color:var(--muted);font-size:.85em">${hosted ? 'GitHub' : 'self-hosted'}</span></td></tr>`;
+}
+// One bundle per push: rows grouped by repo + head commit (`sha`; a runner that does not send it groups by run id).
+// Rolled-up state: running > queued > failed > passed. Open while anything is unfinished, collapsed once all ended.
+function ciGroupKey(r) { return String(r.repo) + '|' + (r.sha ? String(r.sha) : 'run' + r.run_id); }
+function ciRollup(rows) {
+  const has = f => rows.some(r => f(r.state));
+  if (has(x => x === 'running' || x === 'booting')) return 'running';
+  if (has(x => x === 'queued')) return 'queued';
+  return has(x => x === 'failed' || x === 'timeout' || x === 'refused') ? 'failed' : 'passed';
+}
+function ciGroupHtml(rows, now, hostedIds) {
+  const st = ciRollup(rows);
+  const first = rows.map(r => ciNum(r.started) ? r.started : (ciNum(r.first_seen) ? r.first_seen : null)).filter(t => t != null);
+  const since = first.length ? ' - started ' + ciDur(now - Math.min(...first)) + ' ago' : '';
+  const r0 = rows[0], sha = r0.sha ? ' ' + String(r0.sha).slice(0, 7) : '';
+  const inner = rows.map(r => r.state === 'queued' || r.state === 'running' || r.state === 'booting'
+    ? ciActiveRowHtml(r, now, hostedIds.has(r)) : ciFinishedRowHtml(r, hostedIds.has(r))).join('');
+  return `<tr class="ci-group" data-rollup="${st}"><td colspan="6"><details${st === 'running' || st === 'queued' ? ' open' : ''}>`
+    + `<summary><span class="chip ${st === 'running' ? 'running' : st === 'queued' ? 'pending' : st === 'failed' ? 'failed' : 'done'}">${st}</span> `
+    + `${escapeHtml(ciShortRepo(r0.repo))}${escapeHtml(sha)} - ${rows.length} job${rows.length === 1 ? '' : 's'}${since}</summary>`
+    + `<table class="q"><tbody>${inner}</tbody></table></details></td></tr>`;
+}
+function ciFinishedRowHtml(r, hosted) {
+  return `<tr class="ci-row done" data-state="${escapeHtml(r.state)}"><td><span class="chip ${r.state === 'done' ? 'done' : 'failed'}">${escapeHtml(r.state)}</span></td>`
+    + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${escapeHtml([r.workflow, r.job].filter(Boolean).join(' / '))}</td>`
+    + `<td>${ciNum(r.vm_seconds) ? ciDur(r.vm_seconds) : ''}</td><td><span class="ci-where" style="color:var(--muted);font-size:.85em">${hosted ? 'GitHub' : 'self-hosted'}</span></td></tr>`;
+}
+function ciGroupsHtml(act, hosted, fin, now) {
+  const hostedIds = new Set(hosted), groups = new Map();
+  [...act, ...hosted, ...fin].forEach(r => { const k = ciGroupKey(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
+  return [...groups.values()].map(g => ciGroupHtml(g, now, hostedIds)).join('');
 }
 function ciRecentRowHtml(r) {
   const url = ciJobUrl(r);
@@ -3159,13 +3197,14 @@ function renderCiPanel(d, now) {
   const panel = document.getElementById('ciPanel');
   if (!panel) return;
   const act = (Array.isArray(d.ci_active) ? d.ci_active : []).filter(r => r && typeof r === 'object');
-  if (!(d.ci_vms && typeof d.ci_vms === 'object') && !act.length) { panel.hidden = true; return; }
+  const hosted = ciHostedRows(d);
+  if (!(d.ci_vms && typeof d.ci_vms === 'object') && !act.length && !hosted.length) { panel.hidden = true; return; }
   panel.hidden = false;
-  document.getElementById('ciSummary').textContent = ciSummaryText(d);
-  document.getElementById('ciBody').innerHTML = act.map(r => ciActiveRowHtml(r, now)).join('');
+  document.getElementById('ciSummary').textContent = ciSummaryText(d) + (hosted.length ? ' - ' + hosted.length + ' on GitHub-hosted runners' : '');
   // ci_recent: newest finished rows from the queue; an older queue lacks it, so fall back to filtering `ci`
   const recSrc = Array.isArray(d.ci_recent) ? d.ci_recent : (Array.isArray(d.ci) ? d.ci : []);
   const rec = recSrc.filter(r => r && typeof r === 'object' && CI_FINISHED.includes(r.state)).slice(0, 20);
+  document.getElementById('ciBody').innerHTML = ciGroupsHtml(act, hosted, rec, now);
   const det = document.getElementById('ciRecent');
   if (det) det.hidden = !rec.length;
   document.getElementById('ciRecentSummary').textContent = 'Recent CI (' + rec.length + ')';
@@ -5032,16 +5071,14 @@ async function refreshCpuLane() {
     // One line per runner: its jobs, its lane jobs, why it takes less (its hold) and its disk. The runner chose the
     // id and the hold text, so each line goes through escapeHtml. Only a hold on all or lane jobs is marked (amber):
     // a lane-only runner's standing "plain" hold is what it was set up to do, not a problem.
-    document.getElementById('cpuRunners').innerHTML = (d.runners || []).map(r =>
-      `<div class="cpu-runner${r.hold && (r.hold.all || r.hold.lane) ? ' held' : ''}">${escapeHtml(cpuRunnerText(r))}</div>`).join('');
+    const rsplit = splitStaleRunners(d.runners || []);
+    document.getElementById('cpuRunners').innerHTML = rsplit.live.map(r =>
+      `<div class="cpu-runner${r.hold && (r.hold.all || r.hold.lane) ? ' held' : ''}">${escapeHtml(cpuRunnerText(r))}</div>`).join('')
+      + (rsplit.stale ? `<div class="cpu-runner" style="color:var(--muted);opacity:.7">${rsplit.stale} offline runner${rsplit.stale === 1 ? '' : 's'}</div>` : '');
     const tb = document.querySelector('#cpuLaneTable tbody');
     tb.innerHTML = '';
-    const add = (state, j, t) => {
-      const tr = document.createElement('tr');
-      [state, j.stage || '', j.label || j.id.slice(0, 8), j.bundle || '', j.runner || '', t].forEach(v => {
-        const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
-      tb.appendChild(tr);
-    };
+    const laneRows = [];
+    const add = (state, j, t) => laneRows.push([state, j.stage || '', j.label || j.id.slice(0, 8), j.bundle || '', j.runner || '', t]);
     window.cpuLaneRunning = d.running || [];
     window.cpuLaneLocal = d.local_running || [];
     (d.running || []).forEach(j => {
@@ -5060,8 +5097,28 @@ async function refreshCpuLane() {
     (d.pending || []).forEach(j => add('pending', j, 'waiting ' + Math.round(j.waiting_s) + 's' + (j.waiting ? ' - ' + j.waiting : '')));
     (d.recent || []).forEach(j => add(j.status + (j.exit_code ? ' (exit ' + j.exit_code + ')' : ''), j,
       (j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));
+    collapseRepeats(laneRows).forEach(r => {
+      const tr = document.createElement('tr');
+      r.forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
+      tb.appendChild(tr);
+    });
     renderCpuQueue();
   } catch (e) { /* lane is optional */ }
+}
+// Runners silent for over a day are gone, not "live with a stale poll": count them instead of listing them.
+function splitStaleRunners(runners) {
+  const live = runners.filter(r => !(typeof r.seen_s_ago === 'number' && r.seen_s_ago > 86400));
+  return {live, stale: runners.length - live.length};
+}
+// Back-to-back rows equal in everything but the time cell become one row (the first one's time) marked "xN".
+function collapseRepeats(rows) {
+  const out = [], keys = [], counts = [];
+  rows.forEach(r => {
+    const k = r.slice(0, 5).join('\u0001');
+    if (keys.length && keys[keys.length - 1] === k) counts[counts.length - 1]++;
+    else { out.push(r.slice()); keys.push(k); counts.push(1); }
+  });
+  return out.map((r, i) => { if (counts[i] > 1) r[2] += ' x' + counts[i]; return r; });
 }
 
 refresh();
@@ -5127,7 +5184,9 @@ function apiCallRowsHtml(d) {
   const money = v => typeof v === 'number' ? '$' + v.toFixed(v < 0.1 ? 3 : 2) : '';
   const tok = v => typeof v === 'number' ? (typeof fmtTok === 'function' ? fmtTok(v) : String(v)) : '?';
   const when = t => typeof t === 'number' ? new Date(t * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
-  return [...((d && d.running) || []), ...((d && d.recent) || [])].map(c => `<tr data-api-call="${escapeHtml(c.id)}">`
+  const all = [...((d && d.running) || []), ...((d && d.recent) || [])];
+  const from = (d && d.skip) || 0;   // the panel shows the first rows, the older ones sit in a collapsed <details>
+  return all.slice(from, d && d.take != null ? from + d.take : undefined).map(c => `<tr data-api-call="${escapeHtml(c.id)}">`
     + `<td>${escapeHtml(when(c.started))}</td><td><b>${escapeHtml(c.name || c.id)}</b></td><td>${escapeHtml(c.model || '')}</td>`
     + `<td title="${escapeHtml(c.error || '')}">${escapeHtml(c.state)}</td>`
     + `<td>${c.state === 'running' ? 'budget ' + money(c.budget_usd) : money(c.cost_usd)}</td>`
@@ -5142,7 +5201,13 @@ function renderApiCalls(d) {
   const t = d.today || {};
   document.getElementById('apiCallsMonth').textContent = apiMonthText(d) + ' (' + ((d.month || {}).calls || 0) + ' runs)'
     + ' - today ' + (t.calls || 0) + ' runs, $' + (t.cost_usd || 0).toFixed(2) + ' - shown here, not dispatched by the queue';
-  document.getElementById('apiCallsBody').innerHTML = apiCallRowsHtml(d);
+  const API_SHOWN = 5;
+  const total = ((d.running || []).length) + ((d.recent || []).length);
+  document.getElementById('apiCallsBody').innerHTML = apiCallRowsHtml(Object.assign({}, d, {skip: 0, take: API_SHOWN}));
+  const older = document.getElementById('apiCallsOlder');
+  older.hidden = total <= API_SHOWN;
+  document.getElementById('apiCallsOlderSum').textContent = 'Older runs (' + Math.max(0, total - API_SHOWN) + ')';
+  document.getElementById('apiCallsOlderBody').innerHTML = apiCallRowsHtml(Object.assign({}, d, {skip: API_SHOWN}));
 }
 async function refreshApiCalls() {
   try {

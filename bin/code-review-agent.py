@@ -1421,7 +1421,87 @@ is the finding and the failure_scenario. If you cannot, the test is fine.
 Returning an empty findings list is a correct and common answer. Most hunks in \
 most diffs are fine. Do not invent something to say."""
 
-VERIFY_SYS = """You are checking one finding from a code review, and you are \
+# Bench-selectable review variants (2026-12-12): a task file's "review_variant" is a comma-separated list of
+# these flags. None set = the review exactly as before; a flag becomes the default only after it wins on the
+# PR-review bench. Measured there on real bug-introducing commits: a call returns about one candidate however
+# large the batch (the bug was raised in 50% of one-file diffs, 20% of four-file-plus ones), most bugs sit in
+# ADDED lines, and the verifier rejected right-place findings more often than wrong ones.
+#   locate   a batch finding gets the path of the hunk holding its quote (it got the batch's first file), and
+#            dedupe keys on the quoted line (it kept one review finding per batch = per diff at a large context)
+#   perfile  one review call per file instead of one per context-sized batch
+#   recall   REVIEW_SYS_RECALL: list every candidate with a failure scenario, read the added lines as running code
+#   newcode  VERIFY_NEWCODE: how to probe a finding about added code that has no old form to compare with
+REVIEW_VARIANTS = ("locate", "perfile", "recall", "newcode")
+VARIANT: frozenset = frozenset()   # set by main() from the task file
+
+
+def review_variant(value) -> frozenset:
+    """The known flags in a task file's `review_variant`; anything else counts as absent."""
+    if not isinstance(value, str):
+        return frozenset()
+    return frozenset(v.strip() for v in value.split(",")) & frozenset(REVIEW_VARIANTS)
+
+
+def _quote_line(f: dict) -> str:
+    return next((l.strip() for l in (f.get("quote") or "").splitlines() if l.strip()), "")
+
+
+REVIEW_SYS_RECALL = """You are the first of two code reviewers. You read one change \
+(one or more hunks of a diff) and list every candidate defect it introduces. A \
+second reviewer then checks each candidate against the code and throws out the \
+wrong ones, and a defect you do not list is never looked at again. So do not hold \
+a candidate back because you are not certain -- hold it back only when you cannot \
+say how it fails.
+
+A defect is code this change adds or alters that does something incorrect, \
+unsafe, or different from what the stated intent says. Pre-existing issues in \
+unchanged lines are NOT findings. Style, naming, formatting and "could be \
+cleaner" are NOT findings.
+
+Most defects are in the ADDED lines, so read them as code that will run, not as \
+text. For each added or changed block, take the inputs and states it will really \
+meet and follow them through line by line:
+
+  - unhappy inputs: empty, missing, null, zero, negative, a duplicate, a value \
+exactly at the boundary of a comparison, a string where a number is expected, a \
+different letter case;
+  - unhappy paths: the call that fails or times out, the early return that skips \
+a later step, the error swallowed or left uncaught, the second run after a \
+partial first one;
+  - a condition that is inverted, too wide or too narrow: a substring or prefix \
+test that also matches something it should not, an `or` that should be `and`, an \
+off-by-one in a range or slice;
+  - state: a variable read before it is set or after it went stale, a value \
+computed and then not used, a default that silently replaces a real value, two \
+steps in the wrong order;
+  - agreement inside the diff: a name, key, field, argument order, unit or type \
+written one way where it is defined and another way where it is read or called.
+
+Then look at what was REMOVED. For every removed line, ask: what was that line \
+protecting against, and is anything still protecting against it?
+
+Every finding needs three things, and a finding missing any of them is worthless:
+
+1. "quote" -- ONE line COPIED VERBATIM from the diff, character for character: \
+the line that is WRONG, the one a fix would have to edit. Not the first line of \
+its function, not a comment, not a line near it. It is checked automatically \
+against the real diff; an invented or paraphrased quote gets the finding \
+discarded.
+
+2. "claim" -- one sentence naming the defect precisely. Name the actual \
+identifier, value or command involved, not a category.
+
+3. "failure_scenario" -- CONCRETE inputs or state, and the specific wrong \
+result. "The list is empty: the loop never runs, `total` is still unset, the \
+next line raises." That is a failure scenario. "Could cause issues" is NOT. If \
+you cannot write down the specific circumstance in which this misbehaves, you do \
+not have a finding: leave it out.
+
+""" + REVIEW_SYS[REVIEW_SYS.index("**If this hunk is a TEST"):REVIEW_SYS.index("Returning an empty")] + """\
+Report each distinct defect once. If you followed the inputs through and nothing \
+fails, return an empty findings list."""
+
+VERIFY_SYS ="""You are checking one finding from a code review, and you are \
 adversarial. You did not write it and you owe it nothing. Reviewers produce far \
 more plausible-sounding findings than real defects, and your job is to catch that.
 
@@ -1433,7 +1513,9 @@ or state, and the specific wrong outcome.
   NOT_A_DEFECT -- the code is actually correct, the two forms are equivalent, \
 the concern is about pre-existing code rather than this change, the "problem" is \
 style, or the failure scenario does not actually follow from the code shown.
-  UNSURE       -- deciding needs information not present here.
+  UNSURE       -- deciding needs information not present here (code outside \
+this hunk, how callers use it). When the hunk alone cannot settle the finding, the \
+verdict is UNSURE, not NOT_A_DEFECT.
 
 **Fill in "probe" FIRST, before deciding.** Use the identifiers, values and \
 commands from THIS hunk -- naming anything that does not appear in the code above \
@@ -1482,12 +1564,23 @@ you probed is between a correct and a broken target, not between old and new \
 code. If every wrong implementation you can name makes the test go red, it is \
 NOT_A_DEFECT. A test asserting on the query object the code built, alongside \
 assertions that drive the real symbol and check its output, is NOT a defect: \
-shape assertions are only a defect when they are all there is.
+shape assertions are only a defect when they are all there is."""
 
-NOT_A_DEFECT is the most useful verdict you can return and you should expect to \
-return it often."""
+VERIFY_NEWCODE = """
 
-DIAGNOSE_SYS = """You are diagnosing a reported problem from code alone. You \
+**A finding about NEWLY ADDED code has no old code to compare against, and you \
+must not discard it for that.** When the quoted line sits in a block this change \
+adds (a new function, a new branch, a new file), "old and new agree" means \
+nothing. Probe it the matching way: pick two or three specific inputs or states \
+the new code will really meet, including the one the finding names, and write \
+out what the new code DOES at each and what the stated intent REQUIRES at each. \
+If they differ at some input, "probe_shows_difference" is true and the finding \
+is REAL_DEFECT -- the difference you probed is between the code and its intent, \
+not between old and new code. If the new code does the required thing at every \
+input you probed, it is NOT_A_DEFECT. If the outcome depends on code or data you \
+cannot see here, it is UNSURE."""
+
+DIAGNOSE_SYS ="""You are diagnosing a reported problem from code alone. You \
 cannot run anything, so do not propose "add logging and see" -- reason from what \
 the code must do.
 
@@ -1574,6 +1667,12 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
     # being measured rather than guessed. See --batch-chars.
     findings: list[dict] = []
     groups = group_hunks(hunks, batch_chars)
+    if "perfile" in VARIANT:
+        _by: dict[str, list[Hunk]] = {}
+        for h in hunks:
+            _by.setdefault(h.path, []).append(h)
+        groups = [g for hs in _by.values() for g in group_hunks(hs, batch_chars)]
+    _sys = REVIEW_SYS_RECALL if "recall" in VARIANT else REVIEW_SYS
     if len(groups) < len(hunks):
         log(f"  reviewing {len(hunks)} hunk(s) in {len(groups)} batch(es) so "
             f"related changes are seen together")
@@ -1594,7 +1693,7 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                 f"CHANGE {i} of {len(groups)}:\n\n{body}\n{removal_block}\n\n"
                 f"Report only defects this change introduces.")
         try:
-            out = model.chat_json(REVIEW_SYS, user, REVIEW_SCHEMA)
+            out = model.chat_json(_sys, user, REVIEW_SCHEMA)
         except _dbk.TruncatedOutput as _te:
             # The answer was cut off by max_tokens even at the raised budget: an
             # unusable answer for this batch, so the per-hunk retry below may run.
@@ -1618,7 +1717,7 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                          if _rm else "")
                       + "\n\nReport only defects this change introduces.")
                 try:
-                    _o = model.chat_json(REVIEW_SYS, _u, REVIEW_SCHEMA)
+                    _o = model.chat_json(_sys, _u, REVIEW_SCHEMA)
                     _trunc_run = 0
                 except _dbk.TruncatedOutput:
                     _trunc_run += 1
@@ -1670,7 +1769,10 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                 # failure scenario is a fragment did not have one.
                 stats["no_failure_scenario"] += 1
                 continue
-            findings.append({"hunk": i, "path": group[0].path, "quote": q,
+            _h = group[0]
+            if "locate" in VARIANT:
+                _h = next((h for h in group if quote_is_real(q, diff_corpus(h.text()))), _h)
+            findings.append({"hunk": i, "path": _h.path, "quote": q,
                              "severity": f.get("severity", "medium"),
                              "claim": claim, "failure_scenario": fs,
                              "hunk_text": body})
@@ -1804,6 +1906,9 @@ def dedupe(findings: list[dict], stats: dict | None = None) -> list[dict]:
     groups = {}
     for f in findings:
         key = (f["path"], f.get("hunk_text", ""))
+        if "locate" in VARIANT:
+            # A batch is the whole diff at a large context, so "same batch" no longer means "same defect".
+            key = (f["path"], _quote_line(f))
         if key not in groups:
             groups[key] = []
         groups[key].append(f)
@@ -1862,7 +1967,8 @@ def stage_verify(model: Model, findings: list[dict], intent: str,
                 f"  claimed failure: {f['failure_scenario']}\n\n"
                 f"Is this a real defect introduced by this change?")
         try:
-            out = model.chat_json(VERIFY_SYS, user, VERDICT_SCHEMA, num_predict=4000)
+            out = model.chat_json(VERIFY_SYS + (VERIFY_NEWCODE if "newcode" in VARIANT else ""),
+                                  user, VERDICT_SCHEMA, num_predict=4000)
         except _dbk.TruncatedOutput:
             out = None     # cut off at the token ceiling: no output
         if out is None:
@@ -2279,6 +2385,10 @@ def main() -> int:
             _schema_start = spec["review_schema_start"]
         if spec.get("review_reasoning_effort") in ("low", "medium", "high"):
             _effort = spec["review_reasoning_effort"]
+        global VARIANT
+        VARIANT = review_variant(spec.get("review_variant"))
+        if spec.get("review_variant"):
+            log(f"review_variant {spec['review_variant']!r} -> {sorted(VARIANT)}")
         _repo, _base = spec.get("repo"), spec.get("base")
         _spec_budget = spec.get("ref_budget")
     outdir = Path(args.out or args.cwd or ".").expanduser().resolve()
@@ -2542,6 +2652,7 @@ def main() -> int:
         "call_usage": getattr(model, "usage", []),
         "ref_budget": REF_BUDGET,
         "schema_start": model.schema_start, "reasoning_effort": model.reasoning_effort,
+        "review_variant": sorted(VARIANT),
     }, indent=2))
     _ul = usage_line(model.usage, model.total_s)
     if _ul:
