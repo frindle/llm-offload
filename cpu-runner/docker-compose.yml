@@ -27,10 +27,17 @@ services:
         ipv4_address: ${CPU_RUNNER_IP:?set CPU_RUNNER_IP in .env (a free LAN address)}
     mac_address: ${CPU_RUNNER_MAC:?set CPU_RUNNER_MAC in .env (a locally administered MAC)}
     # ---- explicit resource limits (shared by all CPU_RUNNER_CONCURRENCY jobs) ----
-    cpus: ${CPU_RUNNER_CPUS:-16}
-    mem_limit: ${CPU_RUNNER_MEM:-40g}
-    memswap_limit: ${CPU_RUNNER_MEM:-40g}
+    # No CPU limit by default (0 = unlimited: the runner takes any idle CPU, on any host). cpu_shares makes the kernel give CPU
+    # to the other containers (media server, downloads) first when they want it. Set CPU_RUNNER_CPUS only to cap the runner;
+    # scripts/host-limits.sh clamps it to the host's CPU count (Docker refuses more). Deploy:
+    #   eval "$(sh scripts/host-limits.sh .env)" && docker compose up -d
+    cpus: ${CPU_RUNNER_CPUS:-0}
+    cpu_shares: ${CPU_RUNNER_CPU_SHARES:-128}
+    mem_limit: ${CPU_RUNNER_MEM:-0}
+    memswap_limit: ${CPU_RUNNER_MEM:-0}
     pids_limit: 4096
+    # the kernel's OOM killer picks CI before any other service on the host
+    oom_score_adj: 1000
     # ---- privileges: only what the empty-netns + privilege-drop wrapper needs ----
     cap_drop: [ALL]
     cap_add: [SYS_ADMIN, NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN, DAC_OVERRIDE, FOWNER, KILL]

@@ -17,6 +17,7 @@ deletes everything. Stdlib only. Design rules this file keeps:
 import itertools, calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pwd, re, secrets, shlex, shutil, signal, socket, stat
 import subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 import npmcache
+import admission
 
 POLL_S = 20
 IDLE_GRACE_S = 90                 # a VM whose own job another runner took, and that has not started a job, is stopped after this
@@ -56,6 +57,11 @@ SERIAL_CAP = 64 << 20             # a guest that writes more serial output than 
 # With a disk reserve below the guest disk, a nearly full /run/ci is expected. Guest disks use werror=report, so guests
 # get EIO well before the 16 MiB floor; at this much free space ONE VM (the biggest over its reserve) is stopped for the rest.
 OVERCOMMIT_HEADROOM = 1 << 30
+PEAKS_FILE, BUMPED_FILE = "vm-peaks.json", "bumped.json"
+MONITOR_S = 5                     # the overload loop
+BUMP_GAP_S = 60                   # at most one VM stopped for memory per this
+RERUNS_MAX = 2                    # automatic re-runs per workflow run
+RERUN_RETRY_S = 3600              # after a 403
 TMPFS_FLOOR = 16 << 20            # /run/ci this close to full: stop the VM as failed instead of letting it pause
 FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4}      # qemu -add-fd sets: qemu never opens an image by path
 IMAGE_KEEP = 2
@@ -112,8 +118,12 @@ def _env(name, default=None):
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
-REMOTE_KEYS = {"ci_max_vms": ("CPU_RUNNER_CI_MAX_VMS", int, 0, 8), "ci_vm_cpus": ("CPU_RUNNER_CI_VM_CPUS", int, 1, 64),
-               "ci_vm_mem_gb": ("CPU_RUNNER_CI_VM_MEM_GB", int, 1, 256),
+REMOTE_KEYS = {"ci_max_vms": ("CPU_RUNNER_CI_MAX_VMS", int, 0, 1024), "ci_vm_cpus": ("CPU_RUNNER_CI_VM_CPUS", int, 0, 64),
+               "ci_vm_mem_gb": ("CPU_RUNNER_CI_VM_MEM_GB", int, 0, 256),
+               "ci_mem_share": ("CPU_RUNNER_CI_MEM_SHARE", float, 0.1, 0.9),
+               "ci_min_idle_cores": ("CPU_RUNNER_CI_MIN_IDLE_CORES", float, 0, 1024),
+               "ci_cpu_psi_max": ("CPU_RUNNER_CI_CPU_PSI_MAX", float, 0.1, 100),
+               "ci_mem_psi_max": ("CPU_RUNNER_CI_MEM_PSI_MAX", float, 0.1, 100),
                "ci_vm_disk_gb": ("CPU_RUNNER_CI_VM_DISK_GB", int, BASE_DISK_GB, 500),
                "ci_vm_disk_reserve_gb": ("CPU_RUNNER_CI_VM_DISK_RESERVE_GB", int, 0, 500),
                "ci_job_timeout_min": ("CPU_RUNNER_CI_JOB_TIMEOUT_MIN", int, 5, 720)}
@@ -124,7 +134,12 @@ class CiCfg:
 
     def __init__(self, cache_dir="/cache", state_dir="/state"):
         self.repos = []
-        self.max_vms, self.vm_cpus, self.vm_mem_gb, self.timeout_min, self.label = 1, 8, 16, 180, "unraid"
+        self.max_vms, self.timeout_min, self.label = 1, 180, "unraid"
+        # 0 = auto: vCPUs = online CPUs - 1 (a cap when set), guest RAM from what finished VMs really used (agent/admission.py)
+        self.vm_cpus, self.vm_mem_gb = 0, 0
+        self.scale = "auto"                # "fixed" = start a VM whenever fewer than max_vms run (the old behaviour)
+        self.mem_share, self.min_idle_cores = 0.5, admission.MIN_IDLE_CORES
+        self.cpu_psi_max, self.mem_psi_max = 20.0, 5.0
         self.vm_disk_gb = 20
         self.vm_disk_reserve_gb = 0        # 0 = reserve the whole guest disk per VM (see disk_reserve_gb)
         self.key = _env("CPU_RUNNER_CI_KEY", "/run/ci-app/app.pem")
@@ -178,18 +193,27 @@ class CiCfg:
             applied["ci_label"] = self.label
         attr = {"ci_max_vms": "max_vms", "ci_vm_cpus": "vm_cpus", "ci_vm_mem_gb": "vm_mem_gb",
                 "ci_job_timeout_min": "timeout_min", "ci_vm_disk_gb": "vm_disk_gb",
-                "ci_vm_disk_reserve_gb": "vm_disk_reserve_gb"}
+                "ci_vm_disk_reserve_gb": "vm_disk_reserve_gb", "ci_mem_share": "mem_share",
+                "ci_min_idle_cores": "min_idle_cores", "ci_cpu_psi_max": "cpu_psi_max", "ci_mem_psi_max": "mem_psi_max"}
+        scale = _env("CPU_RUNNER_CI_SCALE") if _env("CPU_RUNNER_CI_SCALE") is not None else conf.get("ci_scale")
+        if isinstance(scale, str) and scale.strip().lower() in ("auto", "fixed") and scale.strip().lower() != self.scale:
+            self.scale = scale.strip().lower()
+            applied["ci_scale"] = self.scale
         for key, (envname, cast, lo, hi) in REMOTE_KEYS.items():
             if _env(envname) is not None:
                 try:
                     setattr(self, attr[key], min(hi, max(lo, cast(_env(envname)))))
-                except ValueError:
+                except (ValueError, OverflowError):
                     pass
                 continue
             if key in conf:
                 try:
+                    if isinstance(conf[key], bool):
+                        continue
                     v = min(hi, max(lo, cast(conf[key])))
-                except (TypeError, ValueError):
+                    if v != v:                   # NaN
+                        continue
+                except (TypeError, ValueError, OverflowError):
                     continue
                 if v != getattr(self, attr[key]):
                     setattr(self, attr[key], v)
@@ -662,7 +686,7 @@ def _blockdev(node):
     return ["-blockdev", json.dumps(node, separators=(",", ":"))]
 
 
-def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MAC):
+def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MAC, balloon=False):
     """qemu argv for one VM, wrapped by setpriv when root: the VM user with the /dev/kvm group, no capabilities.
 
     Every file reaches qemu as an fd the root agent opened (`-add-fd`, /dev/fdset/N), never as a path: fds = {"base": the
@@ -672,7 +696,7 @@ def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MA
     No host shares (no virtfs/9p), no USB, no display; user-mode networking only."""
     cmd = drop_prefix(ids, kvm_gid) if ids is not None else []
     cmd += [cfg.qemu, "-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host",
-            "-smp", str(cpus or cfg.vm_cpus), "-m", "%dG" % (mem_gb or cfg.vm_mem_gb),
+            "-smp", str(cpus or cfg.vm_cpus or max(2, (os.cpu_count() or 2) - 1)), "-m", "%dG" % (mem_gb or cfg.vm_mem_gb or 4),
             "-nodefaults", "-no-user-config", "-display", "none", "-monitor", "none", "-no-reboot"]
     for name in ("base", "disk", "seed", "serial"):
         if fds.get(name) is not None:
@@ -694,6 +718,8 @@ def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MA
             "-chardev", "file,id=ser0,path=/dev/fdset/%d" % FDSET["serial"], "-serial", "chardev:ser0",
             "-netdev", "user,id=n0,ipv6=off", "-device", "virtio-net-pci,netdev=n0,mac=%s" % mac,
             "-object", "rng-random,id=rng0,filename=/dev/urandom", "-device", "virtio-rng-pci,rng=rng0"]
+    if balloon:                      # RAM the guest frees goes back to the host (only when this qemu can report free pages)
+        cmd += ["-device", "virtio-balloon-pci,free-page-reporting=on"]
     if cfg.sandbox_flag and cfg.sandbox_flag != "off":
         cmd += ["-sandbox", cfg.sandbox_flag]
     return cmd
@@ -742,9 +768,17 @@ def disk_reserve_gb(cfg):
     return min(r, cfg.vm_disk_gb) if r > 0 else cfg.vm_disk_gb
 
 
-def tmpfs_memory_warning(cfg, host, mem_gb=None):
-    """A line when the tmpfs plus every VM's RAM could outgrow the container's memory (its pages count against it), else None."""
+def tmpfs_memory_warning(cfg, host, mem_gb=None, expect=None):
+    """A line when the tmpfs plus every VM's RAM could outgrow the container's memory (its pages count against it), else None.
+    expect = {"vms", "mem_gb", "disk_gb"}: in auto mode what the VMs are measured to need (and how many the ceiling lets
+    run) instead of the configured maximum; the tmpfs counts as its use by those VMs, not its size (it has none)."""
     mem = container_mem_gb() if mem_gb is None else mem_gb
+    if expect is not None:
+        need = expect["vms"] * (expect["mem_gb"] + expect["disk_gb"])
+        if need > mem:
+            return "%d VMs x (%.1f GB RAM + %.1f GB disk on %s) = %.1f GB is more than the container memory (%.1f GB)" % (
+                expect["vms"], expect["mem_gb"], expect["disk_gb"], cfg.tmp, need, mem)
+        return None
     tmpfs = host.total_bytes(cfg.tmp) / (1 << 30)
     need = tmpfs + cfg.max_vms * cfg.vm_mem_gb
     if need > mem:
@@ -987,6 +1021,16 @@ class Host:
         except OSError:
             return None
 
+    def balloon_supported(self):
+        """Does this qemu have virtio-balloon free-page-reporting? Asked once (`-device virtio-balloon-pci,help`)."""
+        if getattr(self, "_balloon", None) is None:
+            try:
+                r = self.run([self.cfg.qemu, "-device", "virtio-balloon-pci,help"], timeout=20)
+                self._balloon = "free-page-reporting" in ((r.stdout or "") + (r.stderr or ""))
+            except Exception:
+                self._balloon = False
+        return self._balloon
+
     def resolvers(self):
         out = []
         try:
@@ -1164,7 +1208,9 @@ def _state_json(cfg, name, log=None):
         fd = open_nofollow(os.path.join(cfg.state_dir, name), False, mode_forbid=0o077)
         with os.fdopen(fd) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            raise ValueError("not a JSON object")
+        return d
     except Exception as e:
         cause = e if isinstance(e, OSError) else e.__context__      # open_nofollow wraps the OSError in an ImageError
         if log is not None and not (isinstance(cause, OSError) and cause.errno == errno.ENOENT):
@@ -1786,6 +1832,7 @@ class VmRun:
         self.switched, self.switch_tries = False, 0
         self.seq = next(_VM_SEQ)                       # launch order (a tie for eviction goes to the newest)
         self.evicted = False                           # chosen to be stopped for space
+        self.bumped = False                            # stopped because the host ran short of memory (see CiService.relief_step)
         self.disk_released = False                     # its folder on /run/ci is gone (torn down, maybe still in active)
         self.image, self.allow = image, allow          # allow: the most it may write (guest disk + slack)
         self.reserve = allow if reserve is None else reserve   # what the launch gate holds back for it on /run/ci
@@ -1921,12 +1968,13 @@ class VmRun:
             _rm_at(self.dir_fd, "seed")            # through the job folder's fd, never by path
             fds = [_open_for_qemu(disk, write=True), _open_for_qemu(seed), _open_serial(os.path.join(self.dir, "serial.log"))]
             vmfds = {"base": self.image.fd, "disk": fds[0], "seed": fds[1], "serial": fds[2]}
-            cmd = qemu_cmd(cfg, vmfds, ids, kvm_gid=host.kvm_gid())
+            cmd = qemu_cmd(cfg, vmfds, ids, kvm_gid=host.kvm_gid(), cpus=svc.vm_cpus(), mem_gb=svc.vm_mem_gb(),
+                           balloon=svc.balloon())
             self.proc = host.popen(cmd, os.path.join(self.dir, "qemu.err"), pass_fds=list(vmfds.values()))
             _close_all(fds)
             fds = []
             vm_t0 = svc.clock()
-            svc.log("ci_vm_started", job=self.job_id, repo=self.repo, cpus=cfg.vm_cpus, mem_gb=cfg.vm_mem_gb,
+            svc.log("ci_vm_started", job=self.job_id, repo=self.repo, cpus=svc.vm_cpus(), mem_gb=svc.vm_mem_gb(),
                     disk_gb=cfg.vm_disk_gb)
             next_poll, deadline = vm_t0 + cfg.runner_poll_s, vm_t0 + cfg.timeout_min * 60
             stopped = False
@@ -1934,7 +1982,7 @@ class VmRun:
                 now = svc.clock()
                 why = None
                 if self.abort.is_set():
-                    why = ("failed", "agent stopping")
+                    why = ("failed", "stopped: the host ran short of memory" if self.bumped else "agent stopping")
                 elif now >= deadline:
                     why = ("timeout", "job timeout (%d min)" % cfg.timeout_min)
                 elif not started and now - vm_t0 >= cfg.start_deadline_s:
@@ -2078,7 +2126,7 @@ class CiService:
     self.lock; launches, sweeps and build starts happen on the loop thread only; the manifest by _MANIFEST_LOCK (and,
     across processes, the CI flock that loop() holds); the slots by the agent's own gate (cap)."""
 
-    def __init__(self, cfg, gh, host, report, cap, log, fetch_conf=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, cfg, gh, host, report, cap, log, fetch_conf=None, clock=time.time, sleep=time.sleep, source=None):
         self.cfg, self.gh, self.host, self.cap = cfg, gh, host, cap
         self._report, self._log, self.fetch_conf = report, log, fetch_conf
         self.clock, self.sleep = clock, sleep
@@ -2118,6 +2166,16 @@ class CiService:
         self.runners_swept = False
         self.lock_fd = None
         self.npm = None                   # the shared npm cache (started by loop(), None = off)
+        # resource-aware admission (agent/admission.py); `source` reads the host (tests pass a fake)
+        self.adm = admission.Admission(source or getattr(host, "source", None) or admission.LinuxSource(), cfg,
+                                       admission.Measure(store=(lambda: _state_json(cfg, PEAKS_FILE, self._log),
+                                                                lambda d: _write_state_json(cfg, PEAKS_FILE, d))),
+                                       clock=clock)
+        self.sample_at = None             # last per-VM measurement (every admission.SAMPLE_S)
+        self.last_bump = None             # when a VM was last stopped for memory (one per BUMP_GAP_S)
+        self.bumped, self.reruns = [], {}  # jobs stopped for memory (repo, run id, job id, ...) and re-runs per run; kept in the state dir
+        self.actions_denied = False       # the App may not re-run (403)
+        self._load_bumped()
 
     # logging and reporting never carry secrets
     def log(self, event, **kw):
@@ -2785,9 +2843,49 @@ class CiService:
             return "draining"
         if self.building is not None or self.build_wanted:
             return "image build"                 # never a job VM beside a build (LOW-13)
-        if len(self.active) >= self.cfg.max_vms:
-            return "max VMs"
-        return None
+        if self.cfg.scale == "fixed":
+            if len(self.active) >= self.cfg.max_vms:
+                return "max VMs"
+            return None
+        why = self.admit()["reason"]
+        if why:
+            self.once(("held", why), "ci_launch_held", every=300, reason=why, running=len(self.active))
+        return why or None
+
+    def vm_cpus(self):
+        return self.adm.guest_cpus()
+
+    def vm_mem_gb(self):
+        return self.adm.guest_mem_gb()
+
+    def balloon(self):
+        """True when VMs are booted with free-page-reporting (asked of qemu once; one line says which)."""
+        fn = getattr(self.host, "balloon_supported", None)
+        ok = bool(fn()) if fn else False
+        self.once("balloon", "ci_balloon", every=1e18, free_page_reporting=ok,
+                  hint="guest RAM is returned to the host as the guest frees it" if ok else
+                       "this qemu has no virtio-balloon free-page-reporting: skipped, measured RAM may stay high")
+        return ok
+
+    def _vm_list(self):
+        return [{"job": j, "pid": getattr(v.proc, "pid", None)} for j, v in self.active.items()]
+
+    def admit(self, now=None):
+        """The admission decision for one more VM, from fresh readings. Call with self.lock held or not (it only reads)."""
+        vms = self._vm_list()
+        held = sum(v.unused() for v in list(self.active.values()))
+        return self.adm.evaluate(vms, self.clock() if now is None else now, disk_held=held)
+
+    def limit_report(self):
+        """ci_limit of the status body: how many VMs may run now and why not more. No paths, no host names."""
+        with self.lock:
+            d = self.admit()
+        out = {"now": d["now"], "ceiling": d["ceiling"], "reason": d["reason"], "expect": dict(d["expect"]),
+               "scale": self.cfg.scale, "bumped": len(self.bumped), "settle": dict(d["settle"])}
+        out["expect"]["config_mem_gb"] = self.cfg.vm_mem_gb
+        if self.bumped and self.actions_denied:
+            out["note"] = "bumped jobs need the app's Actions write permission"
+        return out
 
     def launch(self, repo, run, job):
         """Start one VM for the job if everything it needs is in place. -> True when the job is dealt with (started or
@@ -2819,8 +2917,12 @@ class CiService:
                           hint="no VM is booted: the LAN-block rules could not be installed (needs NET_ADMIN and nft)")
                 return False
             allow = (cfg.vm_disk_gb << 30) + DISK_SLACK
-            rgb = disk_reserve_gb(cfg)
-            need = (rgb << 30) + DISK_SLACK
+            if cfg.scale == "fixed":
+                rgb = disk_reserve_gb(cfg)
+                need = (rgb << 30) + DISK_SLACK
+            else:                                        # the measured disk use (the tmpfs floor stop stays the safety net)
+                rgb = None
+                need = min(int(self.adm.expect()["disk"]), cfg.vm_disk_gb << 30) + DISK_SLACK
             with self.lock:
                 if self._gate():
                     return False
@@ -2829,7 +2931,8 @@ class CiService:
                     self.once("disk", "ci_waiting_for_disk", every=300, path=cfg.tmp, room_gb=round(room / (1 << 30), 1),
                               need_gb=round(need / (1 << 30), 1), running=len(self.active))
                     return False
-                slots = self.cap.slots(cfg.vm_cpus, cfg.vm_mem_gb + rgb)    # the overlay is tmpfs: RAM
+                # fixed: the VM's share of the container; auto: admission decides, a VM takes no job slot
+                slots = self.cap.slots(self.vm_cpus(), self.vm_mem_gb() + rgb) if rgb is not None else 0    # the overlay is tmpfs: RAM
                 if not self.cap.reserve(slots):
                     self.once(("cap", jid), "ci_waiting_for_slots", every=300, job=jid, slots=slots)
                     return False
@@ -2840,6 +2943,7 @@ class CiService:
                                job_label=job_label(job.get("labels"), self.cfg.label))
                     image = None                                 # the VM owns it now
                     self.active[jid] = vm
+                    self.adm.vm_started(jid, self.clock())
                     self.attempts[jid] = self.attempts.get(jid, 0) + 1
                     self.launches[jid] = self.launches.get(jid, 0) + 1
                     if len(self.launches) > 2000:
@@ -2867,6 +2971,7 @@ class CiService:
                     with self.lock:
                         if self.active.get(jid) is vm:
                             del self.active[jid]
+                    self.adm.vm_finished(jid)
                     free()
                     vm.image.close()
                 try:
@@ -2901,6 +3006,7 @@ class CiService:
         def undo():
             if vm is not None and self.active.get(jid) is vm:
                 del self.active[jid]
+                self.adm.cancel_start(jid)
                 for d in (self.attempts, self.launches):
                     if d.get(jid, 0) > 1:
                         d[jid] -= 1
@@ -2943,7 +3049,12 @@ class CiService:
             return                                   # no polling while the images share is missing
         self.ensure_image()
         try:
-            warn = tmpfs_memory_warning(cfg, self.host)
+            if cfg.scale == "fixed":
+                warn = tmpfs_memory_warning(cfg, self.host)
+            else:
+                d = self.admit()
+                warn = tmpfs_memory_warning(cfg, self.host, expect={"vms": d["ceiling"], "mem_gb": d["expect"]["mem_gb"],
+                                                                    "disk_gb": d["expect"]["disk_gb"]})
         except Exception:
             warn = None
         if warn:
@@ -2962,6 +3073,138 @@ class CiService:
                 pick = order.send(self.serve_seq != seq)
             except StopIteration:
                 break
+
+    # ---- overload relief and recovery (every MONITOR_S; auto mode) -----------------------------------------------
+    def _load_bumped(self):
+        d = _state_json(self.cfg, BUMPED_FILE, self._log)
+        try:
+            for e in (d.get("bumped") or [])[-200:]:
+                if (isinstance(e, dict) and isinstance(e.get("repo"), str) and REPO_RE.match(e["repo"])
+                        and all(isinstance(e.get(k), int) and not isinstance(e.get(k), bool) for k in ("run_id", "job_id"))):
+                    nt = e.get("next_try", 0)
+                    self.bumped.append({"repo": e["repo"], "run_id": e["run_id"], "job_id": e["job_id"],
+                                        "at": float(e.get("at", 0)), "next_try": float(nt) if isinstance(nt, (int, float)) else 0.0})
+            for k, n in (d.get("reruns") or {}).items():
+                if isinstance(k, str) and isinstance(n, int) and not isinstance(n, bool):
+                    self.reruns[k] = n
+        except (TypeError, ValueError, AttributeError):
+            self.bumped, self.reruns = [], {}
+
+    def _save_bumped(self):
+        try:
+            self.reruns = dict(list(self.reruns.items())[-500:])         # the newest runs only (a run's count outlives its entry)
+            _write_state_json(self.cfg, BUMPED_FILE, {"bumped": self.bumped, "reruns": self.reruns})
+        except OSError as e:
+            self.once("bumped-save", "ci_state_write_error", every=600, file=BUMPED_FILE, error=scrub(str(e), 200))
+
+    def startup_checks(self):
+        for w in admission.limits_exceed_host(self.adm.src):
+            self.log("ci_limits_exceed_host", detail=w, hint="the container limit is above what the host has: lower it "
+                     "(scripts/host-limits.sh clamps it at deploy); CI keeps running")
+
+    def monitor_step(self, now=None):
+        """One pass: sample the host and every running VM (every SAMPLE_S), then in auto mode the memory emergency and the
+        re-run of bumped jobs. Never pauses or stops a VM for CPU."""
+        now = self.clock() if now is None else now
+        adm = self.adm
+        adm.sample_host(now)
+        if self.sample_at is None or now - self.sample_at >= admission.SAMPLE_S:
+            self.sample_at = now
+            with self.lock:
+                vms = list(self.active.items())
+            for jid, vm in vms:
+                pid = getattr(vm.proc, "pid", None)
+                if pid:
+                    adm.sample_vm(jid, pid, self.host.used_bytes(os.path.join(vm.dir, "disk.qcow2")), now)
+        if self.cfg.scale == "fixed":
+            return
+        self.relief_step(now)
+        self.restart_step(now)
+
+    def relief_step(self, now):
+        self.adm.note_cpu(now)                    # CPU: launches wait, nothing is stopped
+        if not self.adm.memory_emergency(now):
+            return
+        if self.last_bump is not None and now - self.last_bump < BUMP_GAP_S:
+            return
+        with self.lock:
+            cand = [v for v in self.active.values() if v.proc is not None and not v.abort.is_set() and not v.disk_released]
+        if cand:
+            self.bump(max(cand, key=lambda v: v.seq), now)
+
+    def bump(self, vm, now):
+        """Stop the newest VM (the least work lost) because the host is out of memory; the job is listed to be re-run."""
+        self.last_bump = now
+        vm.bumped = True
+        if vm.run_id is not None:
+            self.bumped.append({"repo": vm.repo, "run_id": int(vm.run_id), "job_id": int(vm.job_id), "at": now, "next_try": 0.0})
+            self.bumped = self.bumped[-200:]
+            self._save_bumped()
+        self.log("ci_vm_bumped", job=vm.job_id, repo=vm.repo, run=vm.run_id, running=len(self.active),
+                 hint="host memory ran short: the newest VM was stopped; launches wait for 2 calm minutes, its run is re-run after it ends")
+        vm.abort.set()
+
+    def restart_step(self, now):
+        """Re-run bumped jobs whose run has completed, only while admission passes, at most RERUNS_MAX per run."""
+        if not self.bumped or not self.cfg.wired or self.draining:
+            return
+        if not self.admit(now)["ok"]:
+            return
+        for e in list(self.bumped):
+            if now < e.get("next_try", 0):
+                continue
+            repo, rid = e["repo"], e["run_id"]
+            key = "%s#%d" % (repo, rid)
+            if self.reruns.get(key, 0) >= RERUNS_MAX:
+                self._unbump(key, "ci_rerun_gave_up", reruns=self.reruns.get(key, 0))
+                continue
+            try:
+                st, _, run = self.gh.get(repo, {"metadata": "read"}, "/repos/%s/actions/runs/%d" % (repo, rid))
+            except GhError:
+                continue
+            if st in (404, 410):
+                self._unbump(key, "ci_rerun_run_gone", http=st)
+                continue
+            if st != 200 or not isinstance(run, dict) or run.get("status") != "completed":
+                continue                                  # not over yet: GitHub refuses a re-run of a running run
+            if run.get("conclusion") not in ("failure", "timed_out"):
+                self._unbump(key, "ci_rerun_not_needed", conclusion=str(run.get("conclusion"))[:20])
+                continue
+            try:
+                st, _, _ = self.gh.call(repo, {"actions": "write"}, "POST", "/repos/%s/actions/runs/%d/rerun-failed-jobs" % (repo, rid))
+            except GhError as ex:
+                st = 403 if ex.status in (403, 422) else ex.status      # a token request for a permission the App lacks
+            if st in (200, 201, 204):
+                self.reruns[key] = self.reruns.get(key, 0) + 1
+                self.actions_denied = False
+                self._unbump(key, "ci_rerun", run=rid, repo=repo, reruns=self.reruns[key])
+                return                                    # one per pass
+            if st == 403:
+                e["next_try"] = now + RERUN_RETRY_S
+                self.actions_denied = True
+                self._save_bumped()
+                self.once("rerun403", "ci_rerun_refused", every=RERUN_RETRY_S, http=403,
+                          hint="bumped jobs need the app's Actions write permission; kept listed, retried hourly")
+            elif st in (404, 410, 422):
+                self._unbump(key, "ci_rerun_run_gone", http=st)
+            else:
+                e["next_try"] = now + 300
+                self._save_bumped()
+
+    def _unbump(self, key, event, **kw):
+        self.bumped = [e for e in self.bumped if "%s#%d" % (e["repo"], e["run_id"]) != key]
+        if not self.bumped:
+            self.actions_denied = False
+        self._save_bumped()
+        self.log(event, **kw)
+
+    def monitor_loop(self, stop):
+        while not stop.is_set():
+            try:
+                self.monitor_step()
+            except Exception as e:
+                self.once("monitor", "ci_error", every=60, error=scrub(str(e), 300))
+            stop.wait(MONITOR_S)
 
     # ---- base image --------------------------------------------------------------------------------------------
     def ensure_image(self, force=False):
@@ -3034,7 +3277,7 @@ class CiService:
 
     def _build_thread(self, rid=None):
         cfg = self.cfg
-        slots = self.cap.slots(cfg.vm_cpus, cfg.vm_mem_gb + BASE_DISK_GB)
+        slots = self.cap.slots(self.vm_cpus(), self.vm_mem_gb() + BASE_DISK_GB)
         reserved = False
         try:
             if not self.cap.reserve(slots):
@@ -3068,6 +3311,11 @@ class CiService:
     def loop(self, stop):
         conf_at = 0.0
         self.start_npm()
+        try:
+            self.startup_checks()
+        except Exception as e:
+            self.once("startup", "ci_error", every=60, error=scrub(str(e), 300))
+        threading.Thread(target=self.monitor_loop, args=(stop,), name="ci-monitor", daemon=True).start()
         while not stop.is_set():
             if self.lock_fd is None:
                 try:
@@ -3213,7 +3461,7 @@ def build_image(svc, rver, rsha):
         serial = os.path.join(work, "serial.log")
         fds = [_open_for_qemu(disk, write=True), _open_for_qemu(seed), _open_serial(serial)]
         cmd = qemu_cmd(cfg, {"disk": fds[0], "seed": fds[1], "serial": fds[2]}, ids, kvm_gid=host.kvm_gid(),
-                       cpus=min(cfg.vm_cpus, 8))
+                       cpus=min(svc.vm_cpus(), 8), mem_gb=svc.vm_mem_gb())
         proc = host.popen(cmd, os.path.join(work, "qemu.err"), pass_fds=fds)
         _close_all(fds)
         fds = []

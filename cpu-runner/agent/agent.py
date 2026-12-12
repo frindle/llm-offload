@@ -1610,7 +1610,8 @@ class Agent:
     def _hash_src(self):
         try:
             h = hashlib.sha256()
-            for p in (self._src, os.path.join(os.path.dirname(self._src), "ci.py")):
+            for p in (self._src, os.path.join(os.path.dirname(self._src), "ci.py"),
+                  os.path.join(os.path.dirname(self._src), "admission.py")):
                 try:
                     with open(p, "rb") as f:
                         h.update(f.read())
@@ -1742,6 +1743,12 @@ class Agent:
         d = self.disk
         if d and (d != self._disk_sent or now - self._disk_sent_t >= self.CAPS_RESEND_S):
             body["disk"] = d
+        ci = getattr(self, "ci", None)
+        if ci is not None:                      # how many CI VMs the host allows now and why not more (the dashboard shows it)
+            try:
+                body["ci_limit"] = ci.limit_report()
+            except Exception as e:
+                log("ci_limit_error", error=type(e).__name__)
         return body
 
     def claim_sent(self, body, code):

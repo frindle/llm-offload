@@ -256,6 +256,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.cfg.tmp)
         os.chmod(self.cfg.tmp, 0o700)                    # the compose tmpfs is mode=0700: CI refuses to run on anything else
         self.cfg.repos = ["owner/proj"]
+        self.cfg.scale, self.cfg.vm_cpus, self.cfg.vm_mem_gb = "fixed", 8, 16     # the pre-autoscale behaviour (tests/test_admission.py: auto)
         self.cfg.tick_s, self.cfg.runner_poll_s, self.cfg.start_deadline_s = 0.02, 0.05, 30
         self.cfg.delete_backoff = (0.01, 0.01, 0.01)
         self.cfg.img_root = os.path.join(self.d, "ci-images")
@@ -371,11 +372,11 @@ class TestClassification(unittest.TestCase):
     def test_remote_config(self):
         c = ci.CiCfg("/nonexistent-cache", "/nonexistent-state")
         self.assertEqual((c.repos, c.max_vms, c.vm_cpus, c.vm_mem_gb, c.vm_disk_gb, c.timeout_min, c.label),
-                         ([], 1, 8, 16, 20, 180, "unraid"))
+                         ([], 1, 0, 0, 20, 180, "unraid"))     # 0 = auto vCPUs and guest RAM
         c.apply_remote({"ci_repos": ["a/b", "bad repo", 5, "c/d"], "ci_max_vms": 2, "ci_vm_cpus": "junk", "ci_label": "Box_1",
                         "ci_job_timeout_min": 99999, "ci_vm_disk_gb": 30})
         self.assertEqual((c.repos, c.max_vms, c.vm_cpus, c.label, c.timeout_min, c.vm_disk_gb),
-                         (["a/b", "c/d"], 2, 8, "box_1", 720, 30))
+                         (["a/b", "c/d"], 2, 0, "box_1", 720, 30))
         self.assertEqual(c.img_dir, os.path.join("/ci-images", ci.IMG_SUBDIR))        # never under /cache
 
 
@@ -906,6 +907,29 @@ class TestVmHardening(Base):
         self.assertIsNotNone(host.procs[0].poll())                           # killed by the finally block, not left running
         row = [r for r in self.rows if r["job_id"] == 311][-1]
         self.assertEqual(row["state"], "failed")
+        self.assertEqual(os.listdir(self.cfg.tmp), [])
+
+    def test_a_bumped_vm_gives_its_ram_disk_back_before_its_end_row(self):
+        # tmpfs pages outlive qemu: the overlay must be gone by the time the VM's last row is posted
+        host = FakeHost(self.cfg, mode="hang")
+        self.host = host
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc(host)
+        left = []
+        post = s.report
+        s.report = lambda row: (post(row), row.get("state") == "failed" and left.append(os.listdir(self.cfg.tmp)))
+        self.addCleanup(lambda: [p.send_signal(9) for p in host.procs if p.poll() is None])
+        c = s.poll()[0]
+        s.launch("owner/proj", c[1], c[2])
+        end = time.time() + 10
+        while time.time() < end and not (s.active.get(311) and s.active[311].proc):
+            time.sleep(0.02)
+        vm = s.active[311]
+        vm.bumped = True
+        vm.abort.set()
+        self.wait_idle(s)
+        self.assertEqual(left, [[]])
+        self.assertIsNotNone(host.procs[0].poll())
         self.assertEqual(os.listdir(self.cfg.tmp), [])
 
     def test_reason_and_serial_tail_are_scrubbed(self):
@@ -4165,6 +4189,13 @@ class TestStateFilesR6(Base):
                 self.assertEqual({"trouble": s.trouble, "bounces": s.bounces, "handled": s.handled.ids}[what], {})
                 self.assertEqual((s.bounce_paused, s.skip_until), ({}, {}))
                 bad = self.lines("ci_state_unreadable")
+                try:                    # Python 3.14+ parses 100k-deep JSON: that object is valid, just has no known keys
+                    quiet = what == "bounces" and "bounces" not in json.loads(text)
+                except (ValueError, RecursionError):
+                    quiet = False
+                if quiet:
+                    self.assertEqual(bad, [])
+                    continue
                 self.assertEqual(len(bad), 1)
                 self.assertEqual(bad[0]["file"], fname)
                 self.assertNotIn(self.cfg.state_dir, json.dumps(bad[0]))     # no path in the line

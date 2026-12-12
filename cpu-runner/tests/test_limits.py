@@ -1906,7 +1906,7 @@ class TestDeployFiles(unittest.TestCase):
         for needle in ("/dev/kvm", "app.pem", "/ci-images", "/run/ci", "CPU_RUNNER_CI_"):
             self.assertNotIn(needle, live, needle)
         for needle in ("/dev/kvm:/dev/kvm", "/run/ci-app/app.pem", "create_host_path: false", ":/ci-images",
-                       "/run/ci:size=", "mode=0700", "CPU_RUNNER_CI_APP_ID", "CPU_RUNNER_CI_INSTALLATION_ID"):
+                       "target: /run/ci", "type: tmpfs", "mode: 0700", "CPU_RUNNER_CI_APP_ID", "CPU_RUNNER_CI_INSTALLATION_ID"):
             self.assertIn(needle, over, needle)
         xml = self.read("unraid", "dispatch-cpu-runner.xml")
         root = ET.fromstring(xml)

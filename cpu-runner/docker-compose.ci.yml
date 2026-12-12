@@ -24,13 +24,24 @@ services:
       # root's). Best: the share root owned by root and not group- or other-writable (chown root:root, chmod 0755).
       - ${CPU_RUNNER_CI_IMAGES_HOST:?set CPU_RUNNER_CI_IMAGES_HOST in .env (an array share path for the base images)}:/ci-images
     # The VMs' overlay disks, seeds and the image build live in RAM (a job writes nothing to the SSD). Root-only: qemu runs
-    # as its own user and gets fds, never paths. The size must be at least ci_vm_disk_gb (and 12 GB for an image build, which never runs beside a VM);
-    # it counts against mem_limit below. 24g = one VM at ci_vm_disk_gb=20 plus its slack; raise it with ci_max_vms.
+    # as its own user and gets fds, never paths. No fixed size: the kernel's default (half of the host's RAM) scales with the
+    # host, and the agent admits VMs by what the tmpfs has free. Set CPU_RUNNER_CI_TMPFS (e.g. 24g) only to cap it (at least
+    # ci_vm_disk_gb, and 12 GB for an image build); its pages count against the memory limit below.
     tmpfs:
-      - /run/ci:size=24g,mode=0700
+      - type: tmpfs
+        target: /run/ci
+        tmpfs:
+          size: ${CPU_RUNNER_CI_TMPFS:-0}
+          mode: 0700
     devices:
       - /dev/kvm:/dev/kvm
     # CI VMs need RAM on top of the plain jobs: one VM is ci_vm_mem_gb (16) plus its overlay on the tmpfs. Its own variable,
     # so the CPU_RUNNER_MEM=40g of a plain .env does not shrink it; VMs and jobs share these slots (README).
-    mem_limit: ${CPU_RUNNER_CI_MEM:-64g}
-    memswap_limit: ${CPU_RUNNER_CI_MEM:-64g}
+    # CPU: no limit, low weight (see docker-compose.yml). Memory keeps a safety ceiling because RAM cannot be taken back from a
+    # running VM and running out makes the kernel kill some other service (0 = no limit until host-limits.sh sets it): `eval "$(sh scripts/host-limits.sh .env)"` sets
+    # CPU_RUNNER_CI_MEM to the host's RAM minus max(8 GB, 15 %) unless you set it (and clamps what you set to the host).
+    mem_limit: ${CPU_RUNNER_CI_MEM:-0}
+    memswap_limit: ${CPU_RUNNER_CI_MEM:-0}
+    cpu_shares: ${CPU_RUNNER_CPU_SHARES:-128}
+    pids_limit: 4096
+    oom_score_adj: 1000      # the kernel's OOM killer picks CI before any other service on the host
