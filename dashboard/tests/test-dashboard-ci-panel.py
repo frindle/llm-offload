@@ -99,7 +99,7 @@ def run(src):
     check("panel shown", r.get("hidden"), False)
     check("summary line", r.get("sum"), "VMs 1/4 busy - 2 waiting (oldest 12 min) - 3 stale")
     b = r.get("body") or ""
-    check("three rows", b.count("<tr"), 3)
+    check("three active rows", b.count('data-state="queued"') + b.count('data-state="running"'), 3)
     check("running time 1h 2m", "running 1h 2m" in b, True)
     check("queued waited 12m and 45s (fallback to updated)", ("waited 12m" in b, "waited 45s" in b), (True, True))
     check("short repo name, no owner", ("<td>widgets</td>" in b, "acme" in b.replace("https://github.com/acme/widgets", "")), (True, False))
@@ -113,6 +113,30 @@ def run(src):
     check("ci_vms present, no rows: shown, no oldest part", (r.get("hidden"), r.get("sum")), (False, "VMs 0/2 busy - 0 waiting - 0 stale"))
     r = go({"ci_active": [row(state="running")]})
     check("ci_active without ci_vms: shown, counts from rows", (r.get("hidden"), r.get("sum")), (False, "VMs 1/? busy - 0 waiting - 0 stale"))
+
+    # 2b. GitHub-hosted jobs (optional ci_hosted): listed, tagged, counted; ours are tagged self-hosted
+    r = go({"ci_vms": {"max": 2, "running": 1, "queued": 0, "stale": 0}, "ci_active": [row(state="running", job_id=1)],
+            "ci_hosted": [row(state="queued", job_id=5, runner="", branch="main"), row(state="running", job_id=6, runner="gh-1"),
+                          row(state="done", job_id=7), "junk"]})
+    b = r.get("body") or ""
+    check("hosted rows listed next to ours, finished/junk ignored", b.count('class="ci-row'), 3)
+    check("rows carry where they run", (b.count(">GitHub<"), b.count(">self-hosted<")), (2, 1))
+    check("summary counts the GitHub-hosted jobs", (r.get("sum") or "").endswith("- 2 on GitHub-hosted runners"), True)
+    r = go({"ci_hosted": [row(state="queued")]})
+    check("only hosted jobs: panel shown", r.get("hidden"), False)
+
+    # 2c. one bundle per push (repo + sha); rolled-up state; collapsed once all ended
+    r = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40), row(state="queued", job_id=2, sha="a" * 40),
+                          row(state="queued", job_id=3, sha="b" * 40, run_id=999)],
+            "ci_recent": [row(state="done", job_id=4, sha="c" * 40, run_id=5), row(state="failed", job_id=5, sha="c" * 40, run_id=5),
+                          row(state="done", job_id=6, sha="d" * 40, run_id=6)]})
+    b = r.get("body") or ""
+    check("four pushes, four bundles", b.count('class="ci-group"'), 4)
+    check("rollups: running / queued / failed / passed",
+          [x for x in re.findall(r'data-rollup="(\w+)"', b)], ["running", "queued", "failed", "passed"])
+    check("a finished bundle is collapsed, an unfinished one open", (b.count("<details open>"), b.count("<details>")), (2, 2))
+    check("bundle names the short sha and its job count", ("aaaaaaa - 2 jobs" in b, "ccccccc - 2 jobs" in b), (True, True))
+    check("without a sha, jobs of one run still group", go({"ci_active": [row(job_id=1), row(job_id=2)]})["body"].count('class="ci-group"'), 1)
 
     # 3. escaping
     evil = '<script>alert(1)</script>"\'&<img src=x onerror=1>'
@@ -139,7 +163,7 @@ def run(src):
     # 5. amber after 30 min (queued only)
     r = go({"ci_vms": {}, "ci_active": [row(started=NOW - 1800), row(started=NOW - 1801, job_id=5),
                                          row(state="running", started=NOW - 7000, job_id=6), row(started=NOW - 3600, job_id=7)]})
-    trs = re.findall(r"<tr [^>]*>", r["body"])
+    trs = re.findall(r'<tr class="ci-row[^>]*>', r["body"])
     check("amber only when queued > 30 min (1800 s no, 1801 s yes, long-running no)",
           ["held" in t for t in trs], [False, True, False, True])
 

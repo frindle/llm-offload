@@ -172,6 +172,25 @@ def run(src):
     check("panel rows: running shows its budget, done shows cost and tokens",
           ("budget $5.00" in t, "$1.25" in t, "40.0k / 2.1k" in t, "5m" in t or "300s" in t), (True, True, True, True))
     check("panel escapes names", "<b>x" in t, False)
+    many = dict(api, running=[], recent=[dict(api["recent"][0], id="r%d" % i, name="job%d" % i) for i in range(12)])
+    r2 = node(pre + "const d=" + json.dumps(many) + ";console.log(JSON.stringify({head: apiCallRowsHtml(Object.assign({}, d, {skip:0,take:5})),"
+              "rest: apiCallRowsHtml(Object.assign({}, d, {skip:5}))}));")
+    check("panel shows 5 runs, the other 7 go to the collapsed list",
+          (r2.get("head", "").count("<tr "), r2.get("rest", "").count("<tr ")), (5, 7))
+    check("panel page has the collapsed older-runs details", 'id="apiCallsOlder" hidden' in html, True)
+
+    cm = re.search(r"function splitStaleRunners\(runners\) \{.*?\n\}\n// Back-to-back.*?function collapseRepeats\(rows\) \{.*?\n\}\n", html, re.S)
+    check("cpu lane helpers present", bool(cm), True)
+    if cm:
+        rr = node(cm.group(0) + "console.log(JSON.stringify({sp: splitStaleRunners([{id:'a',seen_s_ago:5},{id:'b',seen_s_ago:3146387},{id:'c'}]),"
+                  "cr: collapseRepeats([['done','graphify','fake-label','b1','r1','3s'],['done','graphify','fake-label','b1','r1','4s'],"
+                  "['done','graphify','fake-label','b1','r1','5s'],['done','other','fake-label','b1','r1','1s'],"
+                  "['done','graphify','fake-label','b1','r1','2s']])}));")
+        check("runners silent over 24h are counted, not listed",
+              ([x["id"] for x in rr["sp"]["live"]], rr["sp"]["stale"]), (["a", "c"], 1))
+        check("back-to-back identical rows collapse into one with a count",
+              ([(x[1], x[2], x[5]) for x in rr["cr"]]),
+              [("graphify", "fake-label x3", "3s"), ("other", "fake-label", "1s"), ("graphify", "fake-label", "2s")])
 
 
 def main():

@@ -47,8 +47,8 @@ MUTANTS = [
     ("summary never renders the cpu rows",
      "  renderCpuQueue(q);\n", ""),
     ("cpu poll never renders the cpu rows",
-     "      (j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    renderCpuQueue();\n",
-     "      (j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n"),
+     "      tb.appendChild(tr);\n    });\n    renderCpuQueue();\n",
+     "      tb.appendChild(tr);\n    });\n"),
     ("cpu data never captured", "    window.cpuLaneData = d;\n", ""),
     ("count line omits CPU stages", "(n.total ? ` · ${n.total} CPU stage", "(false ? ` · ${n.total} CPU stage"),
     ("queue tile ignores cpu pending", "pend + paused + planned + cpuN.pending", "pend + paused + planned"),
@@ -203,7 +203,7 @@ def run(src):
     m = re.search(r"function cpuQueueRows\(d\) \{.*?\nfunction renderSummary\(", html, re.S)
     check("cpu queue helpers present", bool(m), True)
     for needle in ("renderCpuQueue(q);", "window.cpuLaneData = d;", "id=\"cpuQueue\"", "pend + paused + planned + cpuN.pending",
-                   "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    renderCpuQueue();\n",
+                   "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    collapseRepeats(laneRows)",
                    "cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active ("):
         check(f"page wires {needle}", needle in html, True)
     if not m:
@@ -302,7 +302,7 @@ def remote_lane_state(code, html):
           (True, False, True))
     check("the detail is escaped", ("&lt;b>x&lt;/b>" in str(rd.get("esc")), "<b>x</b>" in str(rd.get("esc"))),
           (True, False))
-    mr = re.search(r"async function refreshCpuLane\(\) \{.*?\n\}\n", html, re.S)
+    mr = re.search(r"async function refreshCpuLane\(\) \{.*?\n\}\n// Runners silent.*?function collapseRepeats\(rows\) \{.*?\n\}\n", html, re.S)
     check("refreshCpuLane present", bool(mr), True)
     if not mr:
         return
@@ -392,7 +392,7 @@ def runner_lines(code, html):
     got = got if isinstance(got, list) else [got] * len(TEXT_CASES)
     for i, (label, _, want) in enumerate(TEXT_CASES):
         check("cpuRunnerText: " + label, got[i], want)
-    mr = re.search(r"async function refreshCpuLane\(\) \{.*?\n\}\n", html, re.S)
+    mr = re.search(r"async function refreshCpuLane\(\) \{.*?\n\}\n// Runners silent.*?function collapseRepeats\(rows\) \{.*?\n\}\n", html, re.S)
     check("refreshCpuLane present", bool(mr), True)
     if not mr:
         return

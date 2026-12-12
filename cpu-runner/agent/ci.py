@@ -1759,9 +1759,13 @@ def job_meta(run, job):
             if isinstance(v, str) and v:
                 return v[:100]
         return ""
-    return {"branch": pick(job.get("head_branch"), run.get("head_branch")),
+    meta = {"branch": pick(job.get("head_branch"), run.get("head_branch")),
             "workflow": pick(job.get("workflow_name"), run.get("name")),
             "job": pick(job.get("name"))}
+    sha = run.get("head_sha")
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):   # the dashboard groups one push's jobs by it
+        meta["sha"] = sha[:12].lower()
+    return meta
 
 
 class VmRun:
@@ -2088,6 +2092,7 @@ class CiService:
         self.served = {}                  # repo -> sequence number of its latest VM launch (memory only)
         self.serve_seq = 0
         self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
+        self.hosted_seen = {}               # GitHub-hosted job id -> {repo, run_id, state, at, meta}: display rows only, never a VM
         self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
         self.cycle = {}                   # lookups of the current poll cycle (PR heads, branch tips): reset by _poll_state
         self.verdicts = {}                # run id -> "cancelled" / "denied" / None for the current poll cycle
@@ -2475,11 +2480,17 @@ class CiService:
                         self.reported_unlisted.clear()
                     self.log("ci_run_unlisted", repo=repo, run=run["id"],
                              hint="found only by the unfiltered run list; GitHub's status filter left it out")
+        hosted_live = set()
         for run in listed:
             path = "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100" % (repo, run["id"])
             keep.add(path)
             jobs = self._get_etagged(repo, path)
             for job in (jobs.get("jobs") or []):
+                if self._is_hosted(job) and run_refusal(repo, run) is None:
+                    if job.get("status") in ("queued", "in_progress"):
+                        hosted_live.add(job["id"])
+                        self._report_hosted(repo, run, job)
+                    continue
                 if job.get("status") != "queued" or self.handled.has(job["id"]):
                     continue
                 if not labels_ours(job.get("labels"), self.cfg.label):
@@ -2504,9 +2515,32 @@ class CiService:
                     self.reported_queued[job["id"]] = now
                     self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state="queued", **job_meta(run, job)))
                 out.append((run, job))
+        for jid in [j for j, h in self.hosted_seen.items() if h["repo"] == repo and j not in hosted_live]:
+            h = self.hosted_seen.pop(jid)             # finished (or its run left the lists): one last row so it clears
+            self.report(dict(repo=repo, run_id=h["run_id"], job_id=jid, state="done", hosted=True, ended=self.clock(), **h["meta"]))
         for p in [p for p in self.etags if "/repos/%s/" % repo in p and p not in keep]:
             del self.etags[p]
         return out
+
+    def _is_hosted(self, job):
+        """A job for a GitHub-hosted runner: not ours and not any self-hosted runner."""
+        ls = {str(x).lower() for x in (job.get("labels") or [])}
+        return isinstance(job.get("id"), int) and "self-hosted" not in ls and not labels_ours(job.get("labels"), self.cfg.label)
+
+    def _report_hosted(self, repo, run, job):
+        """Display only (hosted=1 rows): no VM, no runner, no handled/attempt state. Re-posted on a state change and every
+        HEARTBEAT_S. Adds no GitHub call: the job lists are the ones scan_repo already reads."""
+        state = "queued" if job["status"] == "queued" else "running"
+        now = self.clock()
+        h = self.hosted_seen.get(job["id"])
+        if h and h["state"] == state and h["at"] <= now < h["at"] + HEARTBEAT_S:
+            return
+        if h is None and len(self.hosted_seen) >= 2000:
+            return
+        meta = job_meta(run, job)
+        self.hosted_seen[job["id"]] = {"repo": repo, "run_id": run["id"], "state": state, "at": now, "meta": meta}
+        kw = {"started": parse_iso(job.get("started_at"))} if state == "running" and parse_iso(job.get("started_at")) else {}
+        self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state=state, hosted=True, **dict(meta, **kw)))
 
     def poll(self):
         return fair_order(*self._poll_state())

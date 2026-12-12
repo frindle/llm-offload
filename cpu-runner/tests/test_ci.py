@@ -1829,6 +1829,67 @@ class TestFeedFields(unittest.TestCase):
         self.assertNotIn("branch", sent[1])
 
 
+class TestShaAndHosted(Base):
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_sha_is_hex_and_cut_to_12(self):
+        self.assertEqual(ci.job_meta({"head_sha": self.SHA}, {})["sha"], self.SHA[:12])
+        for bad in ("xyz", "", None, 5, "01234; drop"):
+            self.assertNotIn("sha", ci.job_meta({"head_sha": bad}, {}))
+
+    def hosted_rows(self, jid):
+        return [r for r in self.rows if r.get("job_id") == jid]
+
+    def test_hosted_job_reported_then_cleared_and_never_ours(self):
+        self.gh.add("owner/proj", 11, 111, labels=("ubuntu-latest",))
+        self.gh.runs["owner/proj"][0]["head_sha"] = self.SHA
+        s = self.svc()
+        self.assertEqual(s.scan_repo("owner/proj"), [])                      # not a candidate: no VM, no JIT runner
+        r = self.hosted_rows(111)
+        self.assertEqual([(x["state"], x.get("hosted"), x["sha"]) for x in r], [("queued", True, self.SHA[:12])])
+        s.scan_repo("owner/proj")
+        self.assertEqual(len(self.hosted_rows(111)), 1)                      # unchanged: not re-posted before the heartbeat
+        self.gh.jobs[11][0]["status"] = "in_progress"
+        s.scan_repo("owner/proj")
+        self.assertEqual([x["state"] for x in self.hosted_rows(111)], ["queued", "running"])
+        self.gh.jobs[11][0]["status"] = "completed"
+        self.gh.runs["owner/proj"][0]["status"] = "completed"
+        s.scan_repo("owner/proj")
+        self.assertEqual([x["state"] for x in self.hosted_rows(111)], ["queued", "running", "done"])
+        s.scan_repo("owner/proj")
+        self.assertEqual(len(self.hosted_rows(111)), 3)                      # the final row is posted once
+        self.assertEqual(self.gh.count("POST", "generate-jitconfig"), 0)
+        self.assertFalse(s.handled.has(111))
+
+    def test_hosted_heartbeat(self):
+        self.gh.add("owner/proj", 11, 111, labels=("ubuntu-latest",))
+        t = [1000.0]
+        s = self.svc()
+        s.clock = lambda: t[0]
+        s.scan_repo("owner/proj")
+        t[0] += ci.HEARTBEAT_S
+        s.scan_repo("owner/proj")
+        self.assertEqual([x["state"] for x in self.hosted_rows(111)], ["queued", "queued"])
+
+    def test_fork_and_target_and_other_self_hosted_report_nothing_hosted(self):
+        self.gh.add("owner/proj", 21, 211, event="pull_request", head="evil/proj", labels=("ubuntu-latest",))
+        self.gh.add("owner/proj", 22, 221, event="pull_request_target", labels=("ubuntu-latest",))
+        self.gh.add("owner/proj", 23, 231, labels=("self-hosted", "mac"))
+        self.svc().scan_repo("owner/proj")
+        self.assertEqual(self.rows, [])
+
+    def test_ours_never_reported_as_hosted(self):
+        self.gh.add("owner/proj", 11, 111)
+        self.svc().scan_repo("owner/proj")
+        self.assertTrue(all("hosted" not in r for r in self.rows))
+
+    def test_hosted_adds_no_github_calls(self):
+        self.gh.add("owner/proj", 11, 111, labels=("ubuntu-latest",))
+        self.svc().scan_repo("owner/proj")
+        paths = sorted(c[1].split("?")[0] for c in self.gh.calls if c[0] == "GET")
+        self.assertEqual(paths, ["/repos/owner/proj/actions/runs"] * 3 + ["/repos/owner/proj/actions/runs/11/jobs"])
+
+
 class TestAgentReport(unittest.TestCase):
     def test_ci_report_sends_the_runner_id(self):
         a = agent_mod.Agent.__new__(agent_mod.Agent)

@@ -40,7 +40,7 @@ def main():
     cpu_lane.Store(old, clock=lambda: now[0])
     check("migrate: a second open is harmless", len(st.ci_rows()), 1)
     check("migrate: summary carries the new keys", sorted(k for k in st.summary() if k.startswith("ci")),
-          ["ci", "ci_active", "ci_recent", "ci_vms"])
+          ["ci", "ci_active", "ci_hosted", "ci_recent", "ci_vms"])
 
     # 2. fresh store: round-trip, scrub, trim
     now = [100000.0]
@@ -197,6 +197,30 @@ def main():
         ok, _ = st6.ci_report("r1", dict(base, repo=rp, job_id=9))
         check("repo %r rejected" % rp, ok, False)
     check("repo with dots inside is fine", st6.ci_report("r1", dict(base, repo="a.b/c..d", job_id=9))[0], True)
+
+    # 8. sha and hosted: stored, validated, hosted rows only in ci_hosted
+    now = [700000.0]
+    st8 = cpu_lane.Store(tmp / "hosted", clock=lambda: now[0])
+    sha = "0123456789ab"
+    check("sha/hosted accepted", st8.ci_report("r1", dict(base, job_id=1, sha=sha))[0], True)
+    check("sha upper-case is stored lower", st8.ci_report("r1", dict(base, job_id=2, sha="ABCDEF1"))[0], True)
+    for bad_sha in ("xyz", "g" * 12, "a" * 41, 5, "1; drop"):
+        check("sha %r rejected" % (bad_sha,), st8.ci_report("r1", dict(base, job_id=3, sha=bad_sha))[0], False)
+    check("hosted must be a bool", st8.ci_report("r1", dict(base, job_id=3, hosted=1))[0], False)
+    check("hosted row accepted", st8.ci_report("r1", dict(base, job_id=10, sha=sha, hosted=True, state="running", started=699990.0))[0], True)
+    st8.ci_report("r1", dict(base, job_id=11, hosted=True))
+    sm = st8.summary()
+    check("ci_active keeps only our rows, with sha", [(r["job_id"], r["sha"], r["hosted"]) for r in sm["ci_active"]],
+          [(1, sha, False), (2, "abcdef1", False)])
+    check("ci_hosted holds the hosted rows", sorted((r["job_id"], r["state"], r["hosted"]) for r in sm["ci_hosted"]),
+          [(10, "running", True), (11, "queued", True)])
+    check("ci_vms counts ours only", (sm["ci_vms"]["queued"], sm["ci_vms"]["running"]), (2, 0))
+    st8.ci_report("r1", dict(base, job_id=10, state="done", hosted=True, ended=699999.0))
+    sm = st8.summary()
+    check("a finished hosted row leaves ci_hosted and the feed", ([r["job_id"] for r in sm["ci_hosted"]],
+          10 in [r["job_id"] for r in sm["ci"]], 10 in [r["job_id"] for r in sm["ci_recent"]]), ([11], False, False))
+    st8.ci_report("r1", dict(base, job_id=1, state="running"))
+    check("an update without sha keeps it", [r["sha"] for r in st8.ci_rows() if r["job_id"] == 1], [sha])
 
     bad = RES.count(False)
     print("CPU_LANE_CI_FEED_TEST_OK" if not bad else "%d FAILED" % bad)
