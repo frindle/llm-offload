@@ -388,6 +388,7 @@ CI_QUEUED_LIVE_S = 1800        # the runner re-posts every queued job it still s
 CI_STALE_MAX_S = 86400           # a ghost older than this is no longer counted as stale
 CI_LABEL_MAX = 100             # branch / workflow / job name
 CI_REASON_MAX = 4000
+_CI_SHA_RE = re.compile(r"^[0-9a-fA-F]{1,40}$")
 _CI_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$")
 # Anything token-shaped is cut from a stored reason (the runner cuts it first; this is the second layer).
 _CI_SECRET_RE = re.compile(
@@ -556,10 +557,12 @@ class Store:
                         pass
             # CI feed labels (an older store has none: those rows read "")
             cols = {r[1] for r in c.execute("PRAGMA table_info(ci_runs)")}
-            for col in ("branch", "workflow", "job"):
+            for col, typ in (("branch", "TEXT"), ("workflow", "TEXT"), ("job", "TEXT"), ("sha", "TEXT"),
+                             ("hosted", "INTEGER")):
                 if col not in cols:
                     try:
-                        c.execute("ALTER TABLE ci_runs ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
+                        c.execute("ALTER TABLE ci_runs ADD COLUMN %s %s NOT NULL DEFAULT %s"
+                                  % (col, typ, "0" if typ == "INTEGER" else "''"))
                     except sqlite3.OperationalError:
                         pass
             # first_seen: when the row was first reported (set on insert only); an older row falls back to updated
@@ -1188,11 +1191,12 @@ class Store:
                 runners.append(ent)
         waiting = self.outstanding_by_bundle()
         ci_active, ci_vms = self.ci_active(public=True)
+        ci_hosted = self.ci_active(public=True, hosted=True)[0]
         return {"enabled": True, "counts": counts, "queue_depth": counts.get("pending", 0),
                 "running": running, "pending": pending, "recent": done, "runners": runners,
                 "local_stages_active": local_active, "ci": self.ci_rows(public=True),
                 "ci_recent": self.ci_recent(public=True),
-                "ci_active": ci_active, "ci_vms": ci_vms,
+                "ci_active": ci_active, "ci_hosted": ci_hosted, "ci_vms": ci_vms,
                 "bundles_waiting": {k: len(v) for k, v in waiting.items()},
                 "model_hold": {"held": held, "cause": cause or None}}
 
@@ -1225,20 +1229,26 @@ class Store:
                 nums[k] = float(v)
             else:
                 return False, "%s: a non-negative number" % k
+        sha, hosted = b.get("sha", ""), b.get("hosted", False)
+        if not (isinstance(sha, str) and (sha == "" or _CI_SHA_RE.match(sha))):
+            return False, "sha: hex, at most 40"
+        if not isinstance(hosted, bool):
+            return False, "hosted: a boolean"
         reason = ci_clean_reason(b.get("reason"))
         labels = [ci_clean_label(b.get(k)) for k in ("branch", "workflow", "job")]
         now = self.clock()
         with self.lock, self._conn() as c:
-            c.execute("INSERT INTO ci_runs(repo,run_id,job_id,state,started,ended,vm_seconds,reason,runner_id,updated,branch,workflow,job,first_seen) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repo,job_id) DO UPDATE SET run_id=excluded.run_id, "
+            c.execute("INSERT INTO ci_runs(repo,run_id,job_id,state,started,ended,vm_seconds,reason,runner_id,updated,branch,workflow,job,first_seen,sha,hosted) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repo,job_id) DO UPDATE SET run_id=excluded.run_id, "
                       "state=excluded.state, started=COALESCE(excluded.started, started), ended=excluded.ended, "
                       "vm_seconds=excluded.vm_seconds, reason=excluded.reason, runner_id=excluded.runner_id, "
                       "updated=excluded.updated, "
                       "branch=CASE WHEN excluded.branch<>'' THEN excluded.branch ELSE branch END, "
                       "workflow=CASE WHEN excluded.workflow<>'' THEN excluded.workflow ELSE workflow END, "
-                      "job=CASE WHEN excluded.job<>'' THEN excluded.job ELSE job END",
+                      "job=CASE WHEN excluded.job<>'' THEN excluded.job ELSE job END, "
+                      "sha=CASE WHEN excluded.sha<>'' THEN excluded.sha ELSE sha END, hosted=excluded.hosted",
                       (repo, ids["run_id"], ids["job_id"], b["state"], nums["started"], nums["ended"], nums["vm_seconds"],
-                       reason, str(runner_id or "")[:100], now, *labels, now))
+                       reason, str(runner_id or "")[:100], now, *labels, now, sha.lower(), int(hosted)))
             c.execute("DELETE FROM ci_runs WHERE seq NOT IN (SELECT seq FROM ci_runs ORDER BY updated DESC, seq DESC LIMIT ?)",
                       (CI_KEEP,))
         return True, ""
@@ -1252,22 +1262,22 @@ class Store:
                     ended=r["ended"], vm_seconds=r["vm_seconds"],
                     reason=ci_reason_class(r["reason"]) if public else (r["reason"] or ""), runner=r["runner_id"],
                     updated=r["updated"], first_seen=r["first_seen"] if r["first_seen"] is not None else r["updated"],
-                    branch=lab(r["branch"]), workflow=lab(r["workflow"]), job=lab(r["job"]))
+                    branch=lab(r["branch"]), workflow=lab(r["workflow"]), job=lab(r["job"]), sha=r["sha"] or "", hosted=bool(r["hosted"]))
 
     def ci_rows(self, limit=CI_FEED, public=False):
         with self._conn() as c:
-            rows = c.execute("SELECT * FROM ci_runs ORDER BY updated DESC, seq DESC LIMIT ?", (int(limit),)).fetchall()
+            rows = c.execute("SELECT * FROM ci_runs WHERE hosted=0 ORDER BY updated DESC, seq DESC LIMIT ?", (int(limit),)).fetchall()
         return [self._ci_row(r, public) for r in rows]
 
     def ci_recent(self, public=False, limit=CI_RECENT_MAX):
         """The newest finished rows (done, failed, timeout, refused), newest first, so Recent CI is not crowded out of
         `ci` (newest by update) by re-posted queued / running rows during a backlog."""
         with self._conn() as c:
-            rows = c.execute("SELECT * FROM ci_runs WHERE state IN ('done','failed','timeout','refused') "
+            rows = c.execute("SELECT * FROM ci_runs WHERE hosted=0 AND state IN ('done','failed','timeout','refused') "
                              "ORDER BY updated DESC, seq DESC LIMIT ?", (int(limit),)).fetchall()
         return [self._ci_row(r, public) for r in rows]
 
-    def ci_active(self, public=False):
+    def ci_active(self, public=False, hosted=False):
         """-> (rows, ci_vms): queued / running rows updated within CI_ACTIVE_S, oldest first_seen (updated when null) first, at most
         CI_ACTIVE_MAX; and the VM numbers. Older queued / running rows are ghosts (see ci_report: the runner never
         posts a final state for a job GitHub cancelled while it was queued) and only count as `stale`."""
@@ -1281,8 +1291,9 @@ class Store:
         # a ghost only after the job timeout plus 10 minutes
         run_cut = now - max(CI_ACTIVE_S, tmo * 60 + 600)
         floor = now - CI_STALE_MAX_S
-        live = ("(state='queued' AND updated>=:cut) OR (state IN ('running','booting') AND updated>=:rcut)")
-        old = ("updated>=:floor AND ((state='queued' AND updated<:cut) OR (state IN ('running','booting') AND updated<:rcut))")
+        h = "hosted=%d AND " % bool(hosted)       # ci_active is our VMs; hosted rows (GitHub runners) come back as ci_hosted
+        live = (h + "((state='queued' AND updated>=:cut) OR (state IN ('running','booting') AND updated>=:rcut))")
+        old = (h + "updated>=:floor AND ((state='queued' AND updated<:cut) OR (state IN ('running','booting') AND updated<:rcut))")
         prm = {"cut": cut, "rcut": run_cut, "floor": floor, "lim": CI_ACTIVE_MAX}
         with self._conn() as c:
             rows = c.execute("SELECT * FROM ci_runs WHERE " + live +
