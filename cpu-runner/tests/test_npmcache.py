@@ -126,7 +126,7 @@ class TestCache(Base):
     def test_packument_rewritten_and_cached_for_ttl(self):
         st, body = get(self.cache, "/@sc%2Fpkg", headers={"Accept": "application/vnd.npm.install-v1+json"})
         self.assertEqual(st, 200)
-        self.assertIn(("http://198.51.100.85:%d/@sc/pkg/-/pkg-2.0.0.tgz" % self.cache.port).encode(), body)
+        self.assertIn(("http://10.0.2.2:%d/@sc/pkg/-/pkg-2.0.0.tgz" % self.cache.port).encode(), body)
         self.assertNotIn(self.up.base.encode(), body)
         get(self.cache, "/@sc/pkg", headers={"Accept": "application/vnd.npm.install-v1+json"})
         self.assertEqual(self.up.packument_gets, 1)
@@ -199,7 +199,7 @@ class TestFallback(unittest.TestCase):
         c = npmcache.NpmCache(tmp, 0, 1 << 20, stats_every=3600)
         c.start()
         s = self.svc(c, c.port)
-        self.assertEqual(ci.CiService.npm_registry(s), "http://198.51.100.85:%d/" % c.port)
+        self.assertEqual(ci.CiService.npm_registry(s), "http://10.0.2.2:%d/" % c.port)
         c.stop()
         self.assertIsNone(ci.CiService.npm_registry(s))
 
@@ -215,7 +215,7 @@ class TestFallback(unittest.TestCase):
 
     def test_seed_carries_the_registry_only_when_given(self):
         self.assertNotIn("npm-registry", ci.seed_files("J", "ci-1", "o/r"))
-        self.assertEqual(ci.seed_files("J", "ci-1", "o/r", "http://198.51.100.85:4873/")["npm-registry"], "http://198.51.100.85:4873/")
+        self.assertEqual(ci.seed_files("J", "ci-1", "o/r", "http://10.0.2.2:4873/")["npm-registry"], "http://10.0.2.2:4873/")
 
 
 class TestGuestScripts(unittest.TestCase):
@@ -230,8 +230,8 @@ class TestGuestScripts(unittest.TestCase):
         return tmp, r
 
     def test_hook_points_job_containers_at_the_cache_and_still_refuses(self):
-        tmp, r = self.run_hook({"NPM_CONFIG_REGISTRY": "http://198.51.100.85:4873/", "GITHUB_REPOSITORY": "o/r"})
-        self.assertEqual(open(os.path.join(tmp, "_github_home", ".npmrc")).read(), "registry=http://198.51.100.85:4873/\n")
+        tmp, r = self.run_hook({"NPM_CONFIG_REGISTRY": "http://10.0.2.2:4873/", "GITHUB_REPOSITORY": "o/r"})
+        self.assertEqual(open(os.path.join(tmp, "_github_home", ".npmrc")).read(), "registry=http://10.0.2.2:4873/\n")
         self.assertNotEqual(r.returncode, 0)                  # the repo check still fails the hook (no expect file)
 
     def test_hook_writes_nothing_without_a_cache(self):

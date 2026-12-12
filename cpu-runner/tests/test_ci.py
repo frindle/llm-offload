@@ -1280,14 +1280,14 @@ class TestBuildAndCap(Base):
 class TestNet(unittest.TestCase):
     def test_ruleset(self):
         import ipaddress as ip
-        rs = ci.nft_ruleset(10002, [ip.ip_address("198.51.100.210"), ip.ip_address("127.0.0.11"), ip.ip_address("fd00::53")])
+        rs = ci.nft_ruleset(10002, [ip.ip_address("192.168.1.1"), ip.ip_address("127.0.0.11"), ip.ip_address("fd00::53")])
         self.assertIn("meta skuid 10002 jump vm", rs)
         for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8",
                     "fc00::/7", "fe80::/10"):
             self.assertIn(net, rs)
         # DNS only: port 53, udp and tcp, to the container's resolvers (a loopback resolver by its original port)
-        self.assertLess(rs.index("ip daddr { 198.51.100.210 } udp dport 53 accept"), rs.index("192.168.0.0/16"))
-        self.assertIn("ip daddr { 198.51.100.210 } tcp dport 53 accept", rs)
+        self.assertLess(rs.index("ip daddr { 192.168.1.1 } udp dport 53 accept"), rs.index("192.168.0.0/16"))
+        self.assertIn("ip daddr { 192.168.1.1 } tcp dport 53 accept", rs)
         self.assertIn("ip daddr { 127.0.0.11 } meta l4proto { tcp, udp } ct original proto-dst 53 accept", rs)
         self.assertIn("ip6 daddr { fd00::53 } udp dport 53 accept", rs)
         self.assertIn("ip6 daddr { fd00::53 } tcp dport 53 accept", rs)

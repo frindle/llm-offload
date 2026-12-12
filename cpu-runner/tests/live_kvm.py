@@ -25,7 +25,7 @@ echo "SELFTEST public=$(curl -s -o /dev/null -w '%%{http_code}' --max-time 20 ht
 echo "SELFTEST disk_gb=$(df -BG --output=size / | tail -1 | tr -dc 0-9)"
 echo "SELFTEST dns=$(getent hosts github.com | head -1 | cut -c1-30)"
 echo "SELFTEST private=$(curl -s -o /dev/null -w '%%{http_code}' --max-time 6 http://%(priv)s:22/ ; echo rc=$?)"
-echo "SELFTEST host_loopback=$(curl -s -o /dev/null -w '%%{http_code}' --max-time 6 http://198.51.100.85:22/ ; echo rc=$?)"
+echo "SELFTEST host_loopback=$(curl -s -o /dev/null -w '%%{http_code}' --max-time 6 http://10.0.2.2:22/ ; echo rc=$?)"
 echo "SELFTEST done"
 '''
 
@@ -34,7 +34,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--workdir", default=None)
-    ap.add_argument("--private-addr", default="198.51.100.210")
+    ap.add_argument("--private-addr", default="192.168.1.1")
     ap.add_argument("--disk-gb", type=int, default=20)
     a = ap.parse_args()
     if os.geteuid() != 0:

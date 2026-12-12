@@ -207,6 +207,16 @@ def main():
     e.close()
 
     e = Env()
+    (e.repo / ".private-allow").write_text("bin/*.py\t10\\.0\\.2\\.2\tqemu user-net host alias\n")
+    commit(e.repo)
+    e.add("a.py", "CACHE = 'http://198.51.100.85:4873'\n")
+    e.add("plain.py", "CACHE = 'http://198.51.100.85:4873'\n")
+    rc, o = e.sync("--no-push")
+    check((rc, "198.51.100.85" in (e.repo / "bin/a.py").read_text(), "198.51.100.85" in (e.repo / "bin/plain.py").read_text()),
+          (0, True, False), "image: an allowed address in an image file is published as written; elsewhere it is scrubbed", o)
+    e.close()
+
+    e = Env()
     (e.bin / "ghost.py").symlink_to("/nonexistent/ghost.py")
     e.add("queue-image/MANIFEST", "ghost.py\n")
     rc, out = e.sync("--dry-run")

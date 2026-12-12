@@ -2645,5 +2645,47 @@ class BenchOffIngenReserve(WiringBase):
         self.assertTrue({"alpha", "beta"} & set(m._MR["resv"]))   # 5 rows force a batch: the next Mac gets it
 
 
+class MoveOnOutageTest(unittest.TestCase):
+    """A job whose Mac stays unavailable is handed back to the router and that Mac is cooled down for the model."""
+
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, ENV)
+        self.env.start()
+        self.sh = m._xl_enabled
+        m._xl_enabled = lambda: ["alpha", "beta"]
+        reset()
+        self.row = {"id": "mv1", "label": "mv", "status": "paused", "pause_reason": "chat_request_failed", "model": BIG,
+                    "host_pref": "auto", "lane": ql.lane_for_peer("alpha"), "lane_fail_resume_count": 99,
+                    "pause_meta": {"lane_cause": m.CAPACITY_WAIT_CAUSE + ": A1: the provider stayed unavailable"}}
+
+    def tearDown(self):
+        m._xl_enabled = self.sh
+        self.env.stop()
+        reset()
+
+    def test_peer_lane_row_is_owned_and_moved_without_health(self):
+        self.assertTrue(m._lane_failure_owns(self.row))
+        self.assertEqual(m._lane_failure_decide(self.row, 100.0, False, move=True)[0], "resume")
+        self.assertEqual(m._lane_failure_decide(self.row, 100.0, False)[0], "skip")     # no move: waits for /health as before
+
+    def test_apply_clears_lane_and_cools_down_the_mac(self):
+        saved = {"jobs": [self.row]}
+        lock = mock.MagicMock()
+        lock.load.return_value = saved
+        cm = mock.MagicMock()
+        cm.__enter__.return_value = lock
+        with mock.patch.object(m, "_Locked", return_value=cm), mock.patch.object(m, "_pause_idle_s", return_value=999.0), \
+                mock.patch.object(m, "_darkbloom_model", side_effect=lambda x: x), \
+                mock.patch.object(m, "LANE_FAIL_RESUME_LOG", Path(TMP) / "r.log"):
+            m._lane_failure_watchdog(now=1000.0, health=lambda: False)
+        self.assertEqual((self.row["status"], self.row["lane"], self.row["lane_fail_resume_count"]), ("pending", None, 99))
+        self.assertGreater(m._MR["refused"][("alpha", mr.model_key(BIG))]["next_try_at"], 1000.0)
+
+    def test_router_off_keeps_today(self):
+        with mock.patch.dict(os.environ, {"MAC_ROUTER": "0"}):
+            self.assertFalse(m._lane_failure_owns(self.row))                           # peer lane not a Darkbloom pref
+            self.assertFalse(m._mr_move_on())
+
+
 if __name__ == "__main__":
     unittest.main()
