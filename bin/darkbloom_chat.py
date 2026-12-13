@@ -522,6 +522,16 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
                           file=sys.stderr, flush=True)
                     STATS["schema_422"] += 1
                 STATS["truncated"] = STATS.get("truncated", 0) + 1
+                fb = _mp.get_profile(model, role).get("truncation_effort")
+                if fb and not trunc_seen and body.get("reasoning_effort") != fb:
+                    # A looping thought is not cured by more tokens (Darkbloom gives JSON outputs no loop
+                    # guard, and a raise can pass the engine's memory): retry this rung at the lower effort.
+                    body["reasoning_effort"] = fb
+                    trunc_seen, trunc_budget = True, int(body.get("max_tokens") or 0)
+                    rungs.insert(i + 1, rung)
+                    print(f"[darkbloom_chat] truncated at max_tokens={trunc_budget}; same rung again at "
+                          f"reasoning_effort={fb!r}, same budget", file=sys.stderr, flush=True)
+                    continue
                 if rung is None or i >= len(rungs) - 1:
                     raise TruncatedOutput(f"darkbloom HTTP {e.code}: {msg}") from None
                 ceiling = truncation_ceiling(model, role, system, user)

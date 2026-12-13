@@ -329,14 +329,14 @@ models:
     backend: darkbloom
     tool_call_format: native
     ctx_native: 1048576
-    source: "card L100 (ctx up to 1M); card L198 (gets stuck in long reasoning loops: set output-token limits) and L202 (minimum reasoning effort does not turn reasoning off, no enable_thinking switch); card states no sampling values so none are sent (HF generation_config.json: temperature 1.0)"
+    source: "card L100 (ctx up to 1M); card L198 (gets stuck in long reasoning loops: set output-token limits) and L202 (minimum reasoning effort does not turn reasoning off, no enable_thinking switch); card states no sampling values so none are sent (HF generation_config.json: temperature 1.0); reasoning_effort per Darkbloom docs/reference/inkling2-mini-support.md (levels none 0, minimal 0.1, low 0.2 ... default high 0.9; JSON outputs get no loop guard): review/non_thinking send low, and a truncated reply retries at none (answer-prefilled) instead of a bigger budget, which passed the paged engine's capacity (HTTP 503, 4/4 smoke runs 12-12)"
     modes:
       thinking_coding:   # always reasons (card L202)
         {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
       non_thinking:      # no off switch (L202); output capped per L198
-        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: [], reasoning_effort: low, truncation_effort: none}
       review:
-        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+        {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: [], reasoning_effort: low, truncation_effort: none}
 
   "gpt-oss-20b":   # card silent on sampling/ctx: sampling left to Darkbloom's runtime_parameters (temperature 1), see source
     card: models/openai_gpt-oss-20b.md

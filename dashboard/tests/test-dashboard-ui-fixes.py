@@ -40,6 +40,9 @@ hosts = [{"name": "box-a", "engine": "ollama", "models": [{"name": "wrong"}], "u
 r = node("global.window={hostsData:{hosts:%s}};" % json.dumps(hosts) + fn("hostFacts")
          + "console.log(JSON.stringify(hostFacts({lane:'unraid',idle:true,jobs:[]}).bits));")
 check("Unraid card names the Unraid host's model", r, ["model right - 2 GB used", "jobs 0"])
+r = node("global.window={hostsData:{macs:{'studio-db-sorna':{fresh:false,loaded:[],down:'job j1 has made no progress'}}}};" + fn("hostFacts")
+         + "console.log(JSON.stringify(hostFacts({lane:'studio-db-sorna',idle:true,jobs:[]}).bits));")
+check("a stalled Studio lane says paused and why, not 'not reporting'", r, ["Lane paused: job j1 has made no progress", "jobs 0"])
 
 # 2. stamp: a held refresh (open menu) is not 'refresh failing'
 r = node("const el={classList:{toggle(a,b){this.s=b}},textContent:''};global.document={getElementById:()=>el};global.window={_refreshOkAt:1};"

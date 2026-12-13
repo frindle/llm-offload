@@ -38,7 +38,7 @@ def fake(monkeypatch):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            state["seen"].append({"max_tokens": body.get("max_tokens"),
+            state["seen"].append({"max_tokens": body.get("max_tokens"), "effort": body.get("reasoning_effort"),
                                   "temperature": body.get("temperature"),
                                   "schema": "response_format" in body})
             code, text = state["script"].pop(0)
@@ -171,3 +171,33 @@ def test_length_finish_without_422_truncation_keeps_retry(fake):
     content, _ = run(fake, [(422, INTERNAL), (422, INTERNAL), ok("not json", "length"), ok(GOOD)])
     assert content == GOOD
     assert len(fake["seen"]) == 4
+
+
+def test_truncation_effort_retries_same_rung_at_lower_effort_same_budget(fake, monkeypatch):
+    # Inkling-style profile: low effort, a truncated reply retries strict at none, never a raised budget.
+    real = dbk._mp.get_profile
+
+    def prof(model, role="author", lane=None, data=None):
+        p = dict(real(model, role, lane, data))
+        p.update(reasoning_effort="low", truncation_effort="none")
+        return p
+    monkeypatch.setattr(dbk._mp, "get_profile", prof)
+    content, _ = run(fake, [(422, TRUNC), ok(GOOD)])
+    assert content == GOOD
+    assert [(s["max_tokens"], s["effort"], s["schema"]) for s in fake["seen"]] == [(8192, "low", True), (8192, "none", True)]
+
+
+def test_truncation_effort_second_cut_is_final(fake, monkeypatch):
+    real = dbk._mp.get_profile
+    monkeypatch.setattr(dbk._mp, "get_profile",
+                        lambda m, role="author", lane=None, data=None: dict(real(m, role, lane, data), truncation_effort="none"))
+    with pytest.raises(dbk.TruncatedOutput):
+        run(fake, [(422, TRUNC), (422, TRUNC)])
+    assert [(s["max_tokens"], s["effort"]) for s in fake["seen"]] == [(8192, None), (8192, "none")]
+
+
+def test_inkling_review_profile_sends_low_and_steps_to_none():
+    f = dbk._mp.build_request_fields("thinkingmachines/Inkling-2-Mini", "review", "openai")
+    assert f["reasoning_effort"] == "low" and f["max_tokens"] == 16384
+    assert dbk._mp.get_profile("thinkingmachines/Inkling-2-Mini", "review")["truncation_effort"] == "none"
+    assert "reasoning_effort" not in dbk._mp.build_request_fields("gemma-4-26b-qat-4bit", "review", "openai")

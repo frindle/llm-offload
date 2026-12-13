@@ -29,6 +29,7 @@ def main(argv=None):
     s.add_argument("--repeats", type=int)
     s.add_argument("--ctx", type=int, default=65536)
     s.add_argument("--host", default="studio-db")
+    s.add_argument("--effort", choices=("low", "medium", "high"))   # agg only: reasoning_effort for always-reasoning models
     s.add_argument("--dry-run", action="store_true")
     for n in ("fetch", "status"):
         sp.add_parser(n).add_argument("--run", required=True)

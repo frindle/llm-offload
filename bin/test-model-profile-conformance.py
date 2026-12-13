@@ -165,6 +165,8 @@ def expect_openai(model, role, overrides=None, think=None):
         f["max_tokens"] = m["max_tokens"]
     if m.get("stop"):
         f["stop"] = m["stop"]
+    if m.get("reasoning_effort"):
+        f["reasoning_effort"] = m["reasoning_effort"]
     th = think if think is not None else m.get("enable_thinking")
     ctk = {}
     if th is not None:

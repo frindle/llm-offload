@@ -2073,6 +2073,21 @@ class Item4IngenRam(WiringBase):
                                      "sorna": {"fresh": False, "loaded": [], "budget_gb": None}})
         self.assertEqual(m.load_wait_state(p)["written_at"], self.now)
 
+    def test_export_names_why_a_lane_is_down(self):
+        import json, tempfile, pathlib
+        p = pathlib.Path(tempfile.mkdtemp()) / "mr.json"
+        saved = m._XL["health"]
+        m._XL["health"] = {"studio-db-sorna": {"down": True, "kind": "stalled", "reason": "job j1 has made no progress"}}
+        try:
+            m.mr_loaded_export(self.now, path=p, macs=[
+                {"name": "local", "lane": "studio-db", "fresh": True, "loaded": set(), "budget_gb": 28.0},
+                {"name": "sorna", "lane": "studio-db-sorna", "fresh": False, "loaded": None, "budget_gb": None}])
+        finally:
+            m._XL["health"] = saved
+        d = json.loads(p.read_text())["macs"]
+        self.assertEqual(d["sorna"]["down"], "job j1 has made no progress")
+        self.assertNotIn("down", d["local"])
+
     def test_a_big_ingen_is_not_skipped_for_the_big_model(self):
         self.doc = {"memory": {"total_gb": 137.44}}                  # 128 GiB
         self.local_tick()
