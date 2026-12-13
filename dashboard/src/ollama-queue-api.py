@@ -3203,6 +3203,20 @@ function ciRollup(rows) {
 }
 // open/closed the operator picked per bundle (repo|sha); the 4s re-render honours it instead of the default
 const ciGroupOpen = {};
+// what a collapsed bundle still says: branch, jobs per state (failed ones named), the job running longest
+const CI_BUCKET = {running: 'running', booting: 'running', queued: 'waiting', done: 'passed', failed: 'failed', timeout: 'failed', refused: 'failed', cancelled: 'cancelled'};
+function ciGroupDetail(rows, now) {
+  const n = {}, name = r => [r.workflow, r.job].filter(Boolean).join(' / ') || 'job';
+  rows.forEach(r => { const b = CI_BUCKET[ciShown(r)]; if (b) n[b] = (n[b] || 0) + 1; });
+  const failed = rows.filter(r => CI_BUCKET[ciShown(r)] === 'failed').map(name);
+  const counts = ['running', 'waiting', 'passed', 'failed', 'cancelled'].filter(k => n[k]).map(k => k !== 'failed' ? n[k] + ' ' + k
+    : `<span class="ci-failed" style="color:var(--bad)">${n[k]} failed (${escapeHtml(failed.slice(0, 3).join(', '))}${failed.length > 3 ? ' +' + (failed.length - 3) : ''})</span>`).join(', ');
+  const branches = [...new Set(rows.map(r => r.branch).filter(Boolean).map(String))].join(', ');
+  const run = rows.filter(r => r.state === 'running' || r.state === 'booting').map(r => [r, ciRowSecs(r, now)])
+    .sort((a, b) => (b[1] || 0) - (a[1] || 0))[0];
+  return (branches ? ' - ' + escapeHtml(branches) : '') + (counts ? ' - ' + counts : '')
+    + (run ? ' - now ' + escapeHtml(name(run[0])) + ' ' + ciDur(run[1]) : '');
+}
 function ciGroupHtml(rows, now, hostedIds, key) {
   const st = ciRollup(rows);
   const dflt = st === 'running' || st === 'queued';
@@ -3214,7 +3228,7 @@ function ciGroupHtml(rows, now, hostedIds, key) {
     ? ciActiveRowHtml(r, now, hostedIds.has(r)) : ciFinishedRowHtml(r, hostedIds.has(r))).join('');
   return `<tr class="ci-group" data-rollup="${st}"><td colspan="6"><details data-ci-key="${escapeHtml(key == null ? '' : key)}" data-dflt="${dflt ? 1 : 0}"${open ? ' open' : ''}>`
     + `<summary><span class="chip ${st === 'running' ? 'running' : st === 'queued' ? 'pending' : st === 'failed' ? 'failed' : st === 'cancelled' ? 'skipped' : 'done'}">${st}</span> `
-    + `${escapeHtml(ciShortRepo(r0.repo))}${escapeHtml(sha)} - ${rows.length} job${rows.length === 1 ? '' : 's'}${since}</summary>`
+    + `${escapeHtml(ciShortRepo(r0.repo))}${escapeHtml(sha)} - ${rows.length} job${rows.length === 1 ? '' : 's'}${ciGroupDetail(rows, now)}${since}</summary>`
     + `<table class="q"><tbody>${inner}</tbody></table></details></td></tr>`;
 }
 function ciFinishedRowHtml(r, hosted) {
