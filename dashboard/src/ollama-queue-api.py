@@ -3232,7 +3232,7 @@ function ciGroupParts(rows, now) {
 }
 function ciGroupHtml(rows, now, hostedIds, key) {
   const st = ciRollup(rows);
-  const dflt = st === 'running' || st === 'queued';
+  const dflt = false;   // every CI bundle loads collapsed, running ones too (operator 2026-12-13)
   const open = key != null && Object.prototype.hasOwnProperty.call(ciGroupOpen, key) ? ciGroupOpen[key] : dflt;
   const first = rows.map(r => ciNum(r.started) ? r.started : (ciNum(r.first_seen) ? r.first_seen : null)).filter(t => t != null);
   const r0 = rows[0], p = ciGroupParts(rows, now), ek = escapeHtml(key == null ? '' : key);
