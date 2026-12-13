@@ -217,28 +217,30 @@ def closure(roots):
     return order
 
 
-fns = closure(("escapeHtml", "unsatBannerLines", "renderWaitBanner"))
-chk("page has unsatBannerLines + renderWaitBanner", all(grab(n) for n in ("unsatBannerLines", "renderWaitBanner")))
+# unsatisfiable-job warnings render in the attention strip (renderAttentionStrip); renderWaitBanner keeps only the no-state fallback
+fns = closure(("escapeHtml", "unsatBannerLines", "renderWaitBanner", "renderAttentionStrip"))
+chk("page has unsatBannerLines + renderAttentionStrip", all(grab(n) for n in ("unsatBannerLines", "renderAttentionStrip")))
 if all(fns):
-    fake = ("const els={waitBanner:{hidden:true,innerHTML:'',classList:{_s:new Set(),remove(c){this._s.delete(c)},"
-            "add(c){this._s.add(c)},toggle(c,on){on?this._s.add(c):this._s.delete(c)}}}};\n"
-            "els.laneChips={hidden:true,innerHTML:''};\n"
-            "globalThis.document={getElementById:id=>els[id]};\n")
+    fake = ("const mkcl=()=>({_s:new Set(),remove(c){this._s.delete(c)},add(c){this._s.add(c)},toggle(c,on){on?this._s.add(c):this._s.delete(c)}});\n"
+            "const els={waitBanner:{hidden:true,innerHTML:'',classList:mkcl()},sumAttn:{hidden:false,innerHTML:'',classList:mkcl()}};\n"
+            "globalThis.document={getElementById:id=>els[id]};globalThis.window={_attnStats:{}};\n"
+            "const LANE_LABELS={};let queueWait=null,bundleVerdicts={rows:{}},triageOpen={open:0};\n")
     js = (fake + "\n".join(fns) + "\n"
           "const W=" + json.dumps(W) + ";\n"
-          "const idle={source:'state',now:1000,lanes:{'studio-db':{state:'idle',pending:1,idle_since:900,reason:{sentence:'x',since:900}}},stuck:[]};\n"
+          "const stuck={source:'state',now:1000,lanes:{'studio-db':{state:'idle',pending:1,idle_since:900,reason:{sentence:'x',since:900}}},stuck:['studio-db']};\n"
           "const out={};\n"
           "out.lines=unsatBannerLines({unsat:W});\n"
           "out.none=[unsatBannerLines({}),unsatBannerLines(null),unsatBannerLines({unsat:'zzz'}),unsatBannerLines({unsat:[null,5,{}]})];\n"
-          "renderWaitBanner({source:'state',now:1000,lanes:{},stuck:[],unsat:W},[],0);\n"
-          "out.only={hidden:els.waitBanner.hidden,html:els.waitBanner.innerHTML,stuck:els.waitBanner.classList._s.has('stuck')};\n"
-          "renderWaitBanner({source:'state',now:1000,lanes:{},stuck:[]},[],0);\n"
-          "out.clean={hidden:els.waitBanner.hidden};\n"
-          "renderWaitBanner(Object.assign({},idle,{unsat:W}),[],0);\n"
-          "out.both={html:els.waitBanner.innerHTML,chips:els.laneChips.innerHTML};\n"
-          "let threw=false;try{renderWaitBanner({source:'state',now:1,lanes:{},stuck:[],unsat:{a:1}},[],0);renderWaitBanner({source:'state',lanes:null,unsat:[{label:{}}]},[],0);}catch(e){threw=true}\n"
+          "queueWait={source:'state',now:1000,lanes:{},stuck:[],unsat:W};renderAttentionStrip();\n"
+          "out.only={has:els.sumAttn.classList._s.has('has'),html:els.sumAttn.innerHTML};\n"
+          "queueWait={source:'state',now:1000,lanes:{},stuck:[]};renderAttentionStrip();\n"
+          "out.clean={has:els.sumAttn.classList._s.has('has'),html:els.sumAttn.innerHTML};\n"
+          "queueWait=Object.assign({},stuck,{unsat:W});renderAttentionStrip();\n"
+          "out.both={html:els.sumAttn.innerHTML};\n"
+          "let threw=false;try{queueWait={source:'state',now:1,lanes:{},stuck:[],unsat:{a:1}};renderAttentionStrip();queueWait={source:'state',lanes:null,unsat:[{label:{}}]};renderAttentionStrip();}catch(e){threw=true}\n"
           "out.threw=threw;\n"
-          "renderWaitBanner(null,[],0);out.nullHidden=els.waitBanner.hidden;\n"
+          "renderWaitBanner({source:'state',now:1000,lanes:{},stuck:[],unsat:W},[]);out.bannerHidden=els.waitBanner.hidden;\n"
+          "queueWait=null;renderWaitBanner(null,[]);out.nullHidden=els.waitBanner.hidden;\n"
           "console.log(JSON.stringify(out));")
     r = subprocess.run(["node", "-e", js], capture_output=True, text=True)
     chk("node ran the page functions", r.returncode == 0)
@@ -249,12 +251,15 @@ if all(fns):
             "WARNING" in ln and "auto-author-x-s1" in ln and "qwen3.8:27b-q4_K_M" in ln and WHY in ln)
         chk("the line says how long it has been unsatisfiable", "21m" in ln)
         chk("malformed/absent unsat -> no lines, no throw", o["none"] == [[], [], [], []])
-        chk("unsat-only state: banner shown with the warning (not stuck/red)",
-            o["only"]["hidden"] is False and "WARNING" in o["only"]["html"] and o["only"]["stuck"] is False)
-        chk("no unsat and no idle lane: banner stays hidden", o["clean"]["hidden"] is True)
-        # the idle lane moved from a banner sentence into the lane-summary chips (dashboard fe6018e); the warning stays in the banner
-        chk("idle-lane (chip) AND warning (banner) coexist", "studio-db" in o["both"]["chips"] and "WARNING" in o["both"]["html"])
-        chk("hostile unsat payloads never throw out of the banner", o["threw"] is False)
+        chk("unsat-only state: strip shown with the warning (a WARNING line, not a red stuck chip)",
+            o["only"]["has"] is True and "WARNING" in o["only"]["html"] and "achip bad" not in o["only"]["html"])
+        chk("no unsat and no stuck lane: strip says All clear, no warning",
+            o["clean"]["has"] is False and "All clear" in o["clean"]["html"] and "WARNING" not in o["clean"]["html"])
+        # the stuck lane is a chip in the same strip (dashboard fe6018e / needs-attention strip); the warning line sits beside it
+        chk("stuck-lane (chip) AND warning coexist in the strip", "studio-db" in o["both"]["html"] and "stuck" in o["both"]["html"]
+            and "WARNING" in o["both"]["html"])
+        chk("hostile unsat payloads never throw out of the strip", o["threw"] is False)
+        chk("the wait banner no longer carries state-sourced warnings (they live in the strip)", o["bannerHidden"] is True)
         chk("no state still hides the banner", o["nullHidden"] is True)
 chk("the banner injects model/reason through escapeHtml (no raw interpolation)",
     "escapeHtml(" in (grab("unsatBannerLines") or ""))

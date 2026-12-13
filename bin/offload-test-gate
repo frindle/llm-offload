@@ -13,18 +13,23 @@ Sandbox setup (once, by hand): ~/venv314 (python 3.14) with openpyxl plus queue-
 image's own pinned set: some fixtures import requests/fastapi; re-run `pip install -r` when it changes); lsof; ~/gate-tools/bin with
 node 26 (official linux-x64 tarball, SHASUMS256 checked) and the .NET 8 SDK (dotnet-install.sh --channel 8.0).
 
+A pass is cached in ~/.ollama-dispatch/test-gate-green.json under (bin sha, dash sha, fingerprint of the shipped untracked
+fixture/ref dirs); the same key again exits 0 without touching the sandbox. The file also keeps per-test seconds: the next
+run starts the slowest tests first, and tests the baseline lists as failing are not re-run serially after the pool.
+
 Exit: 0 pass (no newly failing test) | 1 a test newly fails | 2 no baseline (run --take-baseline) or bad usage |
 3 hidden data on the sandbox | 4 the sandbox could not be reached or the run broke.
 A test that failed in the baseline and still fails is listed but does not block. A test that now passes is moved to
 passing in the baseline (only on an overall pass). A test missing from the baseline that fails blocks like a new fail.
 
-Usage: offload-test-gate [--take-baseline] [--commit SHA] [--dash-commit SHA] [--json] [--keep]
+Usage: offload-test-gate [--take-baseline] [--commit SHA] [--dash-commit SHA] [--json] [--keep] [--wait-timeout SECS]
 Env (tests): OFFLOAD_GATE_BIN, OFFLOAD_GATE_DASH, OFFLOAD_GATE_BASELINE, OFFLOAD_GATE_CARDS, OFFLOAD_GATE_SHIM, OFFLOAD_GATE_HOST
 (default claude-sandbox), OFFLOAD_GATE_LOCK.
 The tests themselves run only on the sandbox; here we only run ssh and git archive.
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -40,6 +45,7 @@ HOST = os.environ.get("OFFLOAD_GATE_HOST") or "claude-sandbox"
 # One gate run at a time: runs share the sandbox dir (WORK) whatever baseline they compare with, so the lock does not
 # follow OFFLOAD_GATE_BASELINE (a run against a copied baseline must still wait for a real one).
 LOCK = Path(os.environ.get("OFFLOAD_GATE_LOCK") or HOME / ".ollama-dispatch/test-gate.lock")
+GREEN = Path(os.environ.get("OFFLOAD_GATE_GREEN") or HOME / ".ollama-dispatch/test-gate-green.json")
 WORK = "work/test-gate"          # relative to the sandbox HOME
 HIDDEN_CMD = "ls -d ~/work/rb/bench/*/hidden 2>/dev/null | wc -l"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
@@ -50,11 +56,13 @@ TAIL = 20
 
 # Runs on the sandbox (stdlib only, python3 >= 3.9). Prints one JSON object: {name: [rc, tail-lines]}.
 RUNNER = r'''
-import json, os, subprocess, sys, tempfile, shutil, signal
+import json, os, re, subprocess, sys, tempfile, shutil, signal, time
 from concurrent.futures import ThreadPoolExecutor
 home = os.path.expanduser("~"); base = os.path.join(home, %(work)r); py = os.path.join(home, %(py)r)
 B = os.path.join(base, "bin"); D = os.path.join(base, "dash", "tests"); out = os.path.join(base, "out")
 os.makedirs(out, exist_ok=True)
+try: CFG   # run_gate prepends "CFG = {...}": known_fail (names), times (name -> seconds of the last run)
+except NameError: CFG = {}
 # ~/bin links into the dashboard repo name the Mac's checkout, which the sandbox lacks: point them at the dash/ copy.
 for n in os.listdir(B):
     p = os.path.join(B, n)
@@ -100,15 +108,21 @@ def reg(d):
     return sorted(n for n in os.listdir(d) if n.startswith("test") and n.endswith(".py")
                   and os.path.isfile(os.path.join(d, n)) and not os.path.islink(os.path.join(d, n)))
 jobs = [("bin", n, [n]) for n in reg(B) if n.startswith("test-")]
-# test_*.py: under pytest. A file pytest collects nothing from (exit 5), or that exits while it is collected (exit 3:
-# a script that runs its checks at import), is run as a script instead, as the test-*.py files are.
+# test_*.py with a `def test_` runs under pytest; one without runs as a script, as the test-*.py files do (so no file
+# runs twice, as the old exit 3/5 fallback did).
 PYTEST = ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
-jobs += [("bin", n, PYTEST + [n]) for n in reg(B) if n.startswith("test_")]
+# a real test function, not `def test_{fn}_basic():` inside a template string (test_mini_submit.py)
+HAS_TEST = re.compile(r"(?m)^[ \t]*(?:async[ \t]+)?def test_\w*[ \t]*\(")
+jobs += [("bin", n, (PYTEST if HAS_TEST.search(open(os.path.join(B, n), errors="replace").read()) else []) + [n])
+         for n in reg(B) if n.startswith("test_")]
 jobs += [("dash/tests", n, [n]) for n in reg(D)]
 if os.path.isfile(os.path.join(B, "ollama-queue.py")):
     jobs.append(("bin", "ollama-queue.py --self-test", ["ollama-queue.py", "--self-test"]))
+def key(j): return j[1] if j[0] == "bin" else j[0] + "/" + j[1]
+jobs.sort(key=lambda j: -CFG.get("times", {}).get(key(j), 1e9))   # longest first; tests never timed go first
 def run(j):
     sub, name, argv = j
+    t0 = time.time()
     cwd = B if sub == "bin" else D
     h = tempfile.mkdtemp(prefix="gate-home-")
     os.symlink(B, os.path.join(h, "bin"))
@@ -127,14 +141,12 @@ def run(j):
             env[var] = os.path.join(base, rel)
     log = os.path.join(out, (sub + "_" + name).replace("/", "_").replace(" ", "_") + ".out")
     try:
-        for a in ([argv, argv[len(PYTEST):]] if argv[:len(PYTEST)] == PYTEST else [argv]):
-            with open(log, "wb") as f:
-                p = subprocess.Popen([py] + a, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
-                try: rc = p.wait(timeout=%(timeout)d)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, signal.SIGKILL); p.wait(); rc = 124
-            if rc not in (3, 5): break
+        with open(log, "wb") as f:
+            p = subprocess.Popen([py] + argv, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+            try: rc = p.wait(timeout=%(timeout)d)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL); p.wait(); rc = 124
         tail = open(log, "rb").read().decode("utf-8", "replace").splitlines()[-%(tail)d:]
         if rc == 124: tail.append("[gate] timed out after %(timeout)d s")
     except Exception as e:
@@ -144,18 +156,22 @@ def run(j):
                          %% (e, getattr(e, "filename", None), fr.lineno, (fr.line or "").strip()[:80])]
     finally:
         shutil.rmtree(h, ignore_errors=True)
-    return (name if sub == "bin" else sub + "/" + name), rc, tail
+    if rc == 5 and argv[:len(PYTEST)] == PYTEST:   # pytest collected nothing (its test defs sit in strings): run it as a script
+        return run((sub, name, argv[len(PYTEST):]))
+    return key(j), rc, tail, round(time.time() - t0, 1)
 with ThreadPoolExecutor(%(jobs)d) as ex:
     res = list(ex.map(run, jobs))
 # Load flakes: a test that failed beside the others gets one more run alone. Passing alone = flaky (first rc and
-# tail kept for the cause); failing alone stays a failure with the rerun's tail.
+# tail kept for the cause); failing alone stays a failure with the rerun's tail. A test the baseline already lists as
+# failing is not re-run: it would only add its full time (up to the timeout) again.
 flaky = {}
-for i, (n, rc, t) in enumerate(res):
-    if rc != 0:
-        n2, rc2, t2 = run(jobs[i])
+for i, (n, rc, t, s) in enumerate(res):
+    if rc != 0 and n not in CFG.get("known_fail", ()):
+        n2, rc2, t2, s2 = run(jobs[i])
         if rc2 == 0: flaky[n] = [rc, t]
-        res[i] = (n2, rc2, t2)
-print("GATE-RESULT " + json.dumps({n: [rc, t] for n, rc, t in res}))
+        res[i] = (n2, rc2, t2, s2)
+print("GATE-TIMES " + json.dumps({n: s for n, rc, t, s in res}))
+print("GATE-RESULT " + json.dumps({n: [rc, t] for n, rc, t, s in res}))
 print("GATE-FLAKY " + json.dumps(flaky))
 ''' % {"work": WORK, "py": PY, "timeout": TIMEOUT, "tail": TAIL, "jobs": JOBS,
        # (env var, its value relative to WORK, the path that must have arrived) for the REFS that ship_refs sends
@@ -191,6 +207,14 @@ def parse_flaky(out):
     for line in reversed((out or "").splitlines()):
         if line.startswith("GATE-FLAKY "):
             return {n: (int(v[0]), list(v[1])) for n, v in json.loads(line[len("GATE-FLAKY "):]).items()}
+    return {}
+
+
+def parse_times(out):
+    """{name: seconds} from the runner's GATE-TIMES line; {} when absent."""
+    for line in reversed((out or "").splitlines()):
+        if line.startswith("GATE-TIMES "):
+            return {n: float(v) for n, v in json.loads(line[len("GATE-TIMES "):]).items()}
     return {}
 
 
@@ -307,14 +331,45 @@ def ship_refs():
     return done
 
 
-def run_gate(commit, keep, dash_commit="HEAD"):
-    """-> (state, results, flaky); state 'ok' | 'hidden'. Raises GateError."""
+def fingerprint():
+    """Hash of the untracked dirs that ship besides the git trees (fixtures, refs): path, size, mtime of every file."""
+    h = hashlib.sha256()
+    roots = [BIN / n for n in sorted(os.listdir(BIN)) if n.startswith(FIXTURE_PREFIXES) and (BIN / n).is_dir()
+             and not (BIN / n).is_symlink()] + [src / m for src, m, _ in REFS if (src / m).exists()]
+    for r in roots:
+        # os.walk yields nothing for a plain file, and most REFS members are files
+        for d, dirs, files in (os.walk(r) if r.is_dir() else [(str(r.parent), [], [r.name])]):
+            dirs.sort()
+            for f in sorted(files):
+                p = os.path.join(d, f)
+                st = os.lstat(p)
+                h.update(("%s %d %d\n" % (p, st.st_size, st.st_mtime_ns)).encode(errors="replace"))
+    return h.hexdigest()[:16]
+
+
+def load_green():
+    try:
+        d = json.loads(GREEN.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_green(key, times):
+    GREEN.parent.mkdir(parents=True, exist_ok=True)
+    tmp = GREEN.with_name(GREEN.name + ".tmp")
+    tmp.write_text(json.dumps({"key": key, "times": times}, sort_keys=True) + "\n")
+    os.replace(tmp, GREEN)
+
+
+def run_gate(commit, keep, dash_commit="HEAD", cfg=None):
+    """-> (state, results, flaky, times); state 'ok' | 'hidden'. Raises GateError."""
     rc, out, err = ssh(HIDDEN_CMD, timeout=60)
     n = hidden_count(out) if rc == 0 else None
     if n is None:
         raise GateError("hidden check failed (ssh %d): %s" % (rc, (err or out).strip()[-200:]))
     if n != 0:
-        return "hidden", None, {}
+        return "hidden", None, {}, {}
     sha = git(BIN, "rev-parse", commit).stdout.decode().strip()
     try:
         ssh("rm -rf %s" % WORK, timeout=120)
@@ -322,10 +377,10 @@ def run_gate(commit, keep, dash_commit="HEAD"):
         ship_fixtures()
         ship_refs()
         ship(DASH, dash_commit, "dash")
-        rc, out, err = ssh("python3 - ", data=RUNNER.encode(), timeout=3600)
+        rc, out, err = ssh("python3 - ", data=("CFG = %r\n" % (cfg or {}) + RUNNER).encode(), timeout=3600)
         if rc:
             raise GateError("the test run failed (ssh %d): %s" % (rc, (err or out).strip()[-300:]))
-        return "ok", parse_results(out), parse_flaky(out)
+        return "ok", parse_results(out), parse_flaky(out), parse_times(out)
     finally:
         if not keep:
             ssh("rm -rf %s" % WORK, timeout=120)
@@ -338,6 +393,7 @@ def main(argv=None):
     ap.add_argument("--dash-commit", default="HEAD", help="dashboard repo commit to test with it (default HEAD)")
     ap.add_argument("--json", action="store_true", help="machine-readable summary on stdout")
     ap.add_argument("--keep", action="store_true", help="keep the sandbox dir")
+    ap.add_argument("--wait-timeout", type=int, default=1200, help="give up (exit 4) after this many seconds waiting for another run")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -346,19 +402,41 @@ def main(argv=None):
     BASELINE.parent.mkdir(parents=True, exist_ok=True)
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     lock = open(str(LOCK), "a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("test gate: another run is in progress; waiting for it", file=sys.stderr)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    deadline, told = time.time() + a.wait_timeout, False
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if not told:   # the holder wrote "pid commit start" into the lock file
+                print("test gate: another run is in progress (%s); waiting up to %ds" % (
+                    Path(LOCK).read_text().strip() or "holder unknown", a.wait_timeout), file=sys.stderr)
+                told = True
+            if time.time() >= deadline:
+                print("test gate error: still locked after %ds" % a.wait_timeout, file=sys.stderr)
+                return 4
+            time.sleep(1)
+    lock.truncate(0)
+    lock.write("pid %d, %s %s, started %s\n" % (os.getpid(), a.commit, a.dash_commit, time.strftime("%H:%M:%S")))
+    lock.flush()
     base = None if a.take_baseline else load_baseline(BASELINE)
     if not a.take_baseline and base is None:
         print("no baseline at %s; run offload-test-gate --take-baseline" % BASELINE, file=sys.stderr)
         return 2
     t0 = time.time()
     try:
-        state, res, flaky = run_gate(a.commit, a.keep, a.dash_commit)
-        sha = git(BIN, "rev-parse", a.commit).stdout.decode().strip()[:12]
+        full = git(BIN, "rev-parse", a.commit).stdout.decode().strip()
+        gkey = "%s %s %s" % (full, git(DASH, "rev-parse", a.dash_commit).stdout.decode().strip(), fingerprint())
+        green = load_green()
+        sha = full[:12]
+        if gkey == green.get("key") and not (a.take_baseline or a.keep):
+            print("test gate ok (%s): already green for this commit, dashboard commit and fixtures; sandbox not used" % sha)
+            if a.json:
+                print(json.dumps({"state": "pass", "exit": 0, "commit": sha, "cached": True, "seconds": 0}))
+            return 0
+        known = [n for n, v in (base or {}).items() if v == "fail"]
+        state, res, flaky, times = run_gate(a.commit, a.keep, a.dash_commit,
+                                            {"known_fail": known, "times": green.get("times", {})})
     except GateError as e:
         print("test gate error: %s" % e, file=sys.stderr)
         return 4
@@ -372,6 +450,8 @@ def main(argv=None):
             print(json.dumps({"state": "hidden", "exit": 3}))
         return 3
     rcs = {n: v[0] for n, v in res.items()}
+    if a.take_baseline:
+        save_green(None, times)
     tails = {n: v[1] for n, v in res.items()}
     npass = sum(1 for v in rcs.values() if v == 0)
     if a.take_baseline:
@@ -394,6 +474,9 @@ def main(argv=None):
     print("test gate %s (%s): %d tests, %d passing, %d failing (%d new, %d known), %d fixed, %ds" % (
         "FAILED" if code else "ok", sha, len(rcs), c["passing"], c["failing"], len(c["new_fail"]),
         len(c["still_fail"]), len(c["fixed"]), secs))
+    save_green(gkey if code == 0 else None, times)
+    if times:
+        print("slowest: " + ", ".join("%s %ss" % kv for kv in sorted(times.items(), key=lambda kv: -kv[1])[:10]))
     for n in sorted(flaky):
         print("FLAKY (failed in parallel, passed alone): %s (first rc %d)" % (n, flaky[n][0]))
         for line in flaky[n][1][-TAIL:]:

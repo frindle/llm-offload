@@ -49,6 +49,14 @@ class Pure(unittest.TestCase):
         d = mr.plan(BIG, MACS(local=[BIG], sorna=[BIG]), 100)
         self.assertEqual((d["action"], d["mac"], d["tier"]), ("go", "local", "resident"))
 
+    def test_ingen_unfinished_requests_rank_only_never_wait(self):
+        ms = MACS(local=[BIG], sorna=[BIG])
+        ms[0]["unfinished"] = 2
+        d = mr.plan(BIG, ms, 100)
+        self.assertEqual((d["action"], d["mac"]), ("go", "sorna"))          # a free loaded Mac beats a loaded Ingen with requests in flight
+        d = mr.plan(BIG, [ms[0]] + MACS()[1:], 100)
+        self.assertEqual((d["action"], d["mac"], d["tier"]), ("go", "local", "resident"))   # ...but Ingen still beats loading elsewhere
+
     def test_resident_on_studio_when_not_on_ingen(self):
         d = mr.plan(BIG, MACS(nublar=[BIG]), 100)
         self.assertEqual((d["action"], d["mac"], d["tier"]), ("go", "nublar", "resident"))
@@ -698,18 +706,27 @@ class Fix1Pure(unittest.TestCase):
         mr.note_refusal(book, "nublar", SMALL, 100, CAP)
         self.assertEqual(mr.plan(SMALL, macs, 110, refusals=book)["mac"], "sorna")   # the idle one refused
 
-    def test_ingen_with_room_beats_a_studio_that_has_it_loaded(self):
-        d = mr.plan(SMALL, MACS(sorna=[SMALL]), 100)
-        self.assertEqual((d["action"], d["mac"]), ("try", "local"))
-        book = {}
-        mr.note_refusal(book, "local", SMALL, 100, CAP)                 # Ingen's 429 falls through to the resident Studio
-        d = mr.plan(SMALL, MACS(sorna=[SMALL]), 110, refusals=book)
+    def test_order_is_loaded_then_ingen_then_a_studio_and_never_waits(self):
+        d = mr.plan(SMALL, MACS(sorna=[SMALL]), 100)                     # loaded anywhere beats loading it on Ingen
         self.assertEqual((d["action"], d["mac"], d["tier"]), ("go", "sorna", "resident"))
-        d = mr.plan(SMALL, [busy_mac("local"), mac("sorna", [SMALL])], 100)   # own work on Ingen: the Studio keeps it
-        self.assertEqual((d["action"], d["mac"]), ("go", "sorna"))
+        d = mr.plan(SMALL, MACS(sorna=["other"], nublar=["other"]), 100)  # nothing loaded: Ingen loads it first
+        self.assertEqual((d["action"], d["mac"]), ("try", "local"))
+        d = mr.plan(SMALL, [busy_mac("local"), mac("sorna", ["other"]), mac("nublar", ["other"])], 100)
+        self.assertEqual((d["action"], d["mac"]), ("try", "sorna"))     # Ingen busy: a Studio loads it now, no wait
+        book = {}
+        mr.note_refusal(book, "local", SMALL, 100, CAP)
+        d = mr.plan(SMALL, [mac("local"), mac("sorna", ["other"])], 110, refusals=book)
+        self.assertEqual((d["action"], d["mac"]), ("try", "sorna"))     # Ingen's 429: the next Mac at once
+        d = mr.plan(SMALL, [busy_mac("local"), busy_mac("sorna", loaded=[SMALL]), mac("nublar", ["other"])], 100)
+        self.assertEqual((d["action"], d["mac"]), ("try", "nublar"))    # loaded but busy loses to an idle Mac
+        d = mr.plan(SMALL, [mac("local", budget=10), mac("sorna", ["other"])], 100)
+        self.assertEqual((d["action"], d["mac"]), ("try", "sorna"))     # Ingen can never hold it
 
-    def test_reserve_pick_prefers_ingen_when_it_can_hold(self):
-        self.assertEqual(mr.reserve_pick(SMALL, MACS(sorna=[SMALL]), 100), "local")
+    def test_reserve_pick_order_is_loaded_then_ingen(self):
+        self.assertEqual(mr.reserve_pick(SMALL, MACS(sorna=[SMALL]), 100), "sorna")
+        self.assertEqual(mr.reserve_pick(SMALL, MACS(), 100), "local")
+        self.assertEqual(mr.reserve_pick(SMALL, MACS(local=[SMALL], sorna=[SMALL]), 100), "local")
+        self.assertEqual(mr.reserve_pick(SMALL, MACS(), 100, taken={"local"}), "sorna")    # Ingen taken: no wait
         self.assertEqual(mr.reserve_pick(BIG, MACS(sorna=[BIG]), 100), "sorna")
 
     # item 4: budgets, learned needs, fail
@@ -883,6 +900,43 @@ class Fix1Wiring(Wiring):
         self.assertIsNone(m._mr_busy("alpha", "studio-db-alpha", m._XL["obs"]["alpha"], {"jobs": []}, self.now))
         m._XL["paid_at"]["alpha"] = self.now - 5
         self.assertIn("paid work", m._mr_busy("alpha", "studio-db-alpha", m._XL["obs"]["alpha"], {"jobs": []}, self.now))
+
+    def test_paid_requests_never_make_ingen_busy_but_do_make_a_peer_busy(self):
+        o = dict(m._XL["obs"]["local"], status={"unfinished": 2})      # fleet (paid) requests in flight
+        self.assertIsNone(m._mr_busy("local", "studio-db", o, {"jobs": []}, self.now))
+        self.assertIn("2 unfinished", m._mr_busy("alpha", "studio-db-alpha", o, {"jobs": []}, self.now))
+        run = {"jobs": [{"id": "x", "status": "running", "lane": "studio-db"}]}
+        self.assertIn("own job", m._mr_busy("local", "studio-db", o, run, self.now))      # our own job still counts
+
+    def test_a_stalled_or_unreachable_lane_is_not_fresh_a_no_model_lane_still_is(self):
+        def fresh():
+            return {x["name"]: x["fresh"] for x in m._mr_macs({}, self.now)}
+        for kind, want in (("stalled", False), ("unreachable", False), ("no-model", True)):
+            m._XL["health"] = {"studio-db-alpha": {"down": True, "kind": kind, "reason": "x"}}
+            self.assertEqual(fresh()["alpha"], want, kind)
+        m._XL["health"] = {"studio-db": {"down": True, "kind": "stalled", "reason": "x"}}
+        self.assertEqual((fresh()["local"], fresh()["alpha"]), (False, True))
+
+    def test_busy_resident_macs_come_back_as_alternatives_in_order(self):
+        macs = [busy_mac("local", loaded=[SMALL]), busy_mac("sorna", loaded=[SMALL]), busy_mac("nublar", loaded=[SMALL])]
+        d = mr.plan(SMALL, macs, 100)
+        self.assertEqual((d["action"], d["mac"], d["alts"]), ("go", "local", ["sorna", "nublar"]))
+
+    def test_alternatives_are_router_approved_only_while_the_primary_is(self):
+        job = {"id": "j9"}
+        m._MR["go"]["j9"] = "local"
+        m._MR["go_alts"]["j9"] = ("sorna",)
+        self.assertEqual([m._mr_approved(job, x) for x in ("local", "sorna", "nublar")], [True, True, False])
+        m._MR["go"].pop("j9")
+        self.assertFalse(m._mr_approved(job, "sorna"))
+
+    def test_a_resident_mac_in_cooldown_is_not_picked_again(self):
+        book = {}
+        mr.note_cooldown(book, "local", BIG, 100, "left after its requests failed there")
+        d = mr.plan(BIG, MACS(local=[BIG], sorna=[BIG]), 101, refusals=book)
+        self.assertEqual((d["action"], d["mac"]), ("go", "sorna"))
+        d = mr.plan(BIG, [mac("local", [BIG], budget=100)], 101, refusals=book)
+        self.assertEqual(d["action"], "wait")
 
     # item 4 with real facts
     def test_budget_comes_from_the_probe_ram_and_a_big_model_is_tried_on_a_big_studio(self):
@@ -2193,6 +2247,7 @@ class Item6FlagOffMatchesPreRouter(Env):
 
 
 
+@mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "1"})      # off by default now: these pin the switch-on rules
 class BenchOffIngen(WiringBase):
     """12-10: bench rows (label bakeoff-*) never route to Ingen, so its Darkbloom "you first" mode is not held off the
     network by a bench stream; real work still goes to Ingen first."""
@@ -2239,6 +2294,15 @@ class BenchOffIngen(WiringBase):
     def test_bo_prefix_is_a_bench_row_too(self):
         self.assertTrue(m._mr_bench_off_local({"label": "bo-fire-1"}))
         self.assertFalse(m._mr_bench_off_local({"label": "robo-1"}))
+
+    def test_size_wait_fail_splits_only_for_the_prompt_cap_case(self):
+        job = {"id": "a1", "label": "prr-a1", "model": BIG, "est_prompt_tokens": 99999,
+               "avoid_lanes": [x["lane"] for x in m._mr_macs({}, self.now, {})]}
+        mr = m._mr_mod()
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 10, "alpha": 10, "beta": 10}'}):
+            self.assertFalse(m._mr_size_wait_ended(job, {}, BIG, self.now, mr))     # the model fits no Mac: no_mac_fits, not a split
+        with mock.patch.dict(os.environ, {"MAC_ROUTER_BUDGET_GB": '{"local": 90, "alpha": 90, "beta": 90}'}):
+            self.assertTrue(m._mr_size_wait_ended(job, {}, BIG, self.now, mr))      # fits, only the prompt cap is too small
 
     def test_model_that_fits_only_ingen_fails_a_bench_row_with_a_clear_reason(self):
         m._XL["obs"]["local"]["loaded"] = [BIG]
@@ -2432,6 +2496,7 @@ class BenchCmdRunBase(WiringBase):
                   "created_at": "2026-01-01T00:00:00+00:00", "attempts": 0}
 
 
+@mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "1"})      # off by default now: these pin the switch-on rules
 class BenchCmdRun(BenchCmdRunBase):
     def test_cmd_run_unpins_a_bench_row_pinned_to_ingens_url(self):
         job = self.bench_row(host_pref=LOCAL_URL + "/v1")
@@ -2526,8 +2591,12 @@ class BenchCmdRun(BenchCmdRunBase):
             self.assertFalse(m._bench_peers_all_too_small(job, {}))             # unknown cap: wait
         with mock.patch.dict(os.environ, {"EXTRA_DARKBLOOM_LANES": ""}):
             self.assertFalse(m._bench_peers_all_too_small(job, {}))             # no peers: wait
+        with mock.patch.object(m, "size_lane_cap", fake), mock.patch.dict(os.environ, {"EXTRA_DARKBLOOM_LANES": "alpha,beta"}), \
+                mock.patch.object(m._ql(), "is_private_row", lambda j: True):
+            self.assertTrue(m._bench_peers_all_too_small(job, {}))              # a private row: peers without private_ok never take it
 
 
+@mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "1"})      # off by default now: these pin the switch-on rules
 class BenchPromote(BenchCmdRunBase):
     def promote(self, jid):
         kills = []
@@ -2554,6 +2623,7 @@ class BenchPromote(BenchCmdRunBase):
         self.assertEqual(kills, [424242])
 
 
+@mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "1"})      # off by default now: these pin the switch-on rules
 class BenchRound3(WiringBase):
     def setUp(self):
         super().setUp()
@@ -2579,6 +2649,7 @@ class BenchRound3(WiringBase):
             self.assertEqual(g.call_count, 2)
 
 
+@mock.patch.dict(os.environ, {"QUEUE_BENCH_OFF_INGEN": "1"})      # off by default now: these pin the switch-on rules
 class BenchOffIngenReserve(WiringBase):
     """The reservation tick with bench rows (label bakeoff-*): Ingen is never picked for bench-only demand, and a
     reservation of Ingen ends when only bench rows are left."""

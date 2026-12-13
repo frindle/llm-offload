@@ -45,6 +45,8 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import fnmatch
+import hashlib
 import json
 import re
 import subprocess
@@ -196,6 +198,7 @@ class Model:
             _t0 = time.time()
             _p0 = _dbk.STATS.get("prompt_tokens", 0)
             _c0 = _dbk.STATS.get("completion_tokens", 0)
+            _w0 = _dbk.STATS.get("slot_wait_s", 0.0)
             # CONTRACT (2026-10-05, regate 05cdd18d74e0/2fe073f6041c/954d2aeba164/
             # 50e6b9e487b0): an unparseable/schema-violating answer is a PARSE
             # FAILURE for the stage to handle (chat_json -> None), exactly as on the
@@ -217,7 +220,10 @@ class Model:
                 if not str(_e).startswith("darkbloom: schema rungs exhausted"):
                     raise
                 self.calls += 1
-                self.total_s += time.time() - _t0
+                # Slot waits are not generation time, and the exhausted calls did generate tokens.
+                self.total_s += time.time() - _t0 - (_dbk.STATS.get("slot_wait_s", 0.0) - _w0)
+                self._note_usage(_dbk.STATS.get("prompt_tokens", 0) - _p0,
+                                 _dbk.STATS.get("completion_tokens", 0) - _c0, num_predict, "exhausted")
                 self.schema_exhausted = getattr(self, "schema_exhausted", 0) + 1
                 log(f"  [model] unusable structured output (counted as a parse failure): "
                     f"{str(_e)[:160]}")
@@ -225,7 +231,7 @@ class Model:
             self._note_usage(_dbk.STATS.get("prompt_tokens", 0) - _p0,
                              _dbk.STATS.get("completion_tokens", 0) - _c0, num_predict, _fin)
             self.calls += 1
-            self.total_s += time.time() - _t0
+            self.total_s += time.time() - _t0 - (_dbk.STATS.get("slot_wait_s", 0.0) - _w0)
             if _fin == "length":
                 self.truncated += 1
                 log(f"  [model] hit the {num_predict}-token cap -- output truncated")
@@ -911,6 +917,30 @@ def ref_budget_for(num_ctx: int) -> int:
 
 REF_BUDGET = 0      # set by main(); 0 = hunk-only (the pre-patch behaviour)
 
+# Set by main() from the task file: a wall-clock limit for the whole run (a long review otherwise holds the lane
+# for hours), a cap on verify calls, and the batch checkpoint a requeued run resumes from.
+DEADLINE_AT: float | None = None
+VERIFY_CAP = 12
+CHECKPOINT: Path | None = None
+DEFAULT_DEADLINE_S = 5400
+
+
+def past_deadline() -> bool:
+    return DEADLINE_AT is not None and time.time() > DEADLINE_AT
+
+
+def batch_refs(group: list) -> str:
+    """Referenced definitions for the reviewer, sharing REF_BUDGET across the batch's hunks."""
+    out, left = "", REF_BUDGET
+    for h in group:
+        b, n = REF_SOURCES.get(h.path, ("", ""))
+        if left <= 0 or not (b or n):
+            continue
+        d = referenced_definitions(h.text(), b, n, budget=left)
+        out += d
+        left -= len(d)
+    return out
+
 
 def effective_ref_budget(num_ctx: int, spec_budget=None) -> int:
     """The tier's requested budget, never more than the ACTUAL context allows."""
@@ -1426,12 +1456,11 @@ most diffs are fine. Do not invent something to say."""
 # PR-review bench. Measured there on real bug-introducing commits: a call returns about one candidate however
 # large the batch (the bug was raised in 50% of one-file diffs, 20% of four-file-plus ones), most bugs sit in
 # ADDED lines, and the verifier rejected right-place findings more often than wrong ones.
-#   locate   a batch finding gets the path of the hunk holding its quote (it got the batch's first file), and
-#            dedupe keys on the quoted line (it kept one review finding per batch = per diff at a large context)
+# (locate, the path of the hunk holding the quote plus dedupe on the quoted line, won and is now always on.)
 #   perfile  one review call per file instead of one per context-sized batch
 #   recall   REVIEW_SYS_RECALL: list every candidate with a failure scenario, read the added lines as running code
 #   newcode  VERIFY_NEWCODE: how to probe a finding about added code that has no old form to compare with
-REVIEW_VARIANTS = ("locate", "perfile", "recall", "newcode")
+REVIEW_VARIANTS = ("perfile", "recall", "newcode")
 VARIANT: frozenset = frozenset()   # set by main() from the task file
 
 
@@ -1603,6 +1632,32 @@ rather than offering the most plausible-looking line as a guess."""
 
 # ------------------------------------------------------------------ stages
 
+def split_hunk(h: Hunk, max_chars: int) -> list[Hunk]:
+    """A hunk longer than the batch budget cut by lines, so one oversize hunk is never sent whole
+    (a prompt over num_ctx is silently truncated by the server and the model reviews a fragment)."""
+    if len(h.text()) <= max_chars:
+        return [h]
+    m = re.search(r"@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)", h.header)
+    old, new = (int(m.group(1)), int(m.group(2))) if m else (1, 1)
+    parts, cur, size, hdr = [], [], 0, h.header
+    for l in h.lines:
+        if cur and size + len(l) + 1 > max_chars:
+            parts.append(Hunk(h.path, hdr, cur))
+            cur, size = [], 0
+            hdr = f"@@ -{old} +{new} @@"      # re-based so anchors (path:line) stay right
+        cur.append(l)
+        size += len(l) + 1
+        old += not l.startswith("+")
+        new += not l.startswith("-")
+    return parts + [Hunk(h.path, hdr, cur)]
+
+
+def count_overbudget(groups: list[list[Hunk]], max_chars: int) -> int:
+    """Hunks still over budget after split_hunk (one line longer than the budget): the server would
+    truncate them, so count each as unreviewed and the verdict reads UNPROVEN."""
+    return sum(1 for g in groups for h in g if len(h.text()) > max_chars)
+
+
 def group_hunks(hunks: list[Hunk], max_chars: int) -> list[list[Hunk]]:
     """Batch hunks so related changes are reviewed together.
 
@@ -1627,7 +1682,8 @@ def group_hunks(hunks: list[Hunk], max_chars: int) -> list[list[Hunk]]:
     """
     by_path: dict[str, list[Hunk]] = {}
     for h in hunks:
-        by_path.setdefault(h.path, []).append(h)
+        for part in split_hunk(h, max_chars):
+            by_path.setdefault(h.path, []).append(part)
 
     groups: list[list[Hunk]] = []
     cur: list[Hunk] = []
@@ -1672,11 +1728,26 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
         for h in hunks:
             _by.setdefault(h.path, []).append(h)
         groups = [g for hs in _by.values() for g in group_hunks(hs, batch_chars)]
+    stats["review_parse_fail"] += count_overbudget(groups, batch_chars)
     _sys = REVIEW_SYS_RECALL if "recall" in VARIANT else REVIEW_SYS
     if len(groups) < len(hunks):
         log(f"  reviewing {len(hunks)} hunk(s) in {len(groups)} batch(es) so "
             f"related changes are seen together")
+    done = {}
+    if CHECKPOINT and CHECKPOINT.is_file():
+        for ln in CHECKPOINT.read_text().splitlines():
+            try:
+                _c = json.loads(ln)
+                done[_c["h"]] = _c["out"]
+            except (ValueError, KeyError):
+                pass
     for i, group in enumerate(groups, 1):
+        if past_deadline():
+            # Counted as unreviewed, so the verdict reads UNPROVEN and never PASS.
+            stats["review_parse_fail"] += len(groups) - i + 1
+            stats["deadline_skipped"] = len(groups) - i + 1
+            log(f"  deadline passed -- skipping {len(groups) - i + 1} remaining batch(es)")
+            break
         removed = [r for h in group for r in h.removed]
         body = "\n\n".join(f"FILE: {h.path}\nHUNK: {h.header}\n"
                             f"```diff\n{h.text()}\n```" for h in group)
@@ -1688,12 +1759,27 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                              "what it was protecting against and whether anything "
                              "still protects against it:\n"
                              + "\n".join(f"  - {r.strip()}" for r in removed if r.strip()))
+        _defs = batch_refs(group)
         user = (f"STATED INTENT OF THIS CHANGE: {intent}\n\n"
                 f"CONTEXT: {context}\n\n"
                 f"CHANGE {i} of {len(groups)}:\n\n{body}\n{removal_block}\n\n"
-                f"Report only defects this change introduces.")
+                + (f"DEFINITIONS REFERENCED BY THIS CHANGE (read from the repo, outside the hunks; use "
+                   f"them instead of guessing what a called helper does):\n```\n{_defs}```\n\n"
+                   if _defs else "")
+                + f"Report only defects this change introduces.")
+        _ck = hashlib.sha1((_sys + user).encode()).hexdigest()
         try:
-            out = model.chat_json(_sys, user, REVIEW_SCHEMA)
+            if _ck in done:
+                out = done[_ck]
+                log(f"  change {i}: resumed from checkpoint")
+            else:
+                _t0 = getattr(model, "truncated", 0)  # test fakes and older clients carry no counter
+                out = model.chat_json(_sys, user, REVIEW_SCHEMA)
+                # A truncated answer is not checkpointed: on resume the truncation
+                # flag would be lost and the run could read PASS.
+                if out is not None and CHECKPOINT and getattr(model, "truncated", 0) == _t0:
+                    with CHECKPOINT.open("a") as _fh:
+                        _fh.write(json.dumps({"h": _ck, "out": out}) + "\n")
         except _dbk.TruncatedOutput as _te:
             # The answer was cut off by max_tokens even at the raised budget: an
             # unusable answer for this batch, so the per-hunk retry below may run.
@@ -1769,9 +1855,7 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                 # failure scenario is a fragment did not have one.
                 stats["no_failure_scenario"] += 1
                 continue
-            _h = group[0]
-            if "locate" in VARIANT:
-                _h = next((h for h in group if quote_is_real(q, diff_corpus(h.text()))), _h)
+            _h = next((h for h in group if quote_is_real(q, diff_corpus(h.text()))), group[0])
             findings.append({"hunk": i, "path": _h.path, "quote": q,
                              "severity": f.get("severity", "medium"),
                              "claim": claim, "failure_scenario": fs,
@@ -1782,7 +1866,7 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
 
 
 def stage_removals(model: Model, hunks: list[Hunk], intent: str, context: str,
-                   corpus: str, stats: dict) -> list[dict]:
+                   corpus: str, stats: dict, batch_chars: int = 9000) -> list[dict]:
     """A second, dedicated pass over deleted lines only.
 
     Two of the five seeded bugs in the bench are pure removals (`umask 077`
@@ -1839,7 +1923,16 @@ def stage_removals(model: Model, hunks: list[Hunk], intent: str, context: str,
             "rewritten) -- skipped")
         return []
     findings: list[dict] = []
+    # An oversize hunk goes in as the parts holding the deleted lines, never whole.
+    todo = [(p, [d for d in deleted if d in {r.strip() for r in p.removed}])
+            for h, deleted in todo for p in split_hunk(h, batch_chars)]
     for h, deleted in todo:
+        if not deleted:
+            continue
+        if past_deadline():
+            stats["review_parse_fail"] += 1
+            stats["deadline_skipped"] = stats.get("deadline_skipped", 0) + 1
+            continue
         user = (f"STATED INTENT: {intent}\n\nCONTEXT: {context}\n\n"
                 f"FILE: {h.path}\n\nDELETED LINES:\n"
                 + "\n".join(f"  - {d}" for d in deleted)
@@ -1898,17 +1991,15 @@ def dedupe(findings: list[dict], stats: dict | None = None) -> list[dict]:
     because a silent filter is how four earlier bugs hid.
     
     Extended to merge near-duplicates when:
-    - same path 
-    - same hunk_text
+    - same path
+    - same quoted line
     - neither is from harness (harness findings must never be merged)
     """
     # Group findings by path and hunk_text for potential merging
     groups = {}
     for f in findings:
-        key = (f["path"], f.get("hunk_text", ""))
-        if "locate" in VARIANT:
-            # A batch is the whole diff at a large context, so "same batch" no longer means "same defect".
-            key = (f["path"], _quote_line(f))
+        # Not the batch text: a batch can hold the whole diff, and "same batch" is not "same defect".
+        key = (f["path"], _quote_line(f))
         if key not in groups:
             groups[key] = []
         groups[key].append(f)
@@ -1947,9 +2038,17 @@ def dedupe(findings: list[dict], stats: dict | None = None) -> list[dict]:
 
 def stage_verify(model: Model, findings: list[dict], intent: str,
                  stats: dict) -> list[dict]:
+    # Only the top VERIFY_CAP findings by severity get a call; past the cap or the deadline the rest stay
+    # UNSURE and unverified.
+    _asked = {id(f) for f in sorted((f for f in findings if not f.get("skip_verify")),
+                                    key=lambda x: SEV.get(x.get("severity"), 1))[:VERIFY_CAP]}
     for f in findings:
         if f.get("skip_verify"):
             continue        # harness-generated; there is nothing for a model to check
+        if id(f) not in _asked or past_deadline():
+            f["verdict"], f["verdict_reason"] = "UNSURE", "not verified: verify cap or deadline reached"
+            stats["verify_skipped"] = stats.get("verify_skipped", 0) + 1
+            continue
         _b, _n = REF_SOURCES.get(f.get("path") or "", ("", ""))
         _defs = (referenced_definitions(f.get("hunk_text", ""), _b, _n, budget=REF_BUDGET)
                  if (_b or _n) and REF_BUDGET > 0 else "")
@@ -2095,9 +2194,13 @@ def stage_verify(model: Model, findings: list[dict], intent: str,
             f["downgraded_from"] = "REAL_DEFECT"
             stats["unsound_real_demoted"] = stats.get("unsound_real_demoted", 0) + 1
             v = "UNSURE"
-        elif v == "NOT_A_DEFECT" and f.get("severity") == "high" and not probed:
+        elif v == "NOT_A_DEFECT" and computed is not False:
+            # (a harness-computed "equivalent" stays a real rejection, below)
+            # The bench showed the verifier rejects right-place findings more often than wrong ones, so a
+            # rejection never deletes a finding: it is kept, unsettled, and marked in the report.
             f["verdict"] = "UNSURE"
             f["downgraded_from"] = "NOT_A_DEFECT"
+            stats["rejected_kept"] = stats.get("rejected_kept", 0) + 1
             v = "UNSURE"
         else:
             f["verdict"] = v
@@ -2237,13 +2340,21 @@ def _verdict(real: list, unsure: list, truncated: bool = False,
                 + (f"; {len(unsure)} finding(s) also left unsettled" if unsure else ""))
     if unreviewed:
         return ("UNPROVEN",
-                f"{unreviewed} review call(s) returned unusable output, so part of the "
+                f"{unreviewed} review call(s) returned unusable output or were skipped past the deadline, "
+                f"so part of the "
                 f"change was never reviewed -- inconclusive, not a pass"
                 + (f"; {len(unsure)} finding(s) also left unsettled" if unsure else ""))
     if unsure:
         return ("PASS WITH CAVEATS",
                 f"{len(unsure)} finding(s) the harness could not settle either way")
     return ("PASS", "nothing survived verification")
+
+
+def review_verdict(findings: list, stats: dict, model) -> tuple[str, str]:
+    return _verdict([f for f in findings if f.get("verdict") == "REAL_DEFECT"],
+                    [f for f in findings if f.get("verdict") == "UNSURE"],
+                    truncated=bool(getattr(model, "truncated", 0)),
+                    unreviewed=int(stats.get("review_parse_fail") or 0))
 
 
 def build_report(mode: str, findings: list[dict], causes: list[dict],
@@ -2253,8 +2364,7 @@ def build_report(mode: str, findings: list[dict], causes: list[dict],
         real = [f for f in findings if f.get("verdict") == "REAL_DEFECT"]
         unsure = [f for f in findings if f.get("verdict") == "UNSURE"]
         dropped = [f for f in findings if f.get("verdict") == "NOT_A_DEFECT"]
-        v, why = _verdict(real, unsure, truncated=bool(getattr(model, "truncated", 0)),
-                          unreviewed=int(stats.get("review_parse_fail") or 0))
+        v, why = review_verdict(findings, stats, model)
         out += [f"## VERDICT: {v}", f"_{why}._", ""]
         if real or unsure:
             out += ["| # | severity | where | what |", "|---|---|---|---|"]
@@ -2283,6 +2393,8 @@ def build_report(mode: str, findings: list[dict], causes: list[dict],
                         f"`{_anchor(f)}`", "",
                         f"```\n{f['quote']}\n```",
                         f"**How it fails:** {f['failure_scenario']}"]
+                if f.get("downgraded_from") == "NOT_A_DEFECT":
+                    out += [f"**Verifier rejected this** (kept unsettled): {f.get('verdict_reason', '')[:220]}"]
                 if f.get("concrete_trigger"):
                     out += [f"**Verified trigger:** {f['concrete_trigger']}"]
                 out += [""]
@@ -2366,6 +2478,7 @@ def main() -> int:
     # The queue's --runner contract passes exactly --model/--host/--num-ctx/
     # --cwd/--task-file, so everything else has to arrive inside the task file.
     _schema_start = _effort = None
+    _ignore: list = []
     if args.task_file:
         try:
             spec = json.loads(Path(args.task_file).read_text())
@@ -2389,11 +2502,20 @@ def main() -> int:
         VARIANT = review_variant(spec.get("review_variant"))
         if spec.get("review_variant"):
             log(f"review_variant {spec['review_variant']!r} -> {sorted(VARIANT)}")
+        global DEADLINE_AT, VERIFY_CAP
+        try:
+            DEADLINE_AT = time.time() + float(spec.get("deadline_s") or DEFAULT_DEADLINE_S)
+            VERIFY_CAP = int(spec.get("verify_cap") or VERIFY_CAP)
+        except (TypeError, ValueError):
+            DEADLINE_AT = time.time() + DEFAULT_DEADLINE_S
         _repo, _base = spec.get("repo"), spec.get("base")
+        _ignore = [g for g in (spec.get("ignore") if isinstance(spec.get("ignore"), list) else []) if isinstance(g, str)]   # per-repo .local-review.json
         _spec_budget = spec.get("ref_budget")
     outdir = Path(args.out or args.cwd or ".").expanduser().resolve()
     outdir.mkdir(parents=True, exist_ok=True)
 
+    global CHECKPOINT
+    CHECKPOINT = outdir / "review-checkpoint.jsonl" if args.mode == "review" else None
     t0 = time.time()
     model = Model(args.host, args.model, args.num_ctx, think=args.think)
     model.schema_start, model.reasoning_effort = _schema_start, _effort
@@ -2436,6 +2558,14 @@ def main() -> int:
             if REF_BUDGET > 0:
                 load_ref_sources(_repo, _base, {h.path for h in hunks})
             log(f"  referenced-definitions budget {REF_BUDGET} chars at num_ctx {args.num_ctx}")
+        _kept = [h for h in hunks if not any(fnmatch.fnmatch(h.path, g) for g in _ignore)]
+        if hunks and not _kept:
+            # the repo's own ignore list emptied the diff: not a verdict on the code, so no PASS report
+            _why = "every changed file matches the repo's ignore globs"
+            print(f"SKIPPED: {_why}", file=sys.stderr)
+            (outdir / "skipped.json").write_text(json.dumps({"skipped": True, "reason": _why}))
+            return 0
+        hunks = _kept
         hunks, _gen = drop_generated(hunks)
         if _gen:
             log(f"  skipping {len(_gen)} generated/vendored file(s): {', '.join(_gen)}")
@@ -2477,7 +2607,7 @@ def main() -> int:
         findings = stage_review(model, hunks, args.intent, args.context, corpus, stats,
                                 batch_chars=_bc)
         findings += stage_removals(model, hunks, args.intent, args.context,
-                                   corpus, stats)
+                                   corpus, stats, batch_chars=_bc)
         _all_added = {a.strip() for hh in hunks for a in hh.added if a.strip()}
         # MOVED-NOT-DELETED filter for the model's removal pass.
         # Measured on a real 858-line refactor (ev-dashboard bc0132e): all THREE
@@ -2641,10 +2771,12 @@ def main() -> int:
     elapsed = time.time() - t0
     report = build_report(args.mode, findings, causes, stats, model, elapsed, target)
     (outdir / "report.md").write_text(report)
+    _vd = review_verdict(findings, stats, model) if args.mode == "review" else (None, None)
     (outdir / "run.json").write_text(json.dumps({
         "mode": args.mode, "model": args.model, "num_ctx": args.num_ctx,
         "target": target, "intent": args.intent,
-        "findings": [{k: v for k, v in f.items() if k != "hunk_text"}
+        "verdict": _vd[0], "verdict_reason": _vd[1],
+        "findings": [{**{k: v for k, v in f.items() if k != "hunk_text"}, "anchor": _anchor(f)}
                      for f in findings],
         "causes": causes, "stats": stats, "model_calls": model.calls,
         "elapsed_s": round(elapsed, 1),
@@ -2654,6 +2786,8 @@ def main() -> int:
         "schema_start": model.schema_start, "reasoning_effort": model.reasoning_effort,
         "review_variant": sorted(VARIANT),
     }, indent=2))
+    if CHECKPOINT and CHECKPOINT.is_file():
+        CHECKPOINT.unlink()     # the run finished; a requeue must review afresh
     _ul = usage_line(model.usage, model.total_s)
     if _ul:
         print(_ul, flush=True)

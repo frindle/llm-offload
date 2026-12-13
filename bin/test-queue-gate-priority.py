@@ -161,6 +161,22 @@ def main():
         check("1 ...and with the slot off + unraid busy there is no free path (old preempt applies)",
               q.gate_has_free_path(own_regate, jobs + [J("u1", "x", "o", "running", UNRAID)], pk, CK,
                                    None, dict(CFG, gate_slots=0)), False)
+        gd = q.lane_slot_gate(own_regate, STUDIO, [coder], jobs, pk, CK, None, dict(CFG, same_model_slots=2))
+        check("1 same_model_slots=2: gate_has_free_path agrees with lane_slot_gate (a guard denial falls through to preempt)",
+              q.gate_has_free_path(own_regate, jobs + [J("u1", "x", "o", "running", UNRAID)], pk, CK, None,
+                                   dict(CFG, same_model_slots=2)), gd[0])
+        cfg2, tk = dict(CFG, same_model_slots=2), q.new_overlap_tick()
+        dn = q.lane_slot_gate(own_regate, STUDIO, [coder], jobs, pk, CK, None, cfg2, tick=tk)
+        check("1 same_model_slots=2 with no probe of the Mac: the same-model guard DENIES (tick passed through)", dn[0], False)
+        check("1 ...and gate_has_free_path (tick passed) agrees: no free path, so the preempt applies",
+              q.gate_has_free_path(own_regate, jobs + [J("u1", "x", "o", "running", UNRAID)], pk, CK, None, cfg2,
+                                   tick=tk), False)
+        tk2 = q.new_overlap_tick()
+        q.gate_has_free_path(own_regate, jobs + [J("u1", "x", "o", "running", UNRAID)], pk, CK, None, cfg2, tick=tk2)
+        check("1 ...the tick was really used: the running coder's tok/s landed in the fresh tick's live",
+              coder["id"] in tk2["live"], True)
+        check("1 ...and the gate-preempt caller in cmd_run passes a tick (no tick = one log read per gate)",
+              "load_slot_config(), tick=_gp_tick)" in Path(a.queue).read_text(), True)
     guarded("1 committed gate", s_commit_gate)
 
     # ---- 2. other bundles' gates: idle non-conflicting lane only -------------------

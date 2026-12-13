@@ -703,6 +703,7 @@ class Defects(Base):
         self.assertEqual(st["step"], "failed")
         self.assertEqual(st["cost"], 3.0)
         self.assertIn("api-failed", self.labels_added())
+        self.assertTrue(st.get("fail_detail"))   # the dashboard shows why it failed
 
     def test_paid_call_runs_in_own_group(self):
         seen = []

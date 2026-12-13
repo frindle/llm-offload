@@ -697,10 +697,9 @@ class Handler(BaseHTTPRequestHandler):
         while measuring the Darkbloom backend: a bare HTTP 500 from the provider, and
         `~/.darkbloom/local.json` momentarily unreadable because Darkbloom rewrites it
         (the API key rotates) on every restart. Each failed a whole chat turn that a
-        two-second wait would have served. The request is REBUILT per attempt by the
-        caller's backend only for the body; the Authorization header was prepared once,
-        so a key rotated mid-retry is picked up on the NEXT turn, not this one -- which
-        is the conservative direction (a stale key gets one clean 401, not a loop)."""
+        two-second wait would have served. The body is prepared once; the Authorization
+        header is re-read before each retry so a key rotated by the restart is used
+        (a 401 is still not retried: a bad key gets one clean failure, not a loop)."""
         last = None
         for attempt in range(RETRIES):
             try:
@@ -720,6 +719,10 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"transient upstream failure ({last}); retry "
                     f"{attempt + 1}/{RETRIES - 1}")
                 time.sleep(RETRY_BACKOFF * (attempt + 1))
+                # After the sleep: a restart rotates the key while we wait.
+                if hasattr(self.backend, "_dbk"):
+                    req.add_header("Authorization", "Bearer " + str(
+                        self.backend._dbk._record().get("api_key") or ""))
         raise last
 
     def _once(self, req, be):

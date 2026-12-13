@@ -7,14 +7,12 @@ and nothing ever tried the other Macs, so 139 jobs sat for days.
 The rule, for a job that wants model M, Macs in order (Ingen = the queue's own local lane, then the extra lanes in
 EXTRA_DARKBLOOM_LANES order, e.g. Sorna, Nublar):
   0. A PIN that can take the job wins (a pinned Mac that has M loaded or may load it).
-  a. INGEN FIRST (Ingen earns the least from paid serving, so displacing its paid work costs the least): when Ingen is
-     not busy with our own work (an own job, unfinished requests; paid work does NOT count for Ingen, Darkbloom's
-     me_first pauses network serving while our requests arrive) and either has M loaded or could ever hold it and is not
-     cooling down, the job goes to Ingen (resident, else its try-load) before any Studio, even one with M resident.
-     A 429 from Ingen falls through to the next Mac at once.
-     RESIDENT: otherwise a Mac whose probe shows M loaded and that is not busy (own job, unfinished requests, paid work;
-     the Studios keep paid work as busy) -> send it there, first Mac in order wins. A busy loaded Mac loses to an idle
-     Mac that could load M.
+  a. RESIDENT FIRST: a Mac whose probe shows M loaded and that is not busy (own job, unfinished requests; paid work
+     counts on the Studios, never on Ingen: Darkbloom's me_first pauses its network serving while our requests arrive)
+     -> send it there, first Mac in order (Ingen first). A busy loaded Mac loses to an idle Mac that could load M.
+     Then INGEN: Ingen earns the least from paid serving, so it loads M (Darkbloom evicts its idle models) before any
+     Studio is asked to switch. The order is a preference, never a wait: when Ingen cannot take M now (busy, a 429,
+     down, excluded, too small) the next Mac in order loads it at once.
   b. TRY-LOAD: otherwise the Macs whose Darkbloom budget could ever hold M (a Mac that never can, by the model's size
      or by a "need X GB" it once answered, is skipped), in order. Darkbloom (mode both, me_first true with me_first_idle_minutes 5: it pauses network serving while our requests arrive and returns after 5 idle minutes) loads M on
      demand and evicts only IDLE models; when it cannot it answers HTTP 429 within about a second ("Provider capacity
@@ -28,7 +26,7 @@ EXTRA_DARKBLOOM_LANES order, e.g. Sorna, Nublar):
      row gets NO lanes: with the router on, a Mac-model job never spills over to the Unraid ollama lane or any other GPU.
   d. FORCED LOAD (jobs never sit for days): when no M job runs on any Mac, no load try of M is in flight, and M's oldest
      row has waited FORCE_WAIT_S (10 min) or FORCE_ROWS (5) rows of M are pending, ONE Mac that can hold M is RESERVED
-     for M's batch (reserve_pick: Ingen when it can hold M, then a Mac with M loaded, then one not refusing M lately): plan() sends it
+     for M's batch (reserve_pick: a Mac with M loaded, then Ingen, then one not refusing M lately): plan() sends it
      no other model's new job, the queue releases its own pins of other models there, and once nothing of ours runs
      there the load of M is asked for (the same 1-token try, outside the backoff). M's rows then go there (plan tier
      "reserved") and a Studio pins M. The reservation ends (reserve_end) when the batch drains, when it runs on another
@@ -285,7 +283,7 @@ def reserve_pick(model, macs, now, taken=(), forced_ref=None, refusals=None, nee
                  prefer_private=False, env=None):
     """PURE. The Mac to reserve for M's batch, or None. A candidate has a fresh probe, takes the rows (private_ok when
     every row is private), can hold M by size, is not reserved for another model (taken) and is not sitting M out
-    after refusing a forced load of it (forced_ref {(mac, model_key): until}). Order: Ingen, then M already loaded there, then
+    after refusing a forced load of it (forced_ref {(mac, model_key): until}). Order: M already loaded there, then Ingen, then
     private_ok when some rows are private, then not refusing M lately (refusals), then the configured order (Ingen
     first)."""
     mk = model_key(model)
@@ -302,7 +300,7 @@ def reserve_pick(model, macs, now, taken=(), forced_ref=None, refusals=None, nee
             continue
         loaded = mk in {str(x).lower() for x in (m.get("loaded") or ())}
         backoff = float(((refusals or {}).get((n, mk)) or {}).get("next_try_at") or 0) > now
-        cands.append((n != "local", not loaded, bool(prefer_private) and not m.get("takes_private", False), backoff, i, n))
+        cands.append((not loaded, n != "local", bool(prefer_private) and not m.get("takes_private", False), backoff, i, n))
     return min(cands)[-1] if cands else None
 
 
@@ -411,20 +409,24 @@ def plan(model, macs, now, refusals=None, tries=None, needs=None, private=False,
             continue
         usable.append(m)
 
+    def cooling(m):
+        r = refusals.get((m["name"], mk))
+        return bool(r and r.get("next_try_at", 0) > now)
+
     def loaded_on(m):
+        # a cooldown (its chat calls failed there) outranks "resident": a Mac whose probe is fine must not be re-picked at once
         return bool(m.get("fresh")) and isinstance(m.get("loaded"), (set, frozenset, list, tuple)) \
-            and mk in {str(x).lower() for x in m["loaded"]}
+            and mk in {str(x).lower() for x in m["loaded"]} and not cooling(m)
 
     def try_state(m):
-        """"ok" (a recent successful try), "loading" (a live try), "backoff" (refused recently) or None (tryable)."""
+        """"backoff" (refused / cooling down recently), "ok" (a recent successful try), "loading" (a live try) or None (tryable)."""
+        if cooling(m):
+            return "backoff"
         t = tries.get((m["name"], mk)) or {}
         if t.get("state") == "ok" and 0 <= now - float(t.get("at") or 0) <= TRY_OK_TTL_S:
             return "ok"
         if t.get("state") == "loading" and not loading_expired(t, now, env):
             return "loading"
-        r = refusals.get((m["name"], mk))
-        if r and r.get("next_try_at", 0) > now:
-            return "backoff"
         return None
 
     soonest = [None]
@@ -458,28 +460,17 @@ def plan(model, macs, now, refusals=None, tries=None, needs=None, private=False,
         if reserved.get(m["name"]) == mk and m.get("fresh") and not m.get("busy"):
             if loaded_on(m) or try_state(m) == "ok":
                 return go(m, "reserved", "%s is loaded on %s (reserved for this batch)" % (model, m["name"]))
-    # 2a. Ingen first: free (no own work) and loaded, or able to hold M and not cooling down; a 429 falls through
-    lm = next((m for m in may_take if m["name"] == "local" and m.get("fresh") and not m.get("busy")), None)
-    if lm is not None:
-        if loaded_on(lm):
-            return go(lm, "resident", "%s is loaded on %s" % (model, lm["name"]))
-        if lm in usable:
-            st = try_state(lm)
-            if st == "ok":
-                return go(lm, "loaded", "%s was loaded on %s by a try" % (model, lm["name"]))
-            if st == "loading":
-                return _decision("wait", lm["name"], "try-load", "loading %s on %s (try in progress)" % (model, lm["name"]),
-                                 skipped, pin_over, now + RECHECK_S)
-            if st is None:
-                return _decision("try", lm["name"], "try-load", "trying to load %s on %s" % (model, lm["name"]),
-                                 skipped, pin_over)
-            note_backoff(lm)
     # 2. loaded and free: first Mac in the configured order (Ingen first)
     resident = [m for m in may_take if loaded_on(m)]
-    free_res = [m for m in resident if not m.get("busy")]
+    free_res = [m for m in resident if not m.get("busy") and not m.get("unfinished")]
     if free_res:
         pick = free_res[0]
         return go(pick, "resident", "%s is loaded on %s" % (model, pick["name"]))
+    # Ingen with requests in flight (never "busy": nobody waits for Ingen) ranks after a free loaded Mac, before any load elsewhere
+    soft_res = [m for m in resident if not m.get("busy")]
+    if soft_res:
+        pick = soft_res[0]
+        return go(pick, "resident", "%s is loaded on %s (%d unfinished request(s), never waits)" % (model, pick["name"], pick["unfinished"]))
     # a loaded Mac is busy: it only wins when no other eligible Mac is idle
     busy_res = resident
     for m in busy_res:
@@ -508,7 +499,9 @@ def plan(model, macs, now, refusals=None, tries=None, needs=None, private=False,
         return _decision("try", n, "try-load", "trying to load %s on %s" % (model, n), skipped, pin_over)
     if busy_res:                                # nobody idle could take it: the busy loaded Mac, the launch loop waits for it
         pick = busy_res[0]
-        return go(pick, "resident", "%s is loaded on %s (busy: %s)" % (model, pick["name"], pick["busy"]))
+        d = go(pick, "resident", "%s is loaded on %s (busy: %s)" % (model, pick["name"], pick["busy"]))
+        d["alts"] = [m["name"] for m in busy_res[1:]]     # the other busy Macs: each may admit a guarded second job
+        return d
     # c. nothing now
     if may_take and not usable and not any(can_ever_hold(m, model, needs, env, now)[0] for m in held):
         why = "; ".join("%s: %s" % (k, v) for k, v in skipped.items())

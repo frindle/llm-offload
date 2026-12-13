@@ -244,7 +244,7 @@ def alias_model(model):
 
 # Per-process accounting so a runner can report throughput (tok/s) for the whole run.
 STATS = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0,
-         "schema_422": 0, "schema_dropped": 0, "schema_rungs": {}}
+         "slot_wait_s": 0.0, "schema_422": 0, "schema_dropped": 0, "schema_rungs": {}}
 
 
 def _relax_schema(node):
@@ -363,10 +363,12 @@ def _post(base, wire, timeout, sleep=None, urlopen=None):
                            max(1.0, SLOT_BUSY_WAIT_S - slot_wait))
                 slot_tries += 1
                 slot_wait += step
+                STATS["slot_wait_s"] += step   # waiting, not generating: callers subtract it from tok/s time
                 sleep(step)
                 continue
             if e.code in (429, 500, 502, 503, 504) and attempt < 2:
                 attempt += 1
+                STATS["slot_wait_s"] += 5 * attempt
                 sleep(5 * attempt)
                 continue
             raise urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs,

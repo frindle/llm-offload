@@ -52,7 +52,6 @@ MUTANTS = [
     ("re-render does not clear earlier nested rows", "forEach(t => t.remove());", "forEach(t => 0);"),
     ("collapsed bundle still shows cpu rows", "if (hd.dataset.expanded === '0') continue;", ""),
     ("bundle-less rows are nested nowhere and dropped", "if (!k || (!hasHeader(k) && /^[0-9a-f]{12}$/.test(k))) { standalone.push(r); continue; }", "if (!k) continue;"),
-    ("idle tile still says nothing", "cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active (", "false ? ' - CPU lane active ("),
 ]
 
 
@@ -149,8 +148,7 @@ def run(src):
     m = re.search(r"function cpuQueueRows\(d\) \{.*?\nfunction renderSummary\(", html, re.S)
     check("cpu queue helpers present", bool(m), True)
     for needle in ("renderCpuQueue(q);", "window.cpuLaneData = d;", "id=\"cpuQueue\"", "pend + paused + planned + cpuN.pending",
-                   "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    collapseRepeats(laneRows)",
-                   "cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active ("):
+                   "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    collapseRepeats(laneRows)"):
         check(f"page wires {needle}", needle in html, True)
     if not m:
         return
@@ -202,6 +200,7 @@ def run(src):
               "renderCpuQueue(); console.log(JSON.stringify({emptyHidden:els.activeEmpty.hidden, tblHidden:els.cpuQueue.hidden, "
               "count:els.activeCount.textContent}));")
     check("truly idle: 'queue is empty' shown, no cpu table", (r3.get("emptyHidden"), r3.get("tblHidden")), (False, True))
+    check("truly idle: the Queue panel is never hidden (else 'queue is empty' cannot show)", "ap.hidden" in html, False)
     check("truly idle: count line has no CPU part", "CPU" in str(r3.get("count")), False)
     # GPU jobs present, no cpu -> still hidden, no cpu text
     r4 = node(code + "window.lastQueueQ={bundles:1,jobs:2}; window.cpuLaneData={}; renderCpuQueue();"

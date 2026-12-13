@@ -162,6 +162,8 @@ test-review-num-predict-clamp.py
 test-review-schema-start.py
 test-review-think-optin.py
 test-review-toctou.py
+test-review-rows.py
+test-review-variant.py
 test-run-clear-research-log.py
 test-runner-failure-classify.py
 test-runstatus-autolive.py

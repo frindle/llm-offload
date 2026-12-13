@@ -59,7 +59,7 @@ MUTANTS = [
     ("re-render does not clear earlier nested rows", "forEach(t => t.remove());", "forEach(t => 0);"),
     ("collapsed bundle still shows cpu rows", "if (hd.dataset.expanded === '0') continue;", ""),
     ("bundle-less rows are nested nowhere and dropped", "if (!k || (!hasHeader(k) && /^[0-9a-f]{12}$/.test(k))) { standalone.push(r); continue; }", "if (!k) continue;"),
-    ("idle tile still says nothing", "cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active (", "false ? ' - CPU lane active ("),
+    ("host cards never get the CPU lane's running jobs", "laneNowRows(jobs, acts, window.cpuLaneRunning)", "laneNowRows(jobs, acts, [])"),
     # remote lane state (2026-11-04)
     ("hold banner never shown",
      "(mh.held ? ' - DARKBLOOM SANDBOX HOLD: model jobs wait'", "(false ? ' - DARKBLOOM SANDBOX HOLD: model jobs wait'"),
@@ -204,7 +204,7 @@ def run(src):
     check("cpu queue helpers present", bool(m), True)
     for needle in ("renderCpuQueue(q);", "window.cpuLaneData = d;", "id=\"cpuQueue\"", "pend + paused + planned + cpuN.pending",
                    "(j.duration_s == null ? '' : j.duration_s + 's') + (j.queue_wait_s == null ? '' : ' / wait ' + j.queue_wait_s + 's')));\n    collapseRepeats(laneRows)",
-                   "cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active ("):
+                   "laneNowRows(jobs, acts, window.cpuLaneRunning)"):   # host cards (the old idle-tile text is idleWaitText, checked below)
         check(f"page wires {needle}", needle in html, True)
     if not m:
         return

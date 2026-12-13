@@ -2,7 +2,7 @@
 """Claude API runs on the queue page (2026-12-01): ~/bin/claude-api reports each run to POST /api/api-calls; the
 queue shows them (a Claude API lane row and a panel) and never dispatches them. Checks the event validation, the
 fold (a finished run never goes back to running, a run with no end turns "lost"), the month/today numbers, the
-file trim, the routes, and the page's lane row and panel under node. Made-up names and numbers only.
+file trim, the routes, and that the page has dropped its panel. Made-up names and numbers only.
 Run: python3 tests/test-dashboard-api-calls.py [--src PATH] [--mutants]
   --mutants applies each revert mutant to the source and expects this test to FAIL on each."""
 import importlib.util, json, os, re, subprocess, sys, tempfile, time
@@ -25,8 +25,6 @@ MUTANTS = [
      "    ev.update({k: v for k, v in body.items() if k not in ev})\n    for k, n in _API_CALL_TEXT:\n        v = body.get(k)"),
     ("the ledger's month spend is ignored",
      "\"spent_usd\": newest[\"month_spent_usd\"] if newest else summed,", "\"spent_usd\": summed,"),
-    ("the lane row is never added",
-     "  if (api && api.enabled) out.push(apiLaneRow(api));\n", ""),
     ("the POST route is not wired",
      "        if self.path == \"/api/api-calls\":\n            return self._api_call_post()\n", ""),
     ("the file is never trimmed",
@@ -137,47 +135,10 @@ def run(src):
           post > 0 and text.rfind("if not self.path.startswith(\"/api/cpu/\") and not self._require_write_auth():", 0, post)
           > text.rfind("    def do_POST(self):", 0, post), True)
 
-    # --- page: lane row and panel under node
+    # --- page: the Claude API panel and lane row are gone (owner stopped using it 2026-12-10); the endpoints stay
     html = m.FRONTEND_HTML
-    lm = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
-    pm = re.search(r"function apiCallRowsHtml\(d\) \{.*?\n\}\n", html, re.S)
-    check("page helpers present", (bool(lm), bool(pm)), (True, True))
-    check("panel and poller on the page",
-          ('id="apiCallsPanel" hidden' in html, "fetch('/api/api-calls')" in html, "window.apiCalls = await r.json();" in html),
-          (True, True, True))
-    if not (lm and pm):
-        return
-    pre = ("const escapeHtml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\"/g,'&quot;');"
-           "const formatElapsed=s=>s==null?'?':Math.round(s)+'s';\n"
-           + lm.group(0) + "\n" + pm.group(0) + "\n")
-    api = {"enabled": True, "running": [{"id": "run-c3", "name": "dash-fix", "model": "claude-opus-5-5", "budget_usd": 5,
-                                         "elapsed_s": 30, "state": "running", "started": T - 30}],
-           "recent": [{"id": "run-a1", "name": "<b>x", "model": "claude-sonnet-5-5", "state": "done", "cost_usd": 1.25,
-                       "input_tokens": 40000, "output_tokens": 2100, "elapsed_s": 300, "started": T - 600}],
-           "month": {"spent_usd": 31.5, "cap_usd": 200, "calls": 5}, "today": {"calls": 2, "cost_usd": 1.3}}
-    r = node(pre + "const api=" + json.dumps(api) + ";const rows=laneNowRows([],[],[],[],null,api);"
-             "const idle=laneNowRows([],[],[],[],null,Object.assign({},api,{running:[]}));"
-             "const off=laneNowRows([],[],[],[],null,{enabled:false});const none=laneNowRows([],[],[],[],null);"
-             "console.log(JSON.stringify({rows, html: laneNowHtml(rows), idle: laneNowHtml(idle), off: off.length, none: none.length,"
-             "table: apiCallRowsHtml(api)}));")
-    rows = r.get("rows") or []
-    check("node ran the page's code", r.get("err"), None)
-    check("the Claude API lane follows the three queue lanes", [x["lane"] for x in rows], ["studio-db", "unraid", "cpu", "api"])
-    run_row = rows[3]["jobs"][0] if len(rows) > 3 and rows[3]["jobs"] else {}
-    check("running API call row", (run_row.get("label"), run_row.get("model"), run_row.get("host"), run_row.get("elapsed_s"), run_row.get("line")),
-          ("dash-fix", "claude-opus-5-5", "Anthropic API (credits)", 30, "budget $5.00 - $31.50 of $200 this month"))
-    check("idle API lane shows the month against the cap", "Claude API</span>: <span class=\"lane-wait\">idle - $31.50 of $200 this month" in r.get("idle", ""), True)
-    check("no API lane when nothing was reported or no data", (r.get("off"), r.get("none")), (3, 3))
-    t = r.get("table", "")
-    check("panel rows: running shows its budget, done shows cost and tokens",
-          ("budget $5.00" in t, "$1.25" in t, "40.0k / 2.1k" in t, "5m" in t or "300s" in t), (True, True, True, True))
-    check("panel escapes names", "<b>x" in t, False)
-    many = dict(api, running=[], recent=[dict(api["recent"][0], id="r%d" % i, name="job%d" % i) for i in range(12)])
-    r2 = node(pre + "const d=" + json.dumps(many) + ";console.log(JSON.stringify({head: apiCallRowsHtml(Object.assign({}, d, {skip:0,take:5})),"
-              "rest: apiCallRowsHtml(Object.assign({}, d, {skip:5}))}));")
-    check("panel shows 5 runs, the other 7 go to the collapsed list",
-          (r2.get("head", "").count("<tr "), r2.get("rest", "").count("<tr ")), (5, 7))
-    check("panel page has the collapsed older-runs details", 'id="apiCallsOlder" hidden' in html, True)
+    check("page no longer has the Claude API panel, poller or lane row",
+          ("apiCallsPanel" in html, "refreshApiCalls" in html, "apiLaneRow" in html), (False, False, False))
 
     cm = re.search(r"function splitStaleRunners\(runners\) \{.*?\n\}\n// Back-to-back.*?function collapseRepeats\(rows\) \{.*?\n\}\n", html, re.S)
     check("cpu lane helpers present", bool(cm), True)

@@ -443,6 +443,12 @@ chk("6b mixed: a slow plain job still denies a runner candidate", q.lane_same_mo
 pjob = {"id": "p", "model": M, "status": "pending", "host_pref": "prompt", "runner": str(Path.home() / "bin" / "prompt-json-runner.py")}
 chk("6b prompt job is a busy-lane candidate", q.same_model_busy_candidate(pjob, LOCAL, q._lane_name("studio-db"), [dict(rrun[0], lane="studio-db")], cfg), True)
 chk("6b a default-worker job has a speed source", q._no_speed_source({"model": M}), False)
+chk("6b real pr-review bench rows run code-review-agent.py and share", q._no_speed_source({"model": M, "runner": "/x/code-review-agent.py", "label": "bakeoff-prr-bench-s1"}), False)
+chk("6b another bakeoff stays exclusive", q._no_speed_source({"model": M, "runner": "/x/bakeoff-runner.py", "label": "bakeoff-speed-1"}), True)
+# the exact status line Darkbloom 0.10.25 prints on every Mac
+chk("0.10.25 'Serving concurrency' line gives default_cap 4", q.parse_darkbloom_status(
+    "Serving concurrency: Automatic default; unknown profiles keep default 4 (8 for automatically paged models on M5 Pro, Max and Ultra); "
+    "higher widths require an exact reviewed model/runtime/hardware profile\n").get("default_cap"), 4)
 
 # --- 8. speed state of the wrong shape
 bad = Path(HOME) / "badstate.json"

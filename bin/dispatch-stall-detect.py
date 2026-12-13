@@ -272,13 +272,14 @@ def run_pass(now=None, dry=False, notifier=None, launcher=None, healer=None, can
             sid = arg.split(" ", 1)[0] if arg and arg.split(" ", 1)[0] in (st.get("slices") or {}) else (
                 (root_slices(st) or [None])[0])
             msg = alert_text(label, arg, sid)
+            sent = False
             try:
-                notifier("dispatch stuck: " + label, msg, dedupe_key=f"stall:{label}:{int(mtime)}",
-                         dedupe_s=NOTIFY_DEDUPE_S)
+                sent = notifier("dispatch stuck: " + label, msg, dedupe_key=f"stall:{label}:{int(mtime)}",
+                                dedupe_s=NOTIFY_DEDUPE_S) != "none"     # "none": no channel carried it, retry next pass
             except Exception as e:
                 print(f"# stall-detect: notify failed: {e}")
             led[label] = {**(led.get(label) or {}), "mtime": mtime, "acted_at": now,
-                          "notified": True, "action": (led.get(label) or {}).get("action") or "notify"}
+                          "notified": sent, "action": (led.get(label) or {}).get("action") or "notify"}
             log_decision(label, sid, "stall:notify", "parked-for-human", arg)
     if not dry:
         _save(LEDGER, led)
@@ -374,6 +375,9 @@ def self_test():
         check("e2e: and never a second one", len(alerts), 1)
         dec = [json.loads(l)["action"] for l in DECISIONS.read_text().splitlines()]
         check("e2e: decisions logged", dec, ["stall:kick", "stall:notify"])
+        LEDGER.write_text(json.dumps({"p": {"mtime": t0 - STALL_S - 10, "acted_at": t0 - STALL_S, "action": "kick"}}))
+        run_pass(now=t0 + STALL_S + 5, notifier=lambda t, m, **k: "none", launcher=kw["launcher"], healer=kw["healer"], cancelled=kw["cancelled"])
+        check("e2e: a notify that reached no channel is not marked notified", json.loads(LEDGER.read_text())["p"]["notified"], False)
         QSTATE.write_text(json.dumps({"jobs": [{"id": "z", "status": "running", "label": "other"}]}))
         LEDGER.unlink()
         kicks.clear()

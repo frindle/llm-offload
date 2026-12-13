@@ -9,6 +9,7 @@ log-rotate.py
 ollama-queue-api.py
 ollama-queue.py
 queue-event-log.py
+log-mirror.py
 verify-orphan-reap.py
 
 # dashboard-repo files (symlinks into ollama-queue-dashboard/src; image build must copy the real files)
@@ -34,6 +35,9 @@ queue_standby.py
 # workers and runners the daemon execs
 bakeoff-runner.py
 code-review-agent.py
+review-diff.sh
+review-post.py
+review-config.json   # gate-on-complete.review_extras reads it (promoted variant); written by review-promote.py
 pr-agent-runner.py   # PR-Agent /review runner (bench comparison); runs /opt/pr-agent-venv
 copy-ollama-model-from-unraid.py
 darkbloom-field-probe-runner.py

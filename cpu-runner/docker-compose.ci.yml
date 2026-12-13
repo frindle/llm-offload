@@ -23,11 +23,11 @@ services:
       # a folder it made itself (dispatch-cpu-runner-ci/, or a fresh dispatch-cpu-runner-ci-<hex>/ if that one is not
       # root's). Best: the share root owned by root and not group- or other-writable (chown root:root, chmod 0755).
       - ${CPU_RUNNER_CI_IMAGES_HOST:?set CPU_RUNNER_CI_IMAGES_HOST in .env (an array share path for the base images)}:/ci-images
-    # The VMs' overlay disks, seeds and the image build live in RAM (a job writes nothing to the SSD). Root-only: qemu runs
-    # as its own user and gets fds, never paths. No fixed size: the kernel's default (half of the host's RAM) scales with the
-    # host, and the agent admits VMs by what the tmpfs has free. Set CPU_RUNNER_CI_TMPFS (e.g. 24g) only to cap it (at least
-    # ci_vm_disk_gb, and 12 GB for an image build); its pages count against the memory limit below.
-    tmpfs:
+      # The VMs' overlay disks, seeds and the image build live in RAM (a job writes nothing to the SSD). Root-only: qemu runs
+      # as its own user and gets fds, never paths. No fixed size: the kernel's default (half of the host's RAM) scales with the
+      # host, and the agent admits VMs by what the tmpfs has free. Set CPU_RUNNER_CI_TMPFS (e.g. 24g) only to cap it (at least
+      # ci_vm_disk_gb, and 12 GB for an image build); its pages count against the memory limit below.
+      # The long form goes under volumes: (the tmpfs: key takes only "path:options" strings). size 0 = no size option.
       - type: tmpfs
         target: /run/ci
         tmpfs:

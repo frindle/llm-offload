@@ -102,6 +102,30 @@ def test_checkpoint_parse(q, tmp):
     ok("checkpoint: None when neither marker present",
        q._parse_checkpoint_transcript(str(tmp / "missing.log")) is None)
 
+    cp = tmp / "iter2.json"
+    cp.write_text("{}")
+    live = tmp / "live.log"
+    live.write_text("[worker] CHECKPOINT TRANSCRIPT: %s\n" % cp)
+    ok("requeue checkpoint: a killed worker resumes from its last checkpoint",
+       q._checkpoint_for_requeue(str(live)) == str(cp))
+    spent = tmp / "spent.log"
+    spent.write_text("[worker] CHECKPOINT TRANSCRIPT: %s\n[worker] TERMINAL REASON: nonconvergence\n" % cp)
+    ok("requeue checkpoint: a worker that spent its max_iters budget is NOT resumed with a fresh one",
+       q._checkpoint_for_requeue(str(spent)) is None)
+    job = {"id": "jx", "status": "running", "pid": 7, "lane": "l", "log_path": str(spent)}
+    ok("spent budget: recovery settles the row failed with the log's terminal reason, never requeued",
+       q._settle_recovered_spent_budget(job, {}, []) is True and job["status"] == "failed"
+       and job["terminal_reason"] == "nonconvergence" and job["pid"] is None)
+    du = tmp / "du.log"
+    du.write_text("[worker] TERMINAL REASON: nonconvergence\n[worker] END STATUS: done_unconverged\n")
+    ok("spent budget: END STATUS done_unconverged is kept, not settled failed",
+       (lambda j: q._settle_recovered_spent_budget(j, {}, []) and j["status"] == "done_unconverged")({"id": "jy", "status": "running", "log_path": str(du)}))
+    ok("spent budget: a log without the marker is not settled (requeue path)",
+       q._settle_recovered_spent_budget({"log_path": str(live)}, {}, []) is False)
+    src = Path(QUEUE).read_text()
+    ok("spent budget: both orphan-recovery callers use the settle",
+       src.count("_settle_recovered_spent_budget(") >= 3)
+
 
 class _FakeResp:
     """Minimal stand-in for urllib's response: a context-managed iterable of bytes

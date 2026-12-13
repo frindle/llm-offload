@@ -10121,6 +10121,7 @@ def run_task(model, host, cwd, task, verify, max_iters, temperature, num_ctx, se
         # Greppable marker the queue daemon parses out of the job log (same
         # channel as RESUMABLE TRANSCRIPT), so the terminal state carries WHY.
         log(f"[worker] TERMINAL REASON: {terminal_reason}")
+        log(f"[worker] END STATUS: {_dispatch_metrics['status']}")
     _dispatch_metrics["wall_time_s"] = round((datetime.now(timezone.utc) - _dispatch_start).total_seconds(), 1)
     _usage_line = usage_finalize(_dispatch_metrics)
     if _usage_line:

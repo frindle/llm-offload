@@ -74,6 +74,20 @@ check("is_refusal: kill switch is not a refusal, but is paused", not m.is_refusa
       and m.is_paused("mini-submit: FAIL C3 auto mode is OFF (MINI_AUTO=off)"))
 check("is_refusal: runner refusal result", m.is_refusal("FAIL bad-spec mode=auto phase=refused must-not-offload: repo 'x'"))
 
+def _outcome(line):
+    _run = m.subprocess.run
+    m.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, "job j1 done " + line + "\n", "")
+    try:
+        return m.outcome_of("j1")
+    finally:
+        m.subprocess.run = _run
+check("outcome_of: spec-only class=SPEC finalizes", _outcome("FAIL bad-spec mode=auto baseline_from must be ...") == "spec")
+check("outcome_of: untagged derive intake line finalizes", _outcome("FAIL mode=auto phase=derive intake=not-local: x") == "spec")
+check("outcome_of: 'names no File:' stays failed (model-caused)", _outcome("FAIL mode=auto phase=derive the diagnosis names no File:") == "failed")
+check("outcome_of: untagged local INFRA signature is infra", _outcome("FAIL APIConnectionError: boom") == "infra")
+check("outcome_of: model-caused gate hit with class=SPEC stays failed (every model gets a try)",
+      _outcome("FAIL mode=two-phase test_green=FAIL literals=FAIL class=SPEC") == "failed")
+
 # ---- MINI_AUTO=off: the pause costs nothing (reviewer round 2, must-fix 1) -----------------------------------------------
 (T / "home" / "config.json").write_text(json.dumps({"owner": "frindle", "packager": "on", "auto_clone": False}))
 paid, newcalls = [], []

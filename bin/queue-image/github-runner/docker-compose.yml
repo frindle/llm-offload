@@ -26,6 +26,8 @@ x-runner: &runner
     RUNNER_WORKDIR: /tmp/_work
     ISSUE_POKE_TOKEN: ${ISSUE_POKE_TOKEN:?set ISSUE_POKE_TOKEN in .env}
     ISSUE_POKE_URL: ${ISSUE_POKE_URL:?set ISSUE_POKE_URL in .env}   # http://<queue-ip>:7684/api/issue-poke
+    REVIEW_POKE_URL: ${REVIEW_POKE_URL:-}
+    REVIEW_POKE_TOKEN: ${REVIEW_POKE_TOKEN:-}
   tmpfs:
     - /tmp:size=256m
   cap_drop: [ALL]

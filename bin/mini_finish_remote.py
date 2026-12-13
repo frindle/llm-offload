@@ -100,11 +100,27 @@ def partial_note(mirror):
                                                                           shown, mirror))
 
 
-def fetch_mirror(home, jid):
-    """Download the run dir of job jid into <home>/mini-finish-remote/<jid>/ (only if it is not there yet). Returns the dir."""
+def mirror_stale(m, jid, row=None):
+    """True when the queue row of jid was launched at a different time than the mirror's _queue/job.json says: the id was re-run since the fetch.
+    Rows carry launched_at (not finished_at). Pass the row a caller already holds to skip the state fetch."""
+    if not (row and row.get("launched_at")):
+        row = next((j for j in queue_jobs() if str(j.get("id")) == str(jid)), None)
+    if not row or not row.get("launched_at"):
+        return False
+    try:
+        job = json.loads((Path(m) / "_queue" / "job.json").read_text())
+    except (OSError, ValueError):
+        job = {}
+    return not isinstance(job, dict) or job.get("launched_at") != row["launched_at"]
+
+
+def fetch_mirror(home, jid, row=None):
+    """Download the run dir of job jid into <home>/mini-finish-remote/<jid>/ (only if it is not there yet, or the id was re-run). Returns the dir."""
     dest = mirror_dir(home, jid)
     if dest.is_dir():
-        return dest
+        if not mirror_stale(dest, jid, row):
+            return dest
+        shutil.rmtree(dest)
     root = dest.parent
     root.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".fetch-", dir=str(root)))
@@ -137,11 +153,11 @@ def localize(rec, home, fetch):
             rec["_need_fetch"] = True
             return rec
         raise
-    if not m.is_dir():
+    if not m.is_dir() or mirror_stale(m, jid, rec):
         if not fetch:
             rec["_need_fetch"] = True
             return rec
-        m = fetch_mirror(home, jid)
+        m = fetch_mirror(home, jid, rec)
     rec.pop("_need_fetch", None)
     done = {}
     try:

@@ -269,13 +269,26 @@ def last_seq():
     return best
 
 
+_last_fail_log = 0.0
+
+
+def poll_fail(*what):
+    """Print a failed poll, at most once a minute: a daemon under load would otherwise fill the log every tick."""
+    global _last_fail_log
+    if time.time() - _last_fail_log >= 60:
+        _last_fail_log = time.time()
+        print("poll failed:", *what, flush=True)
+
+
 def poll_once():
     os.makedirs(DIR, exist_ok=True)
     try:
         out = subprocess.run(STATUS_CMD, shell=True, capture_output=True, text=True, timeout=60)
-    except Exception:
+    except Exception as e:
+        poll_fail(type(e).__name__)
         return 0
     if out.returncode != 0:
+        poll_fail("rc", out.returncode, (out.stderr or "")[-200:].strip())
         return 0
     jobs = parse(out.stdout)
     live = live_rows()

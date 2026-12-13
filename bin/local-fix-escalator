@@ -473,7 +473,7 @@ def finish_failure(st, key, e, text, alert):
     relabel(e["repo"], e["n"], add=["api-failed"], remove=["api-queued"])
     comment(e["repo"], e["n"], text)
     notify("escalator: no fix", f"{key}: {alert}", f"esc-fail-{key}")
-    set_step(st, key, "failed")
+    set_step(st, key, "failed", fail_detail=alert)
     drop_worktree(e)
 
 

@@ -214,8 +214,8 @@ def queue_result(args):
     if hit is None:
         hit = next((r for r in rows if low in str(r.get("label") or "").lower()), None)
     if hit is None:
-        return clip(f"no finished job matches {key!r}. It may still be running "
-                    f"(queue_status)."), False
+        return clip(f"no finished job matches {key!r} among the newest 200. "
+                    f"It may still be running (queue_status) or older than that window."), False
     bits = [f"{hit.get('id')} {hit.get('label')}",
             f"status={hit.get('status')} verdict={hit.get('verdict') or '-'} "
             f"exit={hit.get('exit_code')}"]

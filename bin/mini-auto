@@ -28,6 +28,8 @@
       a finished job whose files changed after the check.
   mini-auto show JOB
       The job's result line, target, test and diff stat, and the packet path.
+  mini-auto log JOB [-n N]
+      The last N lines of the job's queue log and its RESULT line, without fetching the run dir.
 
 Must-not-offload areas (money, auth, secrets, migrations, the offload gates) are refused by mini-submit C3 and by the runner.
 Env: MINI_RUNS (run dirs, default ~/.ollama-dispatch/mini-runs), MINI_WT_ROOT (worktrees), MINI_AUTO_MODEL (default model),
@@ -417,6 +419,27 @@ def cmd_show(a):
     return 0
 
 
+# ---------------------------------------------------------------------------------------------------- log
+def cmd_log(a):
+    """Last N lines of a job's queue log (GET /api/jobs/<id>/livelog), no run-dir fetch. The RESULT line, when there is one, comes first."""
+    import urllib.error
+    import urllib.request
+    base, _tok = queue_config.queue_api()
+    req = urllib.request.Request(f"{base}/api/jobs/{a.job}/livelog", headers=queue_config.queue_api_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            lines = (json.loads(r.read()).get("content") or "").splitlines()
+    except urllib.error.HTTPError as e:
+        die(f"no log for {a.job}: HTTP {e.code} {e.read()[:120].decode(errors='replace')}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        die(f"cannot read the log of {a.job}: {e}")
+    res = [x for x in lines if "RESULT" in x]
+    if res:
+        print(res[-1])
+    print("\n".join(lines[-a.n:]))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -458,8 +481,11 @@ def main(argv=None):
     rv.add_argument("--dry-run", action="store_true")
     sh = sub.add_parser("show")
     sh.add_argument("job")
+    lg = sub.add_parser("log")
+    lg.add_argument("job")
+    lg.add_argument("-n", type=int, default=40)
     a = ap.parse_args(argv)
-    return {"new": cmd_new, "land": cmd_land, "base": cmd_base, "review": cmd_review, "show": cmd_show}[a.cmd](a)
+    return {"log": cmd_log, "new": cmd_new, "land": cmd_land, "base": cmd_base, "review": cmd_review, "show": cmd_show}[a.cmd](a)
 
 
 if __name__ == "__main__":

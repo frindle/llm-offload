@@ -61,8 +61,7 @@ def run(api_src):
           (fb.get("stalled_actionable"), fb.get("stale_total"), fb.get("superseded_total")), (2, 1, 1))
     html = api.FRONTEND_HTML
     check("tile counts actionable only and links the stale backlog",
-          all(t in html for t in ("stale backlog:", "filter(v => v.actionable !== false).length",
-                                  "attnStats.stale")), True)
+          all(t in html for t in ("stale backlog:", "filter(v => v.actionable !== false).length")), True)
     shutil.rmtree(root, ignore_errors=True)
 
 

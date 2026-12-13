@@ -82,7 +82,8 @@ def chat(base, model, num_ctx, user, timeout=300):
     body = {"model": model, "stream": False, "keep_alive": "5m", "format": SCHEMA, "think": False,
             "options": {"temperature": 0.1, "num_ctx": num_ctx},
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
-    for attempt in (1, 2):
+    retried = False
+    while True:
         req = urllib.request.Request(base + "/api/chat", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
@@ -91,10 +92,20 @@ def chat(base, model, num_ctx, user, timeout=300):
             return (d.get("message") or {}).get("content") or ""
         except urllib.error.HTTPError as e:
             # a model without thinking support refuses the field: once more without it
-            if attempt == 1 and e.code == 400 and "think" in body:
+            if e.code == 400 and "think" in body:
                 body.pop("think")
                 continue
-            raise
+            if e.code < 500 or retried:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            # a model-load stall or dropped connection: one more try after a pause
+            if retried:
+                raise
+        retried = True
+        SLEEP(10)
+
+
+SLEEP = time.sleep   # tests swap this for a fake so a retry costs no wall time
 
 
 def ask_text(container, sigs):
