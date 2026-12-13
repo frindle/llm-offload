@@ -15464,9 +15464,17 @@ def _diff_changed_files(diff_path):
     return len(files), files
 
 
+# Per-thread {id: log path} built from ONE directory scan by _iter_job_results: a glob per
+# job re-lists the whole log dir, O(N^2) -- the dashboard's first build took 15+ min at ~20k files.
+_RUN_LOG_IDX = threading.local()
+
+
 def _job_run_log(job_id, ld):
     """The run transcript log for a job: LOG_DIR/<id>-<label>.log (globbed by id
     prefix, excluding the gate/regate sidecar livelogs). None if not found."""
+    idx = getattr(_RUN_LOG_IDX, "map", None)
+    if idx is not None and idx[0] == str(ld):
+        return idx[1].get(job_id)
     for p in sorted(ld.glob(f"{job_id}-*.log")):
         return str(p)
     return None
@@ -15583,7 +15591,12 @@ def _iter_job_results(log_dir=None):
     # ones whose LABEL reads as research/diagnosis (a cheap filename test -- coding
     # runs are excluded, so this does not enumerate all 1000+ old logs); the answer
     # is recovered lazily in _load_job_result and the record dropped if there is none.
+    logs = {}
     for p in ld.glob("*.log"):
+        n = p.name
+        for k, ch in enumerate(n):  # every id the glob f"{id}-*.log" would match this name for
+            if ch == "-" and (n[:k] not in logs or n < Path(logs[n[:k]]).name):
+                logs[n[:k]] = str(p)
         mo = re.match(r"([0-9a-f]{6,})-(.+)\.log$", p.name)
         if not mo:
             continue
@@ -15593,14 +15606,18 @@ def _iter_job_results(log_dir=None):
         if LABEL_RESEARCH_RE.search(lbl):
             ids.add(jid)
     out = []
-    for jid in ids:
-        r = _load_job_result(jid, ld)
-        if r is None:
-            continue
-        lbl = str(r.get("label") or "")
-        if lbl.startswith(("gate-", "regate-")):
-            continue
-        out.append(r)
+    _RUN_LOG_IDX.map = (str(ld), logs)
+    try:
+        for jid in ids:
+            r = _load_job_result(jid, ld)
+            if r is None:
+                continue
+            lbl = str(r.get("label") or "")
+            if lbl.startswith(("gate-", "regate-")):
+                continue
+            out.append(r)
+    finally:
+        _RUN_LOG_IDX.map = None
     out.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
     return out
 

@@ -60,6 +60,9 @@ def decide(row, *, slice_status, acted, pass_labels):
         return out(False, "awaiting-signoff", "still owes a required sign-off")
     if status in LIVE_STATUSES:
         return out(False, "live", f"status {status!r} is still live")
+    if lab.startswith(("bakeoff-", "eval-")):
+        # bench/eval arms are scored from their own run dirs; nobody reviews them here
+        return out(True, "eval-arm", "bench/eval arm, scored from its run dir")
     if _HARNESS_RE.match(lab):
         d = deliverable_label(lab)
         st = slice_status(d)
@@ -177,6 +180,10 @@ def _self_test():
         {"id": "diag1", "label": "diag-thing", "status": "done", "has_gate": False},
         {"id": "diag2", "label": "rt-cc-sync-diagnosis", "status": "done", "has_gate": False},
         {"id": "gdiag", "label": "diag-gated", "status": "done", "has_gate": True},
+        {"id": "bench", "label": "bakeoff-prr-bench-s1-gemma-i1-r1", "status": "done",
+         "raw_verdict": "FAIL"},
+        {"id": "evarm", "label": "eval-bakeoff-arm3", "status": "failed"},
+        {"id": "benchlive", "label": "bakeoff-prr-bench-s1-gemma-i2-r1", "status": "running"},
     ]
     acted = {"h5", "diag2", "gdiag"}
     dec = {r["id"]: d for r, d in evaluate(rows, slice_status=ss, acted=acted)}
@@ -198,6 +205,8 @@ def _self_test():
     check("research row not acted on is kept", "diag1" in el, False)
     check("research row acted on clears", "diag2" in el, True)
     check("a gated diag-* row is a deliverable, kept", "gdiag" in el, False)
+    check("finished bench/eval arm rows clear", {"bench", "evarm"} <= el, True)
+    check("a running bench row is kept", "benchlive" in el, False)
 
     archived = []
     arch = lambda jid, why: (archived.append(jid) or {"ok": True})

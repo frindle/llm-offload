@@ -96,6 +96,30 @@ def main():
         check("(b) direct _log_only_result is None", q._log_only_result("aaaaaa111111", ld), None)
         check("(d) true log-only still listed after the clear", "cccccc333333" in ids(q, ld), True)
 
+    # (f) the scan lists the log dir a fixed number of times (one glob per job was O(N^2)),
+    # and each row's run_log is exactly what the per-job glob picks (sorted-first name).
+    with tempfile.TemporaryDirectory() as td:
+        ld = Path(td)
+        for k in range(40):
+            jid = f"eeee{k:08x}"
+            (ld / f"{jid}.done.json").write_text(json.dumps({"id": jid, "label": "x", "status": "done"}))
+            (ld / f"{jid}-zz-later.log").write_text("x\n")
+            (ld / f"{jid}-aa-first.log").write_text("x\n")
+        calls = []
+        real = type(ld).glob
+        def counting(self, pat, *a, **kw):
+            calls.append(pat)
+            return real(self, pat, *a, **kw)
+        type(ld).glob = counting
+        try:
+            rows = q._iter_job_results(ld)
+        finally:
+            type(ld).glob = real
+        check("(f) 40 jobs scanned with <= 3 directory globs", len(calls) <= 3, True)
+        check("(f) run_log matches the per-job glob for every row",
+              all(r["run_log"] == q._job_run_log(r["id"], ld) for r in rows) and len(rows) == 40, True)
+        check("(f) run_log is the sorted-first log", rows[0]["run_log"].endswith("-aa-first.log"), True)
+
     if FAILS:
         print(f"FAILED {len(FAILS)}: {FAILS}")
         return 1

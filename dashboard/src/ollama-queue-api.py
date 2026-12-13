@@ -1975,6 +1975,22 @@ FRONTEND_HTML = r"""<!doctype html>
   <div class="empty" id="activeEmpty" hidden>The queue is empty.</div></div>
 </section>
 
+<section class="panel" id="ciPanel" hidden>
+<div class="panel-head"><h2>CI</h2><span class="count" id="ciSummary"></span></div>
+<div class="list tablewrap">
+<table id="ciTable"><thead><tr>
+  <th>state</th><th>repo</th><th>branch</th><th>workflow / job</th><th>time</th><th>runner</th>
+</tr></thead><tbody id="ciBody"></tbody></table>
+</div>
+<details id="ciRecent" hidden><summary id="ciRecentSummary">Recent CI</summary>
+<div class="list tablewrap">
+<table id="ciRecentTable"><thead><tr>
+  <th>state</th><th>repo</th><th>branch</th><th>job</th><th>VM time</th>
+</tr></thead><tbody id="ciRecentBody"></tbody></table>
+</div>
+</details>
+</section>
+
 <section class="panel" id="stalledPanel" hidden>
   <div class="panel-head"><h2>Stalled / failed</h2><span class="count" id="attnCount"></span></div>
   <div class="list attn" id="attnList"><table class="q" id="attnTable"><colgroup><col class="c0"><col><col class="c2"><col class="c3"><col class="c4"></colgroup><tbody></tbody></table></div>
@@ -2016,7 +2032,7 @@ FRONTEND_HTML = r"""<!doctype html>
 </section>
 
 <div class="list"><details class="fin" id="cpuCiDetails">
-<summary><b>CPU lane and CI detail</b></summary>
+<summary><b>CPU lane detail</b></summary>
 <section class="panel" id="cpuLanePanel">
 <div class="panel-head"><h2>CPU lane</h2><span class="count" id="cpuLaneSummary">Unraid CPU runner (read-only)</span></div>
 <div id="cpuRunners"></div>
@@ -2028,21 +2044,6 @@ FRONTEND_HTML = r"""<!doctype html>
 <div id="cpuWhyLocal"></div>
 </section>
 
-<section class="panel" id="ciPanel" hidden>
-<div class="panel-head"><h2>CI</h2><span class="count" id="ciSummary"></span></div>
-<div class="list tablewrap">
-<table id="ciTable"><thead><tr>
-  <th>state</th><th>repo</th><th>branch</th><th>workflow / job</th><th>time</th><th>runner</th>
-</tr></thead><tbody id="ciBody"></tbody></table>
-</div>
-<details id="ciRecent" hidden><summary id="ciRecentSummary">Recent CI</summary>
-<div class="list tablewrap">
-<table id="ciRecentTable"><thead><tr>
-  <th>state</th><th>repo</th><th>branch</th><th>job</th><th>VM time</th>
-</tr></thead><tbody id="ciRecentBody"></tbody></table>
-</div>
-</details>
-</section>
 </details></div>
 
 <section class="panel" id="throughputPanel">
