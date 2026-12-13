@@ -41,6 +41,19 @@ def main():
            conf["ci_job_timeout_min"], conf["ci_label"]), ([], 1, 8, 16, 20, 180, "unraid"))
     cpu_lane.get_store().set_runner_config(ci_repos=["alice/demo"])
     check("config: ci_repos set is served", call(p, "GET", "/api/cpu/config")[1]["config"]["ci_repos"], ["alice/demo"])
+    st = cpu_lane.get_store()
+    check("priority: bump puts the newest first", (st.bump_ci_priority("alice/demo", "ABCDEF1"), st.bump_ci_priority("alice/demo", "1234567")),
+          (["alice/demo@abcdef1"], ["alice/demo@1234567", "alice/demo@abcdef1"]))
+    check("priority: re-bump moves, no duplicate", st.bump_ci_priority("alice/demo", "abcdef1"),
+          ["alice/demo@abcdef1", "alice/demo@1234567"])
+    for bad in (("../x", "abcdef1"), ("alice/demo", "abc12"), ("alice/demo", "xyz1234"), ("alice/demo", "a" * 41), ("alice/demo", 5)):
+        check("priority: refuses %r" % (bad,), st.bump_ci_priority(*bad), None)
+    for i in range(25):
+        st.bump_ci_priority("alice/demo", "%07x" % i)
+    pr = st.runner_config()["ci_priority"]
+    check("priority: capped at 20, newest first", (len(pr), pr[0], pr[-1]), (20, "alice/demo@0000018", "alice/demo@0000005"))
+    check("priority: served in /api/cpu/config", call(p, "GET", "/api/cpu/config")[1]["config"]["ci_priority"], pr)
+    st.set_runner_config(ci_priority=[])
     row = {"repo": "alice/demo", "run_id": 1001, "job_id": 2002, "state": "booting", "started": 1000.5, "runner_id": "r1"}
     check("ci: bearer required", call(p, "POST", "/api/cpu/ci", row, token=None)[0], 401)
     check("ci: cloudflare-fronted refused", call(p, "POST", "/api/cpu/ci", row, headers={"Cf-Ray": "x"})[0], 403)

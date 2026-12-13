@@ -308,7 +308,12 @@ def main():
 
     now = time.time()
     work = Path(tempfile.mkdtemp(prefix="dash-layout-srv-"))
-    srv, url = serve(fe, fixtures(now), work)
+    # Bundles load collapsed (2026-12-13); open the running fixture bundle the way a click would,
+    # so the rows and controls inside them are rendered for the checks below.
+    seed = ('<head><script>localStorage.setItem("ollamaQueue.expandState.v1", JSON.stringify('
+            '{plan: {"fx-run": true}}))</script>')
+    assert fe.count("<head>") == 1
+    srv, url = serve(fe.replace("<head>", seed, 1), fixtures(now), work)
     dom = chrome(url, 1280, 1000, ["--dump-dom"])
     check("chrome rendered the page", "attnTable" in dom, True)
     doc = Doc()

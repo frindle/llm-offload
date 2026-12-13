@@ -126,7 +126,7 @@ HOLD_TEXT = "darkbloom sandbox hold: this Mac's models are unloaded until the ho
 DEFAULT_RUNNER_CONFIG = {"concurrency": 5, "lease_s": 60, "max_job_timeout_s": 3600, "cache_max_entries": 24,
                          "node_options": "--max-old-space-size=6144",
                          # CI-in-a-VM (runner README "CI jobs in a throwaway VM"): the poller is off while ci_repos is empty
-                         "ci_repos": [], "ci_max_vms": 1, "ci_vm_cpus": 8, "ci_vm_mem_gb": 16, "ci_vm_disk_gb": 20, "ci_job_timeout_min": 180,
+                         "ci_repos": [], "ci_priority": [], "ci_max_vms": 1, "ci_vm_cpus": 8, "ci_vm_mem_gb": 16, "ci_vm_disk_gb": 20, "ci_job_timeout_min": 180,
                          "ci_label": "unraid"}
 _enroll_fail = []              # monotonic timestamps of recent failed enrollments (global rate limit)
 _ENROLL_MAX_FAILS, _ENROLL_WINDOW_S = 5, 60
@@ -390,6 +390,8 @@ CI_LABEL_MAX = 100             # branch / workflow / job name
 CI_REASON_MAX = 4000
 _CI_SHA_RE = re.compile(r"^[0-9a-fA-F]{1,40}$")
 _CI_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$")
+_CI_PRIO_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+CI_PRIORITY_MAX = 20
 # Anything token-shaped is cut from a stored reason (the runner cuts it first; this is the second layer).
 _CI_SECRET_RE = re.compile(
     r"(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]*)?"
@@ -632,6 +634,19 @@ class Store:
         tmp.write_text(json.dumps(conf, indent=1))
         os.replace(tmp, self.base / "runner-config.json")
         return conf
+
+    def bump_ci_priority(self, repo, sha):
+        """Move "repo@sha" to the front of runner-config ci_priority (cap 20, oldest dropped) -> the list, or None if invalid."""
+        if not isinstance(repo, str) or not _CI_REPO_RE.match(repo) or not isinstance(sha, str):
+            return None
+        sha = sha.strip().lower()
+        if not _CI_PRIO_SHA_RE.match(sha):
+            return None
+        entry = "%s@%s" % (repo, sha)
+        cur = [x for x in self.runner_config().get("ci_priority") or [] if isinstance(x, str) and x != entry]
+        new = ([entry] + cur)[:CI_PRIORITY_MAX]
+        self.set_runner_config(ci_priority=new)
+        return new
 
     # ---- helpers
     def _blob_dir(self, jid):
@@ -2003,7 +2018,7 @@ if __name__ == "__main__":
         kv = {}
         for a in sys.argv[2:]:
             k, _, v = a.partition("=")
-            kv[k] = ([x.strip() for x in v.split(",") if x.strip()] if k == "ci_repos"
+            kv[k] = ([x.strip() for x in v.split(",") if x.strip()] if k in ("ci_repos", "ci_priority")
                      else int(v) if v.isdigit() else v)
         print(json.dumps(st.set_runner_config(**kv) if kv else st.runner_config(), indent=1))
     else:

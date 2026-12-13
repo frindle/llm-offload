@@ -119,6 +119,8 @@ def _env(name, default=None):
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+PRIORITY_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100})@([0-9a-f]{7,40})$")
+PRIORITY_MAX = 20
 REMOTE_KEYS = {"ci_max_vms": ("CPU_RUNNER_CI_MAX_VMS", int, 0, 1024), "ci_vm_cpus": ("CPU_RUNNER_CI_VM_CPUS", int, 0, 64),
                "ci_vm_mem_gb": ("CPU_RUNNER_CI_VM_MEM_GB", int, 0, 256),
                "ci_mem_share": ("CPU_RUNNER_CI_MEM_SHARE", float, 0.1, 0.9),
@@ -135,6 +137,7 @@ class CiCfg:
 
     def __init__(self, cache_dir="/cache", state_dir="/state"):
         self.repos = []
+        self.priority = []                 # "owner/repo@<sha prefix>", front = run first (queue key ci_priority)
         self.max_vms, self.timeout_min, self.label = 1, 180, "unraid"
         # 0 = auto: vCPUs = online CPUs - 1 (a cap when set), guest RAM from what finished VMs really used (agent/admission.py)
         self.vm_cpus, self.vm_mem_gb = 0, 0
@@ -188,6 +191,12 @@ class CiCfg:
             if good != self.repos:
                 self.repos = good
                 applied["ci_repos"] = good
+        prio = conf.get("ci_priority")
+        if isinstance(prio, list):
+            good = [x.strip().lower() for x in prio if isinstance(x, str) and PRIORITY_RE.match(x.strip().lower())][:PRIORITY_MAX]
+            if good != self.priority:
+                self.priority = good
+                applied["ci_priority"] = good
         label = env_label if env_label is not None else conf.get("ci_label")
         if isinstance(label, str) and LABEL_RE.match(label.strip().lower()) and label.strip().lower() != self.label:
             self.label = label.strip().lower()
@@ -2096,11 +2105,17 @@ class VmRun:
 
 
 # ----------------------------------------------------------------------------------------------- service
-def fair_order(cands):
-    """Push-FIFO: every repo's queued jobs in one list, oldest push (the run's created_at) first, then run id, then job id,
+def fair_order(cands, priority=()):
+    """priority ("owner/repo@sha prefix", front first) puts the matching pushes ahead, in list order. Push-FIFO: every repo's queued jobs in one list, oldest push (the run's created_at) first, then run id, then job id,
     so one push is run through before the next one starts. A candidate that cannot start for its own reason is skipped by
     the caller; only a shared shortage (slots, disk, image) ends the tick."""
-    return sorted(cands, key=lambda c: (parse_iso(c[1].get("created_at")) or 0, c[1].get("id") or 0, c[2]["id"]))
+    def rank(c):
+        for i, e in enumerate(priority):
+            repo, _, sha = e.partition("@")
+            if c[0].lower() == repo and str(c[1].get("head_sha") or "").lower().startswith(sha):
+                return i
+        return len(priority)
+    return sorted(cands, key=lambda c: (rank(c), parse_iso(c[1].get("created_at")) or 0, c[1].get("id") or 0, c[2]["id"]))
 
 
 class CiService:
@@ -2645,7 +2660,7 @@ class CiService:
                              reason="" if ok else "GitHub: %s" % str(j.get("conclusion"))[:40], **dict(w["meta"], **kw)))
 
     def poll(self):
-        return fair_order(self._poll_state())
+        return fair_order(self._poll_state(), self.cfg.priority)
 
     def _poll_state(self):
         cands = []
@@ -3104,7 +3119,7 @@ class CiService:
             if self._gate() == "image build":
                 return
         # no gap between starts: VMs go up back to back until admission (fresh host readings each launch) holds
-        for pick in fair_order(self._poll_state()):
+        for pick in fair_order(self._poll_state(), self.cfg.priority):
             if not self.launch(*pick):
                 return
 

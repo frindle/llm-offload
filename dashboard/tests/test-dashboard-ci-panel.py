@@ -23,13 +23,18 @@ def check(name, got, want):
         FAILS.append(name)
 
 
+MOD = []
+
+
 def html_of(src):
     home = tempfile.mkdtemp(prefix="ci-panel-")
     os.environ["HOME"] = home
+    os.environ["CPU_LANE_DIR"] = os.path.join(home, "lane")
     os.symlink(os.environ.get("OLLAMA_PIPELINE_BIN", str(Path(REAL_HOME) / "bin")), os.path.join(home, "bin"))
     ld = SourceFileLoader("qapi_ci", str(src))
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader("qapi_ci", ld))
     ld.exec_module(m)
+    MOD.append(m)
     return m.FRONTEND_HTML
 
 
@@ -102,8 +107,8 @@ def run(src):
     check("three active rows", b.count('data-state="queued"') + b.count('data-state="running"'), 3)
     check("running time 1h 2m", "running 1h 2m" in b, True)
     check("queued waited 12m and 45s (fallback to updated)", ("waited 12m" in b, "waited 45s" in b), (True, True))
-    # data-ci-key (the bundle's collapse-state key, repo|sha) is an attribute, not shown text, so it may carry the owner
-    check("short repo name, no owner", ("<td>widgets</td>" in b, "acme" in re.sub(r'data-ci-key="[^"]*"', "", b).replace("https://github.com/acme/widgets", "")), (True, False))
+    # data-ci-key / data-ci-child (the bundle's collapse-state key, repo|sha) are attributes, not shown text, so they may carry the owner
+    check("short repo name, no owner", ("<td>widgets</td>" in b, "acme" in re.sub(r'data-ci-(key|child)="[^"]*"', "", b).replace("https://github.com/acme/widgets", "")), (True, False))
     check("workflow / job and runner shown", ("build / unit" in b, "build / itest" in b or "itest" in b, "vm-a" in b), (True, True, True))
     check("job link", 'href="https://github.com/acme/widgets/actions/runs/111/job/2"' in b, True)
     check("recent list: only done/failed, collapsed details element present",
@@ -135,7 +140,7 @@ def run(src):
     check("four pushes, four bundles", b.count('class="ci-group"'), 4)
     check("rollups: running / queued / failed / passed",
           [x for x in re.findall(r'data-rollup="(\w+)"', b)], ["running", "queued", "failed", "passed"])
-    opens = re.findall(r'<details data-ci-key="[^"]*" data-dflt="[01]"( open)?>', b)
+    opens = re.findall(r'<tr class="ci-group" data-rollup="\w+" data-ci-key="[^"]*" data-dflt="[01]" tabindex="0" aria-expanded="(true|false)">', b)
     # a push GitHub cancelled (superseded by a later one) reads cancelled, not failed; a real failure still wins. One push still running: the panel renders only while something is active.
     cx = "GitHub: cancelled"
     r = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40)], "ci_recent": [row(state="done", job_id=7, sha="e" * 40, run_id=7), row(state="failed", reason=cx, job_id=8, sha="e" * 40, run_id=7),
@@ -144,37 +149,52 @@ def run(src):
     check("cancelled push: rollup cancelled, real failure: rollup failed", re.findall(r'data-rollup="(\w+)"', cb), ["running", "cancelled", "failed"])
     check("cancelled job chip reads cancelled", cb.count('<span class="chip skipped">cancelled</span>'), 3)
     check("recent CI shows the cancel as cancelled", (r.get("rec") or "").count(">cancelled<"), 2)
-    check("a finished bundle is collapsed, an unfinished one open", (opens.count(" open"), opens.count("")), (2, 2))
+    check("a finished bundle is collapsed, an unfinished one open", (opens.count("true"), opens.count("false")), (2, 2))
+    # job rows sit in the table's own columns (no nested table) and a collapsed bundle's job rows are hidden
+    check("no nested table inside the CI table", "<table" in b, False)
+    kids = re.findall(r'<tr class="ci-row[^"]*" data-state="\w+" data-ci-child="([^"]*)"( hidden)?>', b)
+    check("every job row names its bundle; the two finished bundles' 3 jobs are hidden",
+          (len(kids), sum(1 for _, h in kids if h)), (6, 3))
     # the operator's collapse/expand survives the 4s re-render (it used to snap back open)
     ka, kc = "acme/widgets|" + "a" * 40, "acme/widgets|" + "c" * 40
     r2 = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40)], "ci_recent": [row(state="done", job_id=4, sha="c" * 40, run_id=5)]},
             f"ciGroupOpen[{json.dumps(ka)}]=false;ciGroupOpen[{json.dumps(kc)}]=true;")
     b2 = r2.get("body") or ""
     check("collapsed running bundle stays collapsed; expanded finished one stays open",
-          re.findall(r'data-ci-key="acme/widgets\|(\w)\w*" data-dflt="([01])"( open)?', b2), [("a", "1", ""), ("c", "0", " open")])
-    tog = re.search(r"// CI bundles: remember.*?\n\}, true\);", html, re.S)
-    check("toggle handler found", bool(tog), True)
+          re.findall(r'data-ci-key="acme/widgets\|(\w)\w*" data-dflt="([01])" tabindex="0" aria-expanded="(\w+)"', b2), [("a", "1", "false"), ("c", "0", "true")])
+    tog = re.search(r"function ciToggle\(tr\) \{.*?\n\}\n", html, re.S)
+    check("toggle function found, wired to click and keydown on bundle rows",
+          (bool(tog), html.count("closest('tr.ci-group')")), (True, 2))
     if tog:
-        r3 = node("const ciGroupOpen={};let h;const document={addEventListener:(n,f)=>{h=f;}};" + tog.group(0) +
-                  "const ev=(k,dflt,open)=>h({target:{dataset:{ciKey:k,dflt:dflt},open}});"
-                  "ev('r','1',true);const a=JSON.stringify(ciGroupOpen);"  # rendered default open: nothing stored
-                  "ev('r','1',false);const b=JSON.stringify(ciGroupOpen);"  # operator collapses a running bundle
-                  "ev('r','1',true);const c=JSON.stringify(ciGroupOpen);"  # reopens it: back to default
-                  "ev('f','0',true);h({target:{dataset:{}}});console.log(JSON.stringify([a,b,c,JSON.stringify(ciGroupOpen)]));")
-        check("handler stores only states that differ from the default", r3, ["{}", '{"r":false}', "{}", '{"f":true}'])
-    check("bundle names the short sha and its job count", ("aaaaaaa - 2 jobs" in b, "ccccccc - 2 jobs" in b), (True, True))
+        r3 = node("const ciGroupOpen={};" + tog.group(0) +
+                  "const other={dataset:{ciChild:'x'},hidden:false,nextElementSibling:null};"
+                  "const kid={dataset:{ciChild:'r'},hidden:false,nextElementSibling:other};"
+                  "const tr=(k,dflt,exp,next)=>({dataset:{ciKey:k,dflt},a:{'aria-expanded':exp},getAttribute(n){return this.a[n];},"
+                  "setAttribute(n,v){this.a[n]=v;},querySelector:()=>null,nextElementSibling:next});"
+                  "const t=tr('r','1','true',kid);"
+                  "ciToggle(t);const a=[JSON.stringify(ciGroupOpen),t.a['aria-expanded'],kid.hidden,other.hidden];"  # collapse a running bundle
+                  "ciToggle(t);const b=[JSON.stringify(ciGroupOpen),kid.hidden];"  # reopen: back to default, nothing stored
+                  "ciToggle(tr('f','0','false',null));console.log(JSON.stringify([a,b,JSON.stringify(ciGroupOpen)]));")
+        check("toggle hides/shows only its own job rows and stores only states that differ from the default", r3,
+              [['{"r":false}', "false", True, False], ["{}", False], '{"f":true}'])
+    check("bundle names the short sha and its job count",
+          ('<span class="ci-sha">aaaaaaa</span>' in b, '<span class="ci-sha">ccccccc</span>' in b, b.count("<td>2 jobs")), (True, True, 2))
     # a collapsed bundle still says branch, jobs per state (failed ones named, in red) and the job running longest
     r = go({"ci_active": [row(state="running", job_id=1, sha="g" * 40, job="unit", started=NOW - 300),
                           row(state="running", job_id=2, sha="g" * 40, job="lint", started=NOW - 60),
                           row(state="queued", job_id=3, sha="g" * 40, job="e2e")],
             "ci_recent": [row(state="done", job_id=4, sha="g" * 40, job="types"), row(state="failed", job_id=5, sha="g" * 40, job="<b>x</b>"),
                           row(state="failed", reason="GitHub: cancelled", job_id=6, sha="g" * 40, job="docs")]})
-    sm = re.search(r"<summary>(.*?)</summary>", r.get("body") or "", re.S)
-    sm = re.sub(r"<span class=\"chip [^\"]*\">\w+</span> ", "", sm.group(1)) if sm else ""
-    check("collapsed bundle summary: branch, counts, failed named and escaped, longest-running job", sm,
-          'widgets ggggggg - 6 jobs - main - 2 running, 1 waiting, 1 passed, '
+    gr = re.search(r'<tr class="ci-group"[^>]*>(.*?)</tr>', r.get("body") or "", re.S)
+    cells = re.findall(r"<td>(.*?)</td>", gr.group(1), re.S) if gr else []
+    check("collapsed bundle row: one cell per column - state, repo + sha, branch, counts (failed named, escaped) + longest-running job, age, where",
+          cells[1:], ['widgets <span class="ci-sha">ggggggg</span>', 'main',
+          '6 jobs - 2 running, 1 waiting, 1 passed, '
           '<span class="ci-failed" style="color:var(--bad)">1 failed (build / &lt;b&gt;x&lt;/b&gt;)</span>, 1 cancelled'
-          ' - now build / unit 5m - started 5m ago')
+          ' - now build / unit 5m', 'started 5m ago', '<button class="btn" data-ci-up data-repo="acme/widgets" data-sha="' + "g" * 40
+          + '" title="Run this push\'s queued CI jobs before the others">&uarr; Move up</button> '
+          '<span class="ci-where" style="color:var(--muted);font-size:.85em">6 self-hosted</span>'])
+    check("bundle row state cell: caret + rollup chip", bool(cells) and '<span class="chip running">running</span>' in cells[0], True)
     check("without a sha, jobs of one run still group", go({"ci_active": [row(job_id=1), row(job_id=2)]})["body"].count('class="ci-group"'), 1)
 
     # 3. escaping
@@ -265,7 +285,50 @@ def run(src):
          "ci_recent": [row(state="done", sha="aaaaaaaa", job_id=3), row(state="done", sha="bbbbbbbb", job_id=4)]}
     r = go(d, "els.ciPanel = {hidden: false};els.ciSummary={};els.ciRecentBody={};els.ciRecent={};els.ciRecentSummary={};")
     check("CI order: running, queued, then finished newest first",
-          [m for m in re.findall(r"widgets ([0-9a-f]{7})", r["body"])], ["ddddddd", "ccccccc", "aaaaaaa", "bbbbbbb"])
+          [m for m in re.findall(r"widgets <span class=\"ci-sha\">([0-9a-f]{7})", r["body"])], ["ddddddd", "ccccccc", "aaaaaaa", "bbbbbbb"])
+
+    # 8. "Move up": a button only on groups / rows with queued self-hosted jobs, and a click on it never toggles the group
+    r = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40), row(state="queued", job_id=2, sha="b" * 40, run_id=2),
+                          row(state="running", job_id=3, sha="b" * 40, run_id=2)],
+            "ci_hosted": [row(state="queued", job_id=4, sha="c" * 40, run_id=3)],
+            "ci_recent": [row(state="done", job_id=5, sha="d" * 40, run_id=4)]})
+    parts = re.split(r'(?=<tr class="ci-)', r["body"])
+    ups = {(re.search(r'data-ci-key="[^"|]*\|(\w)', x) or re.search(r'data-ci-child="[^"|]*\|(\w)', x)).group(1) + ("G" if "ci-group" in x[:20] else "r")
+           for x in parts if "data-ci-up" in x}
+    check("move-up button: only the queued self-hosted push (group row + its queued job row)", ups, {"bG", "br"})
+    check("move-up button carries repo + sha", 'data-repo="acme/widgets" data-sha="' + "b" * 40 + '"' in r["body"], True)
+    ev = re.search(r"async function ciMoveUp\(b\).*?(?=document\.addEventListener\('keydown')", html, re.S)
+    check("click handler found", bool(ev), True)
+    if ev:
+        r = node("const calls=[],toggled=[];const ciToggle=t=>toggled.push(t.id);function refreshCpuLane(){calls.push('refresh')}"
+                 "global.fetch=async(u,o)=>{calls.push(u+' '+o.body);return {ok:true}};let L;"
+                 "global.document={addEventListener:(n,f)=>{if(n==='click')L=f}};" + ev.group(0) +
+                 "const btn={dataset:{repo:'a/b',sha:'abcdef1'}};const tr={id:'T'};"
+                 "const click=(hit)=>({target:{closest:s=>hit(s)}});"
+                 "L(click(s=>s.includes('data-ci-up')?btn:s.includes('ci-group')?tr:null));"      # the button inside a group row
+                 "L(click(s=>s==='tr.ci-group'?tr:null));"                                          # the row itself
+                 "L(click(s=>s==='tr.ci-group'?tr:s==='a, button'?{}:null));"                       # a link/other button in the row
+                 "setTimeout(()=>console.log(JSON.stringify({calls,toggled})),50);")
+        check("button click posts and refreshes, does not toggle; a plain row click still toggles; a link/button inside does not",
+              r, {"calls": ['/api/ci/move-up {"repo":"a/b","sha":"abcdef1"}', "refresh"], "toggled": ["T"]})
+    check("keydown on the button does not toggle the group", "!e.target.closest('button') && (e.key" in html, True)
+
+    # 9. POST /api/ci/move-up: validation, the real store, newest first, no other state touched
+    class H:
+        def __init__(self, body): self.body, self.out = body, None
+        def _read_json_body(self):
+            if isinstance(self.body, Exception): raise self.body
+            return self.body
+        def _json(self, o): self.out = (200, o)
+        def _text(self, t, code=200): self.out = (code, t)
+    def post(body):
+        h = H(body); MOD[-1].Handler._ci_move_up(h); return h.out
+    check("move-up route: good body", post({"repo": "acme/widgets", "sha": "ABCDEF1"}), (200, {"ok": True, "ci_priority": ["acme/widgets@abcdef1"]}))
+    check("move-up route: newest first", post({"repo": "acme/other", "sha": "1234567"})[1]["ci_priority"], ["acme/other@1234567", "acme/widgets@abcdef1"])
+    for name, b in (("bad repo", {"repo": "../x", "sha": "abcdef1"}), ("short sha", {"repo": "a/b", "sha": "abc12"}), ("non-hex sha", {"repo": "a/b", "sha": "xyzxyzx"}),
+                    ("missing sha", {"repo": "a/b"}), ("not an object", ["a"]), ("bad json", ValueError("x"))):
+        check("move-up route: %s refused with 400" % name, post(b)[0], 400)
+    check("move-up route is wired to POST /api/ci/move-up", '"/api/ci/move-up"' in Path(MOD[-1].__file__).read_text(), True)
 
 
 def main():
