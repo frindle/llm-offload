@@ -221,6 +221,8 @@ ALLOWED_RUNNERS = {
     str(Path.home() / "bin" / "prompt-json-runner.py"),
     # 2026-12-12: PR-Agent /review on one diff, in its own venv with a socket guard (PR-review bench comparison).
     str(Path.home() / "bin" / "pr-agent-runner.py"),
+    # 2026-12-12: Open Code Review on one diff (PR-review bench comparison); same isolation idea, proxy+socket guard.
+    str(Path.home() / "bin" / "open-code-review-runner.py"),
 }
 # RESOLVED FORMS TOO (2026-10-06, found by pipeline-canary.py): enqueue compares
 # Path(--runner).resolve() against these Path.home() strings, so a HOME that has a

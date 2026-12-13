@@ -20,6 +20,7 @@ import npmcache
 import admission
 
 POLL_S = 20
+LAUNCH_PASS_S = 300               # one tick waits out the ramp between launches for at most this, then polls again
 IDLE_GRACE_S = 90                 # a VM whose own job another runner took, and that has not started a job, is stopped after this
 START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
 SAFE_BASE_LABELS = ("self-hosted", "linux", "x64")
@@ -58,6 +59,7 @@ SERIAL_CAP = 64 << 20             # a guest that writes more serial output than 
 # get EIO well before the 16 MiB floor; at this much free space ONE VM (the biggest over its reserve) is stopped for the rest.
 OVERCOMMIT_HEADROOM = 1 << 30
 PEAKS_FILE, BUMPED_FILE = "vm-peaks.json", "bumped.json"
+HOSTED_FILE = "hosted-rows.json"  # state dir: GitHub-hosted rows posted as queued/running, so one that ends across a restart is cleared
 MONITOR_S = 5                     # the overload loop
 BUMP_GAP_S = 60                   # at most one VM stopped for memory per this
 RERUNS_MAX = 2                    # automatic re-runs per workflow run
@@ -2123,7 +2125,8 @@ class CiService:
         self.serve_seq = 0
         self.watch = {}                     # job id -> a queued/running row we posted that no VM of ours holds (settled from GitHub)
         self.reported_queued = {}           # queued job id -> when its row was last posted (re-posted every HEARTBEAT_S)
-        self.hosted_seen = {}               # GitHub-hosted job id -> {repo, run_id, state, at, meta}: display rows only, never a VM
+        self.hosted_seen = self._load_hosted()  # GitHub-hosted job id -> {repo, run_id, state, at, meta}: display rows only, never a VM
+        self.conf_at = 0.0                # last pull of the queue's CI settings
         self.reported_unlisted = set()    # run ids found only by the unfiltered list (logged once each)
         self.cycle = {}                   # lookups of the current poll cycle (PR heads, branch tips): reset by _poll_state
         self.verdicts = {}                # run id -> "cancelled" / "denied" / None for the current poll cycle
@@ -2560,6 +2563,7 @@ class CiService:
         for jid in [j for j, h in self.hosted_seen.items() if h["repo"] == repo and j not in hosted_live]:
             h = self.hosted_seen.pop(jid)             # finished (or its run left the lists): one last row so it clears
             self.report(dict(repo=repo, run_id=h["run_id"], job_id=jid, state="done", hosted=True, ended=self.clock(), **h["meta"]))
+            self._save_hosted()
         for p in [p for p in self.etags if "/repos/%s/" % repo in p and p not in keep]:
             del self.etags[p]
         return out
@@ -2581,8 +2585,26 @@ class CiService:
             return
         meta = job_meta(run, job)
         self.hosted_seen[job["id"]] = {"repo": repo, "run_id": run["id"], "state": state, "at": now, "meta": meta}
+        self._save_hosted()
         kw = {"started": parse_iso(job.get("started_at"))} if state == "running" and parse_iso(job.get("started_at")) else {}
         self.report(dict(repo=repo, run_id=run["id"], job_id=job["id"], state=state, hosted=True, **dict(meta, **kw)))
+
+    def _load_hosted(self):
+        """The hosted rows the last run left queued/running (state dir); an entry that does not read back cleanly is dropped."""
+        out = {}
+        for jid, h in list(_state_json(self.cfg, HOSTED_FILE, self._log).items())[:2000]:
+            if (str(jid).isdigit() and isinstance(h, dict) and isinstance(h.get("repo"), str) and REPO_RE.match(h["repo"])
+                    and isinstance(h.get("run_id"), int) and isinstance(h.get("at"), (int, float))
+                    and h.get("state") in ("queued", "running") and isinstance(h.get("meta"), dict)):
+                meta = {k: v for k, v in h["meta"].items() if k in ("branch", "workflow", "job", "sha") and isinstance(v, str)}
+                out[int(jid)] = dict(repo=h["repo"], run_id=h["run_id"], state=h["state"], at=float(h["at"]), meta=meta)
+        return out
+
+    def _save_hosted(self):
+        try:
+            _write_state_json(self.cfg, HOSTED_FILE, {str(j): h for j, h in self.hosted_seen.items()})
+        except OSError as e:
+            self.once("hosted-save", "ci_state_write_error", every=600, file=HOSTED_FILE, error=scrub(str(e), 200))
 
     def _watch(self, repo, run_id, jid, meta):
         """Remember a row we posted as queued/running; settle_rows finishes it if its job ends up on a runner that is not ours."""
@@ -3081,9 +3103,31 @@ class CiService:
         with self.lock:
             if self._gate() == "image build":
                 return
-        for pick in fair_order(self._poll_state()):
-            if not self.launch(*pick):
-                break
+        picks = fair_order(self._poll_state())
+        end = self.clock() + LAUNCH_PASS_S
+        for pick in picks:
+            while not self.launch(*pick):
+                with self.lock:
+                    why = self._gate()
+                left = admission.RAMP_S - (self.clock() - (self.adm.last_start or 0))
+                # held only by the ramp: wait it out and go on down this poll's list (a poll of a long queue takes far
+                # longer than RAMP_S); each launch still passes admission on fresh readings. A clock set back: next tick.
+                if why != "ramp" or left > admission.RAMP_S or self.clock() + left > end:
+                    return
+                self.sleep(max(0.0, left))
+                self.pull_conf()
+
+    def pull_conf(self):
+        """The queue's CI settings, at most once a minute (the loop, and a tick between launches)."""
+        if not self.fetch_conf or self.clock() - self.conf_at < 60:
+            return
+        self.conf_at = self.clock()
+        try:
+            changed = self.cfg.apply_remote(self.fetch_conf() or {})
+            if changed:
+                self.log("ci_config", **{k: v for k, v in changed.items()})
+        except Exception as e:
+            self.once("conf", "ci_config_error", every=300, error=str(e))
 
     # ---- overload relief and recovery (every MONITOR_S; auto mode) -----------------------------------------------
     def _load_bumped(self):
@@ -3320,7 +3364,6 @@ class CiService:
 
     # ---- run loop / shutdown -----------------------------------------------------------------------------------
     def loop(self, stop):
-        conf_at = 0.0
         self.start_npm()
         try:
             self.startup_checks()
@@ -3349,14 +3392,7 @@ class CiService:
                         self.sweep()
                     except Exception as e:
                         self.once("sweep", "ci_error", every=60, error=scrub(str(e), 300))
-            if self.fetch_conf and self.clock() - conf_at >= 60:
-                conf_at = self.clock()
-                try:
-                    changed = self.cfg.apply_remote(self.fetch_conf() or {})
-                    if changed:
-                        self.log("ci_config", **{k: v for k, v in changed.items()})
-                except Exception as e:
-                    self.once("conf", "ci_config_error", every=300, error=str(e))
+            self.pull_conf()
             if not self.tmp_ok:
                 stop.wait(POLL_S)
                 continue

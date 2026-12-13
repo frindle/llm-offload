@@ -88,6 +88,18 @@ RUN uv venv /opt/pr-agent-venv --python 3.13 \
     && UV_PYTHON_DOWNLOADS=never uv pip install --python /opt/pr-agent-venv/bin/python --no-cache "pr-agent==0.51.0" \
     && LITELLM_LOCAL_MODEL_COST_MAP=True /opt/pr-agent-venv/bin/python -c "import pr_agent.cli, pr_agent.algo.token_handler, tiktoken; tiktoken.get_encoding('o200k_base')"
 
+# Open Code Review (open-code-review-runner.py): the release binary, pinned to v1.14.12. Each architecture's sha256 below is the
+# value from that release's published sha256sum.txt (checked again against the downloaded sums file, so a mismatch in either fails
+# the build). Static Go binary, no installer, no updater; the runner gives it an empty HOME and a refusing proxy.
+RUN set -e; A=$(dpkg --print-architecture); \
+    case "$A" in amd64) SUM=233f436d90f22e5e38e01a5dc62f61516f34285a887de696253ebdff3475731f;; \
+                 arm64) SUM=92859f19b18f1782062f5dd7f3f9969a193c6cb8b9e79ffac16e3a1c987007dc;; esac; \
+    R=https://github.com/alibaba/open-code-review/releases/download/v1.14.12; \
+    mkdir -p /opt/ocr && curl -fsSL "$R/opencodereview-linux-$A" -o /opt/ocr/ocr && curl -fsSL "$R/sha256sum.txt" -o /tmp/ocr-sums \
+    && echo "$SUM  /opt/ocr/ocr" | sha256sum -c - \
+    && grep "^$SUM  opencodereview-linux-$A\$" /tmp/ocr-sums \
+    && chmod 755 /opt/ocr/ocr && rm /tmp/ocr-sums && /opt/ocr/ocr --help >/dev/null
+
 # The unprivileged user. Unraid's default owner of appdata is 99:100 (nobody:users). GID 100 already
 # exists in Debian (users), so reuse a group when the GID is taken.
 RUN (getent group "${PGID}" >/dev/null || groupadd -g "${PGID}" queue) \

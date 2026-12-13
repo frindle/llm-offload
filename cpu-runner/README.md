@@ -137,11 +137,11 @@ every rule install, and one that does not resolve stops VMs from booting rather 
 
 Auto-scaling (`ci_scale=auto`, the default): the number of VMs follows what the host has free, with no hardware numbers
 in the config. A VM starts only when all hold: running VMs < ceiling (`min(ci_max_vms, container CPUs / 1.5, memory /
-expected RAM)`); the VMs' RAM plus the new one's stays within `ci_mem_share` (0.5) of what the runner and the host's
+(expected RAM + RAM-disk need))`); the VMs' RAM plus the new one's stays within `ci_mem_share` (0.5) of what the runner and the host's
 available memory add up to; the container has the expected need plus 1 GB free; `/run/ci` has the expected disk free; at
 least `ci_min_idle_cores` (2) cores were idle over 60 s after counting 2 per VM started in the last 90 s; CPU pressure
 (PSI some avg60) is under `ci_cpu_psi_max` (20) and memory pressure under `ci_mem_psi_max` (5); and 20 s passed since the
-last start. The expected need is the p90 of the peak RAM and disk of the last 50 finished VMs plus 15 % (never under 1 GB;
+last start (one poll keeps launching down its list, waiting out those 20 s, for up to 5 min). The expected need is the p90 of the peak RAM and disk of the last 50 finished VMs plus 15 % (never under 1 GB;
 the config values until 10 VMs have finished). Without `/proc/pressure` the load average stands in. Auto VMs get the
 online CPUs minus 1 (min 2; `ci_vm_cpus` > 0 caps it) and max(4, p90 RSS x 1.5) GB. No cores are pinned. The claim body
 and status carry `ci_limit` (`now`, `ceiling`, `reason`, `expect`). `ci_scale=fixed` restores the old behaviour (`ci_max_vms`

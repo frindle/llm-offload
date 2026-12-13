@@ -39,6 +39,7 @@ review-diff.sh
 review-post.py
 review-config.json   # gate-on-complete.review_extras reads it (promoted variant); written by review-promote.py
 pr-agent-runner.py   # PR-Agent /review runner (bench comparison); runs /opt/pr-agent-venv
+open-code-review-runner.py   # Open Code Review runner (bench comparison); runs /opt/ocr/ocr
 copy-ollama-model-from-unraid.py
 darkbloom-field-probe-runner.py
 darkbloom-field-probe.py

@@ -1901,6 +1901,15 @@ class TestShaAndHosted(Base):
         self.assertEqual(self.gh.count("POST", "generate-jitconfig"), 0)
         self.assertFalse(s.handled.has(111))
 
+    def test_a_hosted_row_that_ends_across_a_restart_still_gets_its_end(self):
+        self.gh.add("owner/proj", 11, 111, labels=("ubuntu-latest",))
+        self.gh.jobs[11][0]["status"] = "in_progress"
+        self.svc().scan_repo("owner/proj")                                   # posted as running; then the agent restarts
+        self.gh.jobs[11][0]["status"] = "completed"
+        self.gh.runs["owner/proj"][0]["status"] = "completed"                # it ended while no agent was looking
+        self.svc().scan_repo("owner/proj")
+        self.assertEqual([x["state"] for x in self.hosted_rows(111)], ["running", "done"])
+
     def test_hosted_heartbeat(self):
         self.gh.add("owner/proj", 11, 111, labels=("ubuntu-latest",))
         t = [1000.0]

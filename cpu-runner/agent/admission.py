@@ -463,12 +463,13 @@ class Admission:
         tfree, ttotal = fs if fs else (None, None)
         tused = (ttotal - tfree) if fs else 0
         ci_ram = sum((src.proc_rss(v["pid"]) if v.get("pid") else 0) or 0 for v in vms) + tused
+        need = e["mem"] + e["disk"]
         ceiling = 0
         if mx >= 1:
-            cap_mem = (cmax if cmax is not None else (tot or 0)) - tused
-            by_mem = int(cap_mem // e["mem"]) if cap_mem > 0 else 0
+            # every VM at its expected RAM plus its RAM-disk use must fit at once: the checks below read what VMs use NOW,
+            # and VMs started a ramp apart have not grown yet
+            by_mem = int((cmax if cmax is not None else (tot or 0)) // need)
             ceiling = max(1, min(mx, int(self.container_cpus() / CPUS_PER_VM), by_mem))
-        need = e["mem"] + e["disk"]
         share = float(conf(cfg, "mem_share"))
         idle = self.idle_cores(now)
         unsettled = len([t for t in self.starts if now - t < SETTLE_VM_S])
