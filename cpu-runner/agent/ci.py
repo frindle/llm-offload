@@ -20,7 +20,6 @@ import npmcache
 import admission
 
 POLL_S = 20
-LAUNCH_PASS_S = 300               # one tick waits out the ramp between launches for at most this, then polls again
 IDLE_GRACE_S = 90                 # a VM whose own job another runner took, and that has not started a job, is stopped after this
 START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
 SAFE_BASE_LABELS = ("self-hosted", "linux", "x64")
@@ -3104,19 +3103,10 @@ class CiService:
         with self.lock:
             if self._gate() == "image build":
                 return
-        picks = fair_order(self._poll_state())
-        end = self.clock() + LAUNCH_PASS_S
-        for pick in picks:
-            while not self.launch(*pick):
-                with self.lock:
-                    why = self._gate()
-                left = admission.RAMP_S - (self.clock() - (self.adm.last_start or 0))
-                # held only by the ramp: wait it out and go on down this poll's list (a poll of a long queue takes far
-                # longer than RAMP_S); each launch still passes admission on fresh readings. A clock set back: next tick.
-                if why != "ramp" or left > admission.RAMP_S or self.clock() + left > end:
-                    return
-                self.sleep(max(0.0, left))
-                self.pull_conf()
+        # no gap between starts: VMs go up back to back until admission (fresh host readings each launch) holds
+        for pick in fair_order(self._poll_state()):
+            if not self.launch(*pick):
+                return
 
     def pull_conf(self):
         """The queue's CI settings, at most once a minute (the loop, and a tick between launches)."""

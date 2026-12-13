@@ -29,7 +29,6 @@ FALLBACK_RAM_FRAC = 1 / 32      # guest RAM before 10 samples, when none is conf
 FALLBACK_DISK_FRAC = 1 / 16     # disk reserve before 10 samples, when none is configured: this share of the host's RAM (<= guest disk)
 MIN_SAMPLES, KEEP = 10, 50
 SAMPLE_S = 10                   # per-VM measurement interval
-RAMP_S = 20                     # at most one VM start per this
 SETTLE_VM_S = 90                # a started VM counts as busy this long
 CPU_WINDOW_S = 60
 CALM_S = 120                    # CPU / memory must stay calm this long before launches resume
@@ -369,7 +368,7 @@ class Admission:
 
     @_locked
     def cancel_start(self, job):
-        """A launch that was undone before the VM ran: it neither counts as busy nor spaces the ramp."""
+        """A launch that was undone before the VM ran: it does not count as busy."""
         self.measure.live.pop(job, None)
         if self.starts:
             self.starts.pop()
@@ -462,12 +461,17 @@ class Admission:
         fs = src.fs(conf(cfg, "tmp"))
         tfree, ttotal = fs if fs else (None, None)
         tused = (ttotal - tfree) if fs else 0
-        ci_ram = sum((src.proc_rss(v["pid"]) if v.get("pid") else 0) or 0 for v in vms) + tused
         need = e["mem"] + e["disk"]
+
+        rss = {v.get("job"): (src.proc_rss(v["pid"]) if v.get("pid") else 0) or 0 for v in vms}
+        ci_now = sum(rss.values()) + tused                   # what CI's VMs hold now (already out of `avail`)
+        # a VM started under SETTLE_VM_S ago has not grown yet: it counts at its expected size against the share, so
+        # starts with no gap between them cannot overshoot on readings taken before the new VMs grew
+        young = [j for j in rss if (self.measure.live.get(j) or {}).get("t", -1e18) > now - SETTLE_VM_S]
+        ci_ram = ci_now + sum(max(0, need - rss[j]) for j in young)
         ceiling = 0
         if mx >= 1:
-            # every VM at its expected RAM plus its RAM-disk use must fit at once: the checks below read what VMs use NOW,
-            # and VMs started a ramp apart have not grown yet
+            # every VM at its expected RAM plus its RAM-disk use must fit at once
             by_mem = int((cmax if cmax is not None else (tot or 0)) // need)
             ceiling = max(1, min(mx, int(self.container_cpus() / CPUS_PER_VM), by_mem))
         share = float(conf(cfg, "mem_share"))
@@ -487,7 +491,7 @@ class Admission:
                 return "at VM ceiling"
             if mem_hold:
                 return "host memory (settling)"
-            if avail is not None and ci_ram + (k + 1) * need > share * (avail + ci_ram):
+            if avail is not None and ci_ram + (k + 1) * need > share * (avail + ci_now):
                 return "host memory"
             if cmax is not None and ccur is not None and cmax - ccur < (k + 1) * need + MIN_GB * GB:
                 return "container memory"
@@ -504,6 +508,4 @@ class Admission:
         while first_failure(k) == "" and k < 64:
             k += 1
         reason = first_failure(0)
-        if not reason and self.last_start is not None and now - self.last_start < RAMP_S:
-            reason = "ramp"
         return Decision(ok=reason == "", now=active + k, ceiling=ceiling, reason=reason, expect=exp, settle=settle)

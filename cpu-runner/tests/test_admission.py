@@ -144,22 +144,33 @@ class TestDecision(unittest.TestCase):
         d = a.evaluate([])
         self.assertEqual((d["ok"], d["reason"]), (False, "host memory pressure"))
 
-    def test_ramp_spacing(self):
-        a, clk = make()
+    def test_no_gap_between_starts(self):
+        a, clk = make(FakeSource(ncpu=64, total_gb=256))
         a.vm_started(1, clk.t)
-        clk.t += 5
-        d = a.evaluate([vm(1)])
-        self.assertEqual((d["ok"], d["reason"]), (False, "ramp"))
-        self.assertGreaterEqual(d["now"], 2)                 # the ramp delays, it does not lower the count
-        clk.t += 16
-        self.assertEqual(a.evaluate([vm(1)])["reason"], "")
+        self.assertEqual(a.evaluate([vm(1)])["reason"], "")  # the next VM may start in the same second
+
+    def test_new_vms_count_at_expected_size_until_they_settle(self):
+        # VMs that just started read ~0 RSS and have not lowered `avail` yet: counted as they read, every start would
+        # look free and a back-to-back burst would overshoot the share
+        src = FakeSource(ncpu=64, total_gb=256, avail_gb=40)
+        a, clk = make(src, max_vms=64, vm_mem_gb=4, vm_disk_reserve_gb=2)
+        need = a.expect()["mem"] + a.expect()["disk"]
+        self.assertLess(need, 10 * GB)                       # small VMs: several fit, so the burst is what is tested
+        n = 0
+        while a.evaluate([vm(j) for j in range(1, n + 1)])["reason"] == "" and n < 64:
+            n += 1
+            a.vm_started(n, clk.t)
+        self.assertEqual(a.evaluate([vm(j) for j in range(1, n + 1)])["reason"], "host memory")
+        self.assertEqual(n, int(0.5 * 40 * GB // need))      # share x free RAM, each new VM at its full expected size
+        clk.t += admission.SETTLE_VM_S + 1                   # settled: what they really hold is in the readings now
+        self.assertEqual(a.evaluate([vm(j) for j in range(1, n + 1)])["reason"], "")
 
     def test_recent_vms_count_as_busy_until_they_settle(self):
         src = FakeSource(ncpu=8, busy=3.0)                   # 5 idle cores
         a, clk = make(src)
         for j in (1, 2):
             a.vm_started(j, clk.t)
-        clk.t += 40                                          # past the ramp, within 90 s
+        clk.t += 40                                          # within 90 s
         self.assertEqual(a.evaluate([vm(1), vm(2)])["reason"], "CPU busy")      # 5 - 2 x 2 = 1 idle core left
         clk.t += 60                                          # settled: their CPU is in the measured idle time by now
         self.assertEqual(a.evaluate([vm(1), vm(2)])["reason"], "")
@@ -680,16 +691,14 @@ class TestReportAndWiring(AutoBase):
         self.assertEqual(self.cap.reserved, 0)                                 # a VM takes no job slot in auto mode
         self.assertEqual(s.adm.last_start, self.clk.t)
 
-    def test_the_ramp_lets_one_vm_start_per_twenty_seconds(self):
+    def test_a_second_vm_may_start_right_after_the_first(self):
         self.gh.add("owner/proj", 31, 311)
         self.gh.add("owner/proj", 32, 321)
         self.host.mode = "hang"
         s = self.svc()
         picks = s.poll()
         self.assertTrue(s.launch("owner/proj", picks[0][1], picks[0][2]))
-        self.assertEqual(s._gate(), "ramp")
-        self.clk.t += 21
-        self.assertIsNone(s._gate())
+        self.assertIsNone(s._gate())                     # no gap: only the host's readings can hold the next start
         s.stop()
 
     def tick_with_fake_waits(self, s):
@@ -703,7 +712,7 @@ class TestReportAndWiring(AutoBase):
             s.stop()
         return len(polls)
 
-    def test_one_poll_starts_vm_after_vm_spaced_by_the_ramp(self):
+    def test_one_poll_starts_its_vms_back_to_back(self):
         # a poll of a long queue takes a minute or more: one VM per poll left 21 of 24 VMs idle with 123 jobs waiting
         for j in range(4):
             self.gh.add("owner/proj", 40 + j, 400 + j)
@@ -711,18 +720,9 @@ class TestReportAndWiring(AutoBase):
         s = self.svc()
         self.assertEqual(self.tick_with_fake_waits(s), 1)
         self.assertEqual(sorted(s.launches), [400, 401, 402, 403])
-        self.assertEqual([b - a for a, b in zip(s.adm.starts, s.adm.starts[1:])], [admission.RAMP_S] * 3)
+        self.assertEqual([b - a for a, b in zip(s.adm.starts, s.adm.starts[1:])], [0] * 3)    # no waits between them
 
-    def test_ramp_waits_read_the_config_so_ci_max_vms_0_stops_launches(self):
-        for j in range(3):
-            self.gh.add("owner/proj", 40 + j, 400 + j)
-        self.host.mode, self.cfg.start_deadline_s = "hang", 10_000
-        s = self.svc()
-        s.fetch_conf = lambda: {"ci_max_vms": 0}
-        self.tick_with_fake_waits(s)
-        self.assertEqual((sorted(s.launches), self.cfg.max_vms), ([400], 0))
-
-    def test_ramp_waits_end_where_admission_holds_for_anything_else(self):
+    def test_the_pass_ends_where_admission_holds(self):
         for j in range(3):
             self.gh.add("owner/proj", 40 + j, 400 + j)
         self.host.mode, self.cfg.start_deadline_s, self.cfg.max_vms = "hang", 10_000, 2
