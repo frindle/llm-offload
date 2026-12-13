@@ -1,0 +1,8 @@
+{
+  "repos": ["frindle/resell-tracker", "frindle/home-dashboards", "frindle/bloom-ledger", "frindle/clamshell",
+            "frindle/Pentair-Homebridge", "frindle/resell-tracker-extension"],
+  "exclude_repos": ["homelab-database", "homelab-dr"],
+  "checkouts": {},
+  "dry_run": true,
+  "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json"
+}

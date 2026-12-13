@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""ci-triage: classify failed GitHub Actions runs on open PR branches and act. Python 3.9, stdlib + gh CLI.
+
+For every failed run (failure / timed_out / cancelled) of an allowlisted repo, on a branch that has an open PR
+(runs on the default branch are never touched, repos in exclude_repos never):
+  stale      the run's head sha is no longer the PR head, or the PR is closed/merged/a fork. Action: record only.
+  transient  conclusion cancelled/timed_out, or the failed-job log (`gh run view --log-failed`) matches an infra
+             signature (runner shutdown/lost, ECONNRESET, registry 5xx, no space left, qemu, ...).
+             Action: `gh run rerun <id> --failed` at most ONCE per run id (the state is written BEFORE the call).
+  legit      anything else on the current head.
+             Action: ONE local attempt if the log names exactly one failing pytest file (1-3 test ids) and the repo
+             has a checkout in config: `mini-auto new --review-test F --review-ids I --submit` (the existing failing
+             test is the frozen check; the model writes only the fix). On a later tick a PASS job is landed in a
+             fresh temp worktree of the PR head, committed (no attribution), scanned for private info and pushed
+             with `git push origin HEAD:<branch>` (never main, never forced, never merged). A FAIL, a timeout, a
+             scan hit, or a failure that does not fit the frozen-test form (tsc, lint, build) is ESCALATED: one
+             ESCALATIONS.md row through ollama-queue's _control_alert (tag CI TRIAGE). No Claude API is called.
+One failing sha is handled once: a second legit run of the same (repo, sha) is recorded as covered.
+dry_run (default TRUE) only prints "WOULD ..." lines; it writes no state and changes nothing.
+Config: $CI_TRIAGE_CONFIG or ~/.config/ci-triage/config.json (see ci-triage-config.example.json).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_l = importlib.machinery.SourceFileLoader("cifo_for_triage", os.path.join(HERE, "ci-failover-watch"))
+_s = importlib.util.spec_from_loader("cifo_for_triage", _l)
+cifo = importlib.util.module_from_spec(_s)
+_l.exec_module(cifo)
+Unreadable = cifo.Unreadable
+
+DEFAULTS = {
+    "repos": [],
+    "exclude_repos": ["homelab-database", "homelab-dr"],   # matched on the repo name part
+    "default_branches": ["main", "master"],
+    "checkouts": {},                 # "owner/repo": local clone path (resell-tracker: the .nosync one)
+    "dry_run": True,
+    "state_path": "~/.local/state/ci-triage/state.json",
+    "max_age_h": 24,
+    "max_log_reads": 10,
+    "local_enabled": True,
+    "local_model": "qwen3.6-35b-a3b-vl-mtp-mxfp8",
+    "local_timeout_min": 90,
+}
+STATE_CAP = 500
+CONCLUSIONS = ("failure", "timed_out", "cancelled")
+TRANSIENT = re.compile("|".join([
+    r"received a shutdown signal", r"lost communication with the server", r"runner .{0,40}(lost|has been lost)",
+    r"ECONNRESET", r"ETIMEDOUT", r"EAI_AGAIN", r"socket hang up", r"Temporary failure in name resolution",
+    r"TLS handshake timeout", r"toomanyrequests", r"unexpected EOF", r"RPC failed",
+    r"No space left on device", r"\bqemu[-\w]*: ", r"exceeded the maximum execution time",
+    r"(npm|ghcr|pypi|registry)[^\n]{0,120}\b5\d\d\b", r"\b5\d\d\b[^\n]{0,60}(Bad Gateway|Service Unavailable|Gateway Time-?out)",
+]), re.I)
+PYFAIL = re.compile(r"\bFAILED (\S+\.py)::(\S+)")
+JOB_ID = re.compile(r"job_id:\s*(\S+)")
+
+
+def load_config(path=None):
+    path = os.path.expanduser(path or os.environ.get("CI_TRIAGE_CONFIG") or "~/.config/ci-triage/config.json")
+    with open(path) as fh:
+        user = json.load(fh)
+    cfg = dict(DEFAULTS)
+    cfg.update(user)
+    cfg["state_path"] = os.path.expandvars(os.path.expanduser(cfg["state_path"]))   # $QUEUE_STATE_DIR in the container
+    return cfg
+
+
+def real_sh(argv, cwd=None, env=None):
+    try:
+        p = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=600, universal_newlines=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+    return p.returncode, p.stdout
+
+
+def real_alert(key, msg):
+    """ollama-queue's _control_alert (a row in ESCALATIONS.md), the same writer the other watchers use."""
+    try:
+        spec = importlib.util.spec_from_file_location("ollama_queue_for_triage", os.path.join(HERE, "ollama-queue.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod._control_alert(key, msg, tag="CI TRIAGE")
+    except Exception as e:
+        print("!!! %s: %s (not raised: %s)" % (key, msg, type(e).__name__), file=sys.stderr)
+        return False
+
+
+def load_state(path):
+    try:
+        with open(path) as fh:
+            s = json.load(fh)
+        if isinstance(s, dict):
+            return s
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_state(path, st):
+    runs = st.setdefault("runs", {})
+    for k in list(runs)[:-STATE_CAP]:
+        del runs[k]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as fh:
+        json.dump(st, fh, indent=1, sort_keys=True)
+    os.replace(path + ".tmp", path)
+
+
+def excluded(cfg, repo):
+    return repo.split("/")[-1] in cfg["exclude_repos"] or repo in cfg["exclude_repos"]
+
+
+def open_prs(gh, repo):
+    d = json.loads(gh(["api", "repos/%s/pulls?state=open&per_page=100" % repo]))
+    out = {}
+    for p in d:
+        head = p.get("head") or {}
+        fork = ((head.get("repo") or {}).get("full_name") or repo) != repo
+        out[head.get("ref")] = {"number": p.get("number"), "sha": head.get("sha"), "fork": fork}
+    return out
+
+
+def failed_runs(gh, repo, cfg, now):
+    out = []
+    for c in CONCLUSIONS:
+        d = json.loads(gh(["api", "repos/%s/actions/runs?status=%s&per_page=50" % (repo, c)]))
+        for r in d.get("workflow_runs", []):
+            age = cifo.minutes_since(r.get("updated_at"), now)
+            if age is not None and age <= cfg["max_age_h"] * 60:
+                out.append(r)
+    return out
+
+
+def local_candidate(log):
+    """(test_file, [ids]) when the log names exactly one failing pytest file with 1-3 test ids, else None."""
+    hits = PYFAIL.findall(log)
+    files = {f for f, _ in hits}
+    ids = sorted({re.split(r"[\[ ]", i)[0].split("::")[-1] for _, i in hits})
+    return (files.pop(), ids) if len(files) == 1 and 1 <= len(ids) <= 3 else None
+
+
+def slug(s):
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+
+class Triage(object):
+    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print):
+        self.cfg, self.gh, self.sh, self.alert, self.out = cfg, gh, sh, alert, out
+        self.now = now or datetime.now(timezone.utc)
+        self.dry = cfg["dry_run"]
+        self.st = {} if self.dry else load_state(cfg["state_path"])
+        self.st.setdefault("runs", {})
+        self.st.setdefault("fix", {})        # "repo@sha" -> run id that owns the fix attempt
+        self.log_reads = 0
+
+    def save(self):
+        if not self.dry:
+            save_state(self.cfg["state_path"], self.st)
+
+    def say(self, repo, run, msg):
+        self.out("%s run %s: %s" % (repo, run["id"], msg))
+
+    def escalate(self, repo, run, rec, why):
+        key = "ci-triage-%s-%s" % (slug(repo.split("/")[-1]), run["id"])
+        msg = "%s PR #%s run %s (%s): %s. Log: gh run view %s -R %s --log-failed" % (
+            repo, rec.get("pr"), run["id"], run.get("name") or "ci", why, run["id"], repo)
+        if self.dry:
+            return self.say(repo, run, "WOULD escalate: " + why)
+        rec["action"] = "escalated"
+        self.save()
+        self.alert(key, msg)
+
+    def classify(self, repo, run, prs):
+        """-> (class, reason, log) ; class None = not ours (default branch, fork)."""
+        br = run.get("head_branch")
+        if br in self.cfg["default_branches"]:
+            return None, "default branch", ""
+        pr = prs.get(br)
+        if pr is None:
+            return "stale", "no open PR", ""
+        if pr["fork"]:
+            return None, "fork PR", ""
+        if run.get("head_sha") != pr["sha"]:
+            return "stale", "head moved", ""
+        rerun_ok = (run.get("run_attempt") or 1) <= 1     # one rerun per run id; a failed rerun is not transient
+        if rerun_ok and run.get("conclusion") in ("cancelled", "timed_out"):
+            return "transient", "conclusion " + run["conclusion"], ""
+        if self.log_reads >= self.cfg["max_log_reads"]:
+            return "defer", "log read budget", ""
+        self.log_reads += 1
+        log = self.gh(["run", "view", str(run["id"]), "-R", repo, "--log-failed"])[-60000:]
+        m = TRANSIENT.search(log)
+        return ("transient", "log: " + m.group(0)[:60], log) if m and rerun_ok else ("legit", "build/test failure", log)
+
+    def handle(self, repo, run, prs):
+        # keyed per attempt: a rerun that then fails for real is triaged again
+        key = "%s#%s:%s" % (repo, run["id"], run.get("run_attempt") or 1)
+        if key in self.st["runs"]:
+            return
+        cls, why, log = self.classify(repo, run, prs)
+        if cls in (None, "defer"):
+            return
+        pr = prs.get(run.get("head_branch")) or {}
+        rec = {"class": cls, "why": why, "pr": pr.get("number"), "sha": run.get("head_sha"),
+               "branch": run.get("head_branch"), "ts": self.now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        self.say(repo, run, "%s (%s)" % (cls, why))
+        if cls == "stale":
+            rec["action"] = "none"
+        elif cls == "transient":
+            if self.dry:
+                self.say(repo, run, "WOULD rerun --failed")
+            else:
+                rec["action"] = "rerun"
+                self.st["runs"][key] = rec
+                self.save()                      # recorded BEFORE the call: at most one rerun per run id
+                self.gh(["run", "rerun", str(run["id"]), "--failed", "-R", repo])
+        else:
+            self.legit(repo, run, rec, log, key)
+        if not self.dry:
+            self.st["runs"][key] = rec
+            self.save()
+
+    def legit(self, repo, run, rec, log, key):
+        fixkey = "%s@%s" % (repo, run.get("head_sha"))
+        owner = self.st["fix"].get(fixkey)
+        if owner:
+            rec["action"] = "covered by run %s" % owner
+            return self.say(repo, run, rec["action"])
+        cand = local_candidate(log)
+        co = self.cfg["checkouts"].get(repo)
+        if not (self.cfg["local_enabled"] and cand and co):
+            return self.fix_fallback(repo, run, rec, fixkey, "not a single failing pytest file" if not cand else "no checkout")
+        if self.dry:
+            return self.say(repo, run, "WOULD fixing (local): %s :: %s" % cand)
+        co = os.path.expanduser(co)
+        self.sh(["git", "-C", co, "fetch", "-q", "origin", run["head_branch"]])
+        name = "ci-%s-%s" % (slug(repo.split("/")[-1]), run["id"])
+        desc = "A CI check fails on this branch. Make the failing test(s) pass without editing the test.\n\n" + \
+            "\n".join(l for l in log.splitlines() if "FAILED" in l or "Error" in l or "assert" in l)[:3000]
+        rc, out = self.sh(["mini-auto", "new", "--repo", co, "--base", run["head_sha"], "--name", name,
+                           "--review-test", cand[0], "--review-ids", ",".join(cand[1]),
+                           "--submit", "--label", name, "--model", self.cfg["local_model"], desc])
+        m = JOB_ID.search(out)
+        if rc or not m:
+            return self.fix_fallback(repo, run, rec, fixkey, "local submit failed")
+        rec.update(action="fixing (local)", job=m.group(1), co=co,
+                   submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.st["fix"][fixkey] = run["id"]
+
+    def fix_fallback(self, repo, run, rec, fixkey, why):
+        self.st["fix"][fixkey] = run["id"]
+        self.escalate(repo, run, rec, why)
+
+    def collect(self, prs_by_repo):
+        """Advance local jobs: PASS -> land, commit, scan, push; FAIL / timeout -> escalate."""
+        for key, rec in list(self.st["runs"].items()):
+            if rec.get("action") != "fixing (local)":
+                continue
+            repo, rid = key.split("#")
+            rid = rid.split(":")[0]
+            run = {"id": rid}
+            pr = prs_by_repo.get(repo, {}).get(rec["branch"])
+            if not pr or pr["sha"] != rec["sha"]:
+                rec["action"] = "stale (head moved during fix)"
+                self.save()
+                continue
+            _, out = self.sh(["mini-auto", "show", rec["job"]])
+            first = (out.splitlines() or [""])[0]
+            if " PASS" in first:
+                ok, why = self.land(repo, rec)
+            elif " FAIL" in first:
+                ok, why = False, "local attempt failed its check"
+            elif (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.cfg["local_timeout_min"]:
+                ok, why = False, "local job did not finish in %d min" % self.cfg["local_timeout_min"]
+            else:
+                continue
+            if ok:
+                rec["action"] = "fixed (local), pushed"
+                self.save()
+            else:
+                self.escalate(repo, run, rec, why)
+
+    def land(self, repo, rec):
+        tmp = tempfile.mkdtemp(prefix="ci-triage-")
+        wt, co = os.path.join(tmp, "w"), rec["co"]
+        env = dict(os.environ, MINI_AUTO_ASSUME_OK="poller-draft-pr")   # the failing CI test IS the review
+        try:
+            if self.sh(["git", "-C", co, "worktree", "add", "--detach", wt, rec["sha"]])[0]:
+                return False, "worktree add failed"
+            if self.sh(["mini-auto", "land", rec["job"], "--into", wt, "--assume-ok"], env=env)[0]:
+                return False, "land refused"
+            g = ["git", "-C", wt]
+            self.sh(g + ["add", "-A"])
+            if self.sh(g + ["diff", "--cached", "--quiet"])[0] == 0:
+                return False, "land produced no changes"
+            if self.sh(g + ["commit", "-q", "-m", "Fix failing CI test"])[0]:
+                return False, "commit failed"
+            scan = os.path.join(HERE, "queue-image", "scan-private-info.py")
+            if self.sh([sys.executable, scan, "--diff", "%s..HEAD" % rec["sha"]], cwd=wt)[0]:
+                return False, "private-info scan blocked the push"
+            if self.sh(g + ["push", "-q", "origin", "HEAD:%s" % rec["branch"]])[0]:
+                return False, "push refused"
+            return True, ""
+        finally:
+            self.sh(["git", "-C", co, "worktree", "remove", "--force", wt])
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def run(self):
+        prs_by_repo = {}
+        for repo in self.cfg["repos"]:
+            if excluded(self.cfg, repo):
+                continue
+            try:
+                prs = prs_by_repo[repo] = open_prs(self.gh, repo)
+                runs = failed_runs(self.gh, repo, self.cfg, self.now)
+            except (Unreadable, ValueError, TypeError) as e:
+                self.out("%s unreadable (%s); skipped" % (repo, type(e).__name__))
+                continue
+            for r in sorted(runs, key=lambda r: r["id"]):
+                try:
+                    self.handle(repo, r, prs)
+                except Unreadable:
+                    self.out("%s run %s: gh failed; retried next tick" % (repo, r["id"]))
+        if not self.dry:
+            self.collect(prs_by_repo)
+        return 0
+
+
+def use_poller_gh_token(env=os.environ):
+    """In the queue container gh has no login: use the token file entrypoint.sh writes for the issue poller.
+    No file (the Mac) = gh's own login."""
+    if env.get("GH_TOKEN"):
+        return
+    f = os.path.expanduser(env.get("ISSUE_POLLER_GH_TOKEN_FILE") or "~/.config/mini-issue-poller/gh-token")
+    try:
+        with open(f) as fh:
+            t = fh.read().strip()
+    except OSError:
+        return
+    if t:
+        env["GH_TOKEN"] = t
+
+
+def main():
+    use_poller_gh_token()
+    try:
+        cfg = load_config()
+    except (OSError, ValueError) as e:
+        print("config unreadable: %s" % type(e).__name__)
+        return 2
+    if cfg["dry_run"]:
+        print("dry_run: nothing will change")
+    return Triage(cfg).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
