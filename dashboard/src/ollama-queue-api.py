@@ -3187,9 +3187,11 @@ function ciSummaryText(d) {
 function ciHostedRows(d) {
   return (d && Array.isArray(d.ci_hosted) ? d.ci_hosted : []).filter(r => r && typeof r === 'object' && (r.state === 'queued' || r.state === 'running'));
 }
-// "Move up" for a push's queued self-hosted jobs: posts repo + sha, the runner starts that push first
+// "Move up" for a push's queued self-hosted jobs: posts repo + sha, the runner starts that push first.
+// Only while every VM is busy (unknown pool size: shown): with a VM free nothing waits behind other pushes.
+let ciPoolFull = true;
 function ciMoveUpBtn(repo, sha) {
-  return repo && sha ? `<button class="btn" data-ci-up data-repo="${escapeHtml(repo)}" data-sha="${escapeHtml(sha)}" title="Run this push's queued CI jobs before the others">&uarr; Move up</button> ` : '';
+  return repo && sha && ciPoolFull ? `<button class="btn" data-ci-up data-repo="${escapeHtml(repo)}" data-sha="${escapeHtml(sha)}" title="Run this push's queued CI jobs before the others">&uarr; Move up</button> ` : '';
 }
 function ciActiveRowHtml(r, now, hosted, attrs = '') {
   const secs = ciRowSecs(r, now);
@@ -3285,6 +3287,8 @@ function renderCiPanel(d, now) {
   const recSrc = Array.isArray(d.ci_recent) ? d.ci_recent : (Array.isArray(d.ci) ? d.ci : []);
   const rec = recSrc.filter(r => r && typeof r === 'object' && CI_FINISHED.includes(r.state)).slice(0, 20);
   const body = document.getElementById('ciBody');
+  const vm = d.ci_vms && typeof d.ci_vms === 'object' ? d.ci_vms : {};
+  ciPoolFull = !(ciNum(vm.max) && ciNum(vm.running)) || vm.running >= vm.max;
   body.innerHTML = ciGroupsHtml(act, hosted, rec, now);
   body.querySelectorAll('td').forEach(td => { td.title = td.textContent.trim(); });
   const det = document.getElementById('ciRecent');
