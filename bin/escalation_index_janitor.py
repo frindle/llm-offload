@@ -49,6 +49,8 @@ unreadable or missing source closes NOTHING):
                           `mac-router-wait-<model>` (a model's rows waited over 1 h with no
                           Mac running them): the queue state's `_mr_alerted` no longer lists
                           the key (the model has no row waiting over 1 h, or a job of it ran).
+                          `lane-down-<lane>`: the queue state's `_lane_health[<lane>]` says down=false
+                          (the lane recovered; a lane missing from it keeps the row open).
 
 HOW: a same-length, in-place `[ ]` -> `[x]` byte flip at the row's offset (re-read
 and re-checked under the write), so a row another process appends concurrently is
@@ -234,6 +236,13 @@ class Facts:
         d = self._q.get("_mr_alerted")
         return [str(x) for x in d] if isinstance(d, list) else []
 
+    def lane_health(self):
+        """The queue state's `_lane_health` ({lane: {"down": bool, ...}}; {} = none), None unreadable."""
+        if not self.queue_ok():
+            return None
+        d = self._q.get("_lane_health")
+        return d if isinstance(d, dict) else {}
+
     # -- the queue's BloomGauge control (read-only) -------------------------
     def _bg_cfg(self):
         if self._bg is None:
@@ -396,6 +405,14 @@ def decide(row, facts, newest_q_ts=None):
             if plan not in standing:
                 return True, "that model has no row waiting over 1 h with no Mac running it (not in _mr_alerted)"
             return False, "rows of that model are still waiting over 1 h"
+        if plan.startswith("lane-down-"):
+            health = facts.lane_health()
+            if health is None:
+                return False, "queue state unreadable"
+            h = health.get(plan[len("lane-down-"):])
+            if isinstance(h, dict) and not h.get("down"):
+                return True, "the lane is up again (_lane_health down=false)"
+            return False, "the lane is still down" if isinstance(h, dict) else "lane not in _lane_health"
         return False, f"unknown {INFRA_TAG} key {plan}"
     # BLOOMGAUGE CONTROL (queue, 2026-11-02): the queue's BloomGauge control could not do its
     # job (ollama-queue _control_alert). Closes only on positive evidence, never on silence.
@@ -407,6 +424,8 @@ def decide(row, facts, newest_q_ts=None):
             if not drift:
                 return True, "Darkbloom serves every model queued jobs need (no _db_drift in queue state)"
             return False, f"Darkbloom still does not serve {', '.join(drift)}"
+        if plan == "darkbloom-autopilot-maxage":
+            return True, "notice only: the queue had already resumed Autopilot when it wrote the row"
         acts = CONTROL_KEYS.get(plan)
         if acts is None:
             return False, f"unknown {CONTROL_TAG} key {plan}"

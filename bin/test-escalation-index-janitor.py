@@ -189,6 +189,17 @@ idx8.write_text(infra("mac-router-wait-m-stuck") + "\n")
 J.run([idx8], facts=facts(q=T / "missing.json"), apply=True, log_path=T / "l8", out=lambda *_: None)
 chk("mac-router-wait row, queue state unreadable -> OPEN", idx8.read_text().startswith("- [ ] "), True)
 
+# INFRA lane-down-<lane>: closes once _lane_health says the lane is up; still down or missing stays open
+qld = T / "qld.json"
+qld.write_text(json.dumps({"jobs": [], "_lane_health": {"studio-a": {"down": False}, "studio-b": {"down": True}}}))
+idx9 = T / "E9.md"
+idx9.write_text("\n".join([infra("lane-down-studio-a"), infra("lane-down-studio-b"), infra("lane-down-studio-c")]) + "\n")
+J.run([idx9], facts=facts(q=qld), apply=True, log_path=T / "l9", out=lambda *_: None)
+l9 = idx9.read_text().splitlines()
+chk("lane-down row, lane up again -> close", l9[0].startswith("- [x] "), True)
+chk("lane-down row, lane still down -> OPEN", l9[1].startswith("- [ ] "), True)
+chk("lane-down row, lane not in _lane_health -> OPEN", l9[2].startswith("- [ ] "), True)
+
 # WATCHER WIRING: run_once's index_janitor() ticks rows against the watcher's own
 # (overridable) SLICE_RUNS and index paths; the kill switch disables it.
 WATCHER = Path(os.environ.get("WATCHER", HERE / "dispatch-escalation-watcher.py"))

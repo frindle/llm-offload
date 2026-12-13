@@ -58,6 +58,8 @@ SERIAL_CAP = 64 << 20             # a guest that writes more serial output than 
 # get EIO well before the 16 MiB floor; at this much free space ONE VM (the biggest over its reserve) is stopped for the rest.
 OVERCOMMIT_HEADROOM = 1 << 30
 PEAKS_FILE, BUMPED_FILE = "vm-peaks.json", "bumped.json"
+# run states whose jobs may be queued: a run that waited on its concurrency group can stay "pending" with its jobs queued
+LIVE_RUN = ("queued", "in_progress", "pending")
 HOSTED_FILE = "hosted-rows.json"  # state dir: GitHub-hosted rows posted as queued/running, so one that ends across a restart is cleared
 MONITOR_S = 5                     # the overload loop
 BUMP_GAP_S = 60                   # at most one VM stopped for memory per this
@@ -2518,11 +2520,11 @@ class CiService:
         """-> list of (run, job) candidates ours to run; refusals are handled here (logged, reported, remembered)."""
         out = []
         keep, seen, listed = set(), set(), []
-        for status in ("queued", "in_progress"):         # a run turns in_progress as soon as ANY of its jobs starts
+        for status in LIVE_RUN:                          # a run turns in_progress as soon as ANY of its jobs starts
             lp = "/repos/%s/actions/runs?status=%s&per_page=30" % (repo, status)
             keep.add(lp)
             for run in (self._get_etagged(repo, lp).get("workflow_runs") or []):
-                if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
+                if run.get("status") in LIVE_RUN and run["id"] not in seen:
                     seen.add(run["id"])
                     listed.append(run)
         # GitHub's status filter can leave out a run whose own status is still queued: also read the newest runs unfiltered
@@ -2530,7 +2532,7 @@ class CiService:
         keep.add(up)
         recent = list(self._get_etagged(repo, up).get("workflow_runs") or [])      # newest runs of any status
         for run in recent:
-            if run.get("status") in ("queued", "in_progress") and run["id"] not in seen:
+            if run.get("status") in LIVE_RUN and run["id"] not in seen:
                 seen.add(run["id"])
                 listed.append(run)
                 if run["id"] not in self.reported_unlisted:
