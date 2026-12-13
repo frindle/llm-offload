@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""pr-agent-runner.py -- queue runner: PR-Agent /review on one unified diff, on the lane's own model.
+"""BENCH ONLY (no production caller, by design): every finding is REAL_DEFECT with no verifier, so it is comparable to the
+in-house reviewer on recall only, not on verified precision. Run via pr_review_submit.py.
+
+pr-agent-runner.py -- queue runner: PR-Agent /review on one unified diff, on the lane's own model.
 
 Queue --runner contract: --model --host --num-ctx --cwd --task-file. Task file: {"diff": <path>, "intent": <title>}.
 Output (in --cwd): run.json in the shape pr_review_score.score_job() reads

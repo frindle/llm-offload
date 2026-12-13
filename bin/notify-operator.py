@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import re
 import os
 import subprocess
 import sys
@@ -165,10 +166,28 @@ def _deduped(key, window, now, path=DEDUPE):
     return False
 
 
+def _unstamp(key, path=DEDUPE):
+    """Undo _deduped's stamp for `key`: no channel carried the alert, so the next tick must try again."""
+    try:
+        seen = json.loads(path.read_text())
+        if seen.pop(key, None) is not None:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(seen))
+            os.replace(str(tmp), str(path))
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        _stamp(path, key).unlink()
+    except OSError:
+        pass
+
+
 def notify(title, message, url=None, dedupe_key=None, dedupe_s=3600, now=None,
            sender=None):
-    """Returns the channel used ('ledger' | 'pushover' | 'desktop' | 'deduped' | 'standby' | 'none')."""
+    """Returns the channel used ('ledger' | 'agent' | 'pushover' | 'desktop' | 'deduped' | 'standby' | 'none')."""
     now = time.time() if now is None else now
+    strip = lambda t: re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", str(t))   # keeps \n and \t; a payload must not carry terminal/escape controls
+    title, message = strip(title), strip(message)
     if _deduped(dedupe_key, dedupe_s, now):
         return "deduped"
     channel = "none"
@@ -176,6 +195,12 @@ def notify(title, message, url=None, dedupe_key=None, dedupe_s=3600, now=None,
         channel = "standby"           # the standby container never alerts; the log line below still records it
     elif sender is not None:
         channel = sender(title, message, url)
+    elif queue_config.in_container():     # no keychain or osascript here: the Mac's agent sends it
+        ans = queue_config.agent_post("/v1/notify", {"title": title[:LEDGER_TITLE], "body": message[:LEDGER_MESSAGE],
+                                                     "url": url},
+                                     timeout=45) or {}     # the Mac's notify chain can take ~40 s; a shorter timeout reads as 'none' and unstamps while it still delivers
+        if ans.get("channel") not in (None, "none"):     # the Mac answers 200 even when its own channels all failed
+            channel = "agent"
     elif _ledger(title, message, url):
         channel = "ledger"
     else:
@@ -200,6 +225,8 @@ def notify(title, message, url=None, dedupe_key=None, dedupe_s=3600, now=None,
                 channel = "desktop"
             except Exception:
                 pass
+    if channel == "none" and dedupe_key:
+        _unstamp(dedupe_key)
     try:
         LOG.parent.mkdir(parents=True, exist_ok=True)
         with LOG.open("a") as f:

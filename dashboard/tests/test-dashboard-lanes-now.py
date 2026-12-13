@@ -26,12 +26,8 @@ MUTANTS = [
      "if (j.gpu_wait) return 'waiting for VRAM: ' + j.gpu_wait;", "if (false) return '';"),
     ("bundle missing from the row",
      " &middot; bundle ' + escapeHtml(x.bundle) : ''}", "' : ''}"),
-    ("tile does not render the lane rows (idle branch)",
-     "      ${other.length ? `<div class=\"now-more\">Off-GPU, live now: ${other.map(fmtAct).join(' &middot; ')}</div>` : ''}\n      ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;",
-     "      ${other.length ? `<div class=\"now-more\">Off-GPU, live now: ${other.map(fmtAct).join(' &middot; ')}</div>` : ''}`;"),
-    ("tile does not render the lane rows (running branch)",
-     "\n      ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;\n    now.style.cursor = 'pointer';",
-     "`;\n    now.style.cursor = 'pointer';"),
+    ("tile does not render the lane rows",
+     "\n    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;", "`;"),
     ("cpu lane data never captured",
      "    window.cpuLaneRunning = d.running || [];\n", ""),
     ("the row's lane id is not escaped",
@@ -75,7 +71,7 @@ def run(src):
     html = html_of(src)
     m = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
     check("lane helpers present", bool(m), True)
-    check("renderSummary uses them (idle + running branches)", html.count("laneNowHtml(laneNowRows(") >= 2, True)
+    check("renderSummary uses them", html.count("laneNowHtml(laneNowRows(") == 1, True)
     check("CPU lane data is captured for the tile", "window.cpuLaneRunning = d.running" in html, True)
     if not m:
         return

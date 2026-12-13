@@ -135,8 +135,24 @@ third party, and with hairpin NAT on the router a VM could reach your port-forwa
 `CPU_RUNNER_CI_BLOCK_EXTRA` (comma-separated CIDRs or host names, e.g. your dynamic-DNS name; names are resolved at
 every rule install, and one that does not resolve stops VMs from booting rather than leaving the hole open).
 
-Queue tunables (`cpu_lane.py config ...`): `ci_repos` (default none), `ci_max_vms` (1), `ci_vm_cpus` (8), `ci_vm_mem_gb`
-(16), `ci_vm_disk_gb` (20: the guest's disk size and its per-VM allowance on the `/run/ci` RAM disk, reserved with the
+Auto-scaling (`ci_scale=auto`, the default): the number of VMs follows what the host has free, with no hardware numbers
+in the config. A VM starts only when all hold: running VMs < ceiling (`min(ci_max_vms, container CPUs / 1.5, memory /
+expected RAM)`); the VMs' RAM plus the new one's stays within `ci_mem_share` (0.5) of what the runner and the host's
+available memory add up to; the container has the expected need plus 1 GB free; `/run/ci` has the expected disk free; at
+least `ci_min_idle_cores` (2) cores were idle over 60 s after counting 2 per VM started in the last 90 s; CPU pressure
+(PSI some avg60) is under `ci_cpu_psi_max` (20) and memory pressure under `ci_mem_psi_max` (5); and 20 s passed since the
+last start. The expected need is the p90 of the peak RAM and disk of the last 50 finished VMs plus 15 % (never under 1 GB;
+the config values until 10 VMs have finished). Without `/proc/pressure` the load average stands in. Auto VMs get the
+online CPUs minus 1 (min 2; `ci_vm_cpus` > 0 caps it) and max(4, p90 RSS x 1.5) GB. No cores are pinned. The claim body
+and status carry `ci_limit` (`now`, `ceiling`, `reason`, `expect`). `ci_scale=fixed` restores the old behaviour (`ci_max_vms`
+VMs sharing the job slots). CPU overload never stops a VM; it only holds launches until pressure has been low for 2 minutes.
+A memory emergency (MemAvailable under max(2 GB, 3 %), or memory PSI full avg10 > 10 % for 20 s) stops the newest VM (at
+most one per minute) and lists its job; once its run has completed and admission passes, it is re-run with
+`rerun-failed-jobs` (at most twice per run; needs the app's Actions write permission, else `ci_limit` says so and it
+retries hourly). If qemu supports free-page-reporting the VMs boot with it.
+
+Queue tunables (`cpu_lane.py config ...`): `ci_repos` (default none), `ci_scale` (auto), `ci_max_vms` (1, 0..1024, an optional ceiling), `ci_vm_cpus` (0 = auto), `ci_vm_mem_gb`
+(0 = auto), `ci_mem_share`, `ci_min_idle_cores`, `ci_cpu_psi_max`, `ci_mem_psi_max` (see above), `ci_vm_disk_gb` (20: the guest's disk size and its per-VM allowance on the `/run/ci` RAM disk, reserved with the
 memory; a VM does not boot while `/run/ci`'s free space, minus what the running VMs may still grow into, is below it;
 `/run/ci` must be at least this big), `ci_vm_disk_reserve_gb` (0 = off: reserve the whole guest disk; otherwise
 the per-VM reserve in GB, capped at `ci_vm_disk_gb`. Real writes are usually far below the guest disk, so a smaller
@@ -177,9 +193,10 @@ the lock in time installs its dependencies into its own work dir without the cac
 Setup (owner, once):
 1. Compose installs: put the two ids, `CPU_RUNNER_CI_KEY_FILE` (the key's host path, root 0600) and
    `CPU_RUNNER_CI_IMAGES_HOST` (the array share path) in `.env`, then start with the override file:
-   `docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d`. `docker-compose.ci.yml` adds `/dev/kvm`, the
+   `eval "$(sh scripts/host-limits.sh .env)" && docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d`
+   (`host-limits.sh` clamps explicit CPU/memory/tmpfs values to the host and defaults `CPU_RUNNER_CI_MEM` to RAM minus max(8 GB, 15 %)). `docker-compose.ci.yml` adds `/dev/kvm`, the
    key as a read-only long-syntax bind (`create_host_path: false`), the `/ci-images` share, a root-only RAM disk
-   (`/run/ci`, 24g, mode 0700) and a 64g memory limit (`CPU_RUNNER_CI_MEM`). Without the override the runner starts
+   (`/run/ci`, mode 0700, no fixed size unless `CPU_RUNNER_CI_TMPFS` is set) and a memory limit (`CPU_RUNNER_CI_MEM`). Without the override the runner starts
    exactly as before, on a host with no KVM or key file. Template installs: see `unraid/CI.md` (the template itself
    stays CI-free). `docker compose pull && up -d` alone does not apply compose or template changes.
 2. `docker exec dispatch-cpu-runner python3 /opt/runner/agent.py ci-check` (PASS lines for the key, KVM, nft, tmpfs,

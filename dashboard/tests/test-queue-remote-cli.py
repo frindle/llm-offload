@@ -137,8 +137,10 @@ p, seen = run(["promote-group", "nosuch"])
 ok("an unknown key is passed on for the server to refuse", p.returncode == 0 and seen[-1][1] == "/api/jobs/nosuch/promote-group", seen)
 ok("bundle commands never print the token", "fake-test-token" not in (p.stdout + p.stderr))
 p, seen = run(["status"])
-ok("status lists rows", p.returncode == 0 and "abc123def456" in p.stdout and seen and seen[0][:2] == ("GET", "/api/jobs"),
-   (p.stdout, p.stderr[-200:]))
+# status is a passthrough verb now: the full table is built on the queue host, so the host's rc/stdout/stderr come back
+ok("status runs on the host via POST /api/cli", p.returncode == 7 and p.stdout == "OUT-from-host\n" and p.stderr == "ERR-from-host\n"
+   and len(seen) == 1 and seen[0][:2] == ("POST", "/api/cli") and json.loads(BODIES[-1]) == {"tool": "ollama-queue.py", "argv": ["status"]},
+   (p.returncode, p.stdout, p.stderr[-200:], seen, BODIES[-1:]))
 # results / needs-opus read the queue over its API (the log dir and state file are on the queue host)
 p, seen = run(["results"])
 ok("results -> GET /api/results?limit=40 with the bearer", p.returncode == 0 and len(seen) == 1

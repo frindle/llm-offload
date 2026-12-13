@@ -35,7 +35,7 @@ def run():
         chk("missing index -> zero, no exception", ns["_triage_summary"]()["open"] == 0)
     chk("GET /api/triage routed to _triage_summary", '"/api/triage"' in js and "_cached_response(\"triage\", _triage_summary" in js)
     chk("page fetches /api/triage", "fetch('/api/triage')" in js)
-    chk("tile renders triage count with the command", "triage: ${triageOpen.open}" in js and "triage-emit.py --json" in js)
+    chk("tile renders triage count with the command", "open triage packet" in js and "triage-emit.py --json" in js)
     return fails
 
 

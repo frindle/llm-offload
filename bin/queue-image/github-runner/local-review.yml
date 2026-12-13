@@ -1,0 +1,36 @@
+# Template: copy to .github/workflows/local-review.yml in a target repo (the repo needs its own runner service, see local-fix-intake.yml).
+# When the owner opens or updates their own PR, the self-hosted runner on the LAN asks the queue host to review it.
+# The host runs `review-diff.sh --pr N --post` in a checkout of the repo: it enqueues the local review, waits, then posts
+# ONE summary comment and an informational commit status `local-review`. It never approves, and the status must NOT be
+# added to branch protection (an UNPROVEN review shows as pending, which would block merges forever).
+# Replace OWNER with the account that owns the repo (it appears twice).
+# Needs REVIEW_POKE_URL and REVIEW_POKE_TOKEN in the runner host's environment (like ISSUE_POKE_URL); the receiving route
+# on the queue host is a separate install step. Fork PRs are skipped: their head repo is not OWNER's.
+name: local-review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  poke:
+    if: >-
+      github.event.pull_request.user.login == 'OWNER' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, local-fix-intake]
+    timeout-minutes: 2
+    steps:
+      - name: Ask the queue host to review this PR
+        env:
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          [ -n "${REVIEW_POKE_URL:-}" ] && [ -n "${REVIEW_POKE_TOKEN:-}" ] || { echo "review poke not configured, skipping"; exit 0; }
+          curl -fsS --max-time 20 -X POST "$REVIEW_POKE_URL" \
+            -H "Authorization: Bearer $REVIEW_POKE_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data "{\"repo\":\"$REPO\",\"pr\":$PR,\"sha\":\"$SHA\"}" >/dev/null
+          echo "poked"

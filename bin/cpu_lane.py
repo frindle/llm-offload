@@ -382,9 +382,9 @@ CI_KEEP = 500                  # rows kept (the newest by update time); older on
 CI_FEED = 20                   # rows in the dashboard feed
 CI_RECENT_MAX = 20             # rows in ci_recent
 CI_ACTIVE_MAX = 200            # rows in ci_active
-CI_ACTIVE_S = 7200             # a queued / running row not updated for this long is a ghost: left out of ci_active, counted as stale
-CI_QUEUED_LIVE_S = 1800        # the runner re-posts every queued job it still sees every 600 s (HEARTBEAT_S), at cap or not: a queued
-                               # row silent for 3 heartbeats is one GitHub finished or cancelled without a final post from the runner
+CI_LIVE_S = 1800               # the runner re-posts every queued and running job every 600 s (HEARTBEAT_S): a row silent for 3
+                               # heartbeats is a ghost (GitHub finished or cancelled it, or a runner restart lost it), left out of
+                               # ci_active and counted as stale
 CI_STALE_MAX_S = 86400           # a ghost older than this is no longer counted as stale
 CI_LABEL_MAX = 100             # branch / workflow / job name
 CI_REASON_MAX = 4000
@@ -1278,23 +1278,16 @@ class Store:
         return [self._ci_row(r, public) for r in rows]
 
     def ci_active(self, public=False, hosted=False):
-        """-> (rows, ci_vms): queued / running rows updated within CI_ACTIVE_S, oldest first_seen (updated when null) first, at most
+        """-> (rows, ci_vms): queued / running rows updated within CI_LIVE_S, oldest first_seen (updated when null) first, at most
         CI_ACTIVE_MAX; and the VM numbers. Older queued / running rows are ghosts (see ci_report: the runner never
         posts a final state for a job GitHub cancelled while it was queued) and only count as `stale`."""
         now = self.clock()
-        cut = now - min(CI_ACTIVE_S, CI_QUEUED_LIVE_S)
-        try:
-            tmo = float(self.runner_config().get("ci_job_timeout_min"))
-        except (TypeError, ValueError):
-            tmo = float(DEFAULT_RUNNER_CONFIG["ci_job_timeout_min"])
-        # a running / booting row is posted once and not again until the job ends (or by the runner's heartbeat): it is
-        # a ghost only after the job timeout plus 10 minutes
-        run_cut = now - max(CI_ACTIVE_S, tmo * 60 + 600)
+        cut = now - CI_LIVE_S
         floor = now - CI_STALE_MAX_S
-        h = "hosted=%d AND " % bool(hosted)       # ci_active is our VMs; hosted rows (GitHub runners) come back as ci_hosted
-        live = (h + "((state='queued' AND updated>=:cut) OR (state IN ('running','booting') AND updated>=:rcut))")
-        old = (h + "updated>=:floor AND ((state='queued' AND updated<:cut) OR (state IN ('running','booting') AND updated<:rcut))")
-        prm = {"cut": cut, "rcut": run_cut, "floor": floor, "lim": CI_ACTIVE_MAX}
+        h = "hosted=%d AND state IN ('queued','running','booting') AND " % bool(hosted)  # hosted rows come back as ci_hosted
+        live = h + "updated>=:cut"
+        old = h + "updated>=:floor AND updated<:cut"
+        prm = {"cut": cut, "floor": floor, "lim": CI_ACTIVE_MAX}
         with self._conn() as c:
             rows = c.execute("SELECT * FROM ci_runs WHERE " + live +
                              " ORDER BY COALESCE(first_seen, updated) ASC, updated ASC, seq ASC LIMIT :lim", prm).fetchall()

@@ -162,7 +162,9 @@ def fixtures(now):
 # Test-only probe appended to the served page: after the first render, record the page
 # width vs the viewport (and the widest offenders) on the TOP document's body, so it
 # also works when the page runs inside the 390px phone frame below.
-PROBE = ("<script>setTimeout(() => { const t = window.parent.document.body;"
+PROBE = ("<script>setTimeout(() => { for (const i of ['outcomesDetails', 'unattachedDetails']) document.getElementById(i).open = true;"
+         " document.getElementById('unattachedPanel').hidden = false; }, 1200);"
+         "setTimeout(() => { const t = window.parent.document.body;"
          " const iw = window.innerWidth; t.dataset.sw = document.documentElement.scrollWidth; t.dataset.iw = iw;"
          " t.dataset.wide = [...document.querySelectorAll('body *')].filter(e => e.getBoundingClientRect().right > iw + 1)"
          ".slice(0, 6).map(e => e.tagName + '#' + e.id + '.' + String(e.className).replace(/ /g, '.')).join(' ');"
@@ -301,6 +303,7 @@ def main():
           ('href="/chat"' in fe and 'id="clearFinished"' in fe), True)
     check("no external stylesheet or script (dependency-free page)",
           bool(re.search(r"<(script|link)[^>]+(src|href)=\"https?://", fe)), False)
+    check("[hidden] wins over section.panel display (hidden panels must not draw)", "[hidden] { display: none !important; }" in fe, True)
     check("light + dark via prefers-color-scheme", "@media (prefers-color-scheme: dark)" in fe, True)
 
     now = time.time()
@@ -318,8 +321,8 @@ def main():
         "auto-author-fx-run-s1-parse", "qwen3.8:27b-q4_K_M", "studio", "41.8 tok/s", "7:05")), True)
     check("summary: off-GPU activity is named too", "verify-relevance mutants 3/12" in now_t, True)
     check("summary: queue depth counts pending + paused + planned", t("sumQueue").startswith("Queue 7"), True)
-    check("summary: needs-attention count and breakdown",
-          t("sumAttn").replace(" ", ""), "Stalled/failed42failed·1parked·1stalled(bundles)")   # tile renamed in 1d4b7aa
+    check("summary: needs-attention strip counts failed + stalled",
+          "4 failed or stalled" in t("sumAttn"), True)   # now a chip in the needs-attention strip
 
     # --- needs attention ------------------------------------------------------------
     attn = t("attnTable")
@@ -357,7 +360,7 @@ def main():
           ("fin-today-bad" not in t("finishedPanel") and "fin-today-bad" in t("stalledPanel")
            and "1 stalled/failed" in t("finishedSummary")), True)
     check("stalled bundles are counted in the status header",
-          "stalled" in t("sumAttn"), True)
+          "failed or stalled" in t("sumAttn"), True)
 
     # --- every reachable action hook is actually rendered ----------------------------
     rendered = {a for a in doc.attrs if a.startswith("data-")}
@@ -367,6 +370,11 @@ def main():
     check("new hooks: View log on rows and on stuck bundles",
           ({"data-log", "data-plan-log"} <= rendered), True)
     check("actions live in overflow menus", dom.count('class="menu"') >= 8, True)
+    api_src = (SRC_DIR / "ollama-queue-api.py").read_text()
+    check("long lists scroll in a capped box", all(x in api_src for x in ("#activePanel > .list, #outcomesPanel > .list, #finishedPanel > .list, #unattachedPanel > .list { max-height: 60vh; overflow-y: auto; }", "#stalledPanel { max-height: 60vh; overflow-y: auto; }")), True)
+    check("outcomes table uses the queue table class", 'class="q" id="outcomesTable"' in fe, True)
+    check("open menu is fixed-positioned from its button and closes on scroll/resize",
+          all(x in api_src for x in (".menu-pop { position: fixed;", "getBoundingClientRect()", "addEventListener('scroll', closeMenus, true)", "addEventListener('resize', closeMenus)")), True)
     wl = work / "writes.log"
     check("rendering fired no POST/DELETE", wl.read_text().splitlines() if wl.exists() else [], [])
 

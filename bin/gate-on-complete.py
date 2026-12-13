@@ -103,7 +103,7 @@ COMPLETED_MAX_FILE_BYTES = int(os.environ.get("GATE_COMPLETED_MAX_FILE_BYTES") o
 # GATE_PREGATE_HOST=studio GATE_PREGATE_NUM_CTX=32768 GATE_TWO_TIER=0.
 PREGATE_HOST    = os.environ.get("GATE_PREGATE_HOST", "unraid")
 PREGATE_MODEL   = os.environ.get("GATE_PREGATE_MODEL", "qwen3:14b")
-PREGATE_NUM_CTX = int(os.environ.get("GATE_PREGATE_NUM_CTX", "6144"))
+PREGATE_NUM_CTX = int(os.environ.get("GATE_PREGATE_NUM_CTX", "6144"))  # qwen3:14b's measured safe ceiling on the 12 GB Unraid card; oversize hunks are split
 REGATE_HOST     = os.environ.get("GATE_REGATE_HOST", "studio-db")
 # (2026-10-01) The regate runs on Darkbloom now (host "studio" IS the Darkbloom lane).
 # qwen3.8-27B can't run on this M4 Max, so the default is Qwen3.6-35B-A3B. NOT yet
@@ -655,6 +655,61 @@ def _is_uncertain_row(table_what: str, uncertain_claims: list[str]) -> bool:
                for c in uncertain_claims if cell)
 
 
+def review_extras(repo, base=None) -> dict:
+    """task.json keys from the promoted global config (BIN/review-config.json: review_variant,
+    verify_cap) and the repo's own .local-review.json (ignore globs, rules text, review_variant
+    overriding the global one). Unreadable files count as absent: a review must never die on config.
+    `enabled` is read only by the PR poster (review-post.py); a dispatch gate review always runs.
+    base given (gate paths): the repo file is read from that commit, never the job's worktree, which
+    holds the change under review and could write its own ignore/rules. base "" = no repo config."""
+    cfg = {}
+    reads = [(BIN / "review-config.json").read_text]
+    if base is None:
+        reads.append((Path(repo or "/nonexistent") / ".local-review.json").read_text)
+    elif base and repo:
+        reads.append(lambda: subprocess.run(["git", "-C", str(repo), "show", f"{base}:.local-review.json"],
+                                            capture_output=True, text=True, timeout=20, check=True).stdout)
+    for read in reads:
+        try:
+            cfg.update(json.loads(read()))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    out = {k: cfg[k] for k in ("review_variant", "verify_cap", "ignore") if cfg.get(k)}
+    if isinstance(cfg.get("rules"), str) and cfg["rules"].strip():
+        out["_rules"] = cfg["rules"].strip()[:1500]
+    return out
+
+
+def review_rows(report: Path, txt: str):
+    """(verdict, rows) of a finished review. rows: severity, file, line, what, uncertain, removed.
+    Reads run.json (verdict + per-finding anchor) so a claim holding a pipe or backtick cannot
+    drop a row; falls back to parsing report.md when run.json is missing or predates the verdict."""
+    try:
+        run = json.loads((report.parent / "run.json").read_text())
+        if run.get("verdict"):
+            rows = []
+            for f in run.get("findings") or []:
+                if f.get("verdict") not in ("REAL_DEFECT", "UNSURE"):
+                    continue
+                m = re.match(r"(.*?)(?::(\d+))?( \(removed\))?$", f.get("anchor") or f.get("path") or "")
+                rows.append({"severity": str(f.get("severity") or "medium").lower(),
+                             "file": m.group(1) or f.get("path") or "", "line": int(m.group(2) or 0),
+                             "what": (f.get("claim") or "").replace("\n", " ").strip(),
+                             "uncertain": f.get("verdict") == "UNSURE", "removed": bool(m.group(3))})
+            rows.sort(key=lambda r: ({"high": 0, "medium": 1, "low": 2}.get(r["severity"], 1), r["uncertain"]))
+            return str(run["verdict"]), rows
+    except (OSError, ValueError, AttributeError):
+        pass
+    m = re.search(r"^## VERDICT: (.+)$", txt, re.M)
+    unc = review_uncertain_claims(txt)
+    rows = []
+    for row in re.finditer(r"^\| \d+ \| (\w+) \| `([^`]+)` \| (.+?) \|$", txt, re.M):
+        f, _, ln = row.group(2).partition(":")
+        rows.append({"severity": row.group(1).lower(), "file": f, "line": int(re.sub(r"\D", "", ln) or 0),
+                     "what": row.group(3), "uncertain": _is_uncertain_row(row.group(3), unc), "removed": False})
+    return (m.group(1).strip() if m else "unknown"), rows
+
+
 def apply_finding(payload: dict, finding: dict) -> None:
     """Prepend a finding to a gate payload and recompute counts + verdict with the
     same mapping gate.py uses (fail if any code-high, else concerns if anything)."""
@@ -1139,6 +1194,11 @@ def discharge_slice_obligations(parent, payload, gate_json) -> None:
         print(f"[gate] {parent} obligation discharge failed ({type(exc).__name__}: {exc})")
 
 
+def skipped_verdict(verdict, reason):
+    """pass-pending-review becomes pass only when the runner skipped for the repo's ignore globs (nothing reviewable)."""
+    return "pass" if verdict == "pass-pending-review" and "ignore globs" in str(reason) else verdict
+
+
 def merge_review(a, out_dir: Path, prefix: str = "gate-",
                  authoritative: bool = False) -> int:
     """Fold a completed review job back into the parent .gate.json.
@@ -1173,6 +1233,21 @@ def merge_review(a, out_dir: Path, prefix: str = "gate-",
         gate_json, archived_parent = _alt, True
     payload = json.loads(gate_json.read_text())
     report = Path(a.cwd).expanduser() / "report.md"
+    if not report.exists() and (report.parent / "skipped.json").exists():
+        # the runner decided there was nothing to review (repo ignore globs, diff gone): not a failure, no regate
+        payload["review"] = "skipped"
+        try:
+            _sk_reason = str(json.loads((report.parent / "skipped.json").read_text()).get("reason") or "")
+        except (ValueError, OSError):
+            _sk_reason = ""
+        # only the ignore-globs skip means nothing was reviewable; "diff unavailable" is unreviewed code
+        payload["verdict"] = skipped_verdict(payload.get("verdict"), _sk_reason)
+        gate_json.write_text(json.dumps(payload, indent=1))
+        if str(payload.get("verdict")) == "pass-pending-review":  # unreviewed code: never leave it dangling
+            _resolve_missing_review(parent, gate_json, payload, out_dir,
+                                    authoritative, archived_parent)
+        print(f"[gate] {parent} review skipped by the runner (skipped.json) -- gate verdict kept")
+        return 0
     if not report.exists():
         # Log WHY, once, instead of only "no report". This review job is an
         # ollama-queue job (a local gate-reviewer model), NOT a headless
@@ -1207,31 +1282,31 @@ def merge_review(a, out_dir: Path, prefix: str = "gate-",
                                     authoritative, archived_parent)
         return 0
     txt = report.read_text()
-    m = re.search(r"^## VERDICT: (.+)$", txt, re.M)
+    _rv, _rows = review_rows(report, txt)
     payload["review"] = "done"
-    payload["review_verdict"] = m.group(1).strip() if m else "unknown"
+    payload["review_verdict"] = _rv
     # Filter by SOURCE, not category. This dropped every code-category finding
     # before re-adding the review's rows, which was fine while 'review' was the
     # only producer of them -- it is not any more: a failed-verify finding is
     # category=code and would have been silently deleted the moment the review
     # landed, quietly restoring the pass this whole change exists to prevent.
     issues = [i for i in payload.get("issues", []) if i.get("source") != "review"]
-    _uncertain = review_uncertain_claims(txt)
-    for row in re.finditer(r"^\| \d+ \| (\w+) \| `([^`]+)` \| (.+?) \|$", txt, re.M):
-        sev, where, what = row.group(1).lower(), row.group(2), row.group(3)
-        f, _, ln = where.partition(":")
+    for _r in _rows:
+        sev, f, what = _r["severity"], _r["file"], _r["what"]
         # [restored-by: <slice-id>] (plan-context tag, slice_obligations) is lifted
         # off BEFORE the 180-char cut so truncation can never lose it.
         _rb = _RESTORED_BY_RE.search(what) if "restored" in what.lower() else None
         if _rb:
             what = _RESTORED_BY_RE.sub("", what).strip()
         _row = {"severity": sev, "file": f,
-                "line": int(re.sub(r"\D", "", ln) or 0),
+                "line": _r["line"],
                 "what": what.strip()[:180], "source": "review",
                 "category": "code"}
+        if _r["removed"]:
+            _row["removed"] = True      # the line is in the OLD file
         if _rb:
             _row["restored_by"] = _rb.group(1)
-        if _is_uncertain_row(what, _uncertain):
+        if _r["uncertain"]:
             # The reviewer's OWN verifier could not settle this row (report section
             # "Uncertain -- needs a human"; review verdict PASS WITH CAVEATS). It is
             # a caveat for a human, not an established defect, so it must not count
@@ -1270,6 +1345,7 @@ def merge_review(a, out_dir: Path, prefix: str = "gate-",
         _kept, _dropped = [], []
         for _i in issues:
             if (_i.get("source") == "review" and _i.get("category") == "code"
+                    and not _i.get("removed")      # a removed line is numbered in the OLD file
                     and finding_line_out_of_range(_gcwd, _i, _diff_files or ())):
                 _dropped.append(_i)
             else:
@@ -1635,10 +1711,14 @@ def _escalate_regate(parent: str, gate_json: Path, payload: dict,
             "outcome yourself; treat the pre-gate's claimed outcome as unverified. "
             "If the code demonstrably does the OPPOSITE of the claim (a common "
             "fabrication is inverting a condition), mark the finding REFUTED and say so.")
+    _x = review_extras(payload.get("job_cwd") or base.get("repo"),
+                       payload.get("diff_base") or (payload.get("launch_baseline") or {}).get("head") or base.get("base") or "")
+    _rules = _x.pop("_rules", "")
     (regate_dir / "task.json").write_text(json.dumps({
         "mode": "review", "diff": base.get("diff", str(diff_path)),
         "intent": base.get("intent", ""),
-        "context": _ctx,
+        **_x,
+        "context": _ctx + (f"\n\nRepo rules:\n{_rules}" if _rules else ""),
         # Let the verifier read helpers the hunk calls/removes (outside the diff).
         "repo": payload.get("job_cwd") or base.get("repo") or "",
         "ref_budget": ref_budget_for(REGATE_NUM_CTX),
@@ -1860,16 +1940,10 @@ def merge_second_opinion(a, out_dir: Path) -> int:
               f"{_why} -- verdict unchanged ({payload.get('verdict')})")
         return 0
     txt = report.read_text()
-    m = re.search(r"^## VERDICT: (.+)$", txt, re.M)
-    verdict = m.group(1).strip() if m else "unknown"
-    rows = []
-    for row in re.finditer(r"^\| \d+ \| (\w+) \| `([^`]+)` \| (.+?) \|$", txt, re.M):
-        sev, where, what = row.group(1).lower(), row.group(2), row.group(3)
-        f, _, ln = where.partition(":")
-        rows.append({"severity": sev, "file": f,
-                     "line": int(re.sub(r"\D", "", ln) or 0),
-                     "what": what.strip()[:180], "source": "second-opinion",
-                     "category": "code"})
+    verdict, _rr = review_rows(report, txt)
+    rows = [{"severity": r["severity"], "file": r["file"], "line": r["line"],
+             "what": r["what"].strip()[:180], "source": "second-opinion",
+             "category": "code"} for r in _rr]
     # CORROBORATION, same rule the pre-gate gets (bug #14): a finding citing a
     # file this diff never touched is not about this change. Drop it rather than
     # flag a human with it.
@@ -6038,16 +6112,20 @@ def main() -> int:
         payload.setdefault("not_checked", []).append(_intent_note)
         print(f"[gate] {a.job_id} task file unreadable at review-enqueue time -- "
               f"reviewing the diff without the TASK: {_intent_note[:200]}")
+    _x = review_extras(cwd, payload.get("diff_base") or (payload.get("launch_baseline") or {}).get("head") or "")
+    _rules = _x.pop("_rules", "")
     (review_dir / "task.json").write_text(json.dumps({
         "mode": "review", "diff": str(diff_path),
         "intent": review_intent(_intent_text),
         "context": ("Automated pre-gate on a completed dispatch. Report only "
                     "defects this change introduces."
                     + REVIEW_FIXTURE_RULE
-                    + _slice_review_context(a.job_label)),
+                    + _slice_review_context(a.job_label)
+                    + (f"\n\nRepo rules:\n{_rules}" if _rules else "")),
         "repo": str(cwd),
         "ref_budget": ref_budget_for(PREGATE_NUM_CTX),
-        "base": payload.get("diff_base") or (payload.get("launch_baseline") or {}).get("head") or ""}, indent=1))
+        "base": payload.get("diff_base") or (payload.get("launch_baseline") or {}).get("head") or "",
+        **_x}, indent=1))
     label = f"gate-{a.job_id}"          # the 'gate-' prefix is the LOOP GUARD
     # TWO-TIER: the cheap PRE-gate runs on Unraid (qwen3:14b @ 6144), not the
     # inbound job's --model/--host. A non-pass result escalates to the Studio
@@ -6334,6 +6412,10 @@ def _self_test() -> bool:
               ("none", "clean"))
         check("pass-pending-review -> none",
               _cls({"verdict": "pass-pending-review", "issues": []}), ("none", "clean"))
+        check("skipped.json ignore globs: pending -> pass",
+              skipped_verdict("pass-pending-review", "all files match ignore globs"), "pass")
+        check("skipped.json diff unavailable: stays pass-pending-review",
+              skipped_verdict("pass-pending-review", "diff unavailable"), "pass-pending-review")
 
         # --- RELEVANCE / SUSPECT-THE-GRADER (Task D) -------------------------
         # SURVIVING mutants: the fixture failed to kill a plausible-wrong build ->
@@ -8063,6 +8145,14 @@ def _self_test() -> bool:
             merge_review(_SoArgs("rv3", "gate-pnr", str(_wt5)), _sod)
             check("no-report: a verdict that is NOT pass-pending-review is left untouched",
                   json.loads(_gp.read_text())["verdict"], "fail")
+            _wt6 = _sod / "rv-skipped"; _wt6.mkdir(parents=True, exist_ok=True)
+            (_wt6 / "skipped.json").write_text(json.dumps({"reason": "diff unavailable"}))
+            _gp.write_text(json.dumps({"verdict": "pass-pending-review", "issues": [],
+                                       "counts": {"code_high": 0}, "regate": "pending"}))
+            merge_review(_SoArgs("rv4", "regate-pnr", str(_wt6)), _sod,
+                         prefix="regate-", authoritative=True)
+            check("skipped.json 'diff unavailable': pass-pending-review is resolved, never left dangling",
+                  json.loads(_gp.read_text())["verdict"], "concerns")
         finally:
             globals()["TEST_MODE"] = _tm_saved
         # The merge only ever runs if the QUEUE re-invokes this hook for a

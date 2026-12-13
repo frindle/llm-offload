@@ -1,6 +1,6 @@
 """test-review-variant.py -- a queue task file's `review_variant` selects bench review variants in
-code-review-agent.py (2026-12-12). Only the known flag names count; with none set the review is unchanged:
-a batch finding keeps the batch's first path and dedupe keeps one review finding per batch.
+code-review-agent.py (2026-12-12). Only the known flag names count. Locating a finding by its quote (path of the
+hunk holding it, dedupe on path + quoted line) is no longer a flag: it is how every review runs.
 Usage: [CRA=<code-review-agent.py>] python3 this.py   -> prints REVIEW_VARIANT_OK"""
 import importlib.util
 import json
@@ -15,9 +15,9 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 # selection: exact known names only
-assert m.review_variant("locate, recall,bogus") == {"locate", "recall"}
+assert m.review_variant("locate, recall,bogus") == {"recall"}
 assert m.review_variant("Locate") == m.review_variant(True) == m.review_variant(["locate"]) == m.review_variant(None) == frozenset()
-assert set(m.REVIEW_VARIANTS) == {"locate", "perfile", "recall", "newcode"}
+assert set(m.REVIEW_VARIANTS) == {"perfile", "recall", "newcode"}
 assert "TEST or FIXTURE" in m.REVIEW_SYS_RECALL and m.REVIEW_SYS_RECALL != m.REVIEW_SYS
 
 DIFF = """diff --git a/app/alpha.py b/app/alpha.py
@@ -44,6 +44,7 @@ FOUND = [{"quote": "count = len(items) - 1", "severity": "high", "claim": "count
 class FakeModel:
     def __init__(self):
         self.seen = []
+        self.truncated = 0
 
     def chat_json(self, system, user, schema, **kw):
         self.seen.append((system, user))
@@ -61,23 +62,25 @@ def run(variant):
 
 
 try:
-    # default: one batch, both findings carry the first file's path, dedupe keeps one
+    # default: one batch; each finding gets the file that holds its quote, and both survive dedupe
     fake, found, kept = run(())
     assert len(fake.seen) == 1 and fake.seen[0][0] == m.REVIEW_SYS, fake.seen
-    assert [f["path"] for f in found] == ["app/alpha.py", "app/alpha.py"], found
-    assert len(kept) == 1, kept
-    # locate: each finding gets the file that holds its quote, and both survive dedupe
-    fake, found, kept = run(("locate",))
     assert [f["path"] for f in found] == ["app/alpha.py", "app/beta.py"], found
     assert len(kept) == 2, kept
     # ...but two findings on the same line of the same file are still one
     twice = m.dedupe([dict(found[0]), dict(found[0], claim="count is off by one")], {})
     assert len(twice) == 1, twice
     # perfile: one call per file; recall: the other system prompt
-    fake, found, kept = run(("perfile", "recall", "locate"))
+    fake, found, kept = run(("perfile", "recall"))
     assert len(fake.seen) == 2 and all(s == m.REVIEW_SYS_RECALL for s, _ in fake.seen), fake.seen
     assert "app/beta.py" not in fake.seen[0][1] and "app/alpha.py" not in fake.seen[1][1]
     assert [f["path"] for f in kept] == ["app/alpha.py", "app/beta.py"], kept
+    # an oversize hunk is cut by lines, never sent whole, and each part's header is re-based
+    big = m.Hunk("app/alpha.py", "@@ -10,3 +10,4 @@", [" a", "+bb", "-cc", " dd"])
+    parts = m.split_hunk(big, 8)
+    assert [p.lines for p in parts] == [[" a", "+bb"], ["-cc", " dd"]], parts
+    assert parts[1].header == "@@ -11 +12 @@", parts[1].header
+    assert m.split_hunk(big, 999) == [big]
 finally:
     m.VARIANT = frozenset()
 
@@ -92,7 +95,7 @@ def boom(*a, **kw):
 
 
 m.Model = boom
-for val, want in (("locate,newcode", {"locate", "newcode"}), (None, set()), ("everything", set())):
+for val, want in (("locate,newcode", {"newcode"}), (None, set()), ("everything", set())):
     d = tempfile.mkdtemp()
     tf = os.path.join(d, "task.json")
     with open(tf, "w") as fh:

@@ -29,6 +29,8 @@ r = G.parse_results('noise\nGATE-RESULT {"t.py": [1, ["x", "y"]], "u.py": [0, []
 ok(r == {"t.py": (1, ["x", "y"]), "u.py": (0, [])}, "parse results")
 ok(G.parse_flaky('GATE-RESULT {}\nGATE-FLAKY {"a.py": [124, ["x"]]}\n') == {"a.py": (124, ["x"])}
    and G.parse_flaky("GATE-RESULT {}") == {}, "parse_flaky reads the flaky line, empty when absent")
+ok(G.parse_times('GATE-TIMES {"a.py": 1.5, "dash/tests/b.py": 40.0}\nGATE-RESULT {}\n') == {"a.py": 1.5, "dash/tests/b.py": 40.0}
+   and G.parse_times("GATE-RESULT {}") == {}, "parse_times reads the times line, empty when absent")
 try:
     G.parse_results("nothing"); ok(False, "missing result line must raise")
 except G.GateError:
@@ -66,8 +68,11 @@ with tempfile.TemporaryDirectory() as t:
     env = {**os.environ, "PATH": "%s:%s" % (t / "pb", os.environ["PATH"]), "FAKE_LOG": str(t / "ssh.log"),
            "FAKE_RESULT": str(t / "res.txt"), "OFFLOAD_GATE_BIN": str(bin_), "OFFLOAD_GATE_DASH": str(dash),
            "OFFLOAD_GATE_BASELINE": str(t / "base.json"), "OFFLOAD_GATE_CARDS": str(t / "cards"),
-           "OFFLOAD_GATE_SHIM": str(t / "shim"), "OFFLOAD_GATE_LOCK": str(t / "gate.lock")}
+           "OFFLOAD_GATE_SHIM": str(t / "shim"), "OFFLOAD_GATE_LOCK": str(t / "gate.lock"),
+           "OFFLOAD_GATE_GREEN": str(t / "green.json")}
     def gate(*args, **ev):
+        if "KEEP_GREEN" not in ev: (t / "green.json").unlink(missing_ok=True)   # most checks need a real run
+        ev.pop("KEEP_GREEN", None)
         r = subprocess.run([sys.executable, str(HERE / "offload-test-gate"), *args], env={**env, **ev}, capture_output=True, text=True)
         return r.returncode, r.stdout, r.stderr
     def results(d): (t / "res.txt").write_text("GATE-RESULT " + json.dumps({n: [rc, ["line %s" % n]] for n, rc in d.items()}) + "\n")
@@ -89,6 +94,13 @@ with tempfile.TemporaryDirectory() as t:
     rc, out, err = gate("--json")
     ok(rc == 0 and json.loads(out.strip().splitlines()[-1])["fixed"] == ["t2.py"], "--json summary")
     ok(json.loads(base_p.read_text())["tests"] == {"t1.py": "pass", "t2.py": "pass", "t3.py": "pass"}, "fixed test moved to passing")
+    # the same (bin sha, dash sha, fixtures) after a pass is not run again; a changed dash commit is
+    results({"t1.py": 0, "t2.py": 0, "t3.py": 0})
+    gate(); (t / "ssh.log").write_text("")
+    rc, out, err = gate(KEEP_GREEN=1)
+    ok(rc == 0 and "already green" in out and (t / "ssh.log").read_text() == "", "green cache hit skips the sandbox (%s)" % out)
+    rc, out, err = gate("--dash-commit", "HEAD~0", KEEP_GREEN=1)
+    ok("already green" in out, "same dash commit by another name is still a hit")
     # hidden data stops everything: no tar, no run
     (t / "ssh.log").write_text("")
     rc, out, err = gate(FAKE_HIDDEN="2")
@@ -319,6 +331,16 @@ with tempfile.TemporaryDirectory() as td:
        "runner: the cached install is reused, npm not run again (%r %d)" % (rc, ncalls()))
     ok(not [p for p in (rh / "gate-tools" / "ts-mutator-cache").iterdir() if p.name.startswith("install-")],
        "runner: no half-finished install dirs left in the cache")
+
+# fingerprint covers plain-file REFS members (the shim, the hooks), not just directories
+_t = Path(tempfile.mkdtemp())
+(_t / "shim.py").write_text("a")
+_old = G.REFS
+G.REFS = ((_t, "shim.py", "x"),)
+_f1 = G.fingerprint()
+(_t / "shim.py").write_text("bb")
+ok(G.fingerprint() != _f1, "fingerprint changes when a file REFS member changes")
+G.REFS = _old
 
 # --- offload-repo-sync units
 cfg = {"rules": [(re.compile("(?i)zorblax"), "owner")], "patterns": [re.compile("zorblax|quillon", re.I)],

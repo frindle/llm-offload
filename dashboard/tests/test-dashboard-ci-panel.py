@@ -97,12 +97,13 @@ def run(src):
                 row(state="queued", job_id=7), row(state="running", job_id=6)]}
     r = go(d)
     check("panel shown", r.get("hidden"), False)
-    check("summary line", r.get("sum"), "VMs 1/4 busy - 2 waiting (oldest 12 min) - 3 stale")
+    check("summary line", r.get("sum"), "VMs 1/4 busy - 2 waiting (oldest 12 min) - 3 stale CI jobs (no update, not counted busy)")
     b = r.get("body") or ""
     check("three active rows", b.count('data-state="queued"') + b.count('data-state="running"'), 3)
     check("running time 1h 2m", "running 1h 2m" in b, True)
     check("queued waited 12m and 45s (fallback to updated)", ("waited 12m" in b, "waited 45s" in b), (True, True))
-    check("short repo name, no owner", ("<td>widgets</td>" in b, "acme" in b.replace("https://github.com/acme/widgets", "")), (True, False))
+    # data-ci-key (the bundle's collapse-state key, repo|sha) is an attribute, not shown text, so it may carry the owner
+    check("short repo name, no owner", ("<td>widgets</td>" in b, "acme" in re.sub(r'data-ci-key="[^"]*"', "", b).replace("https://github.com/acme/widgets", "")), (True, False))
     check("workflow / job and runner shown", ("build / unit" in b, "build / itest" in b or "itest" in b, "vm-a" in b), (True, True, True))
     check("job link", 'href="https://github.com/acme/widgets/actions/runs/111/job/2"' in b, True)
     check("recent list: only done/failed, collapsed details element present",
@@ -110,9 +111,9 @@ def run(src):
     check("recent row shows VM time", ("5m" in r["rec"], "45s" in r["rec"]), (True, True))
     check("nothing amber under 30 min", "held" in b, False)
     r = go({"ci_vms": {"max": 2, "running": 0, "queued": 0, "oldest_queued_s": None, "stale": 0}, "ci_active": []})
-    check("ci_vms present, no rows: shown, no oldest part", (r.get("hidden"), r.get("sum")), (False, "VMs 0/2 busy - 0 waiting - 0 stale"))
+    check("ci_vms present, no rows: shown, no oldest part", (r.get("hidden"), r.get("sum")), (False, "VMs 0/2 busy - 0 waiting"))
     r = go({"ci_active": [row(state="running")]})
-    check("ci_active without ci_vms: shown, counts from rows", (r.get("hidden"), r.get("sum")), (False, "VMs 1/? busy - 0 waiting - 0 stale"))
+    check("ci_active without ci_vms: shown, counts from rows", (r.get("hidden"), r.get("sum")), (False, "VMs 1/? busy - 0 waiting"))
 
     # 2b. GitHub-hosted jobs (optional ci_hosted): listed, tagged, counted; ours are tagged self-hosted
     r = go({"ci_vms": {"max": 2, "running": 1, "queued": 0, "stale": 0}, "ci_active": [row(state="running", job_id=1)],
@@ -134,7 +135,33 @@ def run(src):
     check("four pushes, four bundles", b.count('class="ci-group"'), 4)
     check("rollups: running / queued / failed / passed",
           [x for x in re.findall(r'data-rollup="(\w+)"', b)], ["running", "queued", "failed", "passed"])
-    check("a finished bundle is collapsed, an unfinished one open", (b.count("<details open>"), b.count("<details>")), (2, 2))
+    opens = re.findall(r'<details data-ci-key="[^"]*" data-dflt="[01]"( open)?>', b)
+    # a push GitHub cancelled (superseded by a later one) reads cancelled, not failed; a real failure still wins. One push still running: the panel renders only while something is active.
+    cx = "GitHub: cancelled"
+    r = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40)], "ci_recent": [row(state="done", job_id=7, sha="e" * 40, run_id=7), row(state="failed", reason=cx, job_id=8, sha="e" * 40, run_id=7),
+                          row(state="failed", reason=cx, job_id=9, sha="f" * 40, run_id=8), row(state="failed", reason="GitHub: failure", job_id=10, sha="f" * 40, run_id=8)]})
+    cb = r.get("body") or ""
+    check("cancelled push: rollup cancelled, real failure: rollup failed", re.findall(r'data-rollup="(\w+)"', cb), ["running", "cancelled", "failed"])
+    check("cancelled job chip reads cancelled", cb.count('<span class="chip skipped">cancelled</span>'), 3)
+    check("recent CI shows the cancel as cancelled", (r.get("rec") or "").count(">cancelled<"), 2)
+    check("a finished bundle is collapsed, an unfinished one open", (opens.count(" open"), opens.count("")), (2, 2))
+    # the operator's collapse/expand survives the 4s re-render (it used to snap back open)
+    ka, kc = "acme/widgets|" + "a" * 40, "acme/widgets|" + "c" * 40
+    r2 = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40)], "ci_recent": [row(state="done", job_id=4, sha="c" * 40, run_id=5)]},
+            f"ciGroupOpen[{json.dumps(ka)}]=false;ciGroupOpen[{json.dumps(kc)}]=true;")
+    b2 = r2.get("body") or ""
+    check("collapsed running bundle stays collapsed; expanded finished one stays open",
+          re.findall(r'data-ci-key="acme/widgets\|(\w)\w*" data-dflt="([01])"( open)?', b2), [("a", "1", ""), ("c", "0", " open")])
+    tog = re.search(r"// CI bundles: remember.*?\n\}, true\);", html, re.S)
+    check("toggle handler found", bool(tog), True)
+    if tog:
+        r3 = node("const ciGroupOpen={};let h;const document={addEventListener:(n,f)=>{h=f;}};" + tog.group(0) +
+                  "const ev=(k,dflt,open)=>h({target:{dataset:{ciKey:k,dflt:dflt},open}});"
+                  "ev('r','1',true);const a=JSON.stringify(ciGroupOpen);"  # rendered default open: nothing stored
+                  "ev('r','1',false);const b=JSON.stringify(ciGroupOpen);"  # operator collapses a running bundle
+                  "ev('r','1',true);const c=JSON.stringify(ciGroupOpen);"  # reopens it: back to default
+                  "ev('f','0',true);h({target:{dataset:{}}});console.log(JSON.stringify([a,b,c,JSON.stringify(ciGroupOpen)]));")
+        check("handler stores only states that differ from the default", r3, ["{}", '{"r":false}', "{}", '{"f":true}'])
     check("bundle names the short sha and its job count", ("aaaaaaa - 2 jobs" in b, "ccccccc - 2 jobs" in b), (True, True))
     check("without a sha, jobs of one run still group", go({"ci_active": [row(job_id=1), row(job_id=2)]})["body"].count('class="ci-group"'), 1)
 
@@ -164,14 +191,14 @@ def run(src):
     r = go({"ci_vms": {}, "ci_active": [row(started=NOW - 1800), row(started=NOW - 1801, job_id=5),
                                          row(state="running", started=NOW - 7000, job_id=6), row(started=NOW - 3600, job_id=7)]})
     trs = re.findall(r'<tr class="ci-row[^>]*>', r["body"])
-    check("amber only when queued > 30 min (1800 s no, 1801 s yes, long-running no)",
-          ["held" in t for t in trs], [False, True, False, True])
+    check("amber only when queued > 30 min (running row first; then 1800 s no, 1801 s yes, 3600 s yes)",
+          ["held" in t for t in trs], [False, False, True, True])
 
     # 5b. booting shows with the running chip and counts as busy
     r = go({"ci_vms": {}, "ci_active": [row(state="booting", started=NOW - 90, job_id=31)]})
     check("booting row: running chip, state text, 'running 1m'", ('chip running">booting' in r["body"], "running 1m" in r["body"]), (True, True))
     r = go({"ci_active": [row(state="booting"), row(state="running", job_id=3), row(job_id=4)]})
-    check("ci_active without ci_vms: booting counts as busy", r["sum"], "VMs 2/? busy - 1 waiting - 0 stale")
+    check("ci_active without ci_vms: booting counts as busy", r["sum"], "VMs 2/? busy - 1 waiting")
 
     # 5c. a queued row waited since first_seen (not started / updated)
     r = go({"ci_vms": {}, "ci_active": [row(first_seen=NOW - 3 * 3600, started=NOW - 60, updated=NOW - 30)]})
@@ -220,6 +247,13 @@ def run(src):
     r = node(code + "window.cpuLaneData={ci_active:[" + json.dumps(row()) + "," + json.dumps(row(state="running")) + "]};"
              "console.log(JSON.stringify(ciQueuedCount(window.cpuLaneData)));")
     check("ci_active only (no ci_vms): count from rows", r, 1)
+
+    # 7. order: running bundles, then queued, then finished newest first
+    d = {"ci_vms": {}, "ci_active": [row(state="queued", sha="cccccccc", job_id=1), row(state="running", sha="dddddddd", job_id=2)],
+         "ci_recent": [row(state="done", sha="aaaaaaaa", job_id=3), row(state="done", sha="bbbbbbbb", job_id=4)]}
+    r = go(d, "els.ciPanel = {hidden: false};els.ciSummary={};els.ciRecentBody={};els.ciRecent={};els.ciRecentSummary={};")
+    check("CI order: running, queued, then finished newest first",
+          [m for m in re.findall(r"widgets ([0-9a-f]{7})", r["body"])], ["ddddddd", "ccccccc", "aaaaaaa", "bbbbbbb"])
 
 
 def main():

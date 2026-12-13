@@ -59,6 +59,7 @@ class FakeGh:
         self.runner_alive = {}
         self.fail_jit = False
         self.busy = True
+        self.job_done = {}                   # job id -> (conclusion, completed_at) once it is completed
         self.job_runner = {}                 # job id -> name of the runner GitHub says took it
         self.runner_status = {}              # runner id -> "online"/"offline" (default online)
         self.delete_422 = 0                  # the next N DELETEs answer 422 (GitHub still thinks the runner runs a job)
@@ -100,7 +101,9 @@ class FakeGh:
                 return self._etagged(headers, path, doc)
             if len(parts) == 6 and parts[4] == "jobs":
                 return 200, {}, json.dumps({"id": int(parts[5]), "status": self.job_status.get(int(parts[5]), "queued"),
-                                                                 "runner_name": self.job_runner.get(int(parts[5]))}).encode()
+                                                                 "runner_name": self.job_runner.get(int(parts[5])),
+                                                                 "conclusion": self.job_done.get(int(parts[5]), (None, None))[0],
+                                                                 "completed_at": self.job_done.get(int(parts[5]), (None, None))[1]}).encode()
             if parts[4:] == ["runners", "generate-jitconfig"]:
                 if self.fail_jit:
                     return 403, {}, b'{"message":"Resource not accessible by integration"}'
@@ -256,6 +259,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.cfg.tmp)
         os.chmod(self.cfg.tmp, 0o700)                    # the compose tmpfs is mode=0700: CI refuses to run on anything else
         self.cfg.repos = ["owner/proj"]
+        self.cfg.scale, self.cfg.vm_cpus, self.cfg.vm_mem_gb = "fixed", 8, 16     # the pre-autoscale behaviour (tests/test_admission.py: auto)
         self.cfg.tick_s, self.cfg.runner_poll_s, self.cfg.start_deadline_s = 0.02, 0.05, 30
         self.cfg.delete_backoff = (0.01, 0.01, 0.01)
         self.cfg.img_root = os.path.join(self.d, "ci-images")
@@ -371,11 +375,11 @@ class TestClassification(unittest.TestCase):
     def test_remote_config(self):
         c = ci.CiCfg("/nonexistent-cache", "/nonexistent-state")
         self.assertEqual((c.repos, c.max_vms, c.vm_cpus, c.vm_mem_gb, c.vm_disk_gb, c.timeout_min, c.label),
-                         ([], 1, 8, 16, 20, 180, "unraid"))
+                         ([], 1, 0, 0, 20, 180, "unraid"))     # 0 = auto vCPUs and guest RAM
         c.apply_remote({"ci_repos": ["a/b", "bad repo", 5, "c/d"], "ci_max_vms": 2, "ci_vm_cpus": "junk", "ci_label": "Box_1",
                         "ci_job_timeout_min": 99999, "ci_vm_disk_gb": 30})
         self.assertEqual((c.repos, c.max_vms, c.vm_cpus, c.label, c.timeout_min, c.vm_disk_gb),
-                         (["a/b", "c/d"], 2, 8, "box_1", 720, 30))
+                         (["a/b", "c/d"], 2, 0, "box_1", 720, 30))
         self.assertEqual(c.img_dir, os.path.join("/ci-images", ci.IMG_SUBDIR))        # never under /cache
 
 
@@ -760,6 +764,19 @@ class TestVm(Base):
         self.assertEqual([r["run_id"] for r in self.rows if r["job_id"] == 322], [32, 32, 32])
         self.assertTrue([l for l in self.logs if l["event"] == "ci_vm_job_switch" and l["job"] == 311 and l["ran"] == 322])
 
+    def test_job_that_ran_on_another_runner_after_a_switch_is_finished_from_github(self):
+        s = self._switch_setup("in_progress")
+        self.gh.job_status[311] = "completed"
+        self.gh.job_done[311] = ("failure", "2026-01-01T00:30:00Z")
+        s.tick()                                                             # seen last tick: left alone
+        s.tick()
+        row = [r for r in self.rows if r["job_id"] == 311][-1]
+        self.assertEqual((row["state"], row["ended"]), ("failed", ci.parse_iso("2026-01-01T00:30:00Z")))
+        n = len(self.rows)
+        s.tick()
+        self.assertEqual(len(self.rows), n)                                  # settled once
+        s.stop()
+
     def test_vm_that_ran_another_job_puts_a_still_queued_one_back_to_queued(self):
         self._switch_setup("queued")
         self.assertEqual(self.states(311), ["queued", "booting", "queued"])
@@ -906,6 +923,29 @@ class TestVmHardening(Base):
         self.assertIsNotNone(host.procs[0].poll())                           # killed by the finally block, not left running
         row = [r for r in self.rows if r["job_id"] == 311][-1]
         self.assertEqual(row["state"], "failed")
+        self.assertEqual(os.listdir(self.cfg.tmp), [])
+
+    def test_a_bumped_vm_gives_its_ram_disk_back_before_its_end_row(self):
+        # tmpfs pages outlive qemu: the overlay must be gone by the time the VM's last row is posted
+        host = FakeHost(self.cfg, mode="hang")
+        self.host = host
+        self.gh.add("owner/proj", 31, 311)
+        s = self.svc(host)
+        left = []
+        post = s.report
+        s.report = lambda row: (post(row), row.get("state") == "failed" and left.append(os.listdir(self.cfg.tmp)))
+        self.addCleanup(lambda: [p.send_signal(9) for p in host.procs if p.poll() is None])
+        c = s.poll()[0]
+        s.launch("owner/proj", c[1], c[2])
+        end = time.time() + 10
+        while time.time() < end and not (s.active.get(311) and s.active[311].proc):
+            time.sleep(0.02)
+        vm = s.active[311]
+        vm.bumped = True
+        vm.abort.set()
+        self.wait_idle(s)
+        self.assertEqual(left, [[]])
+        self.assertIsNotNone(host.procs[0].poll())
         self.assertEqual(os.listdir(self.cfg.tmp), [])
 
     def test_reason_and_serial_tail_are_scrubbed(self):
@@ -4165,6 +4205,13 @@ class TestStateFilesR6(Base):
                 self.assertEqual({"trouble": s.trouble, "bounces": s.bounces, "handled": s.handled.ids}[what], {})
                 self.assertEqual((s.bounce_paused, s.skip_until), ({}, {}))
                 bad = self.lines("ci_state_unreadable")
+                try:                    # Python 3.14+ parses 100k-deep JSON: that object is valid, just has no known keys
+                    quiet = what == "bounces" and "bounces" not in json.loads(text)
+                except (ValueError, RecursionError):
+                    quiet = False
+                if quiet:
+                    self.assertEqual(bad, [])
+                    continue
                 self.assertEqual(len(bad), 1)
                 self.assertEqual(bad[0]["file"], fname)
                 self.assertNotIn(self.cfg.state_dir, json.dumps(bad[0]))     # no path in the line
@@ -4423,107 +4470,37 @@ class TestStreaksR6(Base):
 
 
 class TestFairOrder(Base):
-    def cand(self, repo, jid):
-        return (repo, {"id": jid * 10}, {"id": jid})
+    def cand(self, repo, jid, created=None):
+        return (repo, {"id": jid * 10, "created_at": created}, {"id": jid})
 
     def ids(self, cands):
         return [(c[0], c[2]["id"]) for c in cands]
 
-    def test_one_repo_stays_oldest_first(self):
-        c = [self.cand("acme/one", j) for j in (5, 2, 9)]
-        self.assertEqual(self.ids(ci.fair_order(c, {})), [("acme/one", 2), ("acme/one", 5), ("acme/one", 9)])
-        self.assertEqual(ci.fair_order([], {}), [])
+    def test_oldest_push_first_across_repos_then_job_id(self):
+        c = [self.cand("acme/one", 9, "2026-01-01T00:10:00Z"), self.cand("acme/two", 5, "2026-01-01T00:20:00Z"),
+             self.cand("acme/two", 4, "2026-01-01T00:05:00Z"), self.cand("acme/one", 3, "2026-01-01T00:10:00Z")]
+        self.assertEqual(self.ids(ci.fair_order(c)), [("acme/two", 4), ("acme/one", 3), ("acme/one", 9), ("acme/two", 5)])
+        self.assertEqual(ci.fair_order([]), [])
 
-    def test_three_repos_uneven_round_robin(self):
-        c = [self.cand("acme/one", j) for j in (1, 2, 3, 4)] + [self.cand("acme/two", j) for j in (5, 8)] + \
-            [self.cand("acme/three", 6)]
-        got = self.ids(ci.fair_order(c, {}))
-        self.assertEqual(got, [("acme/one", 1), ("acme/two", 5), ("acme/three", 6),
-                               ("acme/one", 2), ("acme/two", 8), ("acme/one", 3), ("acme/one", 4)])
-
-    def test_never_served_first_then_least_recent(self):
-        c = [self.cand("acme/one", 1), self.cand("acme/two", 2), self.cand("acme/three", 3)]
-        served = {"acme/one": 7, "acme/two": 3}                 # three never served; two served before one
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served))], ["acme/three", "acme/two", "acme/one"])
-
-    def test_served_beats_older_job_ties_by_oldest_id(self):
-        c = [self.cand("acme/one", 1), self.cand("acme/two", 2), self.cand("acme/three", 3)]
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {"acme/one": 1}))], ["acme/two", "acme/three", "acme/one"])
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {}))], ["acme/one", "acme/two", "acme/three"])
-        same = {"acme/one": 4, "acme/two": 4, "acme/three": 4}  # equal served: the oldest job id decides
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, same))], ["acme/one", "acme/two", "acme/three"])
-
-    def test_launch_records_served_and_starved_repo_gets_next_vm(self):
-        self.cfg.repos = ["acme/one", "acme/two"]
-        self.cfg.max_vms = 2
-        self.host = FakeHost(self.cfg, mode="hang")
-        self.gh.add("acme/one", 11, 101)                  # old job; its VMs keep running other jobs, so it stays queued
-        self.gh.add("acme/one", 12, 102)
-        self.gh.add("acme/two", 21, 201)                  # newer job in another repo
-        s = self.svc(self.host)
-        first = s.poll()
-        self.assertEqual(first[0][2]["id"], 101)
-        self.assertEqual(self.ids(first)[:2], [("acme/one", 101), ("acme/two", 201)])
-        self.assertTrue(s.launch(*first[0]))
-        self.assertEqual(s.served, {"acme/one": 1})
-        s.handled.discard(101)                            # after_vm: the VM ran a sibling, the job is queued again
-        nxt = s.poll()
-        self.assertEqual(self.ids(nxt)[0], ("acme/two", 201))      # the other repo goes before the old job's repo
-        self.assertTrue(s.launch(*nxt[0]))
-        self.assertEqual(s.served["acme/two"], 2)
-        s.stop()
-        self.wait_idle(s)
-
-    def test_fewest_held_vms_beats_least_recently_served(self):
-        c = [self.cand("acme/one", 1), self.cand("acme/two", 2)]
-        served = {"acme/one": 9}                        # one was served most recently ...
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served, {"acme/two": 1}))], ["acme/one", "acme/two"])
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, served, {}))], ["acme/two", "acme/one"])
-        self.assertEqual([r for r, _ in self.ids(ci.fair_order(c, {}, {"acme/one": 2, "acme/two": 2}))], ["acme/one", "acme/two"])
-
-    def test_poll_counts_the_vms_a_repo_holds_now(self):
+    def test_tick_runs_the_older_push_before_a_newer_one_and_skips_a_taken_job(self):
         self.cfg.repos = ["acme/one", "acme/two"]
         self.cfg.max_vms = 2
         self.host = FakeHost(self.cfg, mode="hang")
         self.gh.add("acme/one", 11, 101)
         self.gh.add("acme/one", 12, 102)
         self.gh.add("acme/two", 21, 201)
+        self.gh.add("acme/two", 22, 202)
+        for run, at in ((11, "00:30"), (12, "00:10"), (21, "00:20"), (22, "00:40")):     # push order: 12, 21, 11, 22
+            for rs in self.gh.runs.values():
+                for r in rs:
+                    if r["id"] == run:
+                        r["created_at"] = "2026-01-01T%s:00Z" % at
+        self.gh.job_status[102] = "in_progress"          # the oldest push's job is taken: the next one is tried, the tick goes on
         s = self.svc(self.host)
-        s.served["acme/two"] = 5                        # two was served more recently, but one holds a VM
-        s.active[900] = types.SimpleNamespace(repo="acme/one")
-        self.assertEqual(self.ids(s.poll())[0], ("acme/two", 201))
-        s.active.clear()
-        self.assertEqual(self.ids(s.poll())[0], ("acme/one", 101))
+        s.tick()
+        self.assertEqual(sorted(s.active), [101, 201])
         s.stop()
-
-    def test_long_jobs_repo_cannot_hold_both_slots_while_a_short_repo_waits(self):
-        """2 slots; repo A runs 25-minute jobs, repo B 2-minute jobs, both with a deep backlog (minute-step simulation)."""
-        dur = {"acme/a": 25, "acme/b": 2}
-        queued = {r: [(r, {"id": i}, {"id": (1 if r == "acme/a" else 2) * 1000 + i}) for i in range(12)] for r in dur}
-        active, served, seq = [], {}, 0
-        last, gaps, both_a = {r: 0 for r in dur}, {r: [] for r in dur}, 0
-        for t in range(400):
-            active = [(r, e) for r, e in active if e > t]
-            cands = [c for r in queued for c in queued[r]]
-            held = {}
-            for r, _ in active:
-                held[r] = held.get(r, 0) + 1
-            for c in ci.fair_order(cands, dict(served), held):
-                if len(active) >= 2:
-                    break
-                r = c[0]
-                queued[r].remove(c)
-                seq += 1
-                served[r] = seq
-                active.append((r, t + dur[r]))
-                gaps[r].append(t - last[r])
-                last[r] = t
-                held[r] = held.get(r, 0) + 1
-            if len(active) == 2 and all(r == "acme/a" for r, _ in active) and queued["acme/b"]:
-                both_a += 1
-        self.assertEqual(both_a, 0)
-        self.assertLessEqual(max(gaps["acme/b"][1:]), 2 + 1)         # about one short job between B's launches
-        self.assertGreater(len(gaps["acme/b"]), 10)
+        self.wait_idle(s)
 
     def test_refused_launches_and_taken_jobs_leave_served_unchanged(self):
         self.host = FakeHost(self.cfg, mode="hang")
@@ -4568,57 +4545,6 @@ class TestFairOrder(Base):
         self.assertEqual((s.served, s.serve_seq, s.active), ({}, 0, {}))
         s.stop()
 
-
-    def names(self, cands):
-        return [r for r, _ in self.ids(cands)]
-
-    def many(self, **per_repo):
-        return [self.cand("acme/" + r, 100 * i + k) for i, (r, n) in enumerate(sorted(per_repo.items()), 1) for k in range(n)]
-
-    def test_two_slots_free_at_once_end_level(self):
-        c = self.many(a=5, b=5)
-        # b holds none, a holds two: both free slots go to b (2/2), not one each (3/1)
-        self.assertEqual(self.names(ci.fair_order(c, {}, {"acme/a": 2}))[:2], ["acme/b", "acme/b"])
-        # a holds 2, b holds 1: b first; then a and b tie at 2, the served order (a longer ago) decides
-        got = self.names(ci.fair_order(c, {"acme/a": 1, "acme/b": 2}, {"acme/a": 2, "acme/b": 1}))[:3]
-        self.assertEqual(got, ["acme/b", "acme/a", "acme/b"])
-        got = self.names(ci.fair_order(c, {"acme/a": 2, "acme/b": 1}, {"acme/a": 2, "acme/b": 1}))[:3]
-        self.assertEqual(got, ["acme/b", "acme/b", "acme/a"])             # b served longer ago: b to 3 first, still level
-        got = self.names(ci.fair_order(c, {}, {"acme/a": 2, "acme/b": 1}))[:2]
-        self.assertEqual(got, ["acme/b", "acme/a"])                       # tie after b's pick: oldest job id decides
-
-    def test_three_repos_four_slots_stay_level(self):
-        c = self.many(a=9, b=9, c=9)
-        held = {"acme/a": 2, "acme/b": 1}
-        picked = self.names(ci.fair_order(c, {}, held))[:6]
-        end = dict(held)
-        for r in picked[:2]:                                            # two free slots (ci_max_vms 4 means 2 + 2 held)
-            end[r] = end.get(r, 0) + 1
-        self.assertEqual(picked[:2], ["acme/c", "acme/b"])               # c first (holds none); then b and c tie, b's job is older
-        self.assertEqual(end, {"acme/a": 2, "acme/b": 2, "acme/c": 1})
-        end = {}
-        for r in self.names(ci.fair_order(c, {}, {}))[:4]:               # nothing held, four free: 2/1/1, never 4/0/0 or 3/1/0
-            end[r] = end.get(r, 0) + 1
-        self.assertEqual(sorted(end.values()), [1, 1, 2])
-
-    def test_jobs_of_one_repo_stay_oldest_first_under_water_fill(self):
-        c = [self.cand("acme/a", j) for j in (30, 10, 20)] + [self.cand("acme/b", 25)]
-        self.assertEqual(self.ids(ci.fair_order(c, {}, {"acme/b": 1})),
-                         [("acme/a", 10), ("acme/a", 20), ("acme/b", 25), ("acme/a", 30)])
-
-    def test_already_taken_job_does_not_count_for_its_repo(self):
-        c = self.many(a=3, b=3)
-        it = ci.fair_iter(c, {}, {})
-        first = next(it)
-        self.assertEqual(first[0], "acme/a")
-        second = it.send(False)                  # a's job was already taken: a still holds nothing new
-        self.assertEqual((second[0], second[2]["id"]), ("acme/a", c[1][2]["id"]))
-        third = it.send(True)                    # a launched: now b is next
-        self.assertEqual(third[0], "acme/b")
-        self.assertEqual(it.send(None)[0], "acme/a")     # a plain next-style resume counts as a launch: a 1, b 1 -> a (older)
-        # without the send, every pick counts
-        self.assertEqual(self.names(ci.fair_order(c, {}, {}))[:4], ["acme/a", "acme/b", "acme/a", "acme/b"])
-
     def test_tick_does_not_count_a_taken_job_as_a_vm(self):
         self.cfg.repos = ["acme/one", "acme/two"]
         self.cfg.max_vms = 2
@@ -4646,19 +4572,6 @@ class TestFairOrder(Base):
         self.assertEqual((s.served, s.serve_seq, s.active), ({"owner/proj": 1}, 1, {}))
         s.stop()
 
-    def test_poll_orders_by_the_exact_count_of_held_vms(self):
-        self.cfg.repos = ["acme/one", "acme/two"]
-        self.host = FakeHost(self.cfg, mode="hang")
-        self.gh.add("acme/one", 11, 101)                # one has the oldest job and was never served
-        self.gh.add("acme/two", 21, 201)
-        s = self.svc(self.host)
-        s.active[900] = types.SimpleNamespace(repo="acme/one")
-        s.active[901] = types.SimpleNamespace(repo="acme/one")
-        s.active[902] = types.SimpleNamespace(repo="acme/two")
-        self.assertEqual(self.ids(s.poll())[0], ("acme/two", 201))      # 2 VMs against 1: two goes first, not by age
-        s.active.clear()
-        s.stop()
-
     def test_a_refused_launch_ends_the_tick(self):
         self.cfg.repos = ["acme/one", "acme/two"]
         self.host = FakeHost(self.cfg, mode="hang")
@@ -4669,58 +4582,6 @@ class TestFairOrder(Base):
             s.tick()
         self.assertEqual(launch.call_count, 1)
         s.stop()
-
-    def test_single_slot_alternates(self):
-        self.cfg.repos = ["acme/one", "acme/two"]
-        self.host = FakeHost(self.cfg, mode="hang")
-        self.gh.add("acme/one", 11, 101)
-        self.gh.add("acme/two", 21, 201)
-        s = self.svc(self.host)
-        order = []
-        for _ in range(4):
-            c = s.poll()[0]
-            order.append(c[0])
-            s.served[c[0]] = max(s.served.values(), default=0) + 1     # as launch() does
-        self.assertEqual(order, ["acme/one", "acme/two", "acme/one", "acme/two"])
-        s.stop()
-
-    def test_tick_two_real_launches_go_to_two_repos(self):
-        # A real launch must count toward its repo: with order.send(False) every free slot
-        # would go to acme/one.
-        self.cfg.repos = ["acme/one", "acme/two"]
-        self.cfg.max_vms = 2
-        self.host = FakeHost(self.cfg, mode="hang")
-        self.gh.add("acme/one", 11, 101)
-        self.gh.add("acme/one", 12, 102)
-        self.gh.add("acme/two", 21, 201)
-        s = self.svc(self.host)
-        s.tick()
-        self.assertEqual(sorted(s.active), [101, 201])
-        s.stop()
-        self.wait_idle(s)
-
-    def test_tick_passes_held_to_fair_iter(self):
-        self.cfg.repos = ["acme/one", "acme/two"]
-        self.gh.add("acme/one", 11, 101)
-        s = self.svc()
-        s.active[900] = types.SimpleNamespace(repo="acme/one")
-        seen = []
-        orig = ci.fair_iter
-
-        def spy(*a):
-            seen.append(a)
-            return orig(*a)
-        with mock.patch.object(ci, "fair_iter", spy), mock.patch.object(s, "launch", return_value=False):
-            s.tick()
-        s.active.clear()
-        self.assertEqual(len(seen[0]), 3)
-        self.assertEqual(seen[0][2], {"acme/one": 1})
-        s.stop()
-
-    def test_tie_broken_by_oldest_remaining_job(self):
-        c = [self.cand("acme/a", 1), self.cand("acme/a", 30), self.cand("acme/b", 2), self.cand("acme/b", 25)]
-        self.assertEqual(self.ids(ci.fair_order(c, {})),
-                         [("acme/a", 1), ("acme/b", 2), ("acme/b", 25), ("acme/a", 30)])
 
 
 class SupGh(FakeGh):

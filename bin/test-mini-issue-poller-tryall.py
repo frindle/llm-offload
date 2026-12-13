@@ -224,6 +224,13 @@ check("infra: nothing recorded against A, retried on A", SUBMITS == ["A", "A"] a
 check("infra: no failure comment or label", comments() == [] and "local-failed" not in labels_added(), str(GH))
 OUTCOME[last_job()] = "failed"; tick(); tick()
 check("a real failure after an infra stop still moves to B", SUBMITS == ["A", "A", "B"], str(SUBMITS))
+# a model failure after infra stops waits one retry_gap, not the infra backoff
+reset({"retry_gap_s": 100}, served=("A", "B"))
+tick(); OUTCOME[last_job()] = "failed"
+st = m.load_state(); st.setdefault("tries", {}).setdefault(K, {"models": [], "infra": 0})["infra"] = 3; m.save_state(st)
+tick()
+st = m.load_state()
+check("model failure after infra stops: no infra backoff multiplier", st["retry_at"][K] - m.time.time() <= 101, str(st["retry_at"]))
 reset({"max_infra_retries": 2}, served=("A",))
 for i in range(6):
     tick(); OUTCOME[last_job()] = "infra"

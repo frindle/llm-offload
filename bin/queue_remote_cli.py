@@ -8,6 +8,7 @@ of a local cwd, ...) exit with a message naming the right tool. Never prints the
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,14 +17,14 @@ import queue_config
 
 # Subcommands whose local implementation already talks to the queue API (queue_config.queue_api()), so they run as is:
 # clear-card posts to it in both modes; results (GET /api/results) and needs-opus (GET /api/state) read it when remote.
-API_NATIVE = {"clear-card", "results", "needs-opus"}
+API_NATIVE = {"clear-card", "results", "needs-opus", "wait", "doctor"}
 
 # Subcommands (and every qctl verb) the queue API's POST /api/cli runs on the queue host; the server holds the same list.
 # The ones with a per-route forward below keep it for their flag-free form.
 PASSTHROUGH_VERBS = frozenset((
     "plan-add", "plan-clear", "focus", "accept-bundle", "unpin-group", "bundle", "nsample", "ttc", "escalate",
     "retag-bundles", "hold", "resume", "promote", "cancel", "stop", "resolve", "promote-group", "run-now", "move-group",
-    "status"))
+    "status", "set-model", "log"))
 CLI_TIMEOUT = 200          # the server gives a command 180 s
 
 HOST_ONLY = {
@@ -134,6 +135,105 @@ def passthrough(tool, argv):
     sys.exit(rc)
 
 
+def _get(path):
+    st, body = _call("GET", path, timeout=60)
+    if st != 200:
+        _show(st, body)
+    try:
+        return json.loads(body)
+    except ValueError:
+        sys.exit("[queue] unreadable answer from %s" % path)
+
+
+_ACTIVE = ("pending", "running", "paused", "held", "planned")
+
+
+def wait_jobs(ids, timeout=0, interval=15):
+    """Poll /api/jobs until every id is terminal. 0 all passed, 1 any failed or cancelled, 2 timeout, 3 API unreachable,
+    4 a job is parked on a human answer (paused, pause_reason needs_info) and nothing failed: it never ends by itself.
+    done_unconverged is a FAIL. A gate job (label gate-/regate-<parent>, hex id) is never in /api/results itself: its verdict
+    is the parent's record there. The label is seen while the row is live; a pruned row is then settled by the parent's verdict.
+    A finished row is pruned from /api/jobs, so an id that left it is looked up in /api/results; in neither for longer than
+    the caches live (/api/results is up to 300 s stale) it was cancelled (cancel deletes)."""
+    end, final, gone, errs, gate_of = time.time() + timeout, {}, {}, 0, {}
+    while True:
+        try:
+            data = _get("/api/jobs")
+            rows = {j.get("id"): j for j in (data.get("jobs", data) if isinstance(data, dict) else data) if isinstance(j, dict)}
+            results = None
+            for i in ids:
+                j = rows.get(i)
+                if i in final:
+                    continue
+                if j and str(j.get("label") or "").startswith(("gate-", "regate-")):
+                    gate_of[i] = str(j["label"]).split("-", 1)[1]
+                if j and j.get("status") == "paused" and j.get("pause_reason") == "needs_info":
+                    final[i] = "NEEDS_INFO paused (answer it with mini-answer)"
+                    continue
+                if j and j.get("status") in _ACTIVE:
+                    gone.pop(i, None)
+                    continue
+                # /api/jobs rows carry no verdict (a `PASS needs-review` slice is status done), so the verdict always comes
+                # from /api/results; the row's bare status is only the fallback once that record has had time to appear
+                if results is None:
+                    results = _get("/api/results").get("results", [])
+                r = next((r for r in results if r.get("id") == gate_of.get(i, i)), None)
+                if r is None:
+                    # stale caches: a just-enqueued or just-finished job can be in neither list for a while
+                    if time.time() - gone.setdefault(i, time.time()) < 360:
+                        continue
+                    r = j or {"status": "cancelled"}
+                elif i in gate_of and str(r.get("verdict") or "") in ("", "pass-pending-review"):
+                    # the parent's record has not merged the gate's verdict yet (async, up to 300 s stale); a cancelled
+                    # gate never merges one, so give up after 600 s instead of waiting forever
+                    if time.time() - gone.setdefault(i, time.time()) < 600:
+                        continue
+                    r = {"status": "failed", "verdict": "FAIL (gate verdict never merged; cancelled?)"}
+                j = r
+                v = str(j.get("verdict") or "")
+                final[i] = ("PASS" if j.get("status") == "done" and not v.upper().startswith(("FAIL", "NEEDS"))
+                            else "FAIL") + " " + str(j.get("status")) + (" " + v if v else "")
+            errs = 0
+        except SystemExit as e:  # _get exits 1 on a transport error / non-200; 1 must keep meaning "a job failed"
+            errs += 1
+            print("[queue] wait: %s (retry %d)" % (e, errs), file=sys.stderr)
+            if errs >= 20:
+                return 3
+        if len(final) == len(ids):
+            break
+        if timeout and time.time() >= end:
+            for i in ids:
+                print("%s %s" % (i, final.get(i, "TIMEOUT")))
+            return 2
+        time.sleep(interval)
+    for i in ids:
+        print("%s %s" % (i, final[i]))
+    if any(v.startswith("FAIL") for v in final.values()):
+        return 1
+    return 4 if any(v.startswith("NEEDS_INFO") for v in final.values()) else 0
+
+
+def doctor(as_json=False):
+    """One summary from the existing reads (/api/queue-wait, /api/hosts, /api/triage). 1 when a lane looks stuck, a pending
+    job has no host that can serve it, or the wait state is not live."""
+    qw, hosts, tri = _get("/api/queue-wait"), _get("/api/hosts"), _get("/api/triage")
+    problems = ["lane %s stuck" % l for l in qw.get("stuck") or []]
+    problems += ["unservable job: %s" % json.dumps(u)[:160] for u in qw.get("unsat") or []]
+    if qw.get("source") != "state":
+        problems.append("wait state %s: %s" % (qw.get("source"), qw.get("message")))
+    if as_json:
+        print(json.dumps({"queue_wait": qw, "hosts": hosts, "triage": tri, "problems": problems}, indent=1))
+        return 1 if problems else 0
+    for name, ln in sorted((qw.get("lanes") or {}).items()):
+        print("lane %-10s %-8s pending=%s %s" % (name, ln.get("state"), ln.get("pending"), (ln.get("reason") or {}).get("sentence") or ""))
+    for h in hosts.get("hosts") or []:
+        print("host %-10s resident: %s" % (h.get("name"), ", ".join(m.get("name", "?") for m in h.get("models") or []) or "(none; idle or unreachable)"))
+    print("triage open: %s" % tri.get("open", 0))
+    # the API has no host-reachability or gate-lock read, so a down host cannot be flagged here
+    print("PROBLEMS: " + "; ".join(problems) if problems else "OK (lanes and wait state only; host reachability and gate lock are not checked)")
+    return 1 if problems else 0
+
+
 def forward(args, raw_argv=None):
     """True when the subcommand was handled here (the caller returns); exits for host-only ones; False for local mode.
     `raw_argv` is the command line as typed (default sys.argv[1:]); the subcommands without a per-route forward, and the
@@ -177,18 +277,6 @@ def forward(args, raw_argv=None):
         if getattr(args, "before", None):
             payload["before_id"] = _job_for_key(args.before)
         _show(*_call("POST", "/api/jobs/move-group", payload), ok_msg="[queue] moved bundle %s" % args.key)
-    elif cmd == "status":
-        st, body = _call("GET", "/api/jobs")
-        if st != 200:
-            _show(st, body)
-        try:
-            data = json.loads(body)
-            rows = data.get("jobs", data) if isinstance(data, dict) else data
-            for j in rows if isinstance(rows, list) else []:
-                print("%-12s %-9s %-24s %s" % (j.get("id", ""), j.get("status", ""), str(j.get("model", ""))[:24],
-                                                j.get("label", "")))
-        except ValueError:
-            print(body.strip())
     elif cmd in PASSTHROUGH_VERBS:
         passthrough("ollama-queue.py", raw_argv)
     else:

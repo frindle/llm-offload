@@ -38,7 +38,7 @@ Rules (all enforced here):
     are in the catalog (POLLER_CATALOG_CMD, else config "catalog_models") but not served make it WAIT up to config
     "try_all_wait_s" (default 172800); then it escalates, the comment naming the models tried. Config "max_local_attempts"
     (default 12, a safety stop above the profiled model count) is a hard ceiling. An infrastructure stop (class=INFRA) is not the model's failure and is not recorded
-    against it (config "max_infra_retries", default 10, then it escalates). A retry does not spend the daily cap;
+    against it (config "max_infra_retries", default 10, then it escalates; each retry waits retry_gap_s doubled per infra stop so far, up to 64x). A SPEC-class result (broken spec or baseline) is final at once, no retry. A retry does not spend the daily cap;
   * transient failures are not final: a clone, fetch, package, sample-commit or submit error that is not a refusal is retried
     on later ticks (state "attempts", spaced config "retry_gap_s", default 300 s), up to 3 attempts per issue. They do not
     count against the daily cap: only an enqueued job does. A retry first moves the earlier attempt's run dir aside
@@ -1221,10 +1221,13 @@ def stamp_bundle(bundle, jid):
 # ------------------------------------------------------------------------------------------------ outcomes
 GUARD_RE = re.compile(r"\b(loop_detected|repeated_format_error|wall_budget|max_wall_s)\b")
 GUARD_LIMIT = 3
+# the runner's INFRA signatures (mini-swe-runner.py FAIL_CLASSES): a local job's `show` reads the untagged REVIEW-AUTO.md, so class=INFRA is absent
+INFRA_RE = re.compile(r"\bclass=INFRA\b|Provider capacity|provider stayed unavailable|\bpreempted\b|BadRequestError|APIConnectionError|"
+                      r"Connection(?:Error| refused| reset)|ServiceUnavailable|bad-cwd|git-stall|disk-stall|model-not-served|\bremote-(?:infra|scope)\b")
 
 
 def outcome_of(jid):
-    """'passed' | 'failed' | 'guard' (failed on a guard stop, GUARD_RE) | 'infra' (the RESULT line is class=INFRA: the provider, host or harness stopped it, the model never got
+    """'passed' | 'failed' | 'spec' (spec or baseline is broken, another model fails the same way) | 'guard' (failed on a guard stop, GUARD_RE) | 'infra' (the RESULT line is class=INFRA: the provider, host or harness stopped it, the model never got
     a fair try) | 'refused' (the runner's must-not-offload refusal) | None (not finished, or paused). Read through `mini-auto show` (it fetches a finished remote
     job's record); a job with no finished record makes it exit non-zero."""
     try:
@@ -1242,8 +1245,13 @@ def outcome_of(jid):
         return "passed"
     if is_refusal(res):
         return "refused"
-    if re.search(r"\bclass=INFRA\b", res):
+    if INFRA_RE.search(res):
         return "infra"
+    # spec-only tokens (the runner's SPEC class also counts model-caused gate hits: literals=FAIL, missing=True; those stay 'failed' so every model gets a try)
+    # no class=SPEC check: auto_review writes the RESULT line before the class tag is added, so `show` never carries it
+    if re.search(r"\bbad-spec\b|\bpreflight\b|test-changed-while-parked|"
+                 r"phase=derive (?:mini-spec:|intake=|the diagnosis names \d+ functions)", res):
+        return "spec"
     if GUARD_RE.search(res):
         return "guard"
     return "failed"
@@ -1343,7 +1351,7 @@ def retry_on_next_model(st, cfg, key, rec, out):
     clear_stale_run(name)
     st["jobs"].pop(key, None)
     tr["pending"] = True
-    st.setdefault("retry_at", {})[key] = time.time() + retry_gap(cfg)
+    st.setdefault("retry_at", {})[key] = time.time() + retry_gap(cfg) * (2 ** min(int(tr.get("infra") or 0), 6) if out == "infra" else 1)   # backs off only while infra keeps failing
     log(f"{key}: {'failed on ' + str(rec.get('model')) if out == 'failed' else 'infrastructure stop'}; "
         f"next: {detail or step}; tried {tried_models(st, key)}")
     save_state(st)
@@ -1405,6 +1413,10 @@ def report_finished(st, dry):
             guard_brake(st, out, key)
             if out == "guard":
                 out = "failed"
+            if out == "spec":
+                rec["fail_detail"] = "spec/baseline problem, needs a direct fix"
+                finalize_failed(st, repo, n, key, rec)
+                continue
             if out in ("failed", "infra"):
                 if retry_on_next_model(st, cfg, key, rec, out):
                     continue

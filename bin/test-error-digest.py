@@ -1271,11 +1271,14 @@ def test_model_step(tmp, r2, obase):
     chk("a 400 about thinking: retried once without think", seen[:2] == [True, False] and rc == 0, (seen, rc, out))
 
     FakeOllama.answer = lambda b: (500, {"error": "boom"})
+    naps = []
+    RUN.SLEEP = naps.append
     rc, out, err = quiet(RUN.main, ["--model", "m", "--host", obase, "--task-file", str(task)])
     rec = json.loads((tmp / "digests" / (day + ".json")).read_text())
     chk("every call failing: rc 1, digest says the model failed, plain counts kept",
         rc == 1 and rec["model"]["status"] == "failed" and "No model notes today" in
         (tmp / "digests" / (day + ".md")).read_text() and rec["containers"]["app"]["sigs"], (rc, rec.get("model")))
+    chk("a 500 is retried once after a (fake) pause, never a real 10 s sleep", naps and set(naps) == {10}, naps)
     chk("runner parse: prose around JSON still parses; overlong lines are cut",
         RUN.parse('sure: {"lines":[{"id":"a","meaning":"' + "w " * 40 + '"}]}', {"a"})["a"].endswith("…"))
 

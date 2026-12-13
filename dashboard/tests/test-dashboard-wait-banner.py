@@ -3,11 +3,12 @@
 2026-10-12: it sat on 'STUDIO-DB IDLE 1M Waiting on: INFRA WAIT ...' after the condition cleared).
 Old bugs: refresh() awaited the slowest fetch before repainting; a failed / non-ok fetch fell into
 `keep last`; the idle age came from the frozen payload's own `now`.
-Runs the page's renderWaitBanner / refreshWaitBanner under node against a fake DOM + fetch:
-  * payload with no idle-with-pending lane clears (hides) a previously shown banner;
+Runs the page's renderWaitBanner / refreshWaitBanner / renderAttentionStrip under node against a fake DOM + fetch.
+Stuck lanes and unsatisfiable jobs now render in the one needs-attention strip (#sumAttn), not in the banner:
+  * a plain idle lane is host-card business: the strip says All clear and the banner stays hidden;
   * fetch rejection, non-ok response, and a HANGING fetch (aborted at the timeout) all replace the
     old banner with 'status unavailable (last seen Ns ago)', never the old 'Waiting on' text;
-  * idle age advances with the client clock after fetch (a frozen payload visibly ages);
+  * a stuck lane / unsat group clears from the strip when the payload no longer has it;
   * wiring: the banner has its own timer and is no longer inside refresh()'s Promise.all.
 Run: python3 tests/test-dashboard-wait-banner.py [--src PATH] [--mutants]"""
 import importlib.util, json, os, re, subprocess, sys, tempfile
@@ -24,18 +25,15 @@ MUTANTS = [
     ("non-ok keeps last banner", "if (!r || !r.ok) throw new Error('queue-wait not ok');", "if (!r || !r.ok) return;"),
     ("no abort timeout", "setTimeout(() => ac.abort(), WAIT_BANNER_TIMEOUT_MS)", "setTimeout(() => {}, WAIT_BANNER_TIMEOUT_MS)"),
     ("empty payload does not clear", "el.hidden = !lines.length;", "if (lines.length) el.hidden = false;"),
-    ("age frozen on payload clock", "+ (fetchedAt ? (Date.now() - fetchedAt) / 1000 : 0);", "+ 0;"),
     ("banner back inside refresh() batch", "setInterval(() => { if (!document.hidden) refreshWaitBanner(); }, 4000);", ""),
     ("unsat warnings not grouped", "const key = (u.kind === 'capacity' ? 'capacity' : 'unsat') + '|' + String(u.model || '') + '|'", "const key = String(u.id) + '|'"),
     ("group key keeps drifting numbers", "reason.replace(/\\d+(?:\\.\\d+)?\\s*(?:GB|s|m|h)\\b/g, '#')", "reason"),
     ("group count dropped", "const n = g.ids.length, jobs = n + (n === 1 ? ' job' : ' jobs');", "const n = 1, jobs = 'job';"),
     ("group loses job ids tooltip", "g.ids.join(', ') + ' -- ' + g.reason", "g.reason"),
-    ("lane chips never rendered", "  renderLaneChips(w, now);\n  el.hidden", "  el.hidden"),
-    ("chip lacks full-sentence hover", 'title="${escapeHtml(full)}"', 'title=""'),
-    ("chip lacks pending count", "(${ln.pending} pending)</span>`);", "</span>`);"),
-    ("chip age frozen", "idle ${fmtDur(now - (ln.idle_since || now))}, `", "idle 0s, `"),
-    ("unavailable leaves chips", "  renderLaneChips(null, 0);\n  el.innerHTML = '<span class=\"lane log\">Queue wait", "  el.innerHTML = '<span class=\"lane log\">Queue wait"),
-    ("banner repeats per-lane sentence", "// Idle lanes live in the lane-summary chips; the banner only adds a short red line for a stuck lane.\n    for (const lane of (w.stuck || [])) {", "for (const lane of Object.keys(w.lanes || {})) {"),
+    ("unavailable leaves the strip stale", "  el.innerHTML = '<span class=\"lane log\">Queue wait status unavailable' + ago + '</span>';\n  renderAttentionStrip();", "  el.innerHTML = '<span class=\"lane log\">Queue wait status unavailable' + ago + '</span>';"),
+    ("stuck lane is not a chip", "for (const lane of (w.stuck || [])) {\n      const ln = (w.lanes || {})[lane];\n      if (!ln || ln.state !== 'idle' || !ln.pending) continue;\n      const r", "for (const lane of []) {\n      const ln = (w.lanes || {})[lane];\n      if (!ln || ln.state !== 'idle' || !ln.pending) continue;\n      const r"),
+    ("chip lacks full-sentence hover", "title: String(r.sentence || 'reason unknown') + ' -- POSSIBLE STUCK SEAM", "title: '' + ' -- POSSIBLE STUCK SEAM"),
+    ("strip never says All clear", "'<span class=\"achip ok\">All clear</span>'", "''"),
     ("unavailable hides age", "' (last seen ' + Math.max(0, Math.round((Date.now() - waitBannerOkAt) / 1000)) + 's ago)'", "''"),
 ]
 
@@ -64,9 +62,11 @@ def grab(html, name):
 
 JS = r"""
 const el = {hidden: true, innerHTML: '', classList: {toggle(){}, remove(){}, add(){}}};
-const chips = {hidden: true, innerHTML: ''};
-globalThis.document = {getElementById: id => id === 'waitBanner' ? el : id === 'laneChips' ? chips : null};
-let queueWait = null;
+const strip = {innerHTML: '', classList: {toggle(){}}};
+globalThis.document = {getElementById: id => id === 'waitBanner' ? el : id === 'sumAttn' ? strip : null};
+globalThis.window = {};
+let queueWait = null, triageOpen = {open: 0}, bundleVerdicts = {rows: {}};
+const laneLabel = l => l;
 const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let mode = 'ok', payload = null;
 globalThis.fetch = (url, opts) => {
@@ -83,27 +83,22 @@ const busy = now => ({source: 'state', now, stuck: [], lanes: {'studio-db': {sta
 (async () => {
   const out = {};
   const T = Date.now() / 1000;
+  renderAttentionStrip(); out.strip_checking = /checking/.test(strip.innerHTML);
+  window._attnStats = {};
   payload = idle(T); await refreshWaitBanner();
-  out.shown = !chips.hidden && chips.innerHTML.includes('INFRA WAIT: bloom-control switching Darkbloom');
-  out.banner_quiet = el.hidden === true && !el.innerHTML.includes('INFRA WAIT');
-  out.age1 = /studio-db: idle 1m/.test(chips.innerHTML) && /\(1 pending\)/.test(chips.innerHTML);
+  out.quiet = el.hidden === true && !el.innerHTML.includes('INFRA WAIT') && /All clear/.test(strip.innerHTML);
   payload = idle(T); payload.unsat = [{id: 'u1', label: 'u1', model: 'm', age_s: 70, reason: 'needs 9.0 GB, have 4.0 GB usable (5.0 GB short)'}]; await refreshWaitBanner();
-  out.warn_shown = !el.hidden && el.innerHTML.includes('1 job waiting');
+  out.warn_shown = strip.innerHTML.includes('1 job waiting') && !/All clear/.test(strip.innerHTML);
   payload = busy(T); await refreshWaitBanner();
-  out.cleared = el.hidden === true && !el.innerHTML.includes('Waiting on') && chips.hidden === true && chips.innerHTML === '';
+  out.cleared = el.hidden === true && /All clear/.test(strip.innerHTML) && !strip.innerHTML.includes('waiting');
   for (const m of ['reject', 'notok', 'hang']) {
-    mode = 'ok'; payload = idle(T); await refreshWaitBanner();
+    mode = 'ok'; payload = idle(T); payload.stuck = ['studio-db']; await refreshWaitBanner();
+    const hadStuck = /stuck/.test(strip.innerHTML);
     mode = m; await refreshWaitBanner();
-    out[m + '_chips_cleared'] = chips.hidden === true && chips.innerHTML === '';
+    out[m + '_strip_cleared'] = hadStuck && !/stuck/.test(strip.innerHTML);
     out[m] = !el.innerHTML.includes('Waiting on') && !el.innerHTML.includes('INFRA WAIT') && /unavailable \(last seen \d+s ago\)/.test(el.innerHTML) && !el.hidden;
     out[m + '_busy_cleared'] = waitBannerBusy === false;
   }
-  // age advances with the client clock after fetch
-  const realNow = Date.now; const w = idle(T);
-  Date.now = () => realNow() + 150000;
-  renderWaitBanner(w, [], realNow());
-  out.age_advances = /idle 3m/.test(chips.innerHTML);
-  Date.now = realNow;
   // screenshot case: 25 pending studio-db + 9 identical unsat warnings with drifting numbers
   const sentence = 'darkbloom cannot load qwen3.6-35b-a3b-vl-mtp-mxfp8 blocked by Qwen3.5-9B (serving, last active 230s ago): needs 30.3 GB, load_usable 24.3 GB';
   const big = idle(T); big.lanes['studio-db'].pending = 25; big.lanes['studio-db'].idle_since = T - 960; big.lanes['studio-db'].reason.sentence = sentence;
@@ -111,16 +106,16 @@ const busy = now => ({source: 'state', now, stuck: [], lanes: {'studio-db': {sta
   for (let i = 0; i < 9; i++) big.unsat.push({id: 'id' + i, label: 'psc-C' + i + '-a465e147cf00', model: 'qwen3.6-35b', age_s: 900 + i * 7,
     reason: `darkbloom cannot load X blocked by Qwen3.5-9B (serving, last active ${200 + i * 3}s ago): needs 30.3 GB, have ${23.3 + (i % 2) * 0.1} GB usable (${(7.0 - (i % 2) * 0.1).toFixed(1)} GB short)`});
   big.unsat.push({id: 'other', label: 'other-job', model: 'gemma', age_s: 5, reason: 'darkbloom cannot load Y: needs 9.0 GB, have 4.0 GB usable (5.0 GB short)'});
-  renderWaitBanner(big, [], Date.now());
-  out.big_warn_lines = (el.innerHTML.match(/class="badge">WARNING/g) || []).length;
-  out.big_group9 = /9 jobs waiting, no host can serve: <b>qwen3.6-35b<\/b> needs 30.3 GB, 23\.\d GB usable \(\d\.\d GB short\), oldest 15m/.test(el.innerHTML);
-  out.big_single = /1 job waiting, no host can serve: <b>gemma/.test(el.innerHTML);
-  out.big_ids = /title="[^"]*psc-C0-a465e147cf00[^"]*psc-C8-a465e147cf00/.test(el.innerHTML);
-  out.big_chip = /studio-db: idle 16m, waiting on memory\/model load \(25 pending\)/.test(chips.innerHTML) && chips.innerHTML.includes('title="darkbloom cannot load');
-  out.big_banner_no_sentence = !el.innerHTML.replace(/title="[^"]*"/g, '').includes('Qwen3.5-9B (serving') && !el.innerHTML.includes('cannot load qwen3.6-35b-a3b-vl');
-  const st = idle(T); st.stuck = ['studio-db'];
-  renderWaitBanner(st, [], Date.now());
-  out.stuck_line = /POSSIBLE STUCK SEAM/.test(el.innerHTML) && /lchip stuck/.test(chips.innerHTML);
+  queueWait = big; renderWaitBanner(big, []);
+  out.big_warn_lines = (strip.innerHTML.match(/class="badge">WARNING/g) || []).length;
+  out.big_group9 = /9 jobs waiting, no host can serve: <b>qwen3.6-35b<\/b> needs 30.3 GB, 23\.\d GB usable \(\d\.\d GB short\), oldest 15m/.test(strip.innerHTML);
+  out.big_single = /1 job waiting, no host can serve: <b>gemma/.test(strip.innerHTML);
+  out.big_ids = /title="[^"]*psc-C0-a465e147cf00[^"]*psc-C8-a465e147cf00/.test(strip.innerHTML);
+  out.big_banner_no_sentence = !el.innerHTML.includes('Qwen3.5-9B (serving');
+  const st = idle(T); st.stuck = ['studio-db']; st.lanes['studio-db'].pending = 25; st.lanes['studio-db'].reason.sentence = sentence;
+  queueWait = st; renderWaitBanner(st, []);
+  out.stuck_chip = /achip bad/.test(strip.innerHTML) && /studio-db stuck: waiting on memory\/model load \(25 pending\)/.test(strip.innerHTML)
+    && /title="darkbloom cannot load[^"]*POSSIBLE STUCK SEAM/.test(strip.innerHTML);
   console.log(JSON.stringify(out));
 })();
 """
@@ -128,7 +123,7 @@ const busy = now => ({source: 'state', now, stuck: [], lanes: {'studio-db': {sta
 
 def run(src):
     html = html_of(src)
-    names = ["renderWaitBanner", "renderWaitBannerUnavailable", "refreshWaitBanner", "unsatBannerLines", "fmtDur", "laneChipReason", "renderLaneChips"]
+    names = ["renderWaitBanner", "renderWaitBannerUnavailable", "refreshWaitBanner", "unsatBannerLines", "fmtDur", "laneChipReason", "attentionChips", "renderAttentionStrip"]
     parts = {n: grab(html, n) for n in names}
     for n, p in parts.items():
         check(f"{n} present", bool(p), True)
@@ -147,23 +142,20 @@ def run(src):
     except Exception:
         check("node harness ran to completion (a hung fetch never aborted would stall it)", r.stdout[-200:] + r.stderr[-300:], "completed")
         return
-    check("idle-with-pending lane shows in the lane-summary chip (full sentence in title)", o["shown"], True)
-    check("unsat warning shows in the banner", o["warn_shown"], True)
-    check("banner itself stays hidden for a plain idle lane", o["banner_quiet"], True)
+    check("the strip says checking before the first good refresh", o["strip_checking"], True)
+    check("a plain idle lane leaves the banner hidden and the strip clear", o["quiet"], True)
+    check("unsat warning shows in the strip", o["warn_shown"], True)
     check("screenshot case: 10 unsat warnings collapse to 2 lines", o["big_warn_lines"], 2)
     check("identical unsat warnings grouped as 'N jobs waiting: model needs..., oldest'", o["big_group9"], True)
     check("a different model/reason stays its own line", o["big_single"], True)
     check("grouped line carries all job ids in its title", o["big_ids"], True)
-    check("lane chip: 'studio-db: idle 16m, waiting on memory/model load (25 pending)'", o["big_chip"], True)
     check("banner no longer carries the long lane sentence", o["big_banner_no_sentence"], True)
-    check("stuck lane: short red banner line + stuck chip", o["stuck_line"], True)
-    check("chip shows 'studio-db: idle 1m' and pending count", o["age1"], True)
-    check("no idle-with-pending lane clears the banner", o["cleared"], True)
+    check("stuck lane: one red chip with plain wording, full sentence in the hover", o["stuck_chip"], True)
+    check("a clean payload clears the strip", o["cleared"], True)
     for m in ("reject", "notok", "hang"):
         check(f"fetch {m}: stale banner replaced by 'unavailable (last seen Ns ago)'", o[m], True)
-        check(f"fetch {m}: stale lane chips cleared", o[m + "_chips_cleared"], True)
+        check(f"fetch {m}: stale stuck chip cleared", o[m + "_strip_cleared"], True)
         check(f"fetch {m}: in-flight guard released", o[m + "_busy_cleared"], True)
-    check("idle age advances with the client clock", o["age_advances"], True)
     check("banner has its own 4s timer", "setInterval(() => { if (!document.hidden) refreshWaitBanner(); }, 4000);" in html, True)
     check("banner fetch no longer in refresh() batch", re.search(r"Promise\.all\(\[fetch\('/api/jobs'\)(?:(?!\]\);).)*queue-wait", html, re.S) is None, True)
     check("banner fetch aborts on a timeout", "setTimeout(() => ac.abort(), WAIT_BANNER_TIMEOUT_MS)" in html, True)

@@ -191,7 +191,7 @@ def js_checks(m):
     check("row chip uses the phase label", "let statusLabel = PHASE_LABEL[j.phase] || j.status;" in html, True)
     check("row chip class follows the phase", "const stCls = PHASE_LABEL[j.phase] ? j.phase : j.status;" in html, True)
     check("outage and preparing chips are styled", ".chip.outage, .chip.retrying {" in html and ".chip.preparing {" in html, True)
-    check("running-now tile shows the outage", "waitPhase(j) ? `<span><b>${escapeHtml(outageText(j))}</b></span>`" in html, True)
+    check("running-now tile shows the outage", "if (waitPhase(j)) bits.push(outageText(j));" in html, True)
 
 
 def main():

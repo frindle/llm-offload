@@ -1707,19 +1707,36 @@ FRONTEND_HTML = r"""<!doctype html>
   #err { color: var(--bad); white-space: pre-wrap; }
 
   /* ---- summary strip ---- */
-  .strip { display: grid; grid-template-columns: minmax(0, 2.3fr) minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  .strip { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); gap: 12px; }
   .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
           padding: 12px 14px; min-width: 0; }
   .tile .k { font-size: .7rem; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); font-weight: 650; }
   .tile .v { font-size: 1.6rem; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
   .tile .s { color: var(--muted); font-size: .82rem; }
-  .tile.attn.has { border-color: var(--bad); }
-  .tile.attn.has .v { color: var(--bad); }
+  .attnstrip { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 12px; margin: 0 0 12px; border: 1px solid var(--line);
+               border-radius: 10px; background: var(--surface); }
+  .attnstrip.has { border-color: var(--warn); }
+  .achip { border: 1px solid var(--warn); background: var(--warn-bg); color: var(--warn); border-radius: 999px; padding: 2px 10px;
+           font-size: .82rem; text-decoration: none; }
+  .achip.bad { border-color: var(--bad); background: var(--bad-bg); color: var(--bad); font-weight: 650; }
+  .achip.ok { border-color: var(--line); background: none; color: var(--muted); }
+  .attnstrip .lane { display: block; flex-basis: 100%; font-size: .82rem; color: var(--warn); }
+  .attnstrip .badge { font-size: .68rem; font-weight: 700; letter-spacing: .06em; margin-right: 6px; }
+  .attnstrip .log { opacity: .85; font-weight: 400; }
+  .upd.stale { color: var(--warn); font-weight: 650; }
   .now-job { font-weight: 600; overflow-wrap: anywhere; margin-top: 3px; }
   .now-meta { display: flex; flex-wrap: wrap; gap: 3px 14px; color: var(--muted); font-size: .83rem;
               font-variant-numeric: tabular-nums; margin-top: 4px; overflow-wrap: anywhere; }
   .now-meta b { color: var(--fg); font-weight: 600; }
-  .lane-now { margin-top: 8px; display: grid; gap: 4px; }
+  .lane-now { margin-top: 8px; display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .host-card { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; min-width: 0; display: grid; gap: 4px; align-content: start; }
+  .host-card .lane-card { border: 0; padding: 2px 0; }
+  .host-head { display: flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+  .hdot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--bar); }
+  .hdot.run { background: var(--run); }
+  .hdot.warn { background: var(--warn); }
+  .hdot.down { background: var(--bad); }
+  .host-facts { overflow-wrap: anywhere; }
   .lane-card { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 5px 8px; border: 1px solid var(--line);
                border-radius: 6px; font-size: .83rem; min-width: 0; overflow-wrap: anywhere; }
   .lane-card.idle { color: var(--muted); }
@@ -1743,6 +1760,8 @@ FRONTEND_HTML = r"""<!doctype html>
 
   /* ---- sections + the shared 5-column queue table ---- */
   section.panel { display: grid; gap: 8px; min-width: 0; }
+  /* author display rules (section.panel) beat the UA [hidden] rule, so hidden panels would still draw */
+  [hidden] { display: none !important; }
   .panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
   .panel-head .count { color: var(--muted); font-size: .85rem; }
   .panel-head .tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -1841,7 +1860,10 @@ FRONTEND_HTML = r"""<!doctype html>
     white-space: nowrap; display: inline-block; line-height: 1.4; }
   details.menu > summary::-webkit-details-marker { display: none; }
   details.menu[open] > summary { background: var(--surface-2); color: var(--fg); }
-  .menu-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 50; width: max-content;
+  /* lists scroll in their own box; the open menu is position:fixed (placed by JS) so the box never clips it */
+  #activePanel > .list, #outcomesPanel > .list, #finishedPanel > .list, #unattachedPanel > .list { max-height: 60vh; overflow-y: auto; }
+  #stalledPanel { max-height: 60vh; overflow-y: auto; }
+  .menu-pop { position: fixed; right: 0; top: 0; z-index: 50; width: max-content;
     min-width: 210px; max-width: min(320px, calc(100vw - 32px)); background: var(--surface); border: 1px solid var(--line);
     border-radius: 8px; box-shadow: 0 8px 24px var(--shadow); padding: 4px; display: grid; white-space: normal; }
   .menu-pop .mi { font-size: .86rem; text-align: left; background: none; border: 0; color: var(--fg);
@@ -1878,7 +1900,9 @@ FRONTEND_HTML = r"""<!doctype html>
   .ref-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
   .ref-grid > div { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
   .ref-grid h2 { margin-bottom: 8px; }
-  .tablewrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  /* a long list scrolls inside its own box instead of stretching the page */
+  .tablewrap { overflow: auto; max-height: 26rem; -webkit-overflow-scrolling: touch; }
+  #cpuRunners, #throughputBody { max-height: 14rem; overflow: auto; }
   .wrap table:not(.q) { width: 100%; border-collapse: collapse; }
   .wrap table:not(.q) th, .wrap table:not(.q) td { text-align: left; padding: .35rem .5rem;
     border-bottom: 1px solid var(--line); font-size: .82rem; }
@@ -1916,6 +1940,8 @@ FRONTEND_HTML = r"""<!doctype html>
     table.q td { padding: 8px 6px; }
     .m-chip { display: inline-block; }
     .bar { width: 72px; }
+    .tablewrap { max-height: 20rem; }
+    #cpuRunners, #cpuWhyLocal { margin-inline: 6px; }
     tr.queue-child td:nth-child(2), tr.slice-line td:nth-child(2) { padding-left: .8rem; }
     td button { white-space: nowrap; word-break: keep-all; overflow-wrap: normal; }
   }
@@ -1930,24 +1956,20 @@ FRONTEND_HTML = r"""<!doctype html>
   <a href="/providers">Providers &rarr;</a>
   <span class="spacer"></span>
   <span class="upd" id="updated">loading&hellip;</span>
-  <button class="btn" id="clearFinished" title="Remove every done/failed row from the queue state">Clear finished</button>
 </header>
+
+<div class="attnstrip" id="sumAttn"><span class="achip">checking&hellip;</span></div>
+<div id="waitBanner" class="waitbanner" hidden></div>
 
 <div class="strip" id="summary">
   <div class="tile now" id="sumNow"><div class="k"><span class="idle-dot"></span>Running now</div><div class="s">loading&hellip;</div></div>
   <div class="tile" id="sumQueue"><div class="k">Queue</div><div class="v">&ndash;</div></div>
-  <div class="tile attn" id="sumAttn"><div class="k">Stalled / failed</div><div class="v">&ndash;</div></div>
 </div>
 
-<div id="laneChips" class="lanechips" hidden></div>
 <div id="clusterBar" class="lanechips" hidden><span class="lane"><b>Studio pair</b> <span id="clusterTxt"></span>
   <button id="clusterBtn" type="button"></button></span></div>
-<div id="waitBanner" class="waitbanner" hidden></div>
-
 <section class="panel" id="activePanel">
-  <div class="panel-head"><h2>Queue</h2><span class="count" id="activeCount"></span>
-    <span class="tools"><details class="legend"><summary>Exit codes</summary><div class="legend-body exit-legend">
-      0 - Converged<br>1 - Verify Failed<br>2 - Iteration Cap<br>3 - Paused, Resumable<br>4 - Refused to Start<br>5 - Done, Unconverged</div></details></span></div>
+  <div class="panel-head"><h2>Queue</h2><span class="count" id="activeCount"></span></div>
   <div class="list"><table class="q" id="cpuQueue" hidden><colgroup><col class="c0"><col><col class="c2"><col class="c3"><col class="c4"></colgroup><tbody></tbody></table>
   <table class="q" id="jobs"><colgroup><col class="c0"><col><col class="c2"><col class="c3"><col class="c4"></colgroup><tbody></tbody></table>
   <div class="empty" id="activeEmpty" hidden>The queue is empty.</div></div>
@@ -1967,7 +1989,17 @@ FRONTEND_HTML = r"""<!doctype html>
   </details></div>
 </section>
 
+<section class="panel" id="outcomesPanel">
+  <div class="list"><details class="fin" id="outcomesDetails">
+    <summary id="outcomesSummary"><b>Recent outcomes</b> <span class="count" style="color:var(--muted)">local fixes and reviews</span></summary>
+    <table class="q" id="outcomesTable"><tbody></tbody></table>
+  </details></div>
+</section>
+
 <section class="panel" id="finishedPanel">
+  <div class="panel-head"><h2>Finished work</h2><span class="tools"><details class="legend"><summary>Exit codes</summary><div class="legend-body exit-legend">
+      0 - Converged<br>1 - Verify Failed<br>2 - Iteration Cap<br>3 - Paused, Resumable<br>4 - Refused to Start<br>5 - Done, Unconverged</div></details>
+    <button class="btn" id="clearFinished" title="Remove every done/failed row from the queue state">Clear finished</button></span></div>
   <div class="list"><details class="fin" id="finishedDetails">
     <summary id="finishedSummary"><b>Finished bundles</b></summary>
     <div class="fin-tools" id="finishedTools"></div>
@@ -1976,13 +2008,15 @@ FRONTEND_HTML = r"""<!doctype html>
 </section>
 
 <section class="panel" id="unattachedPanel" hidden>
-  <div class="list"><details class="fin" id="unattachedDetails" open>
+  <div class="list"><details class="fin" id="unattachedDetails">
     <summary id="unattachedSummary"><b>Unattached</b> verdicts</summary>
-    <div class="empty" style="padding:.4rem .8rem;color:var(--muted)">Finished jobs with a gate verdict that could not be tied to any bundle or parent job (e.g. an old escalation review). Same fields and same clear path as Run Status.</div>
+    <div class="empty" style="padding:.4rem .8rem;color:var(--muted)">Finished jobs with a gate verdict that could not be tied to any bundle or parent job (e.g. an old escalation review), one row per label family. Same fields and same clear path as Run Status.</div>
     <table class="q" id="unattachedTable"><colgroup><col class="c0"><col><col class="c2"><col class="c3"><col class="c4"></colgroup><tbody></tbody></table>
   </details></div>
 </section>
 
+<div class="list"><details class="fin" id="cpuCiDetails">
+<summary><b>CPU lane and CI detail</b></summary>
 <section class="panel" id="cpuLanePanel">
 <div class="panel-head"><h2>CPU lane</h2><span class="count" id="cpuLaneSummary">Unraid CPU runner (read-only)</span></div>
 <div id="cpuRunners"></div>
@@ -2009,6 +2043,14 @@ FRONTEND_HTML = r"""<!doctype html>
 </div>
 </details>
 </section>
+</details></div>
+
+<section class="panel" id="throughputPanel">
+  <div class="list"><details class="fin" id="throughputDetails">
+    <summary><b>Throughput</b> <span class="count" style="color:var(--muted)">results finished per requested host</span></summary>
+    <div id="throughputBody" style="padding:.4rem .8rem"></div>
+  </details></div>
+</section>
 
 <div id="livelogBackdrop" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:999;"></div>
 <div id="livelogModal" style="display:none; flex-direction:column; position:fixed; top:5%; left:5%; right:5%; bottom:5%; background:#fff; color:#111827; color-scheme:light; border:2px solid #333; z-index:1000; box-shadow:0 4px 20px rgba(0,0,0,.3);">
@@ -2023,6 +2065,8 @@ FRONTEND_HTML = r"""<!doctype html>
      here was the SECOND of the two overlapping surfaces; it is gone. In-flight work
      is the live queue table at the top of the page, and finished work (with its
      clear action) is the unified Run Status table above. -->
+<div class="list"><details class="fin" id="settingsDetails">
+<summary><b>Settings and usage</b> <span class="count" style="color:var(--muted)">hosts, log retention, web search</span></summary>
 <div class="ref-grid">
   <div>   <!-- Web Search Usage -->
     <h2>Web Search Usage</h2>
@@ -2041,17 +2085,6 @@ FRONTEND_HTML = r"""<!doctype html>
         </tbody>
       </table>
     </div>
-  </div>
-  <div id="apiCallsPanel" hidden>   <!-- Claude API runs (display only; ~/bin/claude-api reports them) -->
-    <h2>Claude API</h2>
-    <div class="now-more" id="apiCallsMonth"></div>
-    <div class="tablewrap"><table style="width:auto">
-      <thead><tr><th>Started</th><th>Run</th><th>Model</th><th>State</th><th>Cost</th><th>Tokens in / out</th><th>Took</th></tr></thead>
-      <tbody id="apiCallsBody"></tbody>
-    </table></div>
-    <details class="fin" id="apiCallsOlder" hidden><summary id="apiCallsOlderSum"></summary>
-      <div class="tablewrap"><table style="width:auto"><tbody id="apiCallsOlderBody"></tbody></table></div>
-    </details>
   </div>
   <div>   <!-- Loaded right now -->
     <!-- Moved INSIDE this flex row 2026-09-26 (was stacked full-width below it):
@@ -2118,6 +2151,7 @@ FRONTEND_HTML = r"""<!doctype html>
     </details>
   </div>
 </div>
+</details></div>
 </div><!-- .wrap -->
 
 <script>
@@ -2700,53 +2734,20 @@ function laneChipReason(sentence) {
   const c = t.split(/[:;(]/)[0].trim();
   return 'waiting on ' + (c.length > 60 ? c.slice(0, 57) + '...' : c);
 }
-function renderLaneChips(w, now) {
-  const box = document.getElementById('laneChips');
-  if (!box) return;
-  const chips = [];
-  if (w && w.source === 'state') {
-    for (const [lane, ln] of Object.entries(w.lanes || {})) {
-      if (ln.state !== 'idle' || !ln.pending) continue;
-      const r = ln.reason || {};
-      const isStuck = (w.stuck || []).includes(lane);
-      const full = String(r.sentence || 'reason unknown') + ` (${ln.pending} pending, same reason ${fmtDur(now - (r.since || now))})`
-        + (isStuck ? ' -- POSSIBLE STUCK SEAM' : '');
-      chips.push(`<span class="lchip${isStuck ? ' stuck' : ''}" title="${escapeHtml(full)}">${escapeHtml(lane)}: idle ${fmtDur(now - (ln.idle_since || now))}, `
-        + `${escapeHtml(laneChipReason(r.sentence))} (${ln.pending} pending)</span>`);
-    }
-  }
-  box.hidden = !chips.length;
-  box.innerHTML = chips.join('');
-}
-function renderWaitBanner(w, jobs, fetchedAt) {
+// The banner now carries only the no-state fallback; stuck lanes and unsatisfiable jobs live in the attention strip.
+function renderWaitBanner(w, jobs) {
   const el = document.getElementById('waitBanner');
   if (!el) return;
-  if (!w) { el.hidden = true; el.classList.remove('stuck'); el.innerHTML = ''; renderLaneChips(null, 0); return; }
-  // Ages tick on the CLIENT clock from the moment this payload arrived (fetchedAt), so a payload that
-  // stops being refreshed visibly ages instead of reading "1m" forever.
-  const now = (w.now || Date.now() / 1000) + (fetchedAt ? (Date.now() - fetchedAt) / 1000 : 0);
   const lines = [];
-  let stuck = false;
-  if (w.source === 'state') {
-    // Idle lanes live in the lane-summary chips; the banner only adds a short red line for a stuck lane.
-    for (const lane of (w.stuck || [])) {
-      const ln = (w.lanes || {})[lane];
-      if (!ln || ln.state !== 'idle' || !ln.pending) continue;
-      stuck = true;
-      lines.push(`<span class="lane"><span class="badge">${escapeHtml(lane)} idle ${fmtDur(now - (ln.idle_since || now))}</span>`
-        + `<b>POSSIBLE STUCK SEAM (same reason &gt; ${Math.round((w.stuck_after_s || 300) / 60)} min)</b> <span class="log">see lane chip above</span></span>`);
-    }
-  } else if ((jobs || []).some(j => j.status === 'pending' || j.status === 'held')) {
+  if (w && w.source !== 'state' && (jobs || []).some(j => j.status === 'pending' || j.status === 'held')) {
     lines.push(`<span class="lane">${escapeHtml(w.message || 'reason unavailable')}</span>`);
     const lg = w.log || {};
     if (lg.focus_line) lines.push(`<span class="lane log">from daemon log (last focus line, untimestamped): ${escapeHtml(lg.focus_line)}</span>`);
     for (const l of (lg.held_lines || [])) lines.push(`<span class="lane log">from daemon log: ${escapeHtml(l)}</span>`);
   }
-  for (const l of unsatBannerLines(w)) lines.push(l);
-  renderLaneChips(w, now);
   el.hidden = !lines.length;
-  el.classList.toggle('stuck', stuck);
   el.innerHTML = lines.join('');
+  renderAttentionStrip();
 }
 
 // The banner refreshes on its OWN timer + fetch (5s abort), independent of refresh()'s slowest fetch.
@@ -2757,9 +2758,8 @@ function renderWaitBannerUnavailable() {
   if (!el) return;
   const ago = waitBannerOkAt ? ' (last seen ' + Math.max(0, Math.round((Date.now() - waitBannerOkAt) / 1000)) + 's ago)' : '';
   el.hidden = false;
-  el.classList.remove('stuck');
-  renderLaneChips(null, 0);
   el.innerHTML = '<span class="lane log">Queue wait status unavailable' + ago + '</span>';
+  renderAttentionStrip();
 }
 async function refreshWaitBanner() {
   if (waitBannerBusy) return;
@@ -2772,7 +2772,7 @@ async function refreshWaitBanner() {
     const w = await r.json();
     queueWait = w;
     waitBannerOkAt = Date.now();
-    renderWaitBanner(w, waitBannerJobs, waitBannerOkAt);
+    renderWaitBanner(w, waitBannerJobs);
   } catch (e) {
     queueWait = null;
     renderWaitBannerUnavailable();
@@ -2828,7 +2828,7 @@ function laneWaitText(lane, w, jobs, cpuPending) {
   if (lane === 'cpu') return cpuPending ? 'waiting - ' + cpuPending + ' stage' + (cpuPending === 1 ? '' : 's') + ' for a runner' : '';
   const ln = w && w.source === 'state' && w.lanes && w.lanes[lane];
   const s = ln && ln.state === 'idle' && ln.pending && ln.reason && ln.reason.sentence;
-  if (s) return 'waiting - ' + String(s).replace(/^INFRA WAIT:\s*/i, '');
+  if (s) return 'waiting - ' + String(s).replace(/^INFRA WAIT:\s*/i, '') + ' (' + ln.pending + ' pending' + (ln.idle_since && w.now ? ', idle ' + formatElapsed(w.now - ln.idle_since) : '') + ')';
   const pj = (jobs || []).find(j => j.status === 'pending' && laneOfJob(j) === lane);
   return pj ? 'waiting - ' + (jobWaitText(pj) || 'queued') : '';
 }
@@ -2921,7 +2921,7 @@ function laneStatusLine(j) {
   return bits.length ? bits.join(' - ') : 'running';
 }
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n); }
-function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv, api) {
+function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv) {
   // cpuLocal: stages running LOCALLY on the Mac (display-only records from cpu_stage; /api/cpu-lane.local_running)
   if (cpuLocal === undefined) cpuLocal = (typeof window !== 'undefined' && window.cpuLaneLocal) || [];
   const by = {};
@@ -2933,7 +2933,7 @@ function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv, api) {
     const a = actOf(j.id);
     by[laneOfJob(j)].push({label: a.display || j.label || j.id, model: a.model || j.model || '?',
       host: laneLabel(j.lane || a.host || j.host_pref || '?'), elapsed_s: a.elapsed_s != null ? a.elapsed_s : j.elapsed_s,
-      bundle: a.group_key || null, line: laneStatusLine(j), id: j.id});
+      bundle: a.group_key || null, line: laneStatusLine(j), id: j.id, log_url: j.log_url});
   }
   for (const c of (cpuRunning || [])) {
     by.cpu.push({label: c.label || String(c.id || '').slice(0, 8), model: c.stage || 'cpu', host: c.runner || 'cpu',
@@ -2960,23 +2960,8 @@ function laneNowRows(jobs, acts, cpuRunning, cpuLocal, wv, api) {
   const cpuPend = (typeof cpuQueueCounts === 'function' && typeof window !== 'undefined') ? cpuQueueCounts(window.cpuLaneData).pending : 0;
   const out = lanes.map(([k, name]) => ({lane: k, name, idle: !by[k].length, jobs: by[k],
     wait: (by[k].length || typeof laneWaitText !== 'function') ? '' : laneWaitText(k, wv, jobs, cpuPend)}));
-  if (api === undefined) api = (typeof window !== 'undefined' && window.apiCalls) || null;
-  if (api && api.enabled) out.push(apiLaneRow(api));
   out.auto = autoRows;
   return out;
-}
-// Claude API runs as a lane row (display only, from /api/api-calls): ~/bin/claude-api reports each run; the queue
-// does not dispatch, hold or retry them (no Claude lane yet). Idle, the row shows this month's spend against the cap.
-function apiMonthText(api) {
-  const m = (api && api.month) || {};
-  const spent = typeof m.spent_usd === 'number' ? '$' + m.spent_usd.toFixed(2) : '$?';
-  return spent + (typeof m.cap_usd === 'number' ? ' of $' + m.cap_usd.toFixed(0) : '') + ' this month';
-}
-function apiLaneRow(api) {
-  const jobs = ((api && api.running) || []).map(c => ({label: c.name || c.id, model: c.model || '?',
-    host: 'Anthropic API (credits)', elapsed_s: c.elapsed_s, bundle: null, id: 'api-' + c.id,
-    line: 'budget ' + (typeof c.budget_usd === 'number' ? '$' + c.budget_usd.toFixed(2) : '?') + ' - ' + apiMonthText(api)}));
-  return {lane: 'api', name: 'Claude API', idle: !jobs.length, jobs, wait: jobs.length ? '' : 'idle - ' + apiMonthText(api)};
 }
 function autoRunHtml(a) {
   return `<div class="lane-card auto-run" data-auto="${escapeHtml(a.label)}"><span class="lane-name">AUTO RUN (driver)</span>`
@@ -2985,16 +2970,66 @@ function autoRunHtml(a) {
     + ` <span class="lane-line">orchestrating; work runs as queue jobs`
     + `${a.inflight ? ' (queue job in flight: ' + escapeHtml(a.inflight.label) + ' on host ' + escapeHtml(a.inflight.host) + ')' : ''}</span></div>`;
 }
+// Facts for one host card (display only): {cls, bits[]}. The Mac's Darkbloom state comes from /api/hosts `macs` and
+// `darkbloom`; with no data the card says "unknown", never "idle", so a missing report cannot read as a healthy Mac.
+function hostFacts(r) {
+  const w = typeof window !== 'undefined' ? window : {};
+  const hd = w.hostsData || {}, bits = [];
+  let cls = r.idle ? 'idle' : 'run';
+  const warn = () => { if (cls !== 'down') cls = 'warn'; };
+  if (r.lane.startsWith('studio-db')) {
+    const m = (hd.macs || {})[r.lane], dk = r.lane === 'studio-db' ? hd.darkbloom : null;
+    if (dk && dk.hold) { bits.push('Darkbloom: sandbox hold'); warn(); }
+    else if (dk && dk.cause) { bits.push('Darkbloom down: ' + dk.cause); cls = 'down'; }
+    else if (m && m.fresh && ((m.loaded || []).length || (dk && Object.keys(dk).length))) bits.push('Darkbloom: serving');
+    else if (m && m.fresh) { bits.push('Darkbloom: no model loaded'); warn(); }   // a fresh daemon tick alone is not proof Darkbloom serves
+    else { bits.push('Darkbloom: ' + (m ? 'not reporting' : 'unknown')); warn(); }
+    if (m && m.fresh && (m.loaded || []).length) bits.push('model ' + m.loaded.slice(0, 2).join(', ') + (m.loaded.length > 2 ? ' +' + (m.loaded.length - 2) : ''));
+    bits.push('jobs ' + r.jobs.length);
+  } else if (r.lane === 'unraid') {
+    const u = (hd.hosts || []).find(h => h.engine !== 'darkbloom' && String(h.name || '').toLowerCase().includes('unraid'));
+    if (u) bits.push('model ' + ((u.models || []).map(x => x.name).join(', ') || 'none loaded') + ' - ' + u.used_gb + ' GB used');
+    bits.push('jobs ' + r.jobs.length);
+  } else if (r.lane === 'cpu') {
+    const d = w.cpuLaneData || {};
+    bits.push((d.runners || []).filter(x => x.seen_s_ago < 120).length + ' runner(s) online', 'running ' + r.jobs.length,
+      'depth ' + (d.queue_depth == null ? '?' : d.queue_depth));
+  }
+  if (r.wait) warn();
+  return {cls, bits};
+}
+// CI VMs card: same /api/cpu-lane payload as the CI panel; absent when the page has no CI data.
+function ciCardHtml() {
+  const d = (typeof window !== 'undefined' && window.cpuLaneData) || {};
+  if (typeof ciSummaryText !== 'function' || !(d.ci_vms || d.ci_active)) return '';
+  const hosted = typeof ciHostedRows === 'function' ? ciHostedRows(d).length : 0;
+  const busy = d.ci_vms && d.ci_vms.running > 0;
+  return `<div class="host-card" data-host="ci"><div class="host-head"><span class="hdot ${busy ? 'run' : 'idle'}"></span><span class="lane-name">CI VMs</span></div>`
+    + `<div class="host-facts">${escapeHtml(ciSummaryText(d))}${hosted ? ' - ' + hosted + ' on GitHub-hosted runners' : ''}</div></div>`;
+}
 function laneNowHtml(rows) {
-  return '<div class="lane-now">' + rows.map(r => {
+  const inner = rows.map(r => {
     if (r.idle) return `<div class="lane-card idle" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>: ${r.wait ? '<span class="lane-wait">' + escapeHtml(r.wait) + '</span>' : 'idle'}</div>`;
-    return r.jobs.map(x => `<div class="lane-card run${x.local ? ' local' : ''}" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>`
+    return r.jobs.map(x => `<div class="lane-card run${x.local ? ' local' : ''}" data-lane="${escapeHtml(r.lane)}"${x.local || !x.id || r.lane === 'cpu' ? '' : ` data-livelog="${escapeHtml(x.id)}" data-livelog-label="${escapeHtml(x.label)}" data-livelog-url="${escapeHtml(x.log_url || '')}" style="cursor:pointer"`}><span class="lane-name">${escapeHtml(r.name)}</span>`
       + ` <b>${escapeHtml(x.label)}</b> <span class="lane-meta">model ${escapeHtml(x.model)} &middot; host ${escapeHtml(x.host)}`
       + ` &middot; ${formatElapsed(x.elapsed_s)}${x.bundle ? ' &middot; bundle ' + escapeHtml(x.bundle) : ''}</span>`
       + ` <span class="lane-line">${escapeHtml(x.line)}</span></div>`).join('');
-  }).join('') + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
+  });
+  // One card per host: status dot + facts line, then the host's own lane rows (they carry the host's name).
+  const cards = rows.map((r, i) => {
+    const f = hostFacts(r);
+    return `<div class="host-card" data-host="${escapeHtml(r.lane)}"><div class="host-head"><span class="hdot ${f.cls}"></span>`
+      + `<span class="host-facts">${f.bits.map(escapeHtml).join(' &middot; ')}</span></div>${inner[i]}</div>`;
+  });
+  return '<div class="lane-now">' + cards.join('') + ciCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
 }
 
+// a running tile opens that job's live log (the queue row's own handler, same openLivelog)
+document.addEventListener('click', e => {
+  const c = e.target.closest ? e.target.closest('.lane-card[data-livelog]') : null;
+  if (!c) return;
+  openLivelog(c.dataset.livelog, c.dataset.livelogLabel || c.dataset.livelog, c.dataset.livelogUrl || undefined);
+});
 // CPU-LANE STAGES AS FIRST-CLASS QUEUE ROWS (operator 2026-10-10: "CPU stages should be in the queue ...
 // running like others"). DISPLAY ONLY, from the same /api/cpu-lane payload the CPU lane panel uses:
 // d.running (Unraid runner), d.pending (waiting for a runner), d.local_running (stage running LOCALLY
@@ -3135,7 +3170,7 @@ function ciSummaryText(d) {
   const q = ciQueuedCount(d);
   return 'VMs ' + run + '/' + (ciNum(v.max) ? v.max : '?') + ' busy - ' + q + ' waiting'
     + (ciNum(v.oldest_queued_s) ? ' (oldest ' + Math.floor(v.oldest_queued_s / 60) + ' min)' : '')
-    + ' - ' + (ciNum(v.stale) ? v.stale : 0) + ' stale';
+    + (ciNum(v.stale) && v.stale ? ' - ' + v.stale + ' stale CI jobs (no update, not counted busy)' : '');
 }
 // Optional `ci_hosted`: queued/running jobs on GitHub-hosted runners (same row shape as ci_active). Absent = none known.
 function ciHostedRows(d) {
@@ -3153,41 +3188,53 @@ function ciActiveRowHtml(r, now, hosted) {
     + `<td>${queued ? 'waited ' : 'running '}${ciDur(secs)}</td><td>${escapeHtml(r.runner)} <span class="ci-where" style="color:var(--muted);font-size:.85em">${hosted ? 'GitHub' : 'self-hosted'}</span></td></tr>`;
 }
 // One bundle per push: rows grouped by repo + head commit (`sha`; a runner that does not send it groups by run id).
-// Rolled-up state: running > queued > failed > passed. Open while anything is unfinished, collapsed once all ended.
+// Rolled-up state: running > queued > failed > cancelled > passed. Open while anything is unfinished, collapsed once all ended.
 function ciGroupKey(r) { return String(r.repo) + '|' + (r.sha ? String(r.sha) : 'run' + r.run_id); }
+// A job GitHub cancelled (a later push superseded it) reaches the queue as failed with this reason: shown as cancelled
+function ciShown(r) { return r.state === 'failed' && /^GitHub: cancelled/.test(String(r.reason || '')) ? 'cancelled' : r.state; }
+function ciChip(s) { return s === 'done' ? 'done' : s === 'cancelled' ? 'skipped' : 'failed'; }
 function ciRollup(rows) {
-  const has = f => rows.some(r => f(r.state));
+  const has = f => rows.some(r => f(ciShown(r)));
   if (has(x => x === 'running' || x === 'booting')) return 'running';
   if (has(x => x === 'queued')) return 'queued';
-  return has(x => x === 'failed' || x === 'timeout' || x === 'refused') ? 'failed' : 'passed';
+  if (has(x => x === 'failed' || x === 'timeout' || x === 'refused')) return 'failed';
+  return has(x => x === 'cancelled') ? 'cancelled' : 'passed';
 }
-function ciGroupHtml(rows, now, hostedIds) {
+// open/closed the operator picked per bundle (repo|sha); the 4s re-render honours it instead of the default
+const ciGroupOpen = {};
+function ciGroupHtml(rows, now, hostedIds, key) {
   const st = ciRollup(rows);
+  const dflt = st === 'running' || st === 'queued';
+  const open = key != null && Object.prototype.hasOwnProperty.call(ciGroupOpen, key) ? ciGroupOpen[key] : dflt;
   const first = rows.map(r => ciNum(r.started) ? r.started : (ciNum(r.first_seen) ? r.first_seen : null)).filter(t => t != null);
   const since = first.length ? ' - started ' + ciDur(now - Math.min(...first)) + ' ago' : '';
   const r0 = rows[0], sha = r0.sha ? ' ' + String(r0.sha).slice(0, 7) : '';
   const inner = rows.map(r => r.state === 'queued' || r.state === 'running' || r.state === 'booting'
     ? ciActiveRowHtml(r, now, hostedIds.has(r)) : ciFinishedRowHtml(r, hostedIds.has(r))).join('');
-  return `<tr class="ci-group" data-rollup="${st}"><td colspan="6"><details${st === 'running' || st === 'queued' ? ' open' : ''}>`
-    + `<summary><span class="chip ${st === 'running' ? 'running' : st === 'queued' ? 'pending' : st === 'failed' ? 'failed' : 'done'}">${st}</span> `
+  return `<tr class="ci-group" data-rollup="${st}"><td colspan="6"><details data-ci-key="${escapeHtml(key == null ? '' : key)}" data-dflt="${dflt ? 1 : 0}"${open ? ' open' : ''}>`
+    + `<summary><span class="chip ${st === 'running' ? 'running' : st === 'queued' ? 'pending' : st === 'failed' ? 'failed' : st === 'cancelled' ? 'skipped' : 'done'}">${st}</span> `
     + `${escapeHtml(ciShortRepo(r0.repo))}${escapeHtml(sha)} - ${rows.length} job${rows.length === 1 ? '' : 's'}${since}</summary>`
     + `<table class="q"><tbody>${inner}</tbody></table></details></td></tr>`;
 }
 function ciFinishedRowHtml(r, hosted) {
-  return `<tr class="ci-row done" data-state="${escapeHtml(r.state)}"><td><span class="chip ${r.state === 'done' ? 'done' : 'failed'}">${escapeHtml(r.state)}</span></td>`
+  return `<tr class="ci-row done" data-state="${escapeHtml(r.state)}"><td><span class="chip ${ciChip(ciShown(r))}">${escapeHtml(ciShown(r))}</span></td>`
     + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${escapeHtml([r.workflow, r.job].filter(Boolean).join(' / '))}</td>`
     + `<td>${ciNum(r.vm_seconds) ? ciDur(r.vm_seconds) : ''}</td><td><span class="ci-where" style="color:var(--muted);font-size:.85em">${hosted ? 'GitHub' : 'self-hosted'}</span></td></tr>`;
 }
 function ciGroupsHtml(act, hosted, fin, now) {
   const hostedIds = new Set(hosted), groups = new Map();
   [...act, ...hosted, ...fin].forEach(r => { const k = ciGroupKey(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
-  return [...groups.values()].map(g => ciGroupHtml(g, now, hostedIds)).join('');
+  // running bundles first, then queued, then finished (fin arrives newest first and the sort is stable); jobs inside likewise
+  const rank = st => st === 'running' || st === 'booting' ? 0 : st === 'queued' ? 1 : 2;
+  const gs = [...groups.entries()].map(([k, g]) => [k, g.slice().sort((a, b) => rank(a.state) - rank(b.state))]);
+  gs.sort((a, b) => Math.min(...a[1].map(r => rank(r.state))) - Math.min(...b[1].map(r => rank(r.state))));
+  return gs.map(([k, g]) => ciGroupHtml(g, now, hostedIds, k)).join('');
 }
 function ciRecentRowHtml(r) {
   const url = ciJobUrl(r);
   const job = [r.workflow, r.job].filter(Boolean).map(escapeHtml).join(' / ');
   const jc = url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${job || 'job'}</a>` : job;
-  return `<tr class="ci-recent-row"><td><span class="chip ${r.state === 'done' ? 'done' : 'failed'}">${escapeHtml(r.state)}</span></td>`
+  return `<tr class="ci-recent-row"><td><span class="chip ${ciChip(ciShown(r))}">${escapeHtml(ciShown(r))}</span></td>`
     + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${jc}</td>`
     + `<td>${ciNum(r.vm_seconds) ? ciDur(r.vm_seconds) : ''}</td></tr>`;
 }
@@ -3282,39 +3329,15 @@ function renderSummary(jobs, acts, attnStats, q) {
   const other = (acts || []).filter(a => a.kind !== 'gpu');
   const runningJobs = jobs.filter(j => j.status === 'running');
   const now = document.getElementById('sumNow');
-  const first = gpu[0] || (runningJobs[0] ? {id: runningJobs[0].id, label: runningJobs[0].label,
-    model: runningJobs[0].model, host: runningJobs[0].lane || runningJobs[0].host_pref,
-    elapsed_s: runningJobs[0].elapsed_s, group_key: runningJobs[0].bundle ? runningJobs[0].group_key : null} : null);
+  const live = gpu.length || runningJobs.length;
   const fmtAct = a => a.kind === 'gpu'
     ? `&#9654; ${escapeHtml(a.display || a.label || a.id)} <span style="opacity:.75">(${escapeHtml(a.model || '')} @ ${escapeHtml(a.host || '')}, ${formatElapsed(a.elapsed_s)})</span>${a.group_key ? ' <span style="opacity:.8">[bundle: <b>' + escapeHtml(a.group_key) + '</b>]</span>' : ''}`
     : `&#9881; ${escapeHtml(a.what || a.tool)} <span style="opacity:.75">(${escapeHtml(a.wt || '')}, ${formatElapsed(a.elapsed_s)})</span>`;
-  if (first) {
-    const j = jobs.find(x => x.id === first.id) || {};
-    const meta = [
-      `<span>model <b>${escapeHtml(first.model || j.model || '?')}</b></span>`,
-      `<span>host <b>${escapeHtml(laneLabel(j.lane || first.host || j.host_pref || '?'))}</b></span>`,
-      `<span>elapsed <b>${formatElapsed(first.elapsed_s != null ? first.elapsed_s : j.elapsed_s)}</b></span>`,
-      waitPhase(j) ? `<span><b>${escapeHtml(outageText(j))}</b></span>` : '',
-      (j.tok_s != null && !waitPhase(j)) ? `<span><b>${j.tok_s.toFixed(1)}</b> tok/s</span>` : '',
-      iterText(j) ? `<span>iter <b>${iterText(j)}</b></span>` : '',
-      first.group_key ? `<span>bundle <b>${escapeHtml(first.group_key)}</b></span>` : ''].join('');
-    const rest = [...gpu.slice(1), ...other];
-    now.innerHTML = `<div class="k"><span class="pulse"></span>Running now</div>
-      <div class="now-job">${escapeHtml(first.display || first.label || first.id)}</div>
-      <div class="now-meta">${meta}</div>
-      ${rest.length ? `<div class="now-more">Also live now: ${rest.map(fmtAct).join(' &middot; ')}</div>` : ''}
-      ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;
-    now.style.cursor = 'pointer';
-    now.onclick = () => openLivelog(first.id, first.label || first.id);
-    now.title = 'Open the live log';
-  } else {
-    now.innerHTML = `<div class="k"><span class="idle-dot"></span>Running now</div>
-      <div class="now-job" style="color:var(--muted);font-weight:500">Nothing on the GPU${cpuQueueCounts(window.cpuLaneData).running ? ' - CPU lane active (' + cpuQueueCounts(window.cpuLaneData).running + ' running)' : ''}</div>
-      <div class="now-more" id="idleWait">${escapeHtml(idleWaitText(queueWait, jobs, bundleViews.active, bundleViews))}</div>
-      ${other.length ? `<div class="now-more">Off-GPU, live now: ${other.map(fmtAct).join(' &middot; ')}</div>` : ''}
-      ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;
-    now.style.cursor = ''; now.onclick = null; now.title = '';
-  }
+  // The host cards (one per machine, each with its running job lines or why it is idle) ARE the running-now answer.
+  now.innerHTML = `<div class="k"><span class="${live ? 'pulse' : 'idle-dot'}"></span>Hosts</div>
+    ${live ? '' : `<div class="now-more" id="idleWait">${escapeHtml(idleWaitText(queueWait, jobs, bundleViews.active, bundleViews))}</div>`}
+    ${other.length ? `<div class="now-more">Off-GPU, live now: ${other.map(fmtAct).join(' &middot; ')}</div>` : ''}
+    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;
   const cnt = st => jobs.filter(j => j.status === st).length;
   const pend = cnt('pending'), paused = cnt('paused'), planned = cnt('planned');
   const cpuN = cpuQueueCounts(window.cpuLaneData);
@@ -3324,12 +3347,8 @@ function renderSummary(jobs, acts, attnStats, q) {
     <div class="s">${pend} pending${paused ? ' &middot; ' + paused + ' paused' : ''} &middot; ${planned} planned${cpuN.total ? ' &middot; CPU lane: ' + cpuN.running + ' running' + (cpuN.pending ? ', ' + cpuN.pending + ' pending' : '') : ''}${ciQueuedCount(window.cpuLaneData) ? ' &middot; ' + ciQueuedCount(window.cpuLaneData) + ' CI waiting' : ''}${driverNote(drv.length)}</div>`;
   const nA = attnStats.failed + attnStats.parked + attnStats.blocked + (attnStats.stalled || 0);
   const nList = nA - (attnStats.stalled || 0);
-  const _hn0 = attnHiddenTotal(attnStats.hidden);
-  const brk = ['failed', 'parked', 'blocked', 'stalled'].filter(k => attnStats[k]).map(k => attnStats[k] + ' ' + k).join(' &middot; ');
-  const at = document.getElementById('sumAttn');
-  at.classList.toggle('has', nA > 0);
-  at.innerHTML = `<div class="k">Stalled / failed</div><div class="v">${nA}</div>
-    <div class="s">${nA ? brk + (attnStats.stalled ? ' (bundles)' : '') : 'nothing stuck'}${_hn0 ? ` &middot; <a href="#attnHiddenWrap" class="stale-link" style="color:var(--muted)" onclick="var d=document.getElementById('attnHiddenDetails');if(d)d.open=true">${attnTileText(nA, attnStats.hidden).hidden.trim()}</a>` : ''}${(triageOpen && triageOpen.open) ? ` &middot; <span title="python3 ~/bin/triage-emit.py --json">triage: ${triageOpen.open} signature${triageOpen.open === 1 ? '' : 's'}${triageOpen.repeats ? ' (' + triageOpen.repeats + ' repeated)' : ''}</span>` : ''}${attnStats.stale ? ` &middot; <a href="#stalledPanel" class="stale-link" style="color:var(--muted)" onclick="var d=document.getElementById('stalledDetails');if(d)d.open=true">stale backlog: ${attnStats.stale}</a>` : ''}</div>`;
+  window._attnStats = attnStats;
+  renderAttentionStrip();
   const _tile = attnTileText(nA, attnStats.hidden);
   document.getElementById('attnCount').textContent = (nA ? _tile.count : '') + _tile.hidden;
   const _hn = attnHiddenTotal(attnStats.hidden);
@@ -3340,17 +3359,82 @@ function renderSummary(jobs, acts, attnStats, q) {
   if (window._stalledN === undefined) window._stalledN = attnStats.stalled || 0;
   document.getElementById('stalledPanel').hidden = !(window._attnShown || window._stalledN);
   renderCpuQueue(q);
-  document.getElementById('updated').textContent = 'updated ' + new Date().toLocaleTimeString() + ' · refreshes every 4s';
+  window._refreshOkAt = Date.now();
+  stampUpdated();
 }
+// ONE freshness stamp; amber when refresh() has not completed lately (a failed fetch never reaches renderSummary).
+const _pageT0 = Date.now();
+function stampUpdated() {
+  const el = document.getElementById('updated'), ok = window._refreshOkAt;
+  const stale = Date.now() - (ok || _pageT0) > 12000 && !menuHoldsRefresh();   // an open menu pauses polling on purpose
+  el.textContent = ok ? (stale ? 'refresh failing, last ok ' : 'updated ') + new Date(ok).toLocaleTimeString()
+    : (stale ? 'refresh failing, never loaded' : 'loading\u2026');
+  el.classList.toggle('stale', stale);
+}
+setInterval(() => { if (!document.hidden) stampUpdated(); }, 2000);
+// NEEDS ATTENTION: the one strip the owner must read. Chips for what needs him, else "All clear". Display only.
+function attentionChips() {
+  const out = [], a = window._attnStats || {}, w = queueWait, hd = window.hostsData || {}, cpu = window.cpuLaneData || {};
+  const nA = (a.failed || 0) + (a.parked || 0) + (a.blocked || 0) + (a.stalled || 0);
+  if (nA) out.push({t: nA + ' failed or stalled', href: '#stalledPanel', bad: true});
+  for (const [k, m] of Object.entries(hd.macs || {})) if (m && m.fresh === false) out.push({t: laneLabel(k) + ' not reporting', href: '#sumNow', bad: true});
+  if (w && w.source === 'state') {
+    for (const lane of (w.stuck || [])) {
+      const ln = (w.lanes || {})[lane];
+      if (!ln || ln.state !== 'idle' || !ln.pending) continue;
+      const r = ln.reason || {};
+      out.push({t: `${laneLabel(lane)} stuck: ${laneChipReason(r.sentence)} (${ln.pending} pending)`, href: '#sumNow', bad: true,
+        title: String(r.sentence || 'reason unknown') + ' -- POSSIBLE STUCK SEAM (same reason > ' + Math.round((w.stuck_after_s || 300) / 60) + ' min)'});
+    }
+  }
+  const dk = hd.darkbloom || {}, mh = cpu.model_hold || {};
+  if (dk.hold || mh.held) out.push({t: 'Darkbloom sandbox hold: model jobs wait' + ((dk.cause || mh.cause) ? ' (' + (dk.cause || mh.cause) + ')' : ''), href: '#sumNow'});
+  else if (dk.cause) out.push({t: laneLabel('studio-db') + ' Darkbloom down: ' + dk.cause, href: '#sumNow', bad: true});
+  const eyes = Object.values((bundleVerdicts && bundleVerdicts.rows) || {}).filter(i => i.group === 'needs_eyes').length;
+  if (eyes) out.push({t: eyes + ' review' + (eyes === 1 ? '' : 's') + ' need eyes', href: '#finishedPanel'});
+  if (triageOpen && triageOpen.open) out.push({t: triageOpen.open + ' open triage packet' + (triageOpen.open === 1 ? '' : 's'), title: 'python3 ~/bin/triage-emit.py --json'});
+  return out;
+}
+function renderAttentionStrip() {
+  const el = document.getElementById('sumAttn');
+  if (!el) return;
+  if (!window._attnStats) { el.innerHTML = '<span class="achip">checking\u2026</span>'; return; }   // never claim "All clear" before a good refresh
+  const chips = attentionChips(), lines = unsatBannerLines(queueWait);
+  el.classList.toggle('has', chips.length > 0 || lines.length > 0);
+  el.innerHTML = (chips.length || lines.length ? chips.map(c => {
+    const tag = c.href ? 'a' : 'span';
+    return `<${tag} class="achip${c.bad ? ' bad' : ''}"${c.href ? ` href="${c.href}"` : ''}${c.title ? ` title="${escapeHtml(c.title)}"` : ''}>${escapeHtml(c.t)}</${tag}>`;
+  }).join('') : '<span class="achip ok">All clear</span>') + lines.join('');
+}
+// CI bundles: remember a collapse/expand only when it differs from the default (toggle also fires for rendered `open`)
+document.addEventListener('toggle', e => {
+  const d = e.target;
+  if (!d || !d.dataset || !d.dataset.ciKey) return;
+  if (d.open === (d.dataset.dflt === '1')) delete ciGroupOpen[d.dataset.ciKey]; else ciGroupOpen[d.dataset.ciKey] = d.open;
+}, true);
 // Menus: one open at a time; a click elsewhere, Escape, or picking an item closes it.
 // While one is open the 4s re-render waits (up to 20s) so it cannot snap shut under you.
 let menuOpenedAt = 0;
+function menuHoldsRefresh() { return !!document.querySelector('details.menu[open]') && Date.now() - menuOpenedAt < 20000; }
 document.addEventListener('toggle', e => {
   const d = e.target;
   if (!d || !d.classList || !d.classList.contains('menu') || !d.open) return;
   menuOpenedAt = Date.now();
   document.querySelectorAll('details.menu[open]').forEach(o => { if (o !== d) o.open = false; });
+  const pop = d.querySelector('.menu-pop'), r = d.getBoundingClientRect();
+  if (!pop) return;
+  pop.style.right = Math.max(8, innerWidth - r.right) + 'px';
+  pop.style.top = (r.bottom + 4) + 'px';
+  const h = pop.offsetHeight;   // flip above the button when it would run off the viewport bottom
+  if (r.bottom + 4 + h > innerHeight && r.top - 4 - h >= 0) pop.style.top = (r.top - 4 - h) + 'px';
 }, true);
+// a fixed menu would drift from its button: close it when anything scrolls (except the menu itself) or the window resizes
+const closeMenus = e => {
+  if (e && e.target && e.target.closest && e.target.closest('.menu-pop')) return;
+  document.querySelectorAll('details.menu[open]').forEach(o => { o.open = false; });
+};
+document.addEventListener('scroll', closeMenus, true);
+window.addEventListener('resize', closeMenus);
 document.addEventListener('click', e => {
   const inMenu = e.target.closest ? e.target.closest('details.menu') : null;
   document.querySelectorAll('details.menu[open]').forEach(o => { if (o !== inMenu) o.open = false; });
@@ -3379,7 +3463,7 @@ async function refresh() {
       dragStartedAt = null;
     }
   }
-  if (document.querySelector('details.menu[open]') && Date.now() - menuOpenedAt < 20000) return;
+  if (menuHoldsRefresh()) return;
   // finished bundles change slowly: refetch at most every 15s (or right after a control)
   const wantFinished = Date.now() - finishedFetchedAt > 15000;
   const [res, bvRes, fbRes, trRes, vdRes] = await Promise.all([fetch('/api/jobs'),
@@ -4583,19 +4667,80 @@ async function refresh() {
 
 // Finished jobs whose verdict could not be tied to ANY bundle (esc-review of an old job,
 // stand-alone one-offs): listed here, never dropped.
+// One row per label family: the label minus its -iXXXX / -rN / [auto-fix rN] tail, so a bench run's
+// dozens of verdicts read as one line with a count, the worst verdict and one clear button.
+function familyKey(label) {
+  return String(label || '').replace(/(?: \[auto-fix r\d+\])?(?:-i[0-9a-f]{3,})?(?:-r\d+)?$/, '') || String(label || '?');
+}
+const familyShown = {};   // family -> how many member rows are listed (20 per 'show more')
+async function clearFamily(key, infos) {
+  const todo = infos.filter(i => i.clearable);
+  if (!todo.length || !confirm(`Clear ${todo.length} finished job(s) in "${key}"? They are archived (recoverable) and drop off this list. This only dismisses them -- it does NOT accept the work.`)) return;
+  for (const i of todo) { const res = await postClear(i.id); if (!res.ok) break; }   // one at a time: the 4s refresh must not race a burst
+  refresh();
+}
 function renderUnattachedVerdicts() {
   const un = (bundleVerdicts.unattached || []).map(id => (bundleVerdicts.rows || {})[id]).filter(Boolean);
   const panel = document.getElementById('unattachedPanel');
   if (!panel) return;
   panel.hidden = !un.length;
   const ne = un.filter(i => i.group === 'needs_eyes').length;
+  const fam = {};
+  for (const i of un) { const k = familyKey(i.label || i.id); (fam[k] = fam[k] || []).push(i); }
   document.getElementById('unattachedSummary').innerHTML = `<b>Unattached</b> verdicts
-    <span class="count" style="color:var(--muted)">${un.length} finished job(s) not under any bundle</span>
+    <span class="count" style="color:var(--muted)">${un.length} finished job(s) in ${Object.keys(fam).length} group(s), not under any bundle</span>
     ${ne ? `<span class="chip bad">${ne} need eyes</span>` : ''}`;
   const body = document.querySelector('#unattachedTable tbody');
   body.innerHTML = '';
-  for (const i of un) body.appendChild(verdictRowEl(i, 'unattached-verdict', '.6rem'));
+  for (const [key, infos] of Object.entries(fam)) {
+    const fkey = 'family:' + key;
+    const open = !!planExpanded[fkey];
+    const eyes = infos.filter(i => i.group === 'needs_eyes').length;
+    const tr = document.createElement('tr');
+    tr.className = 'queue-parent finished-bundle' + (eyes ? ' queue-parent-alert needs-attn' : '');
+    tr.innerHTML = `<td>${open ? '&#9662;' : '&#9656;'}</td>
+      <td><span class="proj-name">${escapeHtml(key)}</span><span class="chip m-chip">${infos.length}</span>
+        <span class="vbadge ${verdictClass(worstOf(infos))}">worst: ${escapeHtml(worstOf(infos) || '?')}</span>${eyes ? ` <span class="chip bad">${eyes} need eyes</span>` : ''}</td>
+      <td></td><td></td><td class="acts"><button class="btn" data-fam-clear>clear all ${infos.length}</button></td>`;
+    tr.addEventListener('click', () => { planExpanded[fkey] = !open; saveExpandState(); refresh(); });
+    tr.querySelector('[data-fam-clear]').addEventListener('click', ev => { ev.stopPropagation(); clearFamily(key, infos); });
+    body.appendChild(tr);
+    if (!open) continue;
+    const shown = familyShown[key] || 20;
+    for (const i of infos.slice(0, shown)) body.appendChild(verdictRowEl(i, 'unattached-verdict', '1.4rem'));
+    if (infos.length > shown) {
+      const more = document.createElement('tr');
+      more.innerHTML = `<td></td><td colspan="4"><button class="btn" data-fam-more>show 20 more (${infos.length - shown} left)</button></td>`;
+      more.querySelector('[data-fam-more]').addEventListener('click', () => { familyShown[key] = shown + 20; refresh(); });
+      body.appendChild(more);
+    }
+  }
 }
+
+// Recent outcomes: local-fix results from /api/outcomes plus review verdict rows already on the page.
+// Fetched only while the panel is open (and every 30s then), never in the 4s refresh.
+const REVIEW_LABEL_RE = /review|-rr$/i;
+async function refreshOutcomes() {
+  const det = document.getElementById('outcomesDetails');
+  if (!det || !det.open) return;
+  let rows = [];
+  try { rows = ((await (await fetch('/api/outcomes')).json()).rows) || []; } catch (e) { /* keep reviews only */ }
+  for (const i of Object.values((bundleVerdicts && bundleVerdicts.rows) || {})) {
+    if (!REVIEW_LABEL_RE.test(i.label || '')) continue;
+    rows.push({kind: 'review', subject: i.display_label || i.label || i.id,
+      outcome: i.group === 'needs_eyes' ? 'needs eyes' : String(i.verdict || i.raw_verdict || '?').toLowerCase(),
+      reason: i.eyes_label || i.handled_reason || i.blocked_reason || '', ts: Date.parse(i.timestamp || '') / 1000 || 0});
+  }
+  rows.sort((a, b) => b.ts - a.ts);
+  const body = document.querySelector('#outcomesTable tbody');
+  body.innerHTML = rows.slice(0, 10).map(r => `<tr><td>${escapeHtml(r.kind)}</td>
+    <td><span class="vlabel" title="${escapeHtml(r.subject)}">${escapeHtml(r.subject)}</span></td>
+    <td><span class="chip ${/fail|eyes/.test(r.outcome) ? 'failed' : 'done'}">${escapeHtml(r.outcome)}</span></td>
+    <td>${escapeHtml(r.reason)}</td><td class="when">${r.ts ? escapeHtml(dayLabel(r.ts)) : ''}</td></tr>`).join('')
+    || '<tr><td style="color:var(--muted)">No recent local-fix or review results.</td></tr>';
+}
+document.getElementById('outcomesDetails').addEventListener('toggle', refreshOutcomes);
+setInterval(() => { if (!document.hidden) refreshOutcomes(); }, 30000);
 
 document.getElementById('clearFinished').addEventListener('click', async () => {
   const res = await fetch('/api/jobs');
@@ -4609,6 +4754,7 @@ document.getElementById('clearFinished').addEventListener('click', async () => {
 async function refreshHosts() {
   const res = await fetch('/api/hosts');
   const h = await res.json();
+  window.hostsData = h;   // the host cards and the attention strip read it on their next render
   // COMPACT rendering (2026-09-26): this panel now shares a flex row with Web
   // Search Usage, so it has ~300-400px, not the page width. Same information as
   // the old wide table -- which models are resident on which host, and the memory
@@ -5014,6 +5160,12 @@ loadExpandState();
   fd.open = !!planExpanded['__finishedOpen'];
   fd.addEventListener('toggle', () => { planExpanded['__finishedOpen'] = fd.open; saveExpandState(); });
 })();
+// Every other panel disclosure (Stalled, Outcomes, Unattached, Throughput, CI recent ...) keeps the state the operator picked.
+document.querySelectorAll('details[id]:not(.menu):not(#finishedDetails)').forEach(d => {
+  const k = '__d_' + d.id;
+  if (k in planExpanded) d.open = !!planExpanded[k];
+  d.addEventListener('toggle', () => { planExpanded[k] = d.open; saveExpandState(); });
+});
 async function openGateDetail(id, label) {
   document.getElementById('livelogTitle').textContent = `${label} -- gate detail`;
   document.getElementById('livelogBackdrop').style.display = 'block';
@@ -5089,10 +5241,13 @@ async function refreshCpuLane() {
     (d.local_running || []).forEach(j => add('RUNNING LOCALLY', {stage: j.stage, label: 'local: ' + (j.reason || ''),
       bundle: j.bundle, runner: 'Mac', id: ''}, Math.round(j.running_s) + 's'));
     // "Why local": the last N routing decisions of the lane log grouped by reason (ineligibility is visible).
+    // Grouped rows: count + short reason (the lane log's reason is a raw error text, so it is capped and the full text sits in the tooltip).
     const wl = d.why_local || {n: 0, groups: []};
-    document.getElementById('cpuWhyLocal').textContent = wl.n
-      ? `Why local (last ${wl.n} stage routings): ` + wl.groups.map(g =>
-          `${g.count}x ${g.path === 'runner' ? 'ran on the Unraid runner' : 'local: ' + g.reason}`).join(' | ')
+    document.getElementById('cpuWhyLocal').innerHTML = wl.n
+      ? `<div style="color:var(--muted)">Why local (last ${wl.n} stage routings)</div><table class="q"><tbody>` + wl.groups.map(g => {
+          const why = g.path === 'runner' ? 'ran on the Unraid runner' : String(g.reason || '');
+          return `<tr><td style="width:3.5em">${g.count}x</td><td title="${escapeHtml(why)}">${escapeHtml(why.length > 80 ? why.slice(0, 79) + '\u2026' : why)}</td></tr>`;
+        }).join('') + '</tbody></table>'
       : 'Why local: no stage routings logged yet';
     (d.pending || []).forEach(j => add('pending', j, 'waiting ' + Math.round(j.waiting_s) + 's' + (j.waiting ? ' - ' + j.waiting : '')));
     (d.recent || []).forEach(j => add(j.status + (j.exit_code ? ' (exit ' + j.exit_code + ')' : ''), j,
@@ -5102,6 +5257,9 @@ async function refreshCpuLane() {
       r.forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
       tb.appendChild(tr);
     });
+    // An all-empty BUNDLE column is noise: hide header and cells together.
+    const showBundle = laneRows.some(r => r[3]);
+    document.querySelectorAll('#cpuLaneTable tr').forEach(tr => { if (tr.children[3]) tr.children[3].hidden = !showBundle; });
     renderCpuQueue();
   } catch (e) { /* lane is optional */ }
 }
@@ -5134,6 +5292,7 @@ setInterval(() => { if (!document.hidden) refreshHosts(); }, 4000);
 // Fetch and display web search usage data
 async function refreshWebSearchUsage() {
   try {
+    if (!document.getElementById('settingsDetails').open) return;  // closed: no fetch
     const res = await fetch('/api/web-search-usage');
     const data = await res.json();
     
@@ -5143,8 +5302,8 @@ async function refreshWebSearchUsage() {
     // Define the backends in order
     const backends = ['tavily', 'brave', 'searxng', 'ollama'];
     
-    // Create rows for each backend
-    backends.forEach(backend => {
+    // Create rows for each backend that was ever used
+    backends.filter(b => (data.total[b] || 0) + (data.today[b] || 0) + (data.last7d[b] || 0) > 0).forEach(backend => {
       const row = document.createElement('tr');
       
       // Backend name cell
@@ -5177,52 +5336,30 @@ async function refreshWebSearchUsage() {
 
 // Initial load and refresh every 5 seconds
 refreshWebSearchUsage();
+document.getElementById('settingsDetails').addEventListener('toggle', refreshWebSearchUsage);
 setInterval(() => { if (!document.hidden) refreshWebSearchUsage(); }, 5000);
 
-// Claude API runs (display only): the panel lists running and recent runs; the lane row reads window.apiCalls.
-function apiCallRowsHtml(d) {
-  const money = v => typeof v === 'number' ? '$' + v.toFixed(v < 0.1 ? 3 : 2) : '';
-  const tok = v => typeof v === 'number' ? (typeof fmtTok === 'function' ? fmtTok(v) : String(v)) : '?';
-  const when = t => typeof t === 'number' ? new Date(t * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
-  const all = [...((d && d.running) || []), ...((d && d.recent) || [])];
-  const from = (d && d.skip) || 0;   // the panel shows the first rows, the older ones sit in a collapsed <details>
-  return all.slice(from, d && d.take != null ? from + d.take : undefined).map(c => `<tr data-api-call="${escapeHtml(c.id)}">`
-    + `<td>${escapeHtml(when(c.started))}</td><td><b>${escapeHtml(c.name || c.id)}</b></td><td>${escapeHtml(c.model || '')}</td>`
-    + `<td title="${escapeHtml(c.error || '')}">${escapeHtml(c.state)}</td>`
-    + `<td>${c.state === 'running' ? 'budget ' + money(c.budget_usd) : money(c.cost_usd)}</td>`
-    + `<td>${c.input_tokens != null || c.output_tokens != null ? tok(c.input_tokens) + ' / ' + tok(c.output_tokens) : ''}</td>`
-    + `<td>${c.elapsed_s != null ? formatElapsed(c.elapsed_s) : ''}</td></tr>`).join('');
-}
-function renderApiCalls(d) {
-  const panel = document.getElementById('apiCallsPanel');
-  if (!panel) return;
-  panel.hidden = !(d && d.enabled);
-  if (panel.hidden) return;
-  const t = d.today || {};
-  document.getElementById('apiCallsMonth').textContent = apiMonthText(d) + ' (' + ((d.month || {}).calls || 0) + ' runs)'
-    + ' - today ' + (t.calls || 0) + ' runs, $' + (t.cost_usd || 0).toFixed(2) + ' - shown here, not dispatched by the queue';
-  const API_SHOWN = 5;
-  const total = ((d.running || []).length) + ((d.recent || []).length);
-  document.getElementById('apiCallsBody').innerHTML = apiCallRowsHtml(Object.assign({}, d, {skip: 0, take: API_SHOWN}));
-  const older = document.getElementById('apiCallsOlder');
-  older.hidden = total <= API_SHOWN;
-  document.getElementById('apiCallsOlderSum').textContent = 'Older runs (' + Math.max(0, total - API_SHOWN) + ')';
-  document.getElementById('apiCallsOlderBody').innerHTML = apiCallRowsHtml(Object.assign({}, d, {skip: API_SHOWN}));
-}
-async function refreshApiCalls() {
+// Throughput: finished results per requested host (done.json host_pref, not the lane that ran it) in the last hour / day, from /api/runs. Fetched only while the panel is open.
+// shortcut: counts uncleared results only (cleared rows leave the list), no tok/s.
+async function refreshThroughput() {
+  const det = document.getElementById('throughputDetails');
+  if (!det || !det.open) return;
+  const el = document.getElementById('throughputBody');
   try {
-    const r = await fetch('/api/api-calls');
-    if (!r.ok) return;
-    window.apiCalls = await r.json();
-    renderApiCalls(window.apiCalls);
-  } catch (e) { /* the lane row keeps the last answer */ }
+    const per = await (await fetch('/api/throughput')).json();
+    const hosts = Object.keys(per).sort();
+    el.innerHTML = hosts.length ? '<table style="width:100%"><thead><tr><th>requested host (auto = router picked)</th><th>last hour</th><th>last 24h</th></tr></thead><tbody>'
+      + hosts.map(h => `<tr><td>${escapeHtml(h)}</td><td>${per[h].h}</td><td>${per[h].d}</td></tr>`).join('') + '</tbody></table>'
+      : '<span style="color:var(--muted)">No results finished in the last 24h.</span>';
+  } catch (e) { el.textContent = 'could not load throughput'; }
 }
-refreshApiCalls();
-setInterval(() => { if (!document.hidden) refreshApiCalls(); }, 15000);
+document.getElementById('throughputDetails').addEventListener('toggle', refreshThroughput);
+setInterval(() => { if (!document.hidden) refreshThroughput(); }, 30000);
+
 // A hidden tab skips every poll above; on becoming visible run each refresher once so the page is current.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
-  refresh(); refreshWaitBanner(); refreshHosts(); refreshCpuLane(); refreshWebSearchUsage(); refreshCluster(); refreshApiCalls();
+  refresh(); refreshWaitBanner(); refreshHosts(); refreshCpuLane(); refreshWebSearchUsage(); refreshCluster();
 });
 
 // The old refreshHandoff()/markJobAsActed() pair drove the removed handoff panel
@@ -5567,6 +5704,35 @@ def _darkbloom_host_summary():
     return out
 
 
+_DBK_STATE_CACHE = {"at": 0.0, "val": None}
+
+
+def _mac_fields(now=None):
+    """Per-Mac facts for the host cards: {"macs": {lane: {fresh, loaded, budget_gb}}, "darkbloom": {hold, cause} | None}.
+    macs come from the daemon's mac-router export (stale after 60s = not fresh); darkbloom is the LOCAL Mac's /v1/hold
+    view (peers have none). Missing data stays missing so the page can say "unknown" instead of "idle". Never raises."""
+    now = time.time() if now is None else now
+    macs, dk = {}, None
+    try:
+        doc = json.loads(q.MR_LOADED_PATH.read_text())
+        fresh = 0 <= now - float(doc.get("written_at") or 0) <= 60
+        for n, m in (doc.get("macs") or {}).items():
+            lane = q.DARKBLOOM_LANE if n == "local" else q._ql().lane_for_peer(n)
+            macs[lane] = {"fresh": fresh and bool(m.get("fresh")), "loaded": m.get("loaded") or [], "budget_gb": m.get("budget_gb")}
+    except Exception:
+        pass
+    try:
+        mono = time.monotonic()
+        if _DBK_STATE_CACHE["val"] is None or mono - _DBK_STATE_CACHE["at"] >= 20:
+            v = q.darkbloom_view(now)
+            _DBK_STATE_CACHE.update(at=mono, val=None if v.get("unreadable") else
+                                    {"hold": bool(v.get("hold")), "cause": q.darkbloom_cause_phrase(v, now) or None})
+        dk = _DBK_STATE_CACHE["val"]
+    except Exception:
+        pass
+    return {"macs": macs, "darkbloom": dk}
+
+
 def _hosts_summary():
     """What's actually resident right now on each host, independent of the
     job queue -- the user's ask: visibility into GPU/memory occupancy even when
@@ -5644,6 +5810,7 @@ def _hosts_summary():
             "has_bypass": name == big_name and bool(bypass_url),
         })
     return {
+        **_mac_fields(),
         "hosts": out_hosts,
         "llama_server_bypass": {"url": bypass_url, "up": bypass_up,
                                  "model": getattr(q, "LLAMA_SERVER_QWEN38_MODEL", None) if bypass_up else None},
@@ -5723,7 +5890,7 @@ def _job_summary(j, jobs=None):
     # true EXECUTION order (each planned slice under the job it waits on).
     d = {k: j.get(k) for k in
          ("id", "label", "model", "host_pref", "status", "lane", "pid", "exit_code",
-          "error", "enqueued_at", "after", "plan_note",
+          "error", "enqueued_at", "after", "plan_note", "pause_reason",
           # WHY it failed (worker's terminal_reason) and WHOSE fault it is
           # (ollama-queue.py's classify_failure) -- stamped at reap, read here.
           "terminal_reason", "failure_class", "failure_detail",
@@ -6356,6 +6523,68 @@ def _bundle_verdict_index(rows, view_list):
         if rk > b["worst_rank"]:
             b["worst_rank"], b["worst"] = rk, r.get("raw_verdict") or "?"
     return {"rows": out_rows, "bundles": bundles, "unattached": unattached}
+
+
+def _outcomes_rows(poller, escalator, limit=10):
+    """PURE. Recent local-fix results, newest first, from the issue poller's and the paid escalator's state files
+    (dicts as json.load gives them). Only finished attempts; queued and skipped ones are not outcomes."""
+    out = []
+
+    def _ts(day_or_stamp):
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                return time.mktime(time.strptime(str(day_or_stamp)[:19], fmt))
+            except ValueError:
+                pass
+        return 0.0
+    for key, r in ((poller or {}).get("jobs") or {}).items():
+        word = {"passed": "fixed", "failed": "failed", "failed-pending": "failed", "handed-off": "escalated",
+                "handoff-pending": "escalated"}.get(r.get("status"))
+        if word:
+            why = {"fixed": "draft PR awaiting review", "escalated": "refused by the local lane, handed to claude-fix"}.get(
+                word) or str(r.get("fail_detail") or "all local attempts failed")
+            out.append({"kind": "local-fix", "subject": key, "outcome": word, "reason": why[:160],
+                        "ts": _ts(r.get("finished") or r.get("queued"))})
+    for key, r in ((escalator or {}).get("issues") or {}).items():
+        word = {"done": "escalated", "failed": "failed"}.get(r.get("step"))
+        if word:
+            out.append({"kind": "paid fix", "subject": key, "outcome": word,
+                        "reason": "draft PR opened" if word == "escalated" else str(
+                            r.get("fail_detail") or r.get("error") or r.get("reason") or r.get("detail")
+                            or "failed, no reason recorded")[:160],
+                        "ts": _ts(r.get("paid_day"))})
+    out.sort(key=lambda o: o["ts"], reverse=True)
+    return out[:limit]
+
+
+def _throughput_counts(rows, now):
+    """PURE. {requested host: {"h": last hour, "d": last 24h}} from completed-result rows ({host, timestamp: ISO})."""
+    per = {}
+    for r in rows or []:
+        try:
+            age = now - datetime.fromisoformat(str(r.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        if age > 86400:
+            continue
+        c = per.setdefault(r.get("host") or "unknown", {"h": 0, "d": 0})
+        c["d"] += 1
+        c["h"] += age <= 3600
+    return per
+
+
+def _throughput_view():
+    # a 24h window, not the 100-row /api/runs list (busy days overflow that and a quiet tail read as "nothing finished")
+    return _throughput_counts(_completed_jobs(limit=5000), time.time())
+
+
+def _outcomes_view():
+    def _load(name):
+        try:
+            return json.loads((Path.home() / ".ollama-dispatch" / name / "state.json").read_text())
+        except (OSError, ValueError):
+            return {}
+    return {"rows": _outcomes_rows(_load("issue-poller"), _load("escalator"))}
 
 
 def _bundle_verdicts_payload(days=None, limit=None):
@@ -9866,10 +10095,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "ollama-queue.py": frozenset((
             "plan-add", "plan-clear", "focus", "accept-bundle", "unpin-group", "bundle", "nsample", "ttc", "escalate",
             "retag-bundles", "hold", "resume", "promote", "cancel", "stop", "resolve", "promote-group", "run-now",
-            "move-group", "status")),     # never: run, enqueue, enqueue-gpu, clear-card, results, needs-opus
+            "move-group", "status", "set-model", "log")),     # never: run, enqueue, enqueue-gpu, clear-card, results, needs-opus
         "qctl": frozenset(("status", "clear", "slots", "why", "bundle", "supersede", "retire", "close", "auto-retire",
                            "failures", "timeline", "runs-clear")),
     }
+    # Verbs that change nothing: they must not drop the response cache (a coordinator polls them every few seconds).
+    _CLI_READ_VERBS = frozenset(("status", "why", "slots", "failures", "timeline", "ttc", "log"))
+    # set-model takes job ids and a model (bulk, so no length cap) and no option; log takes only -n/--lines N. Any
+    # other "-" argument is refused (an option such as a state-file flag could redirect the verb). Other verbs keep
+    # their flags (promote-group, plan-add, ...).
+    @staticmethod
+    def _cli_flags_ok(verb, rest):
+        if verb == "set-model":
+            return not any(a.startswith("-") for a in rest)
+        if verb != "log":
+            return True
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a in ("-n", "--lines"):
+                if i + 1 >= len(rest) or not rest[i + 1].isascii() or not rest[i + 1].isdigit():
+                    return False
+                i += 1
+            elif a.startswith("--lines="):
+                if not (a[8:].isascii() and a[8:].isdigit()):
+                    return False
+            elif a.startswith("-"):
+                return False
+            i += 1
+        return True
     _CLI_MAX_ARGS, _CLI_MAX_ARG_LEN, _CLI_MAX_TOTAL, _CLI_MAX_OUT, _CLI_TIMEOUT = 64, 4096, 65536, 256 * 1024, 180
 
     def _cli(self):
@@ -9901,17 +10155,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                               % (self._CLI_MAX_ARGS, self._CLI_MAX_ARG_LEN, self._CLI_MAX_TOTAL), 400)
         if argv[0] not in self._CLI_VERBS[tool] and argv[0] not in ("--help", "-h"):
             return self._text("%s %s is not available through /api/cli" % (tool, argv[0][:40]), 400)
+        if tool == "ollama-queue.py" and not self._cli_flags_ok(argv[0], argv[1:]):
+            return self._text("%s: option not allowed through /api/cli" % argv[0], 400)
+        changes = not (argv[0] in self._CLI_READ_VERBS or argv[0] in ("--help", "-h"))
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self._CLI_TOOLS[tool])
         env = dict(os.environ, OLLAMA_QUEUE_FORCE_LOCAL="1", QCTL_FORCE_LOCAL="1")
         try:
             r = subprocess.run([sys.executable, path] + argv, stdin=subprocess.DEVNULL, capture_output=True,
                                timeout=self._CLI_TIMEOUT, cwd=str(queue_config.state_dir()), env=env)
         except subprocess.TimeoutExpired:
-            self._invalidate_for_write()
+            if changes:
+                self._invalidate_for_write()
             return self._json({"ok": False, "error": "command timed out after %ds" % self._CLI_TIMEOUT}, 504)
         except OSError as e:
             return self._json({"ok": False, "error": "cannot run: %s" % type(e).__name__}, 500)
-        self._invalidate_for_write()
+        if changes:
+            self._invalidate_for_write()
         cap, trunc = self._CLI_MAX_OUT, False
         out = []
         for b in (r.stdout, r.stderr):
@@ -10417,6 +10676,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 return self._text("days/limit must be numbers", 400)
             self._json(_bundle_verdicts_payload(_d, _l))
+        elif self.path == "/api/throughput":
+            self._json(_cached_response("throughput", _throughput_view, ttl=30, stale=300))
+        elif self.path == "/api/outcomes":
+            self._json(_cached_response("outcomes", _outcomes_view, ttl=30, stale=300))
         elif self.path == "/api/runs/retention":
             # Retention preview: every row the auto-retention predicate would archive,
             # with the reason (never clears). See runstatus_retention.py.
@@ -10481,13 +10744,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path is None:
             return self._text("job not found" if job is None
                               else "no live log recorded for this job", 404)
+        tail = 512 * 1024  # a runaway transcript can be hundreds of MB: read only the end
         try:
-            text = Path(path).read_text(errors="replace")
+            with open(path, "rb") as fh:
+                start = max(0, os.fstat(fh.fileno()).st_size - tail)
+                fh.seek(start)
+                text = fh.read().decode("utf-8", "replace")
         except OSError as e:
             return self._text(f"error reading live log: {e}", 500)
         text = self._ANSI_RE.sub("", text)
         lines = text.splitlines()
-        truncated = len(lines) > 500
+        if start:
+            lines = lines[1:]  # the first line is cut mid-way
+        truncated = bool(start) or len(lines) > 500
         if truncated:
             lines = lines[-500:]
         self._json({"content": "\n".join(lines), "truncated": truncated})
@@ -11121,6 +11390,11 @@ def _prime_caches(port, paths=_PRIME_PATHS):
             urllib.request.urlopen(f"http://127.0.0.1:{port}{p}", timeout=120).read()
         except Exception as e:  # noqa: BLE001
             sys.stderr.write(f"[queue-api] cache prime {p} failed: {e!r}\n")
+    try:  # /api/results needs a token over HTTP, so fill its memo and cache in-process (same key as _results)
+        _cached_response("results:" + json.dumps([None, None, 2000]),
+                         lambda: _results_bounded(None, None, 2000), ttl=15, stale=300)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"[queue-api] cache prime results failed: {e!r}\n")
 
 
 def _self_test():

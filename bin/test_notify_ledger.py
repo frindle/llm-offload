@@ -157,6 +157,12 @@ class Notify(unittest.TestCase):
         row = json.loads(N.LOG.read_text().splitlines()[-1])
         self.assertEqual(row["channel"], "ledger")
 
+    def test_control_characters_stripped_from_payload(self):
+        sent = []
+        N._ledger = lambda t, m, u=None: sent.append((t, m)) or True
+        N.notify("T\x1b[31m", "a\x00b\x07c\nd", dedupe_s=0, now=1.0)
+        self.assertEqual(sent, [("T[31m", "abc\nd")])
+
     def test_falls_back_when_ledger_declines(self):
         N._ledger = lambda *a, **k: False
         asked = []

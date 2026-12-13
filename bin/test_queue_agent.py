@@ -286,12 +286,16 @@ class NotifyTests(unittest.TestCase):
         np = qa.notify_mod()
         d = Path(tempfile.mkdtemp())
         np.LOG = d / "log.jsonl"
-        np._deduped.__defaults__ = (d / "dedupe.json",)      # the default path is bound at def time
+        np._deduped.__defaults__ = np._unstamp.__defaults__ = (d / "dedupe.json",)      # bound at def time
         calls = []
         sender = lambda t, m, u: calls.append(t) or "desktop"
         self.assertEqual(np.notify("t", "m", dedupe_key="k", dedupe_s=60, now=1000.0, sender=sender), "desktop")
         self.assertEqual(np.notify("t", "m", dedupe_key="k", dedupe_s=60, now=1010.0, sender=sender), "deduped")
         self.assertEqual(len(calls), 1)
+        # no channel carried it: the stamp is undone so the next tick retries
+        none = lambda t, m, u: "none"
+        self.assertEqual(np.notify("t", "m", dedupe_key="k2", dedupe_s=60, now=1000.0, sender=none), "none")
+        self.assertEqual(np.notify("t", "m", dedupe_key="k2", dedupe_s=60, now=1010.0, sender=sender), "desktop")
 
 
 class HttpTests(unittest.TestCase):

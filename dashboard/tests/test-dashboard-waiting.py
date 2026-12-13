@@ -66,7 +66,7 @@ def grab(html, name):
 def run(src):
     html = html_of(src)
     names = ["jobWaitText", "driverActiveSlices", "sliceWaitInfo", "sliceChipInfo", "driverNote", "laneWaitText", "laneOfJob", "laneLabel", "nowLanes", "idleWaitText",
-             "cpuQueueRows", "cpuQueueCounts", "laneNowRows", "autoRunHtml", "laneNowHtml", "escapeHtml", "formatElapsed"]
+             "cpuQueueRows", "cpuQueueCounts", "laneNowRows", "autoRunHtml", "hostFacts", "ciCardHtml", "laneNowHtml", "escapeHtml", "formatElapsed"]
     parts = {n: grab(html, n) for n in names}
     for n, p in parts.items():
         check(f"{n} present", bool(p), True)
@@ -123,7 +123,7 @@ def run(src):
     check("queue tile note names driver-active slices", o["note1"], " &middot; 1 driver-active (no queue row yet)")
     check("queue tile note absent at 0", o["note0"], "")
     check("studio-db lane: infra reason, INFRA WAIT prefix stripped", o["lane_infra"],
-          "waiting - bloom-control switching Darkbloom onto the queue's pair")
+          "waiting - bloom-control switching Darkbloom onto the queue's pair (1 pending)")
     check("lane with no pending stays plain idle", o["lane_idle"], "")
     check("lane waits from its pending rows", o["lane_from_rows"], "waiting - " + reason)
     check("cpu lane waits on pending stages", o["lane_cpu"], "waiting - 2 stages for a runner")

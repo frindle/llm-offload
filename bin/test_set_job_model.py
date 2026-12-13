@@ -31,6 +31,22 @@ def test_pending_and_held_jobs_switch_model(put):
     assert put.models() == {"a1": "new-m", "b2": "new-m", "c3": "old-m"}
 
 
+def test_switch_clears_the_old_models_wait_record(put, tmp_path):
+    put({"id": "a1", "label": "x-fix", "status": "pending", "model": "old-m", "mac_router": {"since": 1.0},
+         "mac_router_last": {"mac": "m"}, "mac_router_pin_logged": True})
+    Q.set_job_model("a1", "new-m")
+    j = json.loads((tmp_path / "state.json").read_text())["jobs"][0]
+    assert not {"mac_router", "mac_router_last", "mac_router_pin_logged"} & set(j)
+
+
+def test_switch_clears_the_old_models_size_wait_marks(put, tmp_path):
+    put({"id": "a1", "label": "x-fix", "status": "pending", "model": "old-m", "avoid_lanes": ["l1"],
+         "size_rerouted": {"from": "l1"}})
+    Q.set_job_model("a1", "new-m")
+    j = json.loads((tmp_path / "state.json").read_text())["jobs"][0]
+    assert not {"avoid_lanes", "size_rerouted"} & set(j)
+
+
 @pytest.mark.parametrize("status", ["running", "done", "failed"])
 def test_running_or_finished_job_is_refused_and_unchanged(put, status):
     put({"id": "a1", "label": "x-fix", "status": status, "model": "old-m"})

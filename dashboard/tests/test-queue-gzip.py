@@ -138,7 +138,7 @@ ok("every setInterval callback is gated on document.hidden", not ungated, str(un
 ok("exactly one visibilitychange listener", html.count("'visibilitychange'") == 1)
 vis = html[html.index("'visibilitychange'"):][:400]
 for fn in ("refresh()", "refreshWaitBanner()", "refreshHosts()", "refreshCpuLane()",
-           "refreshWebSearchUsage()", "refreshCluster()", "refreshApiCalls()"):
+           "refreshWebSearchUsage()", "refreshCluster()"):
     ok(f"visibilitychange runs {fn}", fn in vis)
 
 srv.shutdown()
