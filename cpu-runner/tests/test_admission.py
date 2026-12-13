@@ -1,6 +1,6 @@
 """Resource-aware admission for CI VMs (agent/admission.py and its use in agent/ci.py): behaviour against fake hosts.
 No network, no KVM, no real /proc: a FakeSource or a LinuxSource over a throwaway file tree."""
-import json, os, shutil, sys, tempfile, threading, types, unittest
+import json, os, shutil, sys, tempfile, threading, time, types, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "agent"))
@@ -173,8 +173,14 @@ class TestDecision(unittest.TestCase):
         self.assertEqual(a.evaluate([])["reason"], "")
         src2 = FakeSource(total_gb=251, ncpu=88, cg_cpus=3.0)
         self.assertEqual(make(src2)[0].evaluate([])["ceiling"], 2)           # floor(3 / 1.5)
-        src3 = FakeSource(total_gb=251, ncpu=88, cg_mem_max=20 * GB)
-        self.assertEqual(make(src3)[0].evaluate([])["ceiling"], 2)           # 20 GB / the 8 GB guest fallback of a 251 GB host
+        src3 = FakeSource(total_gb=251, ncpu=88, cg_mem_max=48 * GB)
+        self.assertEqual(make(src3)[0].evaluate([])["ceiling"], 2)           # 48 GB / (8 GB guest + 16 GB disk fallback of a 251 GB host)
+
+    def test_the_ceiling_fits_every_vm_at_its_expected_ram_and_disk_in_the_container(self):
+        # the live numbers: 6.9 GB RAM + 2.5 GB RAM disk per VM, a 213.8 GB container, ci_max_vms 24 = 224.9 GB: 22 fit
+        src = FakeSource(total_gb=251, ncpu=88, cg_mem_max=int(213.8 * GB))
+        a, _ = make(src, max_vms=24, vm_mem_gb=6.9, vm_disk_reserve_gb=2.5)
+        self.assertEqual(a.evaluate([])["ceiling"], 22)
 
     def test_vm_disk_space(self):
         src = FakeSource(total_gb=96, tmp_total_gb=0.5)
@@ -685,6 +691,44 @@ class TestReportAndWiring(AutoBase):
         self.clk.t += 21
         self.assertIsNone(s._gate())
         s.stop()
+
+    def tick_with_fake_waits(self, s):
+        main = threading.current_thread()           # the loop thread's waits move the fake clock; the VM threads really sleep
+        s.sleep = lambda dt: setattr(self.clk, "t", self.clk.t + dt) if threading.current_thread() is main else time.sleep(dt)
+        polls, poll = [], s._poll_state
+        s._poll_state = lambda: polls.append(1) or poll()
+        try:
+            s.tick()
+        finally:
+            s.stop()
+        return len(polls)
+
+    def test_one_poll_starts_vm_after_vm_spaced_by_the_ramp(self):
+        # a poll of a long queue takes a minute or more: one VM per poll left 21 of 24 VMs idle with 123 jobs waiting
+        for j in range(4):
+            self.gh.add("owner/proj", 40 + j, 400 + j)
+        self.host.mode, self.cfg.start_deadline_s = "hang", 10_000
+        s = self.svc()
+        self.assertEqual(self.tick_with_fake_waits(s), 1)
+        self.assertEqual(sorted(s.launches), [400, 401, 402, 403])
+        self.assertEqual([b - a for a, b in zip(s.adm.starts, s.adm.starts[1:])], [admission.RAMP_S] * 3)
+
+    def test_ramp_waits_read_the_config_so_ci_max_vms_0_stops_launches(self):
+        for j in range(3):
+            self.gh.add("owner/proj", 40 + j, 400 + j)
+        self.host.mode, self.cfg.start_deadline_s = "hang", 10_000
+        s = self.svc()
+        s.fetch_conf = lambda: {"ci_max_vms": 0}
+        self.tick_with_fake_waits(s)
+        self.assertEqual((sorted(s.launches), self.cfg.max_vms), ([400], 0))
+
+    def test_ramp_waits_end_where_admission_holds_for_anything_else(self):
+        for j in range(3):
+            self.gh.add("owner/proj", 40 + j, 400 + j)
+        self.host.mode, self.cfg.start_deadline_s, self.cfg.max_vms = "hang", 10_000, 2
+        s = self.svc()
+        self.tick_with_fake_waits(s)
+        self.assertEqual(sorted(s.launches), [400, 401])                      # at VM ceiling: the tick ends, no spin
 
 
 class TestHostProfiles(unittest.TestCase):
