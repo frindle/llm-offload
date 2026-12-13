@@ -36,7 +36,9 @@ _WARNED = set()
 SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty",
                  "repetition_penalty")
 MODE_KEYS = SAMPLING_KEYS + ("max_tokens", "ctx", "enable_thinking",
-                             "preserve_thinking", "preserve_reasoning", "stop")
+                             "preserve_thinking", "preserve_reasoning", "stop",
+                             "reasoning_effort", "truncation_effort")
+OPTIONAL_MODE_KEYS = ("reasoning_effort", "truncation_effort")   # only models whose server names effort levels set them
 
 
 def _warn(key, msg):
@@ -178,8 +180,8 @@ def get_profile(model, role="author", lane=None, data=None):
     out = {k: vals.get(k) for k in MODE_KEYS}
     out["stop"] = list(vals.get("stop") or [])
     # Per-role thinking policy (2026-10-09): a mode may carry `thinking: off|low|on` (or a bool).
-    # off/on pin enable_thinking; low keeps the mode's enable_thinking (reasoning_effort is NOT
-    # visibly honored by Darkbloom) and is only surfaced as out["thinking"]. Absent = unchanged.
+    # off/on pin enable_thinking; low keeps the mode's enable_thinking and is only surfaced as
+    # out["thinking"]. Absent = unchanged. A real effort level goes in the mode's `reasoning_effort` key.
     _th = vals.get("thinking")
     _tn = str(_th).strip().lower() if _th is not None else None
     if _tn in ("off", "false", "no", "none", "0"):
@@ -269,6 +271,8 @@ def build_request_fields(model, role, api, overrides=None, think=None, lane=None
             f["stop"] = list(stop)
         if _seed is not None:
             f["seed"] = _seed
+        if p.get("reasoning_effort"):
+            f["reasoning_effort"] = p["reasoning_effort"]   # only profiles whose card/server names the levels set it
         ctk = {}
         if thinking is not None:
             ctk["enable_thinking"] = bool(thinking)
@@ -315,7 +319,8 @@ def role_wants_reasoning_kept(model, role, lane=None):
 #   escalation.roles[role]        -> {models: [...], claude: bool}: the ordered models a bigger-model
 #                                    step may use (any Darkbloom-hostable model with a profile)
 # Known probe facts (2026-10-09, Darkbloom): Qwen thinking arrives INSIDE content; chat_template_kwargs.
-# enable_thinking=false is honored; reasoning_effort is NOT visibly honored (never sent); tool_choice
+# enable_thinking=false is honored; reasoning_effort is not honored by Qwen but is by Inkling (2026-12-12:
+# Darkbloom docs/reference/inkling2-mini-support.md), so only a profile's `reasoning_effort` key sends it; tool_choice
 # required/named gives 400.
 TURN_KINDS = ("oneshot", "tool_first", "tool_after_failure", "tool_mechanical")
 _ONOFF = {"on": True, "true": True, "off": False, "false": False}
@@ -541,7 +546,7 @@ def check_profiles(path=None):
             if not isinstance(m, dict):
                 problems.append(f"{name}: missing mode {mode}")
                 continue
-            miss = [k for k in MODE_KEYS if k not in m]
+            miss = [k for k in MODE_KEYS if k not in m and k not in OPTIONAL_MODE_KEYS]
             if miss:
                 problems.append(f"{name}.{mode}: missing keys {miss}")
             if card_text and not card_supports(card_text, m):

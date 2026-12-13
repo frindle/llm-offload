@@ -2984,6 +2984,7 @@ function hostFacts(r) {
     else if (dk && dk.cause) { bits.push('Darkbloom down: ' + dk.cause); cls = 'down'; }
     else if (m && m.fresh && ((m.loaded || []).length || (dk && Object.keys(dk).length))) bits.push('Darkbloom: serving');
     else if (m && m.fresh) { bits.push('Darkbloom: no model loaded'); warn(); }   // a fresh daemon tick alone is not proof Darkbloom serves
+    else if (m && m.down) { bits.push('Lane paused: ' + m.down); warn(); }   // the Mac reports; the queue holds work off it
     else { bits.push('Darkbloom: ' + (m ? 'not reporting' : 'unknown')); warn(); }
     if (m && m.fresh && (m.loaded || []).length) bits.push('model ' + m.loaded.slice(0, 2).join(', ') + (m.loaded.length > 2 ? ' +' + (m.loaded.length - 2) : ''));
     bits.push('jobs ' + r.jobs.length);
@@ -3203,6 +3204,20 @@ function ciRollup(rows) {
 }
 // open/closed the operator picked per bundle (repo|sha); the 4s re-render honours it instead of the default
 const ciGroupOpen = {};
+// what a collapsed bundle still says: branch, jobs per state (failed ones named), the job running longest
+const CI_BUCKET = {running: 'running', booting: 'running', queued: 'waiting', done: 'passed', failed: 'failed', timeout: 'failed', refused: 'failed', cancelled: 'cancelled'};
+function ciGroupDetail(rows, now) {
+  const n = {}, name = r => [r.workflow, r.job].filter(Boolean).join(' / ') || 'job';
+  rows.forEach(r => { const b = CI_BUCKET[ciShown(r)]; if (b) n[b] = (n[b] || 0) + 1; });
+  const failed = rows.filter(r => CI_BUCKET[ciShown(r)] === 'failed').map(name);
+  const counts = ['running', 'waiting', 'passed', 'failed', 'cancelled'].filter(k => n[k]).map(k => k !== 'failed' ? n[k] + ' ' + k
+    : `<span class="ci-failed" style="color:var(--bad)">${n[k]} failed (${escapeHtml(failed.slice(0, 3).join(', '))}${failed.length > 3 ? ' +' + (failed.length - 3) : ''})</span>`).join(', ');
+  const branches = [...new Set(rows.map(r => r.branch).filter(Boolean).map(String))].join(', ');
+  const run = rows.filter(r => r.state === 'running' || r.state === 'booting').map(r => [r, ciRowSecs(r, now)])
+    .sort((a, b) => (b[1] || 0) - (a[1] || 0))[0];
+  return (branches ? ' - ' + escapeHtml(branches) : '') + (counts ? ' - ' + counts : '')
+    + (run ? ' - now ' + escapeHtml(name(run[0])) + ' ' + ciDur(run[1]) : '');
+}
 function ciGroupHtml(rows, now, hostedIds, key) {
   const st = ciRollup(rows);
   const dflt = st === 'running' || st === 'queued';
@@ -3214,7 +3229,7 @@ function ciGroupHtml(rows, now, hostedIds, key) {
     ? ciActiveRowHtml(r, now, hostedIds.has(r)) : ciFinishedRowHtml(r, hostedIds.has(r))).join('');
   return `<tr class="ci-group" data-rollup="${st}"><td colspan="6"><details data-ci-key="${escapeHtml(key == null ? '' : key)}" data-dflt="${dflt ? 1 : 0}"${open ? ' open' : ''}>`
     + `<summary><span class="chip ${st === 'running' ? 'running' : st === 'queued' ? 'pending' : st === 'failed' ? 'failed' : st === 'cancelled' ? 'skipped' : 'done'}">${st}</span> `
-    + `${escapeHtml(ciShortRepo(r0.repo))}${escapeHtml(sha)} - ${rows.length} job${rows.length === 1 ? '' : 's'}${since}</summary>`
+    + `${escapeHtml(ciShortRepo(r0.repo))}${escapeHtml(sha)} - ${rows.length} job${rows.length === 1 ? '' : 's'}${ciGroupDetail(rows, now)}${since}</summary>`
     + `<table class="q"><tbody>${inner}</tbody></table></details></td></tr>`;
 }
 function ciFinishedRowHtml(r, hosted) {
@@ -3378,7 +3393,7 @@ function attentionChips() {
   const out = [], a = window._attnStats || {}, w = queueWait, hd = window.hostsData || {}, cpu = window.cpuLaneData || {};
   const nA = (a.failed || 0) + (a.parked || 0) + (a.blocked || 0) + (a.stalled || 0);
   if (nA) out.push({t: nA + ' failed or stalled', href: '#stalledPanel', bad: true});
-  for (const [k, m] of Object.entries(hd.macs || {})) if (m && m.fresh === false) out.push({t: laneLabel(k) + ' not reporting', href: '#sumNow', bad: true});
+  for (const [k, m] of Object.entries(hd.macs || {})) if (m && m.fresh === false) out.push({t: laneLabel(k) + (m.down ? ' paused' : ' not reporting'), href: '#sumNow', bad: true});
   if (w && w.source === 'state') {
     for (const lane of (w.stuck || [])) {
       const ln = (w.lanes || {})[lane];
@@ -5709,7 +5724,7 @@ _DBK_STATE_CACHE = {"at": 0.0, "val": None}
 
 
 def _mac_fields(now=None):
-    """Per-Mac facts for the host cards: {"macs": {lane: {fresh, loaded, budget_gb}}, "darkbloom": {hold, cause} | None}.
+    """Per-Mac facts for the host cards: {"macs": {lane: {fresh, loaded, budget_gb, down?}}, "darkbloom": {hold, cause} | None}.
     macs come from the daemon's mac-router export (stale after 60s = not fresh); darkbloom is the LOCAL Mac's /v1/hold
     view (peers have none). Missing data stays missing so the page can say "unknown" instead of "idle". Never raises."""
     now = time.time() if now is None else now
@@ -5720,6 +5735,8 @@ def _mac_fields(now=None):
         for n, m in (doc.get("macs") or {}).items():
             lane = q.DARKBLOOM_LANE if n == "local" else q._ql().lane_for_peer(n)
             macs[lane] = {"fresh": fresh and bool(m.get("fresh")), "loaded": m.get("loaded") or [], "budget_gb": m.get("budget_gb")}
+            if fresh and m.get("down"):
+                macs[lane]["down"] = str(m["down"])
     except Exception:
         pass
     try:

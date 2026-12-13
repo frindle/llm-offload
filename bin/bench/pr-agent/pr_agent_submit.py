@@ -35,7 +35,10 @@ def build(job, intent, dest):
             "version": 1, "runner": RUNNER, "trees": [ent], "refs": [{"path": ["diff"], "tree": "d", "rel": "diff.patch"}],
             "job": {"model": job["model"], "label": job["label"], "host": job["host"], "task_kind": "coding",
                     "num_ctx": job["num_ctx"], "allow_duplicate_label": True}}))
-        (stage / "spec.json").write_text(json.dumps({"mode": "review", "diff": "diff.patch", "intent": intent}))
+        spec = {"mode": "review", "diff": "diff.patch", "intent": intent}
+        if job.get("effort"):
+            spec["review_reasoning_effort"] = job["effort"]   # code-review-agent sends it to Darkbloom as reasoning_effort
+        (stage / "spec.json").write_text(json.dumps(spec))
         with tarfile.open(dest, "w") as tf:
             for n in ("manifest.json", "spec.json", "trees"):
                 tf.add(stage / n, arcname=n)
@@ -55,7 +58,7 @@ def cmd_submit(a):
     elif a.items:
         ids = sorted(__import__("random").Random(7).sample(ids, int(a.items))) if a.items.isdigit() else \
             [l for l in Path(a.items).read_text().split() if l in meta]
-    jobs = plan(ids, a.model, a.repeats, a.ctx, a.host)
+    jobs = [dict(j, effort=a.effort) if getattr(a, "effort", None) else j for j in plan(ids, a.model, a.repeats, a.ctx, a.host)]
     jf = CORPUS / "runs" / a.run / "jobs.json"
     done = json.loads(jf.read_text()) if jf.exists() else []
     have = {j["label"] for j in done}
@@ -121,6 +124,7 @@ def main(argv=None):
     s.add_argument("--repeats", type=int, default=1)
     s.add_argument("--ctx", type=int, default=65536)
     s.add_argument("--host", default="studio-db")
+    s.add_argument("--effort", choices=("low", "medium", "high"))
     s.add_argument("--dry-run", action="store_true")
     for n in ("fetch", "status"):
         sp.add_parser(n).add_argument("--run", required=True)

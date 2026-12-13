@@ -764,6 +764,20 @@ class TestVm(Base):
         self.assertEqual([r["run_id"] for r in self.rows if r["job_id"] == 322], [32, 32, 32])
         self.assertTrue([l for l in self.logs if l["event"] == "ci_vm_job_switch" and l["job"] == 311 and l["ran"] == 322])
 
+    def test_relaunched_vm_does_not_claim_the_job_its_namesake_already_finished(self):
+        # VM 1 for 311 ran 322 and is gone; 322 is completed but its run is still in progress. VM 2 for 311 (same
+        # runner name) must not switch to 322 and heartbeat it as running forever (the 12-13 ghost row).
+        self.gh.add("owner/proj", 31, 311)
+        self.gh.add("owner/proj", 32, 322, run_status="in_progress")
+        self.gh.jobs[32][0].update(runner_name="unraid-ci-311", status="completed")
+        s = self.svc(self.host)
+        cands = [c for c in s.poll() if c[2]["id"] == 311]
+        self.assertTrue(s.launch("owner/proj", cands[0][1], cands[0][2]))
+        self.gh.job_status[311] = "in_progress"
+        self.wait_idle(s)
+        self.assertFalse([l for l in self.logs if l["event"] == "ci_vm_job_switch"])
+        self.assertEqual(self.states(322), [])
+
     def test_job_that_ran_on_another_runner_after_a_switch_is_finished_from_github(self):
         s = self._switch_setup("in_progress")
         self.gh.job_status[311] = "completed"

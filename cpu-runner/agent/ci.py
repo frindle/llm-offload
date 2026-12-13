@@ -423,7 +423,8 @@ class GitHub:
             if st != 200 or not isinstance(jd, dict):
                 raise GhError(st, "job list refused")
             for j in jd.get("jobs") or []:
-                if isinstance(j, dict) and j.get("runner_name") == runner_name:
+                # a relaunch for the same job reuses the runner name: the earlier VM's finished job is not this one's
+                if isinstance(j, dict) and j.get("runner_name") == runner_name and j.get("status") != "completed":
                     return run, j
         return None
 

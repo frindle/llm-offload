@@ -163,6 +163,18 @@ def run(src):
                   "ev('f','0',true);h({target:{dataset:{}}});console.log(JSON.stringify([a,b,c,JSON.stringify(ciGroupOpen)]));")
         check("handler stores only states that differ from the default", r3, ["{}", '{"r":false}', "{}", '{"f":true}'])
     check("bundle names the short sha and its job count", ("aaaaaaa - 2 jobs" in b, "ccccccc - 2 jobs" in b), (True, True))
+    # a collapsed bundle still says branch, jobs per state (failed ones named, in red) and the job running longest
+    r = go({"ci_active": [row(state="running", job_id=1, sha="g" * 40, job="unit", started=NOW - 300),
+                          row(state="running", job_id=2, sha="g" * 40, job="lint", started=NOW - 60),
+                          row(state="queued", job_id=3, sha="g" * 40, job="e2e")],
+            "ci_recent": [row(state="done", job_id=4, sha="g" * 40, job="types"), row(state="failed", job_id=5, sha="g" * 40, job="<b>x</b>"),
+                          row(state="failed", reason="GitHub: cancelled", job_id=6, sha="g" * 40, job="docs")]})
+    sm = re.search(r"<summary>(.*?)</summary>", r.get("body") or "", re.S)
+    sm = re.sub(r"<span class=\"chip [^\"]*\">\w+</span> ", "", sm.group(1)) if sm else ""
+    check("collapsed bundle summary: branch, counts, failed named and escaped, longest-running job", sm,
+          'widgets ggggggg - 6 jobs - main - 2 running, 1 waiting, 1 passed, '
+          '<span class="ci-failed" style="color:var(--bad)">1 failed (build / &lt;b&gt;x&lt;/b&gt;)</span>, 1 cancelled'
+          ' - now build / unit 5m - started 5m ago')
     check("without a sha, jobs of one run still group", go({"ci_active": [row(job_id=1), row(job_id=2)]})["body"].count('class="ci-group"'), 1)
 
     # 3. escaping

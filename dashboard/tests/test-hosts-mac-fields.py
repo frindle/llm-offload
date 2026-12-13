@@ -32,6 +32,9 @@ f.write_text(json.dumps({"version": 1, "written_at": T - 5, "macs": {
 r = m._mac_fields(T)["macs"]
 check("local Mac keyed by the studio-db lane", r["studio-db"], {"fresh": True, "loaded": ["model-a"], "budget_gb": 48})
 check("a peer keyed by its lane, not fresh when it says so", r["studio-db-peer1"]["fresh"], False)
+f.write_text(json.dumps({"version": 1, "written_at": T - 5, "macs": {
+    "peer1": {"fresh": False, "loaded": [], "budget_gb": None, "down": "job j1 has made no progress"}}}))
+check("a down lane's reason reaches the page", m._mac_fields(T)["macs"]["studio-db-peer1"]["down"], "job j1 has made no progress")
 f.write_text(json.dumps({"version": 1, "written_at": T - 120, "macs": {"local": {"fresh": True, "loaded": []}}}))
 check("an export older than 60s is not fresh", m._mac_fields(T)["macs"]["studio-db"]["fresh"], False)
 f.write_text("{")
