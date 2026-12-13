@@ -23,13 +23,18 @@ def check(name, got, want):
         FAILS.append(name)
 
 
+MOD = []
+
+
 def html_of(src):
     home = tempfile.mkdtemp(prefix="ci-panel-")
     os.environ["HOME"] = home
+    os.environ["CPU_LANE_DIR"] = os.path.join(home, "lane")
     os.symlink(os.environ.get("OLLAMA_PIPELINE_BIN", str(Path(REAL_HOME) / "bin")), os.path.join(home, "bin"))
     ld = SourceFileLoader("qapi_ci", str(src))
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader("qapi_ci", ld))
     ld.exec_module(m)
+    MOD.append(m)
     return m.FRONTEND_HTML
 
 
@@ -186,7 +191,9 @@ def run(src):
           cells[1:], ['widgets <span class="ci-sha">ggggggg</span>', 'main',
           '6 jobs - 2 running, 1 waiting, 1 passed, '
           '<span class="ci-failed" style="color:var(--bad)">1 failed (build / &lt;b&gt;x&lt;/b&gt;)</span>, 1 cancelled'
-          ' - now build / unit 5m', 'started 5m ago', '<span class="ci-where" style="color:var(--muted);font-size:.85em">6 self-hosted</span>'])
+          ' - now build / unit 5m', 'started 5m ago', '<button class="btn" data-ci-up data-repo="acme/widgets" data-sha="' + "g" * 40
+          + '" title="Run this push\'s queued CI jobs before the others">&uarr; Move up</button> '
+          '<span class="ci-where" style="color:var(--muted);font-size:.85em">6 self-hosted</span>'])
     check("bundle row state cell: caret + rollup chip", bool(cells) and '<span class="chip running">running</span>' in cells[0], True)
     check("without a sha, jobs of one run still group", go({"ci_active": [row(job_id=1), row(job_id=2)]})["body"].count('class="ci-group"'), 1)
 
@@ -279,6 +286,49 @@ def run(src):
     r = go(d, "els.ciPanel = {hidden: false};els.ciSummary={};els.ciRecentBody={};els.ciRecent={};els.ciRecentSummary={};")
     check("CI order: running, queued, then finished newest first",
           [m for m in re.findall(r"widgets <span class=\"ci-sha\">([0-9a-f]{7})", r["body"])], ["ddddddd", "ccccccc", "aaaaaaa", "bbbbbbb"])
+
+    # 8. "Move up": a button only on groups / rows with queued self-hosted jobs, and a click on it never toggles the group
+    r = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40), row(state="queued", job_id=2, sha="b" * 40, run_id=2),
+                          row(state="running", job_id=3, sha="b" * 40, run_id=2)],
+            "ci_hosted": [row(state="queued", job_id=4, sha="c" * 40, run_id=3)],
+            "ci_recent": [row(state="done", job_id=5, sha="d" * 40, run_id=4)]})
+    parts = re.split(r'(?=<tr class="ci-)', r["body"])
+    ups = {(re.search(r'data-ci-key="[^"|]*\|(\w)', x) or re.search(r'data-ci-child="[^"|]*\|(\w)', x)).group(1) + ("G" if "ci-group" in x[:20] else "r")
+           for x in parts if "data-ci-up" in x}
+    check("move-up button: only the queued self-hosted push (group row + its queued job row)", ups, {"bG", "br"})
+    check("move-up button carries repo + sha", 'data-repo="acme/widgets" data-sha="' + "b" * 40 + '"' in r["body"], True)
+    ev = re.search(r"async function ciMoveUp\(b\).*?(?=document\.addEventListener\('keydown')", html, re.S)
+    check("click handler found", bool(ev), True)
+    if ev:
+        r = node("const calls=[],toggled=[];const ciToggle=t=>toggled.push(t.id);function refreshCpuLane(){calls.push('refresh')}"
+                 "global.fetch=async(u,o)=>{calls.push(u+' '+o.body);return {ok:true}};let L;"
+                 "global.document={addEventListener:(n,f)=>{if(n==='click')L=f}};" + ev.group(0) +
+                 "const btn={dataset:{repo:'a/b',sha:'abcdef1'}};const tr={id:'T'};"
+                 "const click=(hit)=>({target:{closest:s=>hit(s)}});"
+                 "L(click(s=>s.includes('data-ci-up')?btn:s.includes('ci-group')?tr:null));"      # the button inside a group row
+                 "L(click(s=>s==='tr.ci-group'?tr:null));"                                          # the row itself
+                 "L(click(s=>s==='tr.ci-group'?tr:s==='a, button'?{}:null));"                       # a link/other button in the row
+                 "setTimeout(()=>console.log(JSON.stringify({calls,toggled})),50);")
+        check("button click posts and refreshes, does not toggle; a plain row click still toggles; a link/button inside does not",
+              r, {"calls": ['/api/ci/move-up {"repo":"a/b","sha":"abcdef1"}', "refresh"], "toggled": ["T"]})
+    check("keydown on the button does not toggle the group", "!e.target.closest('button') && (e.key" in html, True)
+
+    # 9. POST /api/ci/move-up: validation, the real store, newest first, no other state touched
+    class H:
+        def __init__(self, body): self.body, self.out = body, None
+        def _read_json_body(self):
+            if isinstance(self.body, Exception): raise self.body
+            return self.body
+        def _json(self, o): self.out = (200, o)
+        def _text(self, t, code=200): self.out = (code, t)
+    def post(body):
+        h = H(body); MOD[-1].Handler._ci_move_up(h); return h.out
+    check("move-up route: good body", post({"repo": "acme/widgets", "sha": "ABCDEF1"}), (200, {"ok": True, "ci_priority": ["acme/widgets@abcdef1"]}))
+    check("move-up route: newest first", post({"repo": "acme/other", "sha": "1234567"})[1]["ci_priority"], ["acme/other@1234567", "acme/widgets@abcdef1"])
+    for name, b in (("bad repo", {"repo": "../x", "sha": "abcdef1"}), ("short sha", {"repo": "a/b", "sha": "abc12"}), ("non-hex sha", {"repo": "a/b", "sha": "xyzxyzx"}),
+                    ("missing sha", {"repo": "a/b"}), ("not an object", ["a"]), ("bad json", ValueError("x"))):
+        check("move-up route: %s refused with 400" % name, post(b)[0], 400)
+    check("move-up route is wired to POST /api/ci/move-up", '"/api/ci/move-up"' in Path(MOD[-1].__file__).read_text(), True)
 
 
 def main():

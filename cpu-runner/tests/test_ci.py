@@ -4505,6 +4505,30 @@ class TestFairOrder(Base):
         self.assertEqual(self.ids(ci.fair_order(c)), [("acme/two", 4), ("acme/one", 3), ("acme/one", 9), ("acme/two", 5)])
         self.assertEqual(ci.fair_order([]), [])
 
+    def pcand(self, repo, jid, sha, created):
+        return (repo, {"id": jid * 10, "created_at": created, "head_sha": sha}, {"id": jid})
+
+    def test_priority_puts_matching_pushes_first_in_list_order(self):
+        c = [self.pcand("acme/one", 1, "aaaaaaa1111", "2026-01-01T00:01:00Z"),
+             self.pcand("acme/one", 2, "bbbbbbb2222", "2026-01-01T00:02:00Z"),
+             self.pcand("acme/two", 3, "ccccccc3333", "2026-01-01T00:03:00Z")]
+        self.assertEqual(self.ids(ci.fair_order(c)), [("acme/one", 1), ("acme/one", 2), ("acme/two", 3)])
+        self.assertEqual(self.ids(ci.fair_order(c, ["acme/one@zzzzzzz"])), [("acme/one", 1), ("acme/one", 2), ("acme/two", 3)])
+        self.assertEqual(self.ids(ci.fair_order(c, ["acme/one@bbbbbbb"])), [("acme/one", 2), ("acme/one", 1), ("acme/two", 3)])
+        self.assertEqual(self.ids(ci.fair_order(c, ["acme/two@ccccccc3", "acme/one@bbbbbbb"])),
+                         [("acme/two", 3), ("acme/one", 2), ("acme/one", 1)])
+        self.assertEqual(self.ids(ci.fair_order(c, ["acme/two@bbbbbbb"])), [("acme/one", 1), ("acme/one", 2), ("acme/two", 3)])
+
+    def test_apply_remote_priority_drops_bad_entries_and_caps(self):
+        cfg = ci.CiCfg(os.path.join(self.d, "c2"), os.path.join(self.d, "s2"))
+        good = ["acme/one@%07x" % i for i in range(25)]
+        cfg.apply_remote({"ci_priority": ["bad", 5, None, "acme/one@xyz1234", "../x/y@abcdef1", "acme/one@abc"] + good})
+        self.assertEqual(cfg.priority, good[:20])
+        cfg.apply_remote({"ci_priority": "nope"})
+        self.assertEqual(cfg.priority, good[:20])
+        cfg.apply_remote({"ci_priority": []})
+        self.assertEqual(cfg.priority, [])
+
     def test_tick_runs_the_older_push_before_a_newer_one_and_skips_a_taken_job(self):
         self.cfg.repos = ["acme/one", "acme/two"]
         self.cfg.max_vms = 2

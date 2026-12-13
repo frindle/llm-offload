@@ -2184,7 +2184,7 @@ let dragBundleKey = null;
 // Per-PLAN expand/collapse of the queue's slice rollup, keyed by group_key and
 // persisted across the 5s poll (same approach as the Run Status panel's
 // parentExpanded/projectExpanded) so a refresh never snaps open/shut a plan the
-// user just toggled. Undefined for a plan => its default (see `active` below).
+// user just toggled. Undefined for a plan => collapsed (the default for every bundle).
 let planExpanded = {};
 // Per-SLICE history toggles (Dashboard B), keyed "<plan>/<sid>"; remembered like
 // planExpanded. Absent key = the default (open only for failed/escalated slices).
@@ -3187,6 +3187,10 @@ function ciSummaryText(d) {
 function ciHostedRows(d) {
   return (d && Array.isArray(d.ci_hosted) ? d.ci_hosted : []).filter(r => r && typeof r === 'object' && (r.state === 'queued' || r.state === 'running'));
 }
+// "Move up" for a push's queued self-hosted jobs: posts repo + sha, the runner starts that push first
+function ciMoveUpBtn(repo, sha) {
+  return repo && sha ? `<button class="btn" data-ci-up data-repo="${escapeHtml(repo)}" data-sha="${escapeHtml(sha)}" title="Run this push's queued CI jobs before the others">&uarr; Move up</button> ` : '';
+}
 function ciActiveRowHtml(r, now, hosted, attrs = '') {
   const secs = ciRowSecs(r, now);
   const queued = r.state === 'queued';
@@ -3196,7 +3200,7 @@ function ciActiveRowHtml(r, now, hosted, attrs = '') {
   const amber = queued && secs != null && secs > CI_WAIT_AMBER_S;
   return `<tr class="ci-row${amber ? ' held' : ''}" data-state="${escapeHtml(r.state)}"${attrs}><td><span class="chip ${queued ? 'pending' : 'running'}">${escapeHtml(r.state)}</span></td>`
     + `<td>${escapeHtml(ciShortRepo(r.repo))}</td><td>${escapeHtml(r.branch)}</td><td>${wjc}</td>`
-    + `<td>${queued ? 'waited ' : 'running '}${ciDur(secs)}</td><td>${escapeHtml(r.runner)} <span class="ci-where" style="color:var(--muted);font-size:.85em">${hosted ? 'GitHub' : 'self-hosted'}</span></td></tr>`;
+    + `<td>${queued ? 'waited ' : 'running '}${ciDur(secs)}</td><td>${queued && !hosted ? ciMoveUpBtn(r.repo, r.sha) : ''}${escapeHtml(r.runner)} <span class="ci-where" style="color:var(--muted);font-size:.85em">${hosted ? 'GitHub' : 'self-hosted'}</span></td></tr>`;
 }
 // One bundle per push: rows grouped by repo + head commit (`sha`; a runner that does not send it groups by run id).
 // Rolled-up state: running > queued > failed > cancelled > passed. Open while anything is unfinished, collapsed once all ended.
@@ -3243,7 +3247,7 @@ function ciGroupHtml(rows, now, hostedIds, key) {
     + `<td>${escapeHtml(ciShortRepo(r0.repo))} <span class="ci-sha">${r0.sha ? escapeHtml(String(r0.sha).slice(0, 7)) : ''}</span></td>`
     + `<td>${p.branches}</td><td>${rows.length} job${rows.length === 1 ? '' : 's'}${p.counts ? ' - ' + p.counts : ''}${p.run ? ' - now ' + p.run : ''}</td>`
     + `<td>${first.length ? 'started ' + ciDur(now - Math.min(...first)) + ' ago' : ''}</td>`
-    + `<td><span class="ci-where" style="color:var(--muted);font-size:.85em">${where}</span></td></tr>` + inner;
+    + `<td>${rows.some(r => r.state === 'queued' && !hostedIds.has(r)) ? ciMoveUpBtn(r0.repo, r0.sha) : ''}<span class="ci-where" style="color:var(--muted);font-size:.85em">${where}</span></td></tr>` + inner;
 }
 function ciFinishedRowHtml(r, hosted, attrs = '') {
   return `<tr class="ci-row done" data-state="${escapeHtml(r.state)}"${attrs}><td><span class="chip ${ciChip(ciShown(r))}">${escapeHtml(ciShown(r))}</span></td>`
@@ -3447,13 +3451,24 @@ function ciToggle(tr) {
   if (c) c.textContent = open ? '\u25BE' : '\u25B8';
   for (let n = tr.nextElementSibling; n && n.dataset && n.dataset.ciChild === k; n = n.nextElementSibling) n.hidden = !open;
 }
+async function ciMoveUp(b) {
+  b.disabled = true;
+  try {
+    const res = await fetch('/api/ci/move-up', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({repo: b.dataset.repo, sha: b.dataset.sha})});
+    if (!res.ok) alert('move up failed: ' + (await res.text()));
+  } catch (err) { alert('move up failed: ' + err); }
+  refreshCpuLane();
+}
 document.addEventListener('click', e => {
+  const up = e.target.closest && e.target.closest('[data-ci-up]');
+  if (up) { ciMoveUp(up); return; }
   const tr = e.target.closest && e.target.closest('tr.ci-group');
-  if (tr && !e.target.closest('a')) ciToggle(tr);
+  if (tr && !e.target.closest('a, button')) ciToggle(tr);
 });
 document.addEventListener('keydown', e => {
   const tr = e.target.closest && e.target.closest('tr.ci-group');
-  if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); ciToggle(tr); }
+  if (tr && !e.target.closest('button') && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); ciToggle(tr); }
 });
 // Menus: one open at a time; a click elsewhere, Escape, or picking an item closes it.
 // While one is open the 4s re-render waits (up to 20s) so it cannot snap shut under you.
@@ -4241,18 +4256,11 @@ async function refresh() {
       ? `<span class="plan-alert" title="slices that failed or escalated">&#9888; ${badSlices} slice${badSlices === 1 ? '' : 's'} failed</span> ` : '';
     const parts = alertSummary.rest;
     const active = !!(counts.running || counts.pending || counts.paused);
-    // Default OPEN only for a plan with a RUNNING slice -- what is happening right
-    // now must never be hidden behind a collapsed row. Everything else starts
-    // collapsed, which is what turns ~159 rows into ~28 lines.
-    //
-    // Deliberately NOT "open if pending too": the slicer gives EVERY plan exactly one
-    // pending head slice (measured live 2026-09-18: 25 of 25 plans), so that rule
-    // would re-expand the entire queue and roll nothing up at all. Nothing is hidden
-    // by this: the parent line always spells out its own pending/planned breakdown,
-    // and one click opens it. A user toggle always wins and survives the 5s poll.
+    // Every bundle loads collapsed, running ones too (operator 2026-12-13): the parent line
+    // already spells out its running/pending/planned breakdown, and one click opens it.
+    // A user toggle always wins and survives the 5s poll.
     const view = (bundleViews.views || {})[g.key] || null;
-    const expanded = (g.key in planExpanded) ? planExpanded[g.key]
-      : !!(counts.running || (view && g.key === bundleViews.active && view.current));
+    const expanded = (g.key in planExpanded) ? planExpanded[g.key] : false;
     const pending = g.children.filter(c => c.status === 'pending');
     // Includes the RUNNING slice: cancelling a bundle must stop it, not leave it to
     // finish and advance the plan (the user 2026-10-01). Running ones go via ?force=1.
@@ -10885,6 +10893,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._move()
         elif self.path == "/api/jobs/move-group":
             self._move_group()
+        elif self.path == "/api/ci/move-up":
+            self._ci_move_up()
         elif self.path.startswith("/api/jobs/") and self.path.endswith("/kill"):
             self._kill(self.path[len("/api/jobs/"):-len("/kill")])
         else:
@@ -11219,6 +11229,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError as e:
             return self._text(f"kill failed: {e}", 500)
         self._json({"ok": True})
+
+    def _ci_move_up(self):
+        # Runner-config ci_priority (cpu_lane.bump_ci_priority validates repo + hex sha): the CPU runner starts that push's
+        # queued CI jobs ahead of the push-FIFO order. Same write-auth guard as every other non-cpu POST (do_POST).
+        try:
+            body = self._read_json_body()
+            if not isinstance(body, dict):
+                return self._text("json object required", 400)
+            new = _cpu_lane_mod().get_store().bump_ci_priority(body.get("repo"), body.get("sha"))
+            if new is None:
+                return self._text("repo: owner/name and sha: 7-40 hex characters required", 400)
+            self._json({"ok": True, "ci_priority": new})
+        except ValueError:
+            self._text("bad json", 400)
+        except Exception as e:
+            self._text(f"error: {e}", 500)
 
     def _promote(self, job_id):
         # Delegates to ollama-queue.py's own promote_job() (imported as q at the top of this
