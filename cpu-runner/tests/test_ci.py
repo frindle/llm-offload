@@ -444,9 +444,9 @@ class TestPoller(Base):
         self.assertEqual(len(s.scan_repo("owner/proj")), 1)                  # 304 -> the cached list, still found
         calls = [c for c in self.gh.calls if c[0] == "GET" and "/actions/runs" in c[1]]
         self.assertTrue(all("If-None-Match" in c[2] for c in calls[-4:]))
-        self.assertEqual(self.gh.count("GET", "/actions/runs?"), n_runs + 3)         # queued, in_progress and unfiltered lists
+        self.assertEqual(self.gh.count("GET", "/actions/runs?"), n_runs + 4)         # queued, in_progress, pending, unfiltered
         first = [c for c in calls if "If-None-Match" not in c[2]]
-        self.assertEqual(len(first), 4)                                      # first pass only: three run lists + one jobs list
+        self.assertEqual(len(first), 5)                                      # first pass only: four run lists + one jobs list
 
     def test_queued_job_in_an_in_progress_run_is_found(self):
         self.gh.add("owner/proj", 11, 111, run_status="in_progress")         # another job of the run already started
@@ -455,9 +455,15 @@ class TestPoller(Base):
         self.assertEqual(sorted(j["id"] for _, j in s.scan_repo("owner/proj")), [111, 112])
         lists = [c[1] for c in self.gh.calls if "/actions/runs?" in c[1]]
         self.assertEqual(sorted(l.split("status=")[1].split("&")[0] if "status=" in l else "" for l in lists),
-                         ["", "in_progress", "queued"])
+                         ["", "in_progress", "pending", "queued"])
         self.gh.add("owner/proj", 13, 113, event="pull_request_target", run_status="in_progress")
         self.assertEqual(sorted(j["id"] for _, j in s.scan_repo("owner/proj")), [111, 112])    # filters still apply there
+
+    def test_queued_job_of_a_pending_run_is_found(self):
+        self.gh.add("owner/proj", 11, 111, run_status="pending")             # left "pending" after its concurrency wait
+        s = self.svc()
+        self.assertEqual([j["id"] for _, j in s.scan_repo("owner/proj")], [111])
+        self.assertEqual([l for l in self.logs if l["event"] == "ci_run_unlisted"], [])     # the pending list found it
 
     def test_run_missing_from_the_status_filter_is_found_unfiltered(self):
         self.gh.add("owner/proj", 11, 111)
@@ -1950,7 +1956,7 @@ class TestShaAndHosted(Base):
         self.gh.add("owner/proj", 11, 111, labels=("ubuntu-latest",))
         self.svc().scan_repo("owner/proj")
         paths = sorted(c[1].split("?")[0] for c in self.gh.calls if c[0] == "GET")
-        self.assertEqual(paths, ["/repos/owner/proj/actions/runs"] * 3 + ["/repos/owner/proj/actions/runs/11/jobs"])
+        self.assertEqual(paths, ["/repos/owner/proj/actions/runs"] * 4 + ["/repos/owner/proj/actions/runs/11/jobs"])
 
 
 class TestAgentReport(unittest.TestCase):

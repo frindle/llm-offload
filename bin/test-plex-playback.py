@@ -64,14 +64,16 @@ def ev(t, state, pos, item="a"):
 class FakeLoki:
     """Answers query_range by which query it is; lines are filtered to the asked window like Loki does."""
 
-    def __init__(self, timeline=(), parts=(), decisions=(), syslog=(), fail_on=None):
+    def __init__(self, timeline=(), parts=(), decisions=(), syslog=(), names=(), clients=(), fail_on=None):
         self.data = {"timeline": list(timeline), "parts": list(parts), "decision": list(decisions),
-                     "syslog": list(syslog)}
+                     "syslog": list(syslog), "names": list(names), "client": [x for x in clients if "Device is" not in x[1]],
+                     "device": [x for x in clients if "Device is" in x[1]]}
         self.fail_on, self.calls = fail_on, []
 
     def get(self, path, **params):
         q = params.get("query", "")
-        kind = ("syslog" if 'job="syslog"' in q else "timeline" if "/:/timeline" in q
+        kind = ("syslog" if 'job="syslog"' in q else "names" if "media-metrics" in q
+                else "device" if "[Now] Device is" in q else "client" if "reporting timeline state" in q else "timeline" if "/:/timeline" in q
                 else "parts" if "/library/parts/" in q else "decision" if "transcode/universal" in q else "?")
         self.calls.append(kind)
         if self.fail_on == kind:
@@ -211,7 +213,7 @@ def test_day():
     d = sm["devices"][LAN]
     chk("day: 40 skips with rebuffers are 40 skips and no stall, no spell",
         d["seeks"] == 40 and d["stalls"] == 0 and sm["spells"] == [], (d, sm["spells"]))
-    chk("day: no spell -> no evidence queries", loki.calls == ["timeline"], loki.calls)
+    chk("day: no spell -> no evidence queries", loki.calls == ["timeline", "client", "device", "names"], loki.calls)
 
     # LAN2: real stalls (4 x 20 s) while its file requests starve, plus two failed requests
     tl = session_with_stalls(LAN2, T0 + 3600, 4, 20)
@@ -316,6 +318,55 @@ def test_day():
     chk("day: the stored record has no per-wait detail", "_waits" not in blob and '"item"' not in blob)
 
 
+TUN = "198.51.100.7"                               # a tunnel address (documentation range)
+
+
+def client_lines(t, req, cid, thread, plat=None):
+    """The real shapes: the client line (same thread as the request, a moment later) and the [Now] Device line."""
+    lt = time.strftime("%b %d, %Y %H:%M:%S", time.localtime(t)) + ".%03d" % int((t % 1) * 1000)
+    out = [(int(t * 1e9), "%s [%s] DEBUG - [Req#%s] Client [%s] reporting timeline state playing, progress of 1.0"
+            % (lt, thread, req, cid))]
+    if plat:
+        out.append((int(t * 1e9), "%s [%s] DEBUG - [Req#%s] [Now] Device is %s." % (lt, thread, req, plat)))
+    return out
+
+
+def test_names_and_tunnel():
+    def lines_for(ip, t, req, cid, net, plat=None):
+        out = []
+        for i, (ns, ln) in enumerate(session_with_stalls(ip, t, 4, 20)):
+            out.append((ns, ln.replace("[1234]", "[77%s]" % req).replace("Allowed Network (Subnet)", net)))
+            out += client_lines(ns / 1e9, "%s%03d" % (req, i), cid, "77" + req, plat)
+        return out
+    mk = lambda ls: ([x for x in ls if "Request:" in x[1]], [x for x in ls if "Request:" not in x[1]])
+    t1, c1 = mk(lines_for(LAN, T0, "1", "CLIENT-A", "Allowed Network (Subnet)"))
+    t2, c2 = mk(lines_for(TUN, T0 + 3600, "2", "CLIENT-B", "Allowed Network (Subnet)"))
+    t3, c3 = mk(lines_for(TUN, T0 + 7200, "3", "CLIENT-C", "Allowed Network (Subnet)", "tvOS (Fake Box)"))
+    name_line = lambda cid, title: (int((T0 - 600) * 1e9), "plex client %s = %s (Plex for Fake, Roku), address %s, local True" % (cid, title, LAN))
+    names = [name_line("CLIENT-A", "Den TV"), name_line("CLIENT-B", "Phone (x)")]
+    orig = P.tunnel_addresses
+    P.tunnel_addresses = lambda: {TUN}
+    try:
+        sm = P.day_summary(FakeLoki(timeline=t1 + t2 + t3, clients=c1 + c2 + c3, names=names), DAY)
+        sm2 = P.day_summary(FakeLoki(timeline=t3, clients=[x for x in c3 if "Device is" not in x[1]]), DAY)
+    finally:
+        P.tunnel_addresses = orig
+    chk("names: a client id with a media-metrics line is labelled by name and product",
+        "Den TV (Plex for Fake)" in sm["devices"] and "Phone (x) (Plex for Fake)" in sm["devices"], list(sm["devices"]))
+    chk("names: a client with only the log's Device line is named from it (Product (Platform))",
+        "Fake Box (tvOS)" in sm["devices"] and len(sm["devices"]) == 3, list(sm["devices"]))
+    chk("names: an unnamed client behind the tunnel is remote (tunnel), told apart by client id",
+        [k for k in sm2["devices"] if k.startswith("remote (tunnel) ")] and TUN not in "".join(sm2["devices"]), list(sm2["devices"]))
+    chk("names: a tunnel device is never local, even when the request line says Allowed Network",
+        sm["devices"]["Phone (x) (Plex for Fake)"]["local"] is False and sm["devices"]["Den TV (Plex for Fake)"]["local"])
+    nl = P.notify_lines(sm)
+    chk("names: the message names the device and says remote for the tunnel",
+        any(l.startswith("Den TV (Plex for Fake) ") for l in nl) and any("(remote)" in l for l in nl)
+        and not any(TUN in l for l in nl), nl)
+    sm = P.day_summary(FakeLoki(timeline=t1, clients=c1), DAY)
+    chk("names: nothing found -> the address as before", LAN in sm["devices"], list(sm["devices"]))
+
+
 def test_render():
     chk("render: nothing played -> no section", P.render_section(None) == [] and P.notify_lines(None) == [])
     tl = session_with_stalls(LAN2, T0 + 3600, 4, 20)
@@ -359,7 +410,7 @@ def test_wiring():
     chk("cli: unknown command -> rc 2", P.main(["plex_playback.py", "nope"]) == 2)
 
 
-for f in (test_parse, test_waits, test_spells, test_day, test_render, test_wiring):
+for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_render, test_wiring):
     try:
         f()
     except Exception as e:  # noqa: BLE001

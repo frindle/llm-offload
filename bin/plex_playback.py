@@ -24,8 +24,11 @@ an open range at its own pace, so a slow rate is normal there.)
 
 Who: the digest is private to the owner (stored by the queue, emailed only to them), so a spell names the signed-in
 Plex user and whether the client is on the local network ("Allowed Network" in the request line) or remote, next to
-the client address (LAN) or "remote <hash>". Plex's log carries no device name and no title (only a numeric
-ratingKey), so those need the Plex API or Tautulli, which this module does not call. Unknown parts are left out.
+the device name or, when none is known, the client address (LAN) or "remote <hash>". Plex's log carries no device
+name and no title (only a numeric ratingKey). The client id is in the log ("Client [id] reporting timeline state",
+joined to the request by thread and time), and the name is the Player title from the client lines media-metrics
+(plex-automation) writes to Loki, else the log's "Device is <Platform> (<Product>)" line. Addresses in the private setting plex.tunnel_addresses (a tunnel or proxy) are always remote, one device per
+client id. Unknown parts are left out.
 Code and tests stay generic (this file is public): fake users, devices and documentation IPs only.
 Read-only: it only queries Loki.
 
@@ -60,6 +63,26 @@ TIMELINE_Q = '{job="files",app="plex"} |~ "Request: \\\\[[^]]+\\\\] GET /:/timel
 LINE_RE = re.compile(r"^(?P<lt>[A-Z][a-z]{2} \d{1,2}, \d{4} \d\d:\d\d:\d\d(?:\.\d+)?)?.*?Request: \[(?P<ip>[0-9a-fA-F.:]+):\d+"
                      r"(?P<net>[^\]]*)\] GET /:/timeline\?(?P<q>\S+)(?P<tail>.*)")
 USER_RE = re.compile(r"Signed-in Token \((?P<u>[^)]+)\)")
+HEAD_RE = re.compile(r"^(?P<lt>[A-Z][a-z]{2} \d{1,2}, \d{4} \d\d:\d\d:\d\d(?:\.\d+)?) \[(?P<th>\d+)\]")
+JOIN_S = 2                  # a request's client line follows on the same thread within this long
+CLIENT_Q = '{job="files",app="plex"} |~ "Client \\\\[[^]]+\\\\] reporting timeline state"'
+DEVICE_Q = '{job="files",app="plex"} |= "[Now] Device is"'
+DEVICE_RE = re.compile(r"\[Req#(?P<r>\w+)\] \[Now\] Device is (?P<plat>.*?) \((?P<prod>.*)\)\.")
+CLIENT_RE = re.compile(r"\[Req#(?P<r>\w+)\] Client \[(?P<c>[^\]]+)\] reporting timeline state")
+# media-metrics (plex-automation) logs one such line per Plex client per hour: it is where a client id gets a name
+NAME_Q = '{container="media-metrics"} |~ "plex client "'
+NAME_RE = re.compile(r"plex client (?P<c>\S+) = (?P<title>.*) \((?P<info>[^()]*)\), address ")
+NAME_LOOKBACK_S = 30 * 86400
+
+
+def tunnel_addresses():
+    """Addresses of a tunnel or reverse proxy (private setting plex.tunnel_addresses in the queue config, or
+    QUEUE_PLEX_TUNNEL_ADDRESSES, comma separated): a client seen from one of them is a remote viewer."""
+    try:
+        import queue_config
+        return set(queue_config.get_list("plex.tunnel_addresses"))
+    except Exception:  # noqa: BLE001 - no queue config: no tunnel
+        return set()
 
 
 def _ip(s):
@@ -113,10 +136,18 @@ def parse(loki_ns, line):
     return {"t": _line_time(m.group("lt"), int(loki_ns) / 1e9), "ip": _ip(m.group("ip")), "state": state, "pos": pos,
             "item": hashlib.sha1(key.encode()).hexdigest()[:8],
             "user": (USER_RE.search(m.group("tail")) or [None, None])[1],
-            "local": "Allowed Network" in m.group("net")}
+            "local": "Allowed Network" in m.group("net"),
+            "thread": (HEAD_RE.match(line) or [None, None, None])[2]}
 
 
-def device_label(ip):
+def device_label(ip, client=None, names=None, tunnel=False):
+    """A device's name (media-metrics) when known, else its LAN address, else "remote <hash>". A device behind a
+    tunnel is always remote: "remote (tunnel) <hash of its client id>"."""
+    name = (names or {}).get(client)
+    if name:
+        return name
+    if tunnel:
+        return "remote (tunnel) " + hashlib.sha1((client or ip).encode()).hexdigest()[:4]
     if re.match(r"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)", ip):
         return ip
     return "remote " + hashlib.sha1(ip.encode()).hexdigest()[:4]
@@ -191,17 +222,27 @@ def spells(ws):
     return out
 
 
-def summarize(events_by_ip):
-    """{ip: [events]} -> {label: device summary}."""
+def summarize(events_by_ip, names=None, tunnel=()):
+    """{ip or ip#client: [events]} -> {label: device summary}. names: {client id: label}; tunnel: addresses whose
+    devices are remote whatever the request line says."""
     out = {}
-    for ip, evs in events_by_ip.items():
+    for _, evs in events_by_ip.items():
         evs = sorted(evs, key=lambda e: e["t"])
+        ip = evs[-1]["ip"]
+        cid = next((e["client"] for e in reversed(evs) if e.get("client")), None)
+        via = ip in tunnel
+        dev = next((e["dev"] for e in reversed(evs) if e.get("dev")), None)
+        if dev and cid not in (names or {}):        # a media-metrics name wins; the log's own device line is the fallback
+            names = dict(names or {}, **{cid: dev})
         ws = waits(evs)
         plays = sum(1 for w in ws if w["kind"] == "start") or len({e["item"] for e in evs if e["state"] == "playing"})
         k = {kind: [w for w in ws if w["kind"] == kind] for kind in ("start", "seek", "stall")}
-        out[device_label(ip)] = {
+        label = device_label(ip, cid, names, via)
+        if label in out:                       # two devices with one name: keep both
+            label += " " + hashlib.sha1((cid or ip).encode()).hexdigest()[:4]
+        out[label] = {
             "ip": ip, "user": next((e["user"] for e in reversed(evs) if e.get("user")), None),
-            "local": evs[-1].get("local"), "plays": plays, "play_min": round(play_seconds(evs) / 60.0),
+            "local": False if via else evs[-1].get("local"), "plays": plays, "play_min": round(play_seconds(evs) / 60.0),
             "stalls": len(k["stall"]), "stall_s": round(sum(w["secs"] for w in k["stall"])),
             "blips": sum(1 for w in ws if w["kind"] == "blip"),
             "seeks": len(k["seek"]), "slow_seeks": sum(1 for w in k["seek"] if w["secs"] > SLOW_SEEK_S),
@@ -230,13 +271,44 @@ def _range(loki, q, start, end, cap):
     return got[:cap], len(got) >= cap
 
 
-def timeline_events(loki, start, end):
+def media_names(loki, start, end):
+    """{client id: "Title (Product)"} from media-metrics' client lines (the latest line per client wins)."""
+    lines, _ = _range(loki, NAME_Q, start - NAME_LOOKBACK_S, end, 20000)
+    out = {}
+    for _, line in lines:
+        m = NAME_RE.search(line)
+        if m:
+            prod = m.group("info").split(",")[0].strip()
+            out[m.group("c")] = m.group("title").strip() + (" (%s)" % prod if prod else "")
+    return out
+
+
+def timeline_events(loki, start, end, tunnel=()):
+    """-> ({device key: [events]}, capped). A device is its address, except behind a tunnel address, where every
+    client is its own device (told apart by the client id: the client line on the request's thread, just after it).
+    Each event gets "client" and "dev" (the Plex log's own "Product (Platform)" for that client)."""
     lines, capped = _range(loki, TIMELINE_Q, start, end, LINE_CAP)
+    by_thread, dev_of = {}, {}                 # thread -> [(t, req, client id)]; req -> "Product (Platform)"
+    try:
+        for ns, line in _range(loki, CLIENT_Q, start, end, LINE_CAP)[0]:
+            m, h = CLIENT_RE.search(line), HEAD_RE.match(line)
+            if m and h:
+                by_thread.setdefault(h.group("th"), []).append(
+                    (_line_time(h.group("lt"), ns / 1e9), m.group("r"), m.group("c")))
+        for _, line in _range(loki, DEVICE_Q, start, end, LINE_CAP)[0]:
+            m = DEVICE_RE.search(line)
+            if m:
+                dev_of[m.group("r")] = "%s (%s)" % (m.group("prod").strip(), m.group("plat").strip())
+    except Exception:  # noqa: BLE001 - no client ids: devices stay told apart by address
+        by_thread = {}
     by_ip = {}
     for ns, line in lines:
         e = parse(ns, line)
-        if e:
-            by_ip.setdefault(e["ip"], []).append(e)
+        if not e:
+            continue
+        hit = next((c for c in by_thread.get(e["thread"], ()) if 0 <= c[0] - e["t"] <= JOIN_S), None)
+        e["client"], e["dev"] = (hit[2], dev_of.get(hit[1])) if hit else (None, None)
+        by_ip.setdefault(e["ip"] + "#" + (e["client"] or "") if e["ip"] in tunnel else e["ip"], []).append(e)
     return by_ip, capped
 
 
@@ -358,10 +430,15 @@ def day_summary(loki, day, evidence=True):
     """The section's data for one local calendar day, or None when no client reported at all."""
     import error_digest                                      # day_bounds lives there; imported late (no cycle)
     start, end = error_digest.day_bounds(day)
-    by_ip, capped = timeline_events(loki, start, end)
+    tunnel = tunnel_addresses()
+    by_ip, capped = timeline_events(loki, start, end, tunnel)
     if not by_ip:
         return None
-    devs = summarize(by_ip)
+    try:
+        names = media_names(loki, start, end)
+    except Exception:  # noqa: BLE001 - names are a nicety: fall back to addresses
+        names = {}
+    devs = summarize(by_ip, names, tunnel)
     sm = {"day": day, "capped": capped, "devices": {}, "spells": []}
     busy_iv, moving = None, None
     for label, d in sorted(devs.items()):

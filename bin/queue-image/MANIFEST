@@ -122,6 +122,8 @@ land_adjudicate.py
 land_go.py
 land_ground.py
 land_packet.py
+ci-failover-watch
+ci-triage
 mini-auto
 mini-finish
 mini-graph

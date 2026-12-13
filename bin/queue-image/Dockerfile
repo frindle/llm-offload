@@ -119,7 +119,7 @@ RUN cd /opt/queue/bin/ts-mutator \
     && rm /tmp/probe.ts
 COPY every.sh throttle.sh /usr/local/bin/
 # The container checks the workflow runs in the built image (parity-ci.sh), with the scanner they use.
-COPY parity-ci.sh parity_ci.py scan-private-info.py scan-allow.txt every.sh /opt/queue/ci/
+COPY parity-ci.sh parity_ci.py scan-private-info.py scan-allow.txt every.sh ci-triage.json /opt/queue/ci/
 COPY supervisord.conf /etc/queue/supervisord.conf
 COPY entrypoint.sh /usr/local/bin/queue-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/every.sh /usr/local/bin/throttle.sh /usr/local/bin/queue-entrypoint.sh \

@@ -149,19 +149,19 @@ def run(src):
     check("cancelled push: rollup cancelled, real failure: rollup failed", re.findall(r'data-rollup="(\w+)"', cb), ["running", "cancelled", "failed"])
     check("cancelled job chip reads cancelled", cb.count('<span class="chip skipped">cancelled</span>'), 3)
     check("recent CI shows the cancel as cancelled", (r.get("rec") or "").count(">cancelled<"), 2)
-    check("a finished bundle is collapsed, an unfinished one open", (opens.count("true"), opens.count("false")), (2, 2))
+    check("every bundle loads collapsed, running and queued ones too", (opens.count("true"), opens.count("false")), (0, 4))
     # job rows sit in the table's own columns (no nested table) and a collapsed bundle's job rows are hidden
     check("no nested table inside the CI table", "<table" in b, False)
     kids = re.findall(r'<tr class="ci-row[^"]*" data-state="\w+" data-ci-child="([^"]*)"( hidden)?>', b)
-    check("every job row names its bundle; the two finished bundles' 3 jobs are hidden",
-          (len(kids), sum(1 for _, h in kids if h)), (6, 3))
+    check("every job row names its bundle; all 6 are hidden while their bundles are collapsed",
+          (len(kids), sum(1 for _, h in kids if h)), (6, 6))
     # the operator's collapse/expand survives the 4s re-render (it used to snap back open)
     ka, kc = "acme/widgets|" + "a" * 40, "acme/widgets|" + "c" * 40
     r2 = go({"ci_active": [row(state="running", job_id=1, sha="a" * 40)], "ci_recent": [row(state="done", job_id=4, sha="c" * 40, run_id=5)]},
             f"ciGroupOpen[{json.dumps(ka)}]=false;ciGroupOpen[{json.dumps(kc)}]=true;")
     b2 = r2.get("body") or ""
     check("collapsed running bundle stays collapsed; expanded finished one stays open",
-          re.findall(r'data-ci-key="acme/widgets\|(\w)\w*" data-dflt="([01])" tabindex="0" aria-expanded="(\w+)"', b2), [("a", "1", "false"), ("c", "0", "true")])
+          re.findall(r'data-ci-key="acme/widgets\|(\w)\w*" data-dflt="([01])" tabindex="0" aria-expanded="(\w+)"', b2), [("a", "0", "false"), ("c", "0", "true")])
     tog = re.search(r"function ciToggle\(tr\) \{.*?\n\}\n", html, re.S)
     check("toggle function found, wired to click and keydown on bundle rows",
           (bool(tog), html.count("closest('tr.ci-group')")), (True, 2))

@@ -63,8 +63,8 @@ import configparser
 c = configparser.RawConfigParser(strict=True)
 c.read(os.path.join(HERE, "queue-image", "supervisord.conf"))
 progs = [s for s in c.sections() if s.startswith("program:")]
-check("supervisord has 13 programs incl. docsum-ui, error-digest, plex-glacier-watch and issue-poller", len(progs) == 13
-      and "program:docsum-ui" in progs and "program:error-digest" in progs and "program:plex-glacier-watch" in progs)
+check("supervisord has 14 programs incl. docsum-ui, error-digest, plex-glacier-watch, issue-poller and ci-triage", len(progs) == 14
+      and "program:docsum-ui" in progs and "program:error-digest" in progs and "program:plex-glacier-watch" in progs and "program:ci-triage" in progs)
 d = c["program:docsum-ui"]
 check("docsum-ui autostarts in standby and binds loopback", d["autostart"] == "true" and "--host 127.0.0.1" in d["command"])
 # docsum_proxy comes from bin itself (a link into the dashboard repo, as the image ships it). This used to read a
