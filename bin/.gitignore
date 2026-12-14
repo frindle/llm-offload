@@ -97,3 +97,5 @@ cashback-unwrap/
 !ci-failover-watch
 !ci-failover-config.example.json
 !ci-failover-workflows/*.yml
+!queue-image/github-workflow-tests.yml
+!queue-image/ci-test-baseline.json

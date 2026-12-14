@@ -17,8 +17,7 @@ def ok(c, m):
 # --- compare logic
 base = {"a": "pass", "b": "pass", "c": "fail", "d": "fail", "gone": "pass"}
 c = G.compare(base, {"a": 0, "b": 1, "c": 1, "d": 0, "new_ok": 0, "new_bad": 2})
-ok(c["new_fail"] == ["b", "new_bad"], "new failures: a passing test that fails + an unknown failing test")
-ok(c["still_fail"] == ["c"], "already failing stays non-blocking")
+ok(c["new_fail"] == ["b", "c", "new_bad"], "every failure blocks, even one the baseline lists as failing")
 ok(c["fixed"] == ["d"] and c["new_pass"] == ["new_ok"] and c["removed"] == ["gone"], "fixed / new / removed")
 ok(c["passing"] == 3 and c["failing"] == 3, "counts")
 ok(not G.compare({"a": "pass"}, {"a": 0})["new_fail"], "all green")
@@ -85,10 +84,10 @@ with tempfile.TemporaryDirectory() as t:
     b = json.loads(base_p.read_text())
     ok(rc == 0 and b["tests"] == {"t1.py": "pass", "t2.py": "fail"}, "take-baseline writes pass/fail per test: %s" % err)
     rc, out, err = gate()
-    ok(rc == 0 and "1 passing, 1 failing" in out, "same results -> exit 0 (%s)" % out)
+    ok(rc == 1 and "NEW FAILURE: t2.py" in out and "1 passing, 1 failing" in out, "a failure the baseline lists still blocks (%s)" % out)
     results({"t1.py": 1, "t2.py": 1})
     rc, out, err = gate()
-    ok(rc == 1 and "NEW FAILURE: t1.py" in out and "| line t1.py" in out and "already failing" in out, "new failure blocks, shows output, lists old")
+    ok(rc == 1 and "NEW FAILURE: t1.py" in out and "| line t1.py" in out and "NEW FAILURE: t2.py" in out, "failures block and show output")
     ok(json.loads(base_p.read_text())["tests"]["t1.py"] == "pass", "baseline unchanged on failure")
     results({"t1.py": 0, "t2.py": 0, "t3.py": 0})
     rc, out, err = gate("--json")
@@ -360,6 +359,15 @@ ok(S.scan_line("/Users/<you>/bin /Users/$USER/x /home/someone/y /Users/p", cfg) 
 ok(S.scan_line("ops" + "@" + "corp-mail.com", cfg) == ["email"], "scan: email")
 ok(S.scan_line("a" + "@" + "example.invalid noreply" + "@" + "anthropic.com", cfg) == [], "scan: fake emails")
 ok(S.scan_line("Zorblax", cfg) == ["private pattern"] and S.scan_line("quillon", cfg) == [], "scan: private pattern, public word")
+
+# --- --local mode (CI): runs a tiny tree in place; a skip is a pass; the skip detector counts it
+ok(G.skipped({"a": (0, ["SKIP: no cards"]), "b": (1, ["skipped"]), "c": (0, ["all fine"])}) == ["a"], "skip detection")
+_t = tempfile.mkdtemp(prefix="gate-local-test-")
+Path(_t, "test-pass.py").write_text("print('SKIP: no fixtures')\n")
+Path(_t, "test-fail.py").write_text("raise SystemExit(1)\n")
+_res, _fl, _ = G.run_local(_t, {})
+ok({n: v[0] for n, v in _res.items()} == {"test-pass.py": 0, "test-fail.py": 1} and not _fl, "local run results: %r" % _res)
+shutil.rmtree(_t, ignore_errors=True)
 
 print("FAILED %d" % len(f) if f else "ok")
 sys.exit(1 if f else 0)

@@ -23,6 +23,9 @@ sys.path.insert(0, str(HERE))
 import gate_finding_check as g
 
 FX = HERE / "test-fixtures-gate-finding-check" / "js-cardbonus"
+if not FX.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: fixtures absent (untracked input, not in CI)")
+    raise SystemExit(0)
 FAILS = []
 
 

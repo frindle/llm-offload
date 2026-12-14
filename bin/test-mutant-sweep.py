@@ -18,6 +18,9 @@ HERE = Path(__file__).resolve().parent
 SWEEP = Path(os.environ.get("SWEEP_SRC") or HERE / "mutant_sweep.py")
 VR = Path(os.environ.get("VR_SRC") or HERE / "verify-relevance.py")
 REPLICA = HERE / "fixtures-cardbonus" / "cardBonuses.refimpl-replica.ts"
+if not REPLICA.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: fixtures absent (untracked input, not in CI)")
+    raise SystemExit(0)
 FAILS = []
 
 

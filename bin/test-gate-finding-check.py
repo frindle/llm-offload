@@ -46,6 +46,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FX = Path(os.environ.get("FX") or (HERE / "test-fixtures-gate-finding-check"))
+if not FX.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: fixtures absent (untracked input, not in CI)")
+    raise SystemExit(0)
 BIN = Path.home() / "bin"
 GATE = Path(os.environ.get("GATE", BIN / "gate-on-complete.py"))
 GFC = Path(os.environ.get("GFC", BIN / "gate_finding_check.py"))

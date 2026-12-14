@@ -24,6 +24,9 @@ SHIM = Path(os.environ.get("VC_SHIM") or Path(__import__("pwd").getpwuid(os.getu
             / "Desktop/GitHub Projects/vault-stack/shim/vault_shim.py")   # the gate sets VC_SHIM to its shipped copy
 BIN = Path(os.environ.get("VC_BIN", str(Path.home() / "bin")))
 SELF = Path(__file__).resolve()
+if not SHIM.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: vault shim absent (untracked input, not in CI)")
+    raise SystemExit(0)
 REAL_URL = "http://192.0.2.240:27123"
 UNREACHABLE = "http://127.0.0.1:9"      # revert copies must never reach the real vault
 DEFAULT_URL = os.environ.get("VC_DEFAULT_URL")  # unset: the worker's configured default (vault.url in the queue config,

@@ -25,6 +25,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FX = HERE / "fixtures" if (HERE / "fixtures").is_dir() else HERE / "test-fixtures-review-false-code-high"
+if not FX.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: fixtures absent (untracked input, not in CI)")
+    raise SystemExit(0)
 CRA = Path(os.environ.get("CRA", Path.home() / "bin" / "code-review-agent.py"))
 GATE = Path(os.environ.get("GATE", Path.home() / "bin" / "gate-on-complete.py"))
 

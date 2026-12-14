@@ -92,12 +92,12 @@ if G("lease") and has("runner_lease_verdict", "_enforce_runner_leases", "_live_d
                              killer=lambda p, s: k2.append(p), log_idle=lambda p: 0, log_tail=lambda p: "")
     chk("healthy runner (live child) is never touched", (k2, job2.get("driver_dead")), ([], None))
     # real process tree: bash with a sleeping child
-    pr = subprocess.Popen(["bash", "-c", "sleep 30 & wait"])
+    pr = subprocess.Popen(["bash", "-c", "sleep 30 & wait"], start_new_session=True)
     time.sleep(0.6)
     tbl = q._proc_table()
     n = len(q._live_descendants(pr.pid, tbl))
-    pr.kill(); pr.wait()
-    subprocess.run(["pkill", "-f", "sleep 30"], capture_output=True)
+    # its own group only: a box-wide pkill of "sleep 30" killed other tests' fake processes mid-run
+    os.killpg(pr.pid, signal.SIGKILL); pr.wait()
     chk("real ps table sees the driver's child", n >= 1, True)
     src = Path(A.queue).read_text()
     chk("reap settles a lapsed lease as failed/driver_crashed", 'job["terminal_reason"] = "driver_crashed"' in src

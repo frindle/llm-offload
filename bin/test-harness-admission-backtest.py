@@ -26,6 +26,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "test-fixtures-backtest"
+if not FIX.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: fixtures absent (untracked input, not in CI)")
+    raise SystemExit(0)
 GATE = HERE / "harness_admission.py"
 TIMEOUT = 600
 JOBS = 2
