@@ -25,10 +25,13 @@ class Fake(object):
         self.sh_calls = []
         self.alerts = []
         self.abs_mini = False
+        self.after = []     # runs of the pushed sha
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
 
     def gh(self, argv):
         self.calls.append(list(argv))
+        if argv[0] == "api" and "head_sha=" in argv[1]:
+            return json.dumps({"workflow_runs": self.after})
         if argv[0] == "api":
             repo = "/".join(argv[1].split("/")[1:3])
             if "/pulls" in argv[1]:
@@ -45,6 +48,10 @@ class Fake(object):
             argv = ["mini-auto"] + list(argv[1:])
             self.abs_mini = True
         self.sh_calls.append(list(argv))
+        if "--numstat" in argv:
+            return (0, "3\t1\tsrc/a.py\n")
+        if "rev-parse" in argv:
+            return (0, "c" * 40 + "\n")
         if "diff" in argv and "--quiet" in argv:
             return (1, "")              # the landed fix has staged changes
         return self.sh_out.get(" ".join(argv[:2]), (0, "job_id: j1\n"))
@@ -59,6 +66,7 @@ class Fake(object):
 
 def cfg(tmp_path, **kw):
     c = dict(ct.DEFAULTS, repos=["o/a"], state_path=str(tmp_path / "s.json"), dry_run=False,
+             attempts_path=str(tmp_path / "att.jsonl"),
              checkouts={"o/a": "/co"})
     c.update(kw)
     return c
@@ -165,24 +173,58 @@ def test_legit_local_submit_then_pass_pushes(tmp_path):
     assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and not f.alerts
 
 
-def test_local_fail_escalates_once(tmp_path):
+def news(f):
+    return [s for s in f.sh_calls if s[:2] == ["mini-auto", "new"]]
+
+
+def test_local_fail_retries_with_model_cycle_then_escalates(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, local_models=["m1", "m2"], local_attempts=3)
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\nassert 1 == 2 in test_y\n")
+    for _ in range(4):
+        tri(f, c).run()
+    n = news(f)
+    assert [s[s.index("--model") + 1] for s in n] == ["m1", "m2", "m1"]
+    assert "previous attempt failed" not in n[0][-1] and "assert 1 == 2 in test_y" in n[1][-1]
+    assert len(f.alerts) == 1 and state(c)["o/a#1:1"]["action"] == "escalated"
+    assert "for Claude" in f.alerts[0][1] and "failed 3 tries (models m1, m2, m1)" in f.alerts[0][1]
+    assert "the owner" not in f.alerts[0][1] and state(c)["o/a#1:1"]["tries"] == 3
+
+
+def test_no_retry_when_head_moved(tmp_path):
     f = Fake()
     setup(f, f.run(1), PYLOG)
     c = cfg(tmp_path)
     tri(f, c).run()
+    f.prs["o/a"] = {"feat": "b" * 40}
     f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\n")
     tri(f, c).run()
-    tri(f, c).run()
-    assert len(f.alerts) == 1 and state(c)["o/a#1:1"]["action"] == "escalated"
-    assert len([s for s in f.sh_calls if s[:2] == ["mini-auto", "new"]]) == 1
+    assert len(news(f)) == 1 and not f.alerts and state(c)["o/a#1:1"]["action"].startswith("stale")
 
 
-def test_non_pytest_failure_escalates_without_local(tmp_path):
+def test_non_pytest_failure_uses_description_mode(tmp_path):
     f = Fake()
     setup(f, f.run(1), "src/a.ts(3,1): error TS2322: Type 'x' is not assignable\n")
     c = cfg(tmp_path)
     tri(f, c).run()
-    assert len(f.alerts) == 1 and not f.sh_calls
+    n = news(f)
+    assert len(n) == 1 and "--review-test" not in n[0] and "--submit" in n[0] and "TS2322" in n[0][-1]
+    assert not f.alerts and state(c)["o/a#1:1"]["action"] == "fixing (local)"
+
+
+def test_unexpressible_or_no_checkout_escalates_at_once(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), "")
+    c = cfg(tmp_path)
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and not f.sh_calls and "for Claude" in f.alerts[0][1]
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, checkouts={}, state_path=str(tmp_path / "s2.json"))
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "no checkout" in f.alerts[0][1] and not f.sh_calls
 
 
 def test_second_legit_run_same_sha_is_covered(tmp_path):
@@ -192,7 +234,7 @@ def test_second_legit_run_same_sha_is_covered(tmp_path):
     f.logs[1] = f.logs[2] = "error TS2322\n"
     c = cfg(tmp_path)
     tri(f, c).run()
-    assert len(f.alerts) == 1 and state(c)["o/a#2:1"]["action"].startswith("covered")
+    assert len(news(f)) == 1 and state(c)["o/a#2:1"]["action"].startswith("covered")
 
 
 def test_excluded_repos_untouched(tmp_path):
@@ -245,3 +287,67 @@ def test_container_token_file_and_state_dir(tmp_path):
         assert ct.load_config(str(p))["state_path"] == str(tmp_path) + "/ci-triage/state.json"
     finally:
         del os.environ["QSD_TEST"]
+
+
+def rows(c):
+    return [json.loads(l) for l in open(c["attempts_path"])]
+
+
+def test_attempt_rows_ci_after_and_outcome(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, local_models=["m1", "m2"])
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\niterations: 4\n")
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl PASS mode=auto\n")
+    f.sh_out["git -C"] = (0, "")
+    tri(f, c).run()
+    a = [r for r in rows(c) if r["type"] == "attempt"]
+    assert [(r["attempt"], r["model"], r["verdict"]) for r in a] == [(1, "m1", "FAIL"), (2, "m2", "PASS")]
+    assert a[0]["iterations"] == 4 and a[0]["failure_kind"] == "pytest" and "wall_s" in a[0]
+    assert a[1].get("files_changed") == 1, a[1]
+    assert a[1]["diff_lines"] == 4 and a[1]["pushed_sha"] == "c" * 40
+    tri(f, c).run()                                   # CI of the pushed sha still running: no row
+    assert not [r for r in rows(c) if r["type"] == "ci_after"]
+    f.after = [{"status": "completed", "conclusion": "failure"}]
+    tri(f, c).run()
+    tri(f, c).run()                                   # written once
+    assert [r["ci_after"] for r in rows(c) if r["type"] == "ci_after"] == ["failure"]
+
+
+def test_outcome_and_escalation_rows(tmp_path, monkeypatch):
+    f = Fake()
+    setup(f, f.run(1), "")
+    c = cfg(tmp_path)
+    tri(f, c).run()
+    assert "ci-triage outcome 1 --by claude --result" in f.alerts[0][1]
+    assert [r["type"] for r in rows(c)] == ["escalation"]
+    monkeypatch.setenv("OFFLOAD_HOME", str(tmp_path))
+    assert ct.outcome(["1", "--result", "requeued"]) == 0
+    r = [json.loads(l) for l in open(tmp_path / "ci-triage-attempts.jsonl")]
+    assert r[-1]["type"] == "outcome" and r[-1]["result"] == "requeued" and r[-1]["by"] == "claude"
+    assert ct.failure_kind("error TS2322") == "tsc" and ct.failure_kind("x") == "unknown"
+
+
+def test_description_mode_pass_is_reviewed_not_pushed(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), "src/a.ts(3,1): error TS2322: Type 'x' is not assignable\n")
+    c = cfg(tmp_path)
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl PASS needs-review mode=auto\n")
+    f.sh_out["git -C"] = (0, "")
+    tri(f, c).run()
+    assert not [s for s in f.sh_calls if "push" in s]
+    assert len(f.alerts) == 1 and "mini-auto review" in f.alerts[0][1] and state(c)["o/a#1:1"]["action"] == "escalated"
+
+
+def test_frozen_test_needs_review_pass_is_not_pushed(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path)
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl PASS needs-review soft=fallback\n")
+    f.sh_out["git -C"] = (0, "")
+    tri(f, c).run()
+    assert not [s for s in f.sh_calls if "push" in s] and len(f.alerts) == 1

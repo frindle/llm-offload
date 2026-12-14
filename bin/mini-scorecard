@@ -66,6 +66,7 @@ QLOGS = Path(os.environ.get("OFFLOAD_QUEUE_LOGS") or str(queue_config.state_dir(
 RUNS = Path(os.environ.get("OFFLOAD_RUNS") or HOME / "mini-runs")
 LEDGER, REVIEWS, STATE = HOME / "landed.jsonl", HOME / "reviews.jsonl", HOME / "offload-throttle.json"
 EXCLUDED = HOME / "excluded.jsonl"
+CI_TRIAGE = HOME / "ci-triage-attempts.jsonl"
 SENSITIVE = re.compile(r"resell|bfmr|tax|money|pnl|auth|secret|keychain|token|migrat|payment|ledger-money", re.I)
 FIXMSG = re.compile(r"\b(fix|revert|bug|hotfix|regress)", re.I)
 MODES = ["test_draft", "v2", "claude_direct"]   # most to least offload
@@ -605,12 +606,51 @@ def write_state(days=14):
     return st
 
 
+def ci_triage_stats(days=14):
+    """Per (model, failure_kind) from ci-triage's rows: attempts, PASS rate, CI-confirmed rate, false passes, median wall_s,
+    escalations (attributed to the run's last model) and Claude's takeover results."""
+    cut = iso(now() - days * 86400)
+    rows = [r for r in kept(read_jsonl(CI_TRIAGE)) if (r.get("ts") or "") >= cut]
+    after = {r["job"]: r["ci_after"] for r in rows if r.get("type") == "ci_after"}
+    took = {r["run"]: r["result"] for r in rows if r.get("type") == "outcome"}
+    out = {}
+
+    def cell(m, k):
+        return out.setdefault((m, k), {"model": m, "failure_kind": k, "attempts": 0, "pass": 0, "ci_success": 0, "false_pass": 0,
+                                       "wall": [], "escalations": 0, "takeover": {}})
+    for r in rows:
+        if r.get("type") == "attempt":
+            c = cell(r.get("model") or "?", r.get("failure_kind") or "unknown")
+            c["attempts"] += 1
+            if r.get("wall_s") is not None:
+                c["wall"].append(r["wall_s"])
+            if r.get("verdict") == "PASS":
+                c["pass"] += 1
+                c["ci_success"] += after.get(r.get("job")) == "success"
+                c["false_pass"] += after.get(r.get("job")) == "failure"
+        elif r.get("type") == "escalation":
+            c = cell((r.get("models") or ["none"])[-1], r.get("failure_kind") or "unknown")
+            c["escalations"] += 1
+            t = took.get(r.get("run"), "pending")
+            c["takeover"][t] = c["takeover"].get(t, 0) + 1
+    res = []
+    for c in sorted(out.values(), key=lambda c: (c["model"], c["failure_kind"])):
+        w = sorted(c.pop("wall"))
+        decided = c["ci_success"] + c["false_pass"]
+        c.update(pass_rate=c["pass"] / c["attempts"] if c["attempts"] else None,
+                 ci_confirmed_rate=c["ci_success"] / decided if decided else None,
+                 median_wall_s=w[len(w) // 2] if w else None)
+        res.append(c)
+    return res
+
+
 def fmt_pct(v):
     return "n/a" if v is None else f"{v * 100:.1f}%"
 
 
 def cmd_report(a):
     sc = compute(a.days)
+    sc["ci_triage"] = ci_triage_stats(a.days)
     if a.json:
         print(json.dumps(sc, indent=1, default=str))
         return 0
@@ -631,6 +671,11 @@ def cmd_report(a):
     print("\nfamilies (jobs / passed / landed / escaped / review rejects):")
     for k, f in sorted(sc["families"].items(), key=lambda kv: -kv[1]["jobs"])[:15]:
         print(f"  {k[:40]:40} {f['jobs']:4} {f['passed']:4} {f['landed']:4} {f['escaped']:3}  {f['rev_bad']}/{f['rev_n']}")
+    if sc["ci_triage"]:
+        print("\nCI triage by model (attempts / PASS rate / CI-confirmed / false passes / median wall_s / escalations -> takeover):")
+        for c in sc["ci_triage"]:
+            print(f"  {c['model'][:34]:34} {c['failure_kind']:10} {c['attempts']:3} {fmt_pct(c['pass_rate']):>7} {fmt_pct(c['ci_confirmed_rate']):>7} "
+                  f"{c['false_pass']:3} {c['median_wall_s'] if c['median_wall_s'] is not None else 'n/a':>6} {c['escalations']:3} {c['takeover'] or ''}")
     return 0
 
 

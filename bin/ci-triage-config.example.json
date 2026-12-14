@@ -4,5 +4,7 @@
   "checkouts": {"example-owner/repo-one": "~/path/to/clone"},
   "dry_run": true,
   "state_path": "~/.local/state/ci-triage/state.json",
-  "local_model": "qwen3.6-35b-a3b-vl-mtp-mxfp8"
+  "local_model": "qwen3.6-35b-a3b-vl-mtp-mxfp8",
+  "local_models": ["qwen3.6-35b-a3b-vl-mtp-mxfp8"],
+  "local_attempts": 3
 }

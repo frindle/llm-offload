@@ -1794,6 +1794,7 @@ FRONTEND_HTML = r"""<!doctype html>
   .reason { font-size: .84rem; margin-top: 3px; }
   .reason.bad { color: var(--bad); }
   .proj-name { font-weight: 650; }
+  .gh-link { font-size: 12px; margin-left: 6px; }
   tr[draggable="true"] { cursor: grab; }
   tr.dragging { opacity: .4; }
   .drop-target-hover { background: var(--run-bg) !important; outline: 2px dashed var(--run); }
@@ -2711,6 +2712,20 @@ function unsatBannerLines(w) {
     }
     return out;
   } catch (e) { return []; }
+}
+// Bundles the issue poller (issue-<repo>-<n>) and ci-triage (ci-triage-<repo>-<run id>) name after GitHub work
+// link straight to it; the PR link searches the poller's issue-<n> branch, so it also finds a PR opened later.
+// shortcut: owner is fixed to the one account both tools poll; read it from their config if a second owner appears.
+const GH_OWNER = 'frindle';
+function bundleGhLinks(key) {
+  const a = (href, txt) => ` <a class="gh-link" href="${href}" target="_blank" rel="noopener">${txt}</a>`;
+  let m = /^issue-([a-z0-9-]+)-(\d+)$/.exec(String(key || ''));
+  if (m) {
+    const r = `https://github.com/${GH_OWNER}/${m[1]}`;
+    return a(`${r}/issues/${m[2]}`, `issue #${m[2]}`) + a(`${r}/pulls?q=is%3Apr+head%3Aissue-${m[2]}`, 'PR');
+  }
+  m = /^ci-triage-([a-z0-9-]+)-(\d+)$/.exec(String(key || ''));
+  return m ? a(`https://github.com/${GH_OWNER}/${m[1]}/actions/runs/${m[2]}`, 'CI run') : '';
 }
 // One compact chip per lane in the summary strip: "studio-db: idle 16m, waiting on memory/model load (25 pending)";
 // the full daemon sentence is the hover title.
@@ -4392,7 +4407,7 @@ async function refresh() {
     ptr.dataset.bundle = g.key; ptr.dataset.expanded = expanded ? '1' : '0';   // CPU-lane stages nest under this header
     ptr.innerHTML = `
       <td>${mpos >= 0 ? `<span class="bundle-grip" draggable="true" title="Drag to reorder this bundle in the queue" style="cursor:grab;margin-right:4px;opacity:0.55">&#10303;</span>` : ''}${expanded ? '&#9662;' : '&#9656;'}</td>
-      <td><span class="proj-name">${escapeHtml(g.key)}</span><span class="chip m-chip ${chipTxt}">${chipTxt}</span>
+      <td><span class="proj-name">${escapeHtml(g.key)}</span>${bundleGhLinks(g.key)}<span class="chip m-chip ${chipTxt}">${chipTxt}</span>
           <div class="sub">${total ? progHtml(through, total, unitName, fracTitle) : ''}${lead}${alertSummary.badge}${sliceBadge}${bundleVerdictBadge(g.key)}</div>
           ${summary ? `<div class="sub proj-summary">${summary}</div>` : ''}
           ${attnInfo && attnInfo.reason ? `<div class="reason${attnKind === 'failed' ? ' bad' : ''}">${escapeHtml(attnInfo.reason)}</div>`
