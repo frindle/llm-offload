@@ -7247,6 +7247,12 @@ def _annotate_run_groups(rows, live_labels=None, auto_runs=None, acted=None):
             r["group"] = "handled"
             r["handled_reason"] = "eval/bake-off/probe measurement arm (no deliverable)"
             continue
+        # App prompt jobs (host "prompt") and the daily error digest are read back by the app that submitted them:
+        # nobody reviews them, at any age. A failed one still needs eyes.
+        if (r.get("host") == "prompt" or re.match(r"^error-digest-\d{8}$", lab)) and not _runner_row_failed(r):
+            r["group"] = "handled"
+            r["handled_reason"] = "app job: the app reads its own result (no review)"
+            continue
         # An AUTHOR-ONLY stage whose coding slice never ran is NOT a deliverable
         # (2026-09-18: arr-codec-floor s1-codec-rank sat in the panel as a green
         # "PASS (pending review)" although no application code was ever written and
