@@ -3018,6 +3018,22 @@ function ciCardHtml() {
   return `<div class="host-card" data-host="ci"><div class="host-head"><span class="hdot ${busy ? 'run' : 'idle'}"></span><span class="lane-name">CI VMs</span></div>`
     + `<div class="host-facts">${escapeHtml(ciSummaryText(d))}${hosted ? ' - ' + hosted + ' on GitHub-hosted runners' : ''}</div></div>`;
 }
+// Card OCR card (display only, from /api/cpu-lane `ocr`: counts and seconds, never a photo or a code).
+function ocrCardHtml() {
+  const o = ((typeof window !== 'undefined' && window.cpuLaneData) || {}).ocr;
+  if (!o) return '';
+  const h = o.hour || {}, reading = o.reading_s || [];
+  // An idle worker long-polls every 25 s; a reading worker is quiet until it answers.
+  const stale = !reading.length && (o.worker_seen_s_ago == null || o.worker_seen_s_ago > 90);
+  const bits = [];
+  if (reading.length) bits.push('reading ' + reading.map(formatElapsed).join(', '));
+  bits.push(o.waiting ? o.waiting + ' waiting (oldest ' + formatElapsed(o.oldest_wait_s) + ')' : 'none waiting');
+  if (stale) bits.push(o.worker_seen_s_ago == null ? 'no worker seen since restart' : 'worker last seen ' + formatElapsed(o.worker_seen_s_ago) + ' ago');
+  bits.push('last hour ' + (h.ok || 0) + ' read' + (h.error ? ', ' + h.error + ' failed' : '')
+    + (h.timeout ? ', ' + h.timeout + ' timed out' : '') + (o.avg_read_s ? ', avg ' + formatElapsed(o.avg_read_s) : ''));
+  return `<div class="host-card" data-host="ocr"><div class="host-head"><span class="hdot ${stale ? 'warn' : reading.length ? 'run' : 'idle'}"></span><span class="lane-name">Card OCR</span></div>`
+    + `<div class="host-facts">${escapeHtml(bits.join(' - '))}</div></div>`;
+}
 function laneNowHtml(rows) {
   const inner = rows.map(r => {
     if (r.idle) return `<div class="lane-card idle" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>: ${r.wait ? '<span class="lane-wait">' + escapeHtml(r.wait) + '</span>' : 'idle'}</div>`;
@@ -3032,7 +3048,7 @@ function laneNowHtml(rows) {
     return `<div class="host-card" data-host="${escapeHtml(r.lane)}"><div class="host-head"><span class="hdot ${f.cls}"></span>`
       + `<span class="host-facts">${f.bits.map(escapeHtml).join(' &middot; ')}</span></div>${inner[i]}</div>`;
   });
-  return '<div class="lane-now">' + cards.join('') + ciCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
+  return '<div class="lane-now">' + cards.join('') + ciCardHtml() + ocrCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
 }
 
 // a running tile opens that job's live log (the queue row's own handler, same openLivelog)
@@ -10684,6 +10700,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _sum["why_local"] = cpu_stage.why_local(50)
                 except Exception:  # noqa: BLE001
                     _sum["local_running"], _sum["why_local"] = [], {"n": 0, "groups": []}
+                _sum["ocr"] = ocr_lane.LANE.stats()       # counts and seconds only, never a photo or a code
                 return self._json(_sum)
             except Exception as e:  # noqa: BLE001
                 return self._json({"enabled": False, "error": type(e).__name__})
