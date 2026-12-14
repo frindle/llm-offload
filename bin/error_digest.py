@@ -1205,9 +1205,9 @@ def _plural(n, one, many=None):
 def _rest_line(r):
     bits = ["%s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container"))]
     c = (["fixed %d since %s" % (r["cleared"], r["since_wd"])] if r.get("cleared") and r.get("since_wd") else []) + (
-        ["working on %d" % r["claude"]] if r["claude"] else [])
+        ["%d waiting" % r["claude"]] if r["claude"] else [])    # routed to Claude, nothing works them until a session does
     if c:
-        bits.append("Claude " + ", ".join(c))
+        bits.append("Claude: " + ", ".join(c))
     if r["held"]:
         bits.append("%s below its alert bar" % _plural(r["held"], "item"))
     return "Not for you: " + "; ".join(bits) + "."

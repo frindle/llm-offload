@@ -641,7 +641,7 @@ def test_notify(base):
             "with its reason, no example line; claude items only counted", "Lutron Pico buttons went silent" in nt
             and "Log line: [Lutron] Failed to re-subscribe" in nt and "* Below its alert bar: Failed Vaultwarden logins" in nt
             and "Failed Vaultwarden logins" in nt and "3 needed" in nt and "incorrect" not in nt
-            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude working on 1" in nt, nt)
+            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude: 1 waiting" in nt, nt)
         hrec = dict(r)
         hrec["alerts"] = dict(r["alerts"], owner=[dict(r["alerts"]["owner"][0], do="Restart <the> bridge")])
         hrec["extra"] = [{"app": "resell", "title": "Resell", "lines": ["ALERT 2 new <orders>"], "needs_you": True}]
@@ -1648,13 +1648,13 @@ def test_resolved_and_status():
           new_for_claude=[{"id": "n1", "container": "c", "count": 1, "text": "t"}])}
     d2 = {"day": "2026-12-08", "containers": {}, "alerts": dict(none, claude=[{"what": "K2"}]), "before": ED.day_keys(d1)}
     _, t2 = ED.notify_text(d2)
-    chk("(d) Claude working on N", "Claude fixed 2 since" in t2 and ", working on 1" in t2
-        and "for Claude" not in t2 and "cleared" not in t2 and ", working on 1" in ED.notify_html(d2), t2)
+    chk("(d) Claude N waiting", "Claude: fixed 2 since" in t2 and ", 1 waiting" in t2
+        and "for Claude" not in t2 and "cleared" not in t2 and ", 1 waiting" in ED.notify_html(d2), t2)
     rl = ED._rest_line({"lines": 5, "containers": 1, "claude": 1, "cleared": 2, "since_wd": "Wed", "held": 0})
-    chk("(d) wins shown: fixed since + still working", "Claude fixed 2 since Wed, working on 1" in rl, rl)
+    chk("(d) wins shown: fixed since + still working", "Claude: fixed 2 since Wed, 1 waiting" in rl, rl)
     old = dict(d2, before={"day": "2026-12-07", "items": {}})
     to = ED.notify_text(old)[1]
-    chk("(d) an old record without the claude keys: open count only", "Claude working on 1" in to and "cleared" not in to, to)
+    chk("(d) an old record without the claude keys: open count only", "Claude: 1 waiting" in to and "cleared" not in to, to)
 
 
 def main():
