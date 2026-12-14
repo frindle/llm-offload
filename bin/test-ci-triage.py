@@ -24,6 +24,7 @@ class Fake(object):
         self.calls = []
         self.sh_calls = []
         self.alerts = []
+        self.abs_mini = False
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
 
     def gh(self, argv):
@@ -40,6 +41,9 @@ class Fake(object):
         return ""
 
     def sh(self, argv, cwd=None, env=None):
+        if argv[0] == ct.MINI_AUTO:     # the code must call mini-auto by its path (no ~/bin on the container PATH)
+            argv = ["mini-auto"] + list(argv[1:])
+            self.abs_mini = True
         self.sh_calls.append(list(argv))
         if "diff" in argv and "--quiet" in argv:
             return (1, "")              # the landed fix has staged changes
@@ -137,17 +141,25 @@ def test_transient_registry_5xx_and_disk(tmp_path):
     assert not ct.TRANSIENT.search("AssertionError: expected 503 got 200")
 
 
+def test_transient_codeql_bundle_skew():
+    # backtest 2026-12: 4 CodeQL runs failed on a codeql-action version skew; a rerun gets a consistent bundle
+    assert ct.TRANSIENT.search("##[error]Loaded a configuration file for version '4.39.5', but running version '4.39.6'. All steps")
+    assert not ct.TRANSIENT.search("##[error]Process completed with exit code 127.\ngh: command not found")
+
+
 def test_legit_local_submit_then_pass_pushes(tmp_path):
     f = Fake()
     setup(f, f.run(1), PYLOG)
-    c = cfg(tmp_path)
+    c = cfg(tmp_path, scan_path="/opt/queue/ci/scan-private-info.py")
     tri(f, c).run()
+    assert f.abs_mini
     new = [s for s in f.sh_calls if s[:2] == ["mini-auto", "new"]][0]
     assert "--review-test" in new and "tests/test_x.py" in new and "test_y" in new and "--submit" in new
     assert state(c)["o/a#1:1"]["action"] == "fixing (local)"
     f.sh_out["mini-auto show"] = (0, "job j1 lbl PASS mode=auto\n")
     f.sh_out["git -C"] = (0, "")
     tri(f, c).run()
+    assert any("/opt/queue/ci/scan-private-info.py" in s for s in f.sh_calls)
     pushes = [s for s in f.sh_calls if "push" in s]
     assert pushes and pushes[0][-1] == "HEAD:feat" and "--force" not in pushes[0] and "-f" not in pushes[0]
     assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and not f.alerts

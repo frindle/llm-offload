@@ -9010,6 +9010,9 @@ _RESERVE_SLOTS = threading.BoundedSemaphore(MAX_INFLIGHT_RESERVE)
 _HEAVY_PATHS = ("/api/results", "/api/error-digest", "/api/handoff", "/api/log-retention")
 
 
+import ocr_lane  # noqa: E402  (~/bin is on sys.path)
+
+
 def _is_heavy_path(path):
     base = path.split("?", 1)[0].rstrip("/")
     return base in _HEAVY_PATHS
@@ -9021,6 +9024,8 @@ def _pick_slot(path):
         pools = (_CPU_LLM_SLOTS,)
     elif path.startswith("/api/cpu/"):
         pools = (_CPU_SLOTS,)
+    elif ocr_lane.is_ocr_path(path):
+        pools = (ocr_lane.SLOTS,)
     elif _is_heavy_path(path):
         pools = (_HEAVY_SLOTS,)
     else:
@@ -10511,7 +10516,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not queue_config.draining():
             return False
         path = self.path.split("?", 1)[0].rstrip("/")
-        if path in ("/api/jobs", "/api/jobs/upload", "/api/cpu/claim", "/api/cpu/jobs"):
+        if path in ("/api/jobs", "/api/jobs/upload", "/api/cpu/claim", "/api/cpu/jobs") or path in ocr_lane.GATED_PATHS:
             self._drain_refuse()
             return True
         return False
@@ -10861,6 +10866,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._digest_lines()
         if _is_issue_poke_path(self.path):           # its own scoped token (issue_poke.auth), never the queue's
             return self._issue_poke()
+        if ocr_lane.is_ocr_path(self.path):          # its own scoped token (ocr_lane.auth_refusal), never the queue's
+            return ocr_lane.handle(self, queue_config.draining, self._drain_refuse)
         if not self.path.startswith("/api/cpu/") and not self._require_write_auth():
             return
         if _is_docsum_path(self.path):
