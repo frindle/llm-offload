@@ -27,6 +27,7 @@ BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 os.environ.pop("LOKI_TOKEN", None)
 import error_digest as ED  # noqa: E402
+sys.modules["digest_local_fix"] = types.SimpleNamespace(section=lambda: None)   # never reads GitHub here
 
 RUN = SourceFileLoader("ed_runner", str(BIN / "error-digest-runner.py")).load_module()
 FAILS, N = [], [0]

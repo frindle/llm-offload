@@ -1740,6 +1740,13 @@ def cmd_run(argv, days=None):
                 rec["extra"] = ex
         except Exception:  # noqa: BLE001 - the digest goes out without them
             pass
+        try:    # read at send time, so a fix already handled is never listed
+            import digest_local_fix
+            lf = digest_local_fix.section()
+            if lf:
+                rec["extra"] = (rec.get("extra") or []) + [lf]
+        except Exception as e:  # noqa: BLE001 - the digest goes out without it
+            rec["local_fix_error"] = type(e).__name__
         # the day before, as the mail compares with it (what is new or changed, what is still open since when)
         rec["before"] = day_keys(_read_day(ddir, (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()))
         want_model = bool(model and model_items(rec))
