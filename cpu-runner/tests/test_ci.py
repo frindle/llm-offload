@@ -1729,6 +1729,7 @@ class TestGuestFiles(unittest.TestCase):
         self.assertLess(script.index("hook missing or not executable"), script.index(ci.BUILD_MARKER))
         self.assertLess(script.index("hook not wired"), script.index(ci.BUILD_MARKER))
         self.assertTrue(script.startswith("#!/bin/bash\nset -euxo pipefail"))             # any failed check ends the build
+        self.assertRegex(script, r"apt-get install -y [^\n]* gh\n")                       # workflows call gh like on hosted runners
         ud = ci.build_user_data(ci.RUNNER_VERSION, ci.RUNNER_SHA256)
         self.assertIn("hook not wired", ud)
 

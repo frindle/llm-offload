@@ -902,7 +902,8 @@ fpr=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '/^fp
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \\
   > /etc/apt/sources.list.d/docker.list
 apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+# gh: hosted runners ship it and workflows call it bare (Dependabot auto-merge runs `gh pr merge`); Ubuntu universe package
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin gh
 id runner >/dev/null 2>&1 || useradd -m -s /bin/bash -G docker runner
 usermod -aG docker runner
 echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-runner

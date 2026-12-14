@@ -84,6 +84,7 @@ completeness.py
 cpu_dispatch.py
 cpu_job.py
 cpu_lane.py
+ocr_lane.py
 cpu_stage.py
 cpu_vr_measure.py
 faithful-harness-lint.py

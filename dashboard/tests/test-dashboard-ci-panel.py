@@ -297,6 +297,9 @@ def run(src):
            for x in parts if "data-ci-up" in x}
     check("move-up button: only the queued self-hosted push (group row + its queued job row)", ups, {"bG", "br"})
     check("move-up button carries repo + sha", 'data-repo="acme/widgets" data-sha="' + "b" * 40 + '"' in r["body"], True)
+    q = [row(state="running", job_id=1, sha="b" * 40), row(state="queued", job_id=2, sha="b" * 40)]
+    check("move-up button: none while a VM is free", "data-ci-up" in go({"ci_vms": {"max": 64, "running": 12, "queued": 1}, "ci_active": q})["body"], False)
+    check("move-up button: shown when every VM is busy", "data-ci-up" in go({"ci_vms": {"max": 2, "running": 2, "queued": 1}, "ci_active": q})["body"], True)
     ev = re.search(r"async function ciMoveUp\(b\).*?(?=document\.addEventListener\('keydown')", html, re.S)
     check("click handler found", bool(ev), True)
     if ev:

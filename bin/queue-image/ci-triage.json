@@ -3,6 +3,8 @@
             "frindle/Pentair-Homebridge", "frindle/resell-tracker-extension"],
   "exclude_repos": ["homelab-database", "homelab-dr"],
   "checkouts": {},
-  "dry_run": true,
+  "dry_run": false,
+  "local_enabled": false,
+  "scan_path": "/opt/queue/ci/scan-private-info.py",
   "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json"
 }

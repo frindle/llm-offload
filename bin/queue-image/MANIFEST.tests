@@ -279,6 +279,7 @@ test_plex_bypass_http.py
 test_plex_bypass_route.py
 test_plex_bypass_upstream_forward_chat.py
 test_prepare_request.py
+test_ocr_lane.py
 test_queue_event_log.py
 test_queue_events_exactly_once.py
 test_queue_path_gate.py

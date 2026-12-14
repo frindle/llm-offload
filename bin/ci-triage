@@ -49,13 +49,16 @@ DEFAULTS = {
     "local_enabled": True,
     "local_model": "qwen3.6-35b-a3b-vl-mtp-mxfp8",
     "local_timeout_min": 90,
+    "scan_path": None,               # private-info scan script; default <bin>/queue-image/..., in the container /opt/queue/ci/scan-private-info.py
 }
 STATE_CAP = 500
+MINI_AUTO = os.path.join(HERE, "mini-auto")   # the container's PATH has no ~/bin
 CONCLUSIONS = ("failure", "timed_out", "cancelled")
 TRANSIENT = re.compile("|".join([
     r"received a shutdown signal", r"lost communication with the server", r"runner .{0,40}(lost|has been lost)",
     r"ECONNRESET", r"ETIMEDOUT", r"EAI_AGAIN", r"socket hang up", r"Temporary failure in name resolution",
     r"TLS handshake timeout", r"toomanyrequests", r"unexpected EOF", r"RPC failed",
+    r"Loaded a configuration file for version \S+, but running version",   # codeql-action bundle skew
     r"No space left on device", r"\bqemu[-\w]*: ", r"exceeded the maximum execution time",
     r"(npm|ghcr|pypi|registry)[^\n]{0,120}\b5\d\d\b", r"\b5\d\d\b[^\n]{0,60}(Bad Gateway|Service Unavailable|Gateway Time-?out)",
 ]), re.I)
@@ -246,7 +249,7 @@ class Triage(object):
         name = "ci-%s-%s" % (slug(repo.split("/")[-1]), run["id"])
         desc = "A CI check fails on this branch. Make the failing test(s) pass without editing the test.\n\n" + \
             "\n".join(l for l in log.splitlines() if "FAILED" in l or "Error" in l or "assert" in l)[:3000]
-        rc, out = self.sh(["mini-auto", "new", "--repo", co, "--base", run["head_sha"], "--name", name,
+        rc, out = self.sh([MINI_AUTO, "new", "--repo", co, "--base", run["head_sha"], "--name", name,
                            "--review-test", cand[0], "--review-ids", ",".join(cand[1]),
                            "--submit", "--label", name, "--model", self.cfg["local_model"], desc])
         m = JOB_ID.search(out)
@@ -273,7 +276,7 @@ class Triage(object):
                 rec["action"] = "stale (head moved during fix)"
                 self.save()
                 continue
-            _, out = self.sh(["mini-auto", "show", rec["job"]])
+            _, out = self.sh([MINI_AUTO, "show", rec["job"]])
             first = (out.splitlines() or [""])[0]
             if " PASS" in first:
                 ok, why = self.land(repo, rec)
@@ -296,7 +299,7 @@ class Triage(object):
         try:
             if self.sh(["git", "-C", co, "worktree", "add", "--detach", wt, rec["sha"]])[0]:
                 return False, "worktree add failed"
-            if self.sh(["mini-auto", "land", rec["job"], "--into", wt, "--assume-ok"], env=env)[0]:
+            if self.sh([MINI_AUTO, "land", rec["job"], "--into", wt, "--assume-ok"], env=env)[0]:
                 return False, "land refused"
             g = ["git", "-C", wt]
             self.sh(g + ["add", "-A"])
@@ -304,7 +307,7 @@ class Triage(object):
                 return False, "land produced no changes"
             if self.sh(g + ["commit", "-q", "-m", "Fix failing CI test"])[0]:
                 return False, "commit failed"
-            scan = os.path.join(HERE, "queue-image", "scan-private-info.py")
+            scan = self.cfg["scan_path"] or os.path.join(HERE, "queue-image", "scan-private-info.py")
             if self.sh([sys.executable, scan, "--diff", "%s..HEAD" % rec["sha"]], cwd=wt)[0]:
                 return False, "private-info scan blocked the push"
             if self.sh(g + ["push", "-q", "origin", "HEAD:%s" % rec["branch"]])[0]:
