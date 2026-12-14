@@ -285,6 +285,22 @@ def test_noise():
             ("sonarr", "[Error] DownloadedEpisodesImportService: Import failed, path does not exist or is not accessible by Sonarr: /data/Downloads/Complete/seedbox/Show.S01-GRP"),
             ("vault", "2026-11-22T10:26:04 committer: cycle error: TimeoutExpired: Command '['git', '-c', 'core.filemode=false', '-C', '/vault', 'status', '--porcelain', '-z', '--untracked-files=all']' timed out after 120.0 seconds")]:
         chk("2026-11-22 noise is routine: " + line[:50], ED.noise_action(rules, c, line) == "routine", line)
+    for c, line in [
+            ("CloudflaredTunnel", '2026-12-13T10:00:00Z ERR Failed to send session 0a1b2c3d-1111 from destination to transport error="origin UDP payload has 1350 bytes, which exceeds transport MTU 1200"'),
+            ("reselling-app-1", "[walmart/page:pageerror] Minified React error #418; visit https://react.dev/errors/418 for the full message"),
+            ("ev-dashboard-ev-dashboard-1", "[weather] fetch error: DOMException [TimeoutError]: The operation was aborted due to timeout"),
+            ("altmount", 'time=2026-12-13T10:00:00Z level=ERROR msg="Skipping RAR archive group after failed analysis" error="failed to iterate RAR archive: bad header"'),
+            ("scrypted", "unhandledRejection Error: getaddrinfo ENOTFOUND undefined"),
+            ("scrypted", "e ONVIF Camera Plugin unhandledRejection Error: getaddrinfo ENOTFOUND undefined"),
+            ("scrypted", "error occurred retrieving device from plugin PluginError: getDevice not implemented")]:
+        chk("2026-12-14 noise is routine: " + line[:50], ED.noise_action(rules, c, line) == "routine", line)
+    chk("2026-12-14 unrelated lines from the same containers still count",
+        all(ED.noise_action(rules, c, l) is None for c, l in [
+            ("CloudflaredTunnel", "ERR Unable to reach the origin service"),
+            ("reselling-app-1", "sync FAILED: order 123"),
+            ("ev-dashboard-ev-dashboard-1", "[weather] fetch error: HTTP 500"),
+            ("altmount", 'level=ERROR msg="database is locked"'),
+            ("scrypted", "connect ECONNREFUSED 192.0.2.9:80")]))
     chk("a missing path outside the seedbox folder still counts",
         ED.noise_action(rules, "radarr", "Import failed, path does not exist or is not accessible by Radarr: /data/Downloads/Complete/radarr/X") is None)
     chk("a vault commit or push failure still counts",
