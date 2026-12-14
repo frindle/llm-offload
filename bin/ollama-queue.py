@@ -3339,6 +3339,23 @@ def commit_backfill_ok(commit_key, commit_launchable, running_keys, backfilled=F
     return len(list(running_keys or ())) == 0
 
 
+def commit_route_lanes(job_lanes, commit_lanes, route):
+    """The lanes a pending job of ANOTHER bundle could use, for the lane-scoped commitment hold. An auto Darkbloom job's
+    candidates name only this Mac's lane; residency routing moves it to Sorna/Nublar only at launch, after the hold has
+    already skipped it (live 12-14: bakeoff rows for models resident on the Studios sat behind a bundle running on
+    Ingen). So when every candidate is a committed lane, ask the router (`route()`, route_resident with no cold gate):
+    a remote lane with a URL replaces the list. Anything else, the list as given."""
+    if not job_lanes or commit_lanes is None or set(job_lanes) - set(commit_lanes):
+        return job_lanes
+    try:
+        rr = route()
+    except Exception:
+        return job_lanes
+    if rr and rr.get("url") and rr.get("lane") and rr["lane"] != DARKBLOOM_LANE:
+        return [rr["lane"]]
+    return job_lanes
+
+
 def commit_footprint_lanes(jobs, commit_key, pk, lane_of_running, lanes_of_pending):
     """PURE given its callbacks. The lane names the committed bundle can use right now: the lane each of its running jobs
     sits on plus every candidate lane of its pending jobs. None (= hold every lane, the old rule) if any lookup fails."""
@@ -11063,11 +11080,11 @@ def _routing_lane_blocked(dbm, now):
         return False
 
 
-def route_resident(job, state, now=None):
+def route_resident(job, state, now=None, cold_ok=True):
     """The residency decision for one pending Darkbloom job: {"lane", "reason", "url", "shadow"} or None (rule does not
     apply, or anything failed: today's behaviour). Reads cached facts only (the ledger fetch runs in a thread). The cold
     gate (a `darkbloom status` call, maybe a purge, under the state lock) is only asked while this Mac's lane is free,
-    never while it is busy. Never raises."""
+    never while it is busy, and never with cold_ok False (a hold check, not a launch). Never raises."""
     try:
         cfg = _resident_cfg()
         if not cfg or not cfg["enabled"] or _darkbloom_url() is None or _is_prompt_job(job) or _is_gpu_exclusive_job(job):
@@ -11088,7 +11105,7 @@ def route_resident(job, state, now=None):
         waited = rm.track_busy(_ROUTING["busy"], job.get("id"), busy > 0 or blocked, now)
         # The cold gate (a `darkbloom status` call, maybe a purge) is asked only where the base asks it: after the
         # blocking checks pass, and never while the lane is busy; so shadow mode adds no call the base does not make.
-        cold = None if (busy or blocked) else darkbloom_cold_gate(dbm, now=now)
+        cold = None if (busy or blocked or not cold_ok) else darkbloom_cold_gate(dbm, now=now)
         local = rm.local_facts(now, snap=_routing_local_snapshot(), loaded=darkbloom_loaded_models(), cold_gate=cold,
                                load=busy if busy else (1 if blocked else 0), blocked=bool(blocked and not busy))
         macs = rm.build_macs(local, doc, at, cfg, now)
@@ -20759,6 +20776,7 @@ def cmd_run(args):
                     if _commit_lanes is not None:
                         try:
                             _jl = [_lane_name(u) for u in _candidate_lanes(job, w)]
+                            _jl = commit_route_lanes(_jl, _commit_lanes, lambda: route_resident(job, state, cold_ok=False))
                         except Exception:
                             _jl = None
                     if focus_skips_job(*_fs_args, **_fs_kw, job_lanes=_jl, commit_lanes=_commit_lanes):

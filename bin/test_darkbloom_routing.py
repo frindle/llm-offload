@@ -1074,3 +1074,36 @@ def test_launch_wait_passes_its_url_to_the_not_serving_note(oq_mod, monkeypatch)
     _block_not_ready(oq_mod, monkeypatch)
     note = oq_mod.darkbloom_launch_wait(M, 100.0, url="http://203.0.113.5:9")
     assert "http://203.0.113.5:9" in note["sentence"]
+
+
+def test_commit_route_lanes_lets_a_studio_routed_job_past_the_hold(oq_mod):
+    D = oq_mod.DARKBLOOM_LANE
+    calls = []
+    def route(rr):
+        def f():
+            calls.append(1)
+            return rr
+        return f
+    remote = {"lane": "mac2-db", "url": "http://mac2.example.test/v1", "reason": "resident"}
+    assert oq_mod.commit_route_lanes([D], {D}, route(remote)) == ["mac2-db"]
+    # shadow (no URL), this Mac, no decision, or a failing router: the hold stands
+    assert oq_mod.commit_route_lanes([D], {D}, route({"lane": "mac2-db", "url": None})) == [D]
+    assert oq_mod.commit_route_lanes([D], {D}, route({"lane": D, "url": None})) == [D]
+    assert oq_mod.commit_route_lanes([D], {D}, route(None)) == [D]
+    def boom():
+        raise RuntimeError("x")
+    assert oq_mod.commit_route_lanes([D], {D}, boom) == [D]
+    # a job with a lane outside the commitment, an unknown footprint, or no lanes: the router is never asked
+    calls.clear()
+    assert oq_mod.commit_route_lanes([D, "unraid"], {D}, route(remote)) == [D, "unraid"]
+    assert oq_mod.commit_route_lanes([D], None, route(remote)) == [D]
+    assert oq_mod.commit_route_lanes([], {D}, route(remote)) == []
+    assert calls == []
+    assert oq_mod.focus_skips_job({"id": "q"}, "b2", "b1", True, "b1", set(), None, None,
+                                  job_lanes=oq_mod.commit_route_lanes([D], {D}, route(remote)), commit_lanes={D}) is False
+
+
+def test_route_resident_cold_gate_only_when_allowed(oq_mod):
+    src = open(oq_mod.__file__).read()
+    assert "cold = None if (busy or blocked or not cold_ok) else darkbloom_cold_gate(dbm, now=now)" in src
+    assert "commit_route_lanes(_jl, _commit_lanes, lambda: route_resident(job, state, cold_ok=False))" in src
