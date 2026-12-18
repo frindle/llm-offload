@@ -480,6 +480,8 @@ def decide(rec, cfg, st, today):
     if seen.get("status") == "filed":
         if not cooled:
             return "skip", "already-filed"
+        if str(rec.get("last_day") or "") <= str(seen.get("day") or ""):
+            return "skip", "no-recurrence"  # an old report sent again, not a sighting since the issue was filed
         if seen.get("refiled"):
             return "notify", "recurred-after-fix"
     if _used(st, today, lane) >= caps(cfg, "daily")[lane]:
