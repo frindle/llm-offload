@@ -390,10 +390,10 @@ def lane_cfg(tmp_path, **kw):
     return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2"], local_attempts=2, **kw)
 
 
-def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n"):
+def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None):
     d = os.path.join(c["fix_lane"]["runs"], "runs", run_name)
     os.makedirs(d)
-    json.dump({"run": run_name, "result": result, "lane_min": 3.0}, open(os.path.join(d, "result.json"), "w"))
+    json.dump({"run": run_name, "result": result, "lane_min": 3.0, "final": final}, open(os.path.join(d, "result.json"), "w"))
     open(os.path.join(d, "patch.keep.diff"), "w").write(patch)
     return d
 
@@ -480,10 +480,12 @@ def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
     tri(f, c).run()
     assert len(f.spawns) == 2 and " prep " not in f.spawns[1][0][2] and "E --model m2 --cleanup" in f.spawns[1][0][2]
     assert not any("apply" in s for s in f.sh_calls) and not f.alerts
-    lane_result(c, "ci-a-1-E-m2-2", "pass1-regress")      # passes its check, breaks another test: never landed either
+    lane_result(c, "ci-a-1-E-m2-2", "pass1-regress",      # passes its check, breaks another test: never landed either
+                final=["DONE: the reward now counts only the base amount"])
     try_done(c, 2)
     tri(f, c).run()
     assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2), last result pass1-regress" in f.alerts[0][1]
+    assert "; last model said: DONE: the reward now counts only the base amount" in f.alerts[0][1]
     assert state(c)["o/a#1:1"]["action"] == "escalated" and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
 
 

@@ -102,6 +102,24 @@ TSC_POST = ("app/api/bfmr/sync-orders/route.ts(97,40): error TS7006: Parameter '
             "lib/amazonPaymentsPlan.test.ts(13,10): error TS2304: Cannot find name 'Step2'.\n" * 3)
 check("regress: c2-C's missing import is new, the base's error on a moved line is not",
       ft.regressions(2, TSC_POST, 2, TSC_BASE) == ["lib/amazonPaymentsPlan.test.ts TS2304: Cannot find name 'Step2'."])
+# the c3 think-off run's real closing text (setup E prints it into harness.log); the saved line is the whole diagnosis
+C3_TAIL = ("DIAGNOSIS: The CI check fails because `npm ci` cannot resolve the dependency tree due to a conflict between "
+           "`typescript@7.0.2` (in `package-lock.json`) and the requirement from `eslint-config-next@16.5.1`\ncc\nharness.log\n")
+check("final line keeps the diagnosis text, not just its label",
+      ft.final_lines(C3_TAIL) == [C3_TAIL.split("\n")[0]] and ft.final_lines("cc\nharness.log\n") == [])
+# real patches: gemma's PR #593 overfit swapped the BFMR letter rule for the words a re-masked fixture kept (CI stayed green);
+# the c6-D real fix only re-escaped a pattern, and a className string is not a pattern
+P593 = ("diff --git a/lib/emailNoise.ts b/lib/emailNoise.ts\n--- a/lib/emailNoise.ts\n+++ b/lib/emailNoise.ts\n@@ -26 +26 @@\n"
+        "-const BFMR_LETTER_BODY = /\\bthank you to this\\b[\\s\\S]*\\bthank you to our\\b/i;\n"
+        "+const BFMR_LETTER_BODY = /\\badded the\\b.*\\bdeals\\b/i;\n")
+C6D = ("diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n"
+       "-const MONEY = /[$€£]\\s?\\d|\\b\\d[\\d,]*\\.\\d{2}\\s?(?:usd|dollars)\\b/i;\n"
+       "+const MONEY = /[$\\u20ac\\u00a3]\\s?\\d|\\b\\d[\\d,]*\\.\\d{2}\\s?(?:usd|dollars)\\b/i;\n"
+       "diff --git a/c/R.tsx b/c/R.tsx\n--- a/c/R.tsx\n+++ b/c/R.tsx\n@@ -1 +1 @@\n"
+       "-        className=\"w-full h-24 rounded border\"\n+        className=\"grid gap-2 text-sm\"\n")
+check("a pattern swapped for one sharing none of its words is suspect; re-escaping or a plain string is not",
+      ft.swapped_patterns(P593) == [("lib/emailNoise.ts", P593.split("\n")[4][1:])] and ft.swapped_patterns(C6D) == []
+      and ft.swapped_patterns(P593.replace("lib/emailNoise.ts", "lib/emailNoise.test.ts")) == [])
 TAP_BASE = "not ok 2495 - the BFMR community letter is policy noise; a payment next to the same wording is not\n"
 check("regress: a passing run is never a regression", ft.regressions(0, "", 1, TAP_BASE) == [])
 check("regress: TAP numbers and copy paths do not count, a new failing test does",

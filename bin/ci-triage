@@ -470,8 +470,10 @@ class Triage(object):
         self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL", "", **extra)
         if rec["tries"] < self.cfg["local_attempts"]:
             return self.e_spawn(rec)
-        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)" % (
-            rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"]))
+        said = (r.get("final") or [""])[-1]     # the model's DIAGNOSIS:/DONE: line, a head start for whoever takes it
+        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)%s" % (
+            rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"],
+            "; last model said: " + said[:400] if said else ""))
 
     def attempt_row(self, repo, run, rec, n, model, verdict, out, **extra):
         row = {"type": "attempt", "repo": repo, "run": str(run["id"]), "pr": rec.get("pr"), "sha": rec.get("sha"),

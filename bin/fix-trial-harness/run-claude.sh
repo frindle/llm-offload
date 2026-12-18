@@ -41,6 +41,8 @@ for l in open(sys.argv[1]):
     except Exception: continue
     if e.get("type")=="assistant":
         a+=1; t+=sum(1 for c in e["message"].get("content",[]) if c.get("type")=="tool_use")
+    if e.get("type")=="result" and e.get("result"):
+        sys.stderr.write(str(e["result"])[-3000:]+"\n")   # into harness.log, where fix-trial reads the DONE:/DIAGNOSIS: line
 print(a,t)
 PY
 finish_stats $(cat "$OUT/.n"); exit 0
