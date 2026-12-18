@@ -105,6 +105,11 @@ def binds_top(text, name):  # same logic as mini-swe-runner._binds_top (copied, 
     return bool(re.search(rf"^(?:{n}\s*(?::[^=\n]+)?=(?!=)|(?:export\s+)?(?:const|let|var)\s+{n}\s*(?::[^=\n]+)?=(?!=))", text, re.M))
 
 
+def defines_type(text, name):
+    """A top-level TS/JS `[export] [declare] type|interface|enum NAME` (a type the fix changes, named on a Constant: line)."""
+    return bool(re.search(rf"^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:const\s+)?(?:type|interface|enum)\s+{re.escape(name)}\b", text, re.M))
+
+
 def _fn_valued(text, name):
     """A module-level binding of `name` whose value is a function: `const f = (a) => ..`, `= async function`, python `f = lambda`."""
     n = re.escape(name)
@@ -839,16 +844,20 @@ def check(repo, report, spec=None):
                 for x in firsts:
                     if _defines(ftext, x.split(".")[-1]) and not is_value(ftext, x.split(".")[-1]):
                         continue
+                    if defines_type(ftext, x.split(".")[-1]):  # a type named on a Function: line
+                        continue
                     if is_value(ftext, x.split(".")[-1]):  # cfgkeys 2cdee16a8b71: `Function: DEFAULTS` for a dict of known keys
                         fails.append(f"Minimal fix: {x} is a module-level value in {fp[0]}, not a function: name it on a "
                                      f"'- Constant: `{x.split('.')[-1]}`' line, and on the Function: line the function whose decision "
                                      "reads it (the regression test calls that function)")
                     else:
-                        fails.append(_undefined_fn(repo, fp[0], x, len(set(firsts)) > 1))
+                        fails.append(_undefined_fn(repo, fp[0], x, len(set(firsts)) > 1)
+                                     + "; to change a type, name it on a '- Constant: `X`' line (a type counts)")
                 for c in consts:
-                    if not binds_top(ftext, c):
+                    if not (binds_top(ftext, c) or defines_type(ftext, c) or re.search(rf"^class\s+{re.escape(c)}\b", ftext, re.M)):
                         fails.append(f"Minimal fix: {fp[0]} assigns no module-level value {c} (a Constant: line names a value assigned "
-                                     "at the top level of the File:, e.g. `NAME = {...}`)")
+                                     "at the top level of the File:, e.g. `NAME = {...}`, or a top-level type: `type X =`, "
+                                     "`interface X`, `enum X`, `class X`)")
                 if len(consts) > MAX_CONSTS:
                     fails.append(f"Minimal fix names {len(consts)} constants; at most {MAX_CONSTS}")
                 names = fix_names(firsts, extras, ftext)
@@ -870,8 +879,17 @@ def check(repo, report, spec=None):
         rc, out = _git(repo, "ls-files", "--others", "--exclude-standard")
         okset = UNTRACKED_OK | set(spec.get("untracked_ok") or [])  # runner: files already untracked in the baseline copy
         extra = sorted(x for x in out.splitlines() if x and x not in okset and x.split("/")[0] not in okset)
-        if extra:
-            fails.append(f"scope: untracked files other than DIAGNOSIS.md/TASK.md/ANSWER.md: {extra[:10]}")
+        root, gone = repo.resolve(), []
+        for x in extra:  # diagnose is read-only: scratch files are deleted, not failed (symlinks unlinked, never followed)
+            f = repo / x
+            if f.parent.resolve().is_relative_to(root) and (f.is_symlink() or f.is_file()):
+                f.unlink()
+                gone.append(x)
+        if gone:
+            print(f"DIAG NOTE: deleted untracked scratch files: {gone[:10]}", file=sys.stderr)
+        rest = [x for x in extra if x not in gone]
+        if rest:
+            fails.append(f"scope: untracked files other than DIAGNOSIS.md/TASK.md/ANSWER.md that could not be removed: {rest[:10]}")
     return not fails, fails
 
 

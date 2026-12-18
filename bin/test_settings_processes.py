@@ -54,7 +54,12 @@ class ProcessReads(Base):
     """For each process: the settings value wins over the environment, an empty value is off, an absent line falls back."""
 
     def test_plex_bypass_api_key(self):
-        import plex_bypass_http as ph
+        try:
+            import plex_bypass_http as ph
+        except ImportError:
+            if os.environ.get("GITHUB_ACTIONS"):   # CI only: plex_bypass* is a separate project, left out of the public repo
+                self.skipTest("plex_bypass_http is not in the public repo")
+            raise
         os.environ["DARKBLOOM_API_KEY"] = "env-key-0123456789"
         os.environ["HOME"] = str(self.dir)                                       # KEY_FILE fallback finds nothing
         self.assertEqual(ph._api_key(), "env-key-0123456789")                    # absent: env

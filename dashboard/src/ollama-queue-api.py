@@ -1794,6 +1794,7 @@ FRONTEND_HTML = r"""<!doctype html>
   .reason { font-size: .84rem; margin-top: 3px; }
   .reason.bad { color: var(--bad); }
   .proj-name { font-weight: 650; }
+  .gh-link { font-size: 12px; margin-left: 6px; }
   tr[draggable="true"] { cursor: grab; }
   tr.dragging { opacity: .4; }
   .drop-target-hover { background: var(--run-bg) !important; outline: 2px dashed var(--run); }
@@ -2712,6 +2713,20 @@ function unsatBannerLines(w) {
     return out;
   } catch (e) { return []; }
 }
+// Bundles the issue poller (issue-<repo>-<n>) and ci-triage (ci-triage-<repo>-<run id>) name after GitHub work
+// link straight to it; the PR link searches the poller's issue-<n> branch, so it also finds a PR opened later.
+// shortcut: owner is fixed to the one account both tools poll; read it from their config if a second owner appears.
+const GH_OWNER = 'frindle';
+function bundleGhLinks(key) {
+  const a = (href, txt) => ` <a class="gh-link" href="${href}" target="_blank" rel="noopener">${txt}</a>`;
+  let m = /^issue-([a-z0-9-]+)-(\d+)$/.exec(String(key || ''));
+  if (m) {
+    const r = `https://github.com/${GH_OWNER}/${m[1]}`;
+    return a(`${r}/issues/${m[2]}`, `issue #${m[2]}`) + a(`${r}/pulls?q=is%3Apr+head%3Aissue-${m[2]}`, 'PR');
+  }
+  m = /^ci-triage-([a-z0-9-]+)-(\d+)$/.exec(String(key || ''));
+  return m ? a(`https://github.com/${GH_OWNER}/${m[1]}/actions/runs/${m[2]}`, 'CI run') : '';
+}
 // One compact chip per lane in the summary strip: "studio-db: idle 16m, waiting on memory/model load (25 pending)";
 // the full daemon sentence is the hover title.
 async function refreshCluster() {
@@ -3018,6 +3033,22 @@ function ciCardHtml() {
   return `<div class="host-card" data-host="ci"><div class="host-head"><span class="hdot ${busy ? 'run' : 'idle'}"></span><span class="lane-name">CI VMs</span></div>`
     + `<div class="host-facts">${escapeHtml(ciSummaryText(d))}${hosted ? ' - ' + hosted + ' on GitHub-hosted runners' : ''}</div></div>`;
 }
+// Card OCR card (display only, from /api/cpu-lane `ocr`: counts and seconds, never a photo or a code).
+function ocrCardHtml() {
+  const o = ((typeof window !== 'undefined' && window.cpuLaneData) || {}).ocr;
+  if (!o) return '';
+  const h = o.hour || {}, reading = o.reading_s || [];
+  // An idle worker long-polls every 25 s; a reading worker is quiet until it answers.
+  const stale = !reading.length && (o.worker_seen_s_ago == null || o.worker_seen_s_ago > 90);
+  const bits = [];
+  if (reading.length) bits.push('reading ' + reading.map(formatElapsed).join(', '));
+  bits.push(o.waiting ? o.waiting + ' waiting (oldest ' + formatElapsed(o.oldest_wait_s) + ')' : 'none waiting');
+  if (stale) bits.push(o.worker_seen_s_ago == null ? 'no worker seen since restart' : 'worker last seen ' + formatElapsed(o.worker_seen_s_ago) + ' ago');
+  bits.push('last hour ' + (h.ok || 0) + ' read' + (h.error ? ', ' + h.error + ' failed' : '')
+    + (h.timeout ? ', ' + h.timeout + ' timed out' : '') + (o.avg_read_s ? ', avg ' + formatElapsed(o.avg_read_s) : ''));
+  return `<div class="host-card" data-host="ocr"><div class="host-head"><span class="hdot ${stale ? 'warn' : reading.length ? 'run' : 'idle'}"></span><span class="lane-name">Card OCR</span></div>`
+    + `<div class="host-facts">${escapeHtml(bits.join(' - '))}</div></div>`;
+}
 function laneNowHtml(rows) {
   const inner = rows.map(r => {
     if (r.idle) return `<div class="lane-card idle" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>: ${r.wait ? '<span class="lane-wait">' + escapeHtml(r.wait) + '</span>' : 'idle'}</div>`;
@@ -3032,7 +3063,7 @@ function laneNowHtml(rows) {
     return `<div class="host-card" data-host="${escapeHtml(r.lane)}"><div class="host-head"><span class="hdot ${f.cls}"></span>`
       + `<span class="host-facts">${f.bits.map(escapeHtml).join(' &middot; ')}</span></div>${inner[i]}</div>`;
   });
-  return '<div class="lane-now">' + cards.join('') + ciCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
+  return '<div class="lane-now">' + cards.join('') + ciCardHtml() + ocrCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
 }
 
 // a running tile opens that job's live log (the queue row's own handler, same openLivelog)
@@ -4376,7 +4407,7 @@ async function refresh() {
     ptr.dataset.bundle = g.key; ptr.dataset.expanded = expanded ? '1' : '0';   // CPU-lane stages nest under this header
     ptr.innerHTML = `
       <td>${mpos >= 0 ? `<span class="bundle-grip" draggable="true" title="Drag to reorder this bundle in the queue" style="cursor:grab;margin-right:4px;opacity:0.55">&#10303;</span>` : ''}${expanded ? '&#9662;' : '&#9656;'}</td>
-      <td><span class="proj-name">${escapeHtml(g.key)}</span><span class="chip m-chip ${chipTxt}">${chipTxt}</span>
+      <td><span class="proj-name">${escapeHtml(g.key)}</span>${bundleGhLinks(g.key)}<span class="chip m-chip ${chipTxt}">${chipTxt}</span>
           <div class="sub">${total ? progHtml(through, total, unitName, fracTitle) : ''}${lead}${alertSummary.badge}${sliceBadge}${bundleVerdictBadge(g.key)}</div>
           ${summary ? `<div class="sub proj-summary">${summary}</div>` : ''}
           ${attnInfo && attnInfo.reason ? `<div class="reason${attnKind === 'failed' ? ' bad' : ''}">${escapeHtml(attnInfo.reason)}</div>`
@@ -7230,6 +7261,12 @@ def _annotate_run_groups(rows, live_labels=None, auto_runs=None, acted=None):
         if ho._label_is_eval(lab) or re.match(r"^toolrel\d*-", lab):
             r["group"] = "handled"
             r["handled_reason"] = "eval/bake-off/probe measurement arm (no deliverable)"
+            continue
+        # App prompt jobs (host "prompt") and the daily error digest are read back by the app that submitted them:
+        # nobody reviews them, at any age. A failed one still needs eyes.
+        if (r.get("host") == "prompt" or re.match(r"^error-digest-\d{8}$", lab)) and not _runner_row_failed(r):
+            r["group"] = "handled"
+            r["handled_reason"] = "app job: the app reads its own result (no review)"
             continue
         # An AUTHOR-ONLY stage whose coding slice never ran is NOT a deliverable
         # (2026-09-18: arr-codec-floor s1-codec-rank sat in the panel as a green
@@ -10684,6 +10721,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _sum["why_local"] = cpu_stage.why_local(50)
                 except Exception:  # noqa: BLE001
                     _sum["local_running"], _sum["why_local"] = [], {"n": 0, "groups": []}
+                _sum["ocr"] = ocr_lane.LANE.stats()       # counts and seconds only, never a photo or a code
                 return self._json(_sum)
             except Exception as e:  # noqa: BLE001
                 return self._json({"enabled": False, "error": type(e).__name__})

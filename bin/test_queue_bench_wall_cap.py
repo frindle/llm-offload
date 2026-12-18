@@ -35,6 +35,7 @@ def _load_queue():
 
 q = _load_queue()
 T0 = 1_700_000_000.0
+EXPLICIT_CAP = {"BAKEOFF_JOB_MAX_S": "1200"}   # the default cap is off since 12-14 (stall stop instead); these tests pin the explicit cap
 
 
 def job(label="bakeoff-prr-bench-x", launched_ago=1300, **kw):
@@ -42,13 +43,13 @@ def job(label="bakeoff-prr-bench-x", launched_ago=1300, **kw):
          "launched_at": datetime.fromtimestamp(T0 - launched_ago, timezone.utc).isoformat()}
     j.update(kw)
     if "bench_wall_cap_s" not in kw:
-        j["bench_wall_cap_s"] = q.bench_wall_cap_for_launch(j, kw.pop("_env", {}))
+        j["bench_wall_cap_s"] = q.bench_wall_cap_for_launch(j, kw.pop("_env", EXPLICIT_CAP))
     return j
 
 
 def launch(j, env=None):
     """What the launch site does: store the cap computed from the Popen env."""
-    j["bench_wall_cap_s"] = q.bench_wall_cap_for_launch(j, env or {})
+    j["bench_wall_cap_s"] = q.bench_wall_cap_for_launch(j, EXPLICIT_CAP if env is None else env)
     return j
 
 
@@ -64,7 +65,7 @@ def tick(monkeypatch, j, env=None):
 
 
 def test_default_cap_is_1200():
-    assert q.bakeoff_job_max_s({}) == 1200
+    assert q.bakeoff_job_max_s({}) == 0   # off by default since owner 12-14
     assert due(job(launched_ago=1300))
     assert not due(job(launched_ago=1100))
 
@@ -72,7 +73,7 @@ def test_default_cap_is_1200():
 def test_env_value_and_off():
     assert q.bakeoff_job_max_s({"BAKEOFF_JOB_MAX_S": "300"}) == 300
     assert due(launch(job(launched_ago=400), {"BAKEOFF_JOB_MAX_S": "300"}))
-    assert q.bakeoff_job_max_s({"BAKEOFF_JOB_MAX_S": "junk"}) == 1200
+    assert q.bakeoff_job_max_s({"BAKEOFF_JOB_MAX_S": "junk"}) == 0
     assert not due(launch(job(launched_ago=99999), {"BAKEOFF_JOB_MAX_S": "0"}))
 
 
@@ -152,13 +153,13 @@ def test_bakeoff_runner_own_max_s_is_its_own_timeout(monkeypatch, tmp_path):
 def test_bakeoff_runner_without_own_cap_keeps_queue_cap(tmp_path):
     assert due(launch(_runner_row(tmp_path, "DRIVER=x\n")))
     assert due(launch(_runner_row(tmp_path, "DRIVER=x\nMAX_S=0\n")))
-    assert due(launch(_runner_row(tmp_path, "DRIVER=x\n"), {"BAKEOFF_RUNNER_MAX_S": "0"}))
+    assert due(launch(_runner_row(tmp_path, "DRIVER=x\n"), {"BAKEOFF_RUNNER_MAX_S": "0", **EXPLICIT_CAP}))
 
 
 def test_max_s_env_unparseable_values_never_raise():
     for raw in ("inf", "-inf", "nan", "-5", "abc", "1e999"):
         v = q.bakeoff_job_max_s({"BAKEOFF_JOB_MAX_S": raw})
-        assert v == (1200 if raw == "abc" else 0), raw
+        assert v == 0, raw
 
 
 def test_tick_call_is_guarded():

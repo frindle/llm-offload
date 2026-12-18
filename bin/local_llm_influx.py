@@ -9,6 +9,11 @@ Measurement `local_llm_job` (bucket `metrics`, org `home`, ns timestamp at job f
           kind     enum: coding | research | other
   fields  prompt_tokens, completion_tokens (int), duration_ms (int), load_ms (int, only when known), ok (bool)
 
+Measurement `local_llm_request` (same tags/privacy rules, one point per model REQUEST):
+  fields  ttft_ms (int, only when measured: streams = first content/reasoning delta; non-streaming Ollama =
+          load_duration + prompt_eval_duration), duration_ms, prompt_tokens, completion_tokens (int),
+          cached_tokens (int, only when the server sent usage.prompt_tokens_details.cached_tokens), ok (bool)
+
 Privacy: nothing but the four enum/name tags and the numeric/bool fields can reach the line. No prompt, output,
 path, title, repo, user name or URL is ever read here; lane/kind are clamped to their enums and machine/model
 are length-capped and stripped of control characters.
@@ -30,9 +35,11 @@ import time
 from pathlib import Path
 
 MEASUREMENT = "local_llm_job"
+REQ_MEASUREMENT = "local_llm_request"
 LANES = ("darkbloom", "studio", "unraid", "peer", "other")
 KINDS = ("coding", "research", "other")
 WRITE_BUDGET_S = 3.0          # hard cap on how long record_job can hold the process
+REQ_BUDGET_S = 0.5            # per-request cap: a slow Influx must not add seconds to every model call
 HTTP_TIMEOUT_S = 2.5
 # System names (the only machine tag values besides "unknown"). Peer config names -> system names.
 PEER_NAMES = {"nublar": "Isla Nublar", "sorna": "Isla Sorna"}
@@ -165,6 +172,23 @@ def build_line(machine, model, lane, kind, prompt_tokens, completion_tokens, dur
     return f"{MEASUREMENT},{tagstr} {','.join(fields)} {ts}"
 
 
+def build_request_line(machine, model, lane, kind, ttft_ms=None, duration_ms=None, prompt_tokens=None,
+                       completion_tokens=None, cached_tokens=None, ok=False, ts_ns=None):
+    """Line protocol for one model request. Pure; never raises on bad input. Unknown numbers are omitted, not 0."""
+    tags = {"machine": _clean(machine, 60) or "unknown", "model": _clean(model, 80) or "unknown",
+            "lane": lane if lane in LANES else "other", "kind": kind if kind in KINDS else "other"}
+    fields = []
+    for k, v in (("ttft_ms", ttft_ms), ("duration_ms", duration_ms), ("prompt_tokens", prompt_tokens),
+                 ("completion_tokens", completion_tokens), ("cached_tokens", cached_tokens)):
+        v = _int(v)
+        if v is not None:
+            fields.append(f"{k}={v}i")
+    fields.append(f"ok={'t' if ok else 'f'}")
+    ts = int(ts_ns) if ts_ns is not None else time.time_ns()
+    tagstr = ",".join(f"{k}={esc_tag(v)}" for k, v in sorted(tags.items()))
+    return f"{REQ_MEASUREMENT},{tagstr} {','.join(fields)} {ts}"
+
+
 def line_from_metrics(metrics, kind, host, machine=None, lane=None, ts_ns=None, env=None, defaults=None):
     """Build the line from the worker's dispatch-metrics dict. Only numeric/enum keys are read."""
     m = metrics if isinstance(metrics, dict) else {}
@@ -225,6 +249,47 @@ def record_job(metrics, kind, host, log=print, state_dir=None, write=None, machi
         line = line_from_metrics(metrics, kind, host, machine, lane, defaults=hm)
         if not line:
             return False
+        return _send(line, log, state_dir, write, _logged_skip)
+    except BaseException:                     # noqa: BLE001
+        return False
+
+
+def cached_from_usage(u):
+    """usage.prompt_tokens_details.cached_tokens, or None when the server did not send it."""
+    try:
+        return _int((u.get("prompt_tokens_details") or {}).get("cached_tokens"))
+    except Exception:
+        return None
+
+
+_HM = [0.0, None]
+
+
+def _cached_host_map():
+    if _HM[1] is None or time.monotonic() - _HM[0] > 300:
+        _HM[:] = [time.monotonic(), default_host_map()]
+    return _HM[1]
+
+
+def record_request(host, model, kind=None, lane=None, machine=None, log=print, state_dir=None, write=None,
+                   darkbloom_hosts=(), studio_url="", unraid_url="", host_map=None, ttft_ms=None,
+                   duration_ms=None, prompt_tokens=None, completion_tokens=None, cached_tokens=None, ok=False):
+    """Write one local_llm_request point. Never raises, bounded by WRITE_BUDGET_S, LOCAL_LLM_INFLUX=0 disables."""
+    try:
+        if os.environ.get("LOCAL_LLM_INFLUX", "1").strip() == "0":
+            return False
+        hm, peers = host_map if host_map is not None else _cached_host_map()
+        lane = lane or lane_for_host(host, darkbloom_hosts, studio_url, unraid_url, peers)
+        line = build_request_line(machine or resolve_machine(host, None, hm), model, lane, kind, ttft_ms,
+                                  duration_ms, prompt_tokens, completion_tokens, cached_tokens, ok)
+        return _send(line, log, state_dir, write, budget=REQ_BUDGET_S)
+    except BaseException:                     # noqa: BLE001
+        return False
+
+
+def _send(line, log, state_dir, write, _logged_skip=[False], budget=None):
+    """Write one line in a worker thread with the time budget. Never raises; True when accepted."""
+    try:
         box = {}
 
         def run():
@@ -234,11 +299,12 @@ def record_job(metrics, kind, host, log=print, state_dir=None, write=None, machi
                 box["r"] = ("fail", type(e).__name__)
         t = threading.Thread(target=run, name="local-llm-influx", daemon=True)
         t.start()
-        t.join(WRITE_BUDGET_S)
+        budget = WRITE_BUDGET_S if budget is None else budget
+        t.join(budget)
         res = box.get("r")
         if res is None:
             n = _bump(state_dir, "fail")
-            log(f"[worker] local-llm-influx: write timed out after {WRITE_BUDGET_S}s (abandoned; failures so far: {n})")
+            log(f"[worker] local-llm-influx: write timed out after {budget}s (abandoned; failures so far: {n})")
             return False
         k, detail = res
         if k == "ok":

@@ -46,8 +46,14 @@ def host_has_userns():
     confine.py must fail the confinement tests, never skip them (the runner would then only run review-fix unconfined)."""
     if not sys.platform.startswith("linux"):
         return False
-    code = ("import ctypes, sys\nlibc = ctypes.CDLL(None, use_errno=True)\n"
-            "sys.exit(0 if libc.unshare(0x10000000 | 0x00020000 | 0x20000000 | 0x40000000 | 0x08000000) == 0 else 1)\n")
+    # GitHub Actions' container lets unshare() pass but refuses the uid/gid map writes (/proc/self/setgroups: EACCES), so confine.py
+    # cannot work there: on CI only, the probe goes that far. The gate (no GITHUB_ACTIONS) keeps the plain unshare check, so a broken
+    # confine.py still fails the confinement tests there.
+    code = ("import ctypes, os, sys\nlibc = ctypes.CDLL(None, use_errno=True)\n"
+            "if libc.unshare(0x10000000 | 0x00020000 | 0x20000000 | 0x40000000 | 0x08000000) != 0: sys.exit(1)\n"
+            "if os.environ.get('GITHUB_ACTIONS'):\n"
+            "    try: open('/proc/self/setgroups', 'w').write('deny')\n"
+            "    except OSError: sys.exit(1)\n")
     return subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, timeout=60).returncode == 0
 CALC = "def add(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n"
 CALC_FIXED = CALC.replace("a - b", "a + b")

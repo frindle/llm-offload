@@ -558,6 +558,13 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
     _u = data.get("usage") or {}
     STATS["prompt_tokens"] += int(_u.get("prompt_tokens") or 0)
     STATS["completion_tokens"] += int(_u.get("completion_tokens") or 0)
+    try:      # one local_llm_request point (no TTFT: non-streaming); never raises, bounded, LOCAL_LLM_INFLUX=0 disables
+        import local_llm_influx as _lli
+        _lli.record_request(base, model, "other", lane="darkbloom", duration_ms=(time.time() - t0) * 1000.0,
+                            prompt_tokens=_u.get("prompt_tokens"), completion_tokens=_u.get("completion_tokens"),
+                            cached_tokens=_lli.cached_from_usage(_u), ok=True)
+    except BaseException:   # noqa: BLE001
+        pass
     choice = (data.get("choices") or [{}])[0]
     content = _THINK_RE.sub("", (choice.get("message") or {}).get("content") or "")
     if schema is not None and used in ("relaxed", "none"):

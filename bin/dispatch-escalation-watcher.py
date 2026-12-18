@@ -3331,8 +3331,10 @@ def self_test():
     _hd = next((d for d in (Path(__file__).resolve().parent.parent / "claude-hooks",
                             Path.home() / ".claude" / "hooks")
                 if (d / "session-start-handoff-panel.sh").is_file()), None)
-    check("the SessionStart hooks are findable (repo copy, else installed copy)",
-          _hd is not None)
+    if _hd is None and os.environ.get("GITHUB_ACTIONS"):   # the installed hooks are not in the repo: absent in CI
+        print("SKIP: SessionStart hooks absent (untracked, not in CI)")
+    else:
+        check("the SessionStart hooks are findable (repo copy, else installed copy)", _hd is not None)
     if _hd and _have_jq:
         _hh = tempfile.mkdtemp(prefix="esc-hookhome-")
         try:

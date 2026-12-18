@@ -27,6 +27,7 @@ BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 os.environ.pop("LOKI_TOKEN", None)
 import error_digest as ED  # noqa: E402
+sys.modules["digest_local_fix"] = types.SimpleNamespace(section=lambda: None)   # never reads GitHub here
 
 RUN = SourceFileLoader("ed_runner", str(BIN / "error-digest-runner.py")).load_module()
 FAILS, N = [], [0]
@@ -284,6 +285,22 @@ def test_noise():
             ("sonarr", "[Error] DownloadedEpisodesImportService: Import failed, path does not exist or is not accessible by Sonarr: /data/Downloads/Complete/seedbox/Show.S01-GRP"),
             ("vault", "2026-11-22T10:26:04 committer: cycle error: TimeoutExpired: Command '['git', '-c', 'core.filemode=false', '-C', '/vault', 'status', '--porcelain', '-z', '--untracked-files=all']' timed out after 120.0 seconds")]:
         chk("2026-11-22 noise is routine: " + line[:50], ED.noise_action(rules, c, line) == "routine", line)
+    for c, line in [
+            ("CloudflaredTunnel", '2026-12-13T10:00:00Z ERR Failed to send session 0a1b2c3d-1111 from destination to transport error="origin UDP payload has 1350 bytes, which exceeds transport MTU 1200"'),
+            ("reselling-app-1", "[walmart/page:pageerror] Minified React error #418; visit https://react.dev/errors/418 for the full message"),
+            ("ev-dashboard-ev-dashboard-1", "[weather] fetch error: DOMException [TimeoutError]: The operation was aborted due to timeout"),
+            ("altmount", 'time=2026-12-13T10:00:00Z level=ERROR msg="Skipping RAR archive group after failed analysis" error="failed to iterate RAR archive: bad header"'),
+            ("scrypted", "unhandledRejection Error: getaddrinfo ENOTFOUND undefined"),
+            ("scrypted", "e ONVIF Camera Plugin unhandledRejection Error: getaddrinfo ENOTFOUND undefined"),
+            ("scrypted", "error occurred retrieving device from plugin PluginError: getDevice not implemented")]:
+        chk("2026-12-14 noise is routine: " + line[:50], ED.noise_action(rules, c, line) == "routine", line)
+    chk("2026-12-14 unrelated lines from the same containers still count",
+        all(ED.noise_action(rules, c, l) is None for c, l in [
+            ("CloudflaredTunnel", "ERR Unable to reach the origin service"),
+            ("reselling-app-1", "sync FAILED: order 123"),
+            ("ev-dashboard-ev-dashboard-1", "[weather] fetch error: HTTP 500"),
+            ("altmount", 'level=ERROR msg="database is locked"'),
+            ("scrypted", "connect ECONNREFUSED 192.0.2.9:80")]))
     chk("a missing path outside the seedbox folder still counts",
         ED.noise_action(rules, "radarr", "Import failed, path does not exist or is not accessible by Radarr: /data/Downloads/Complete/radarr/X") is None)
     chk("a vault commit or push failure still counts",
@@ -640,7 +657,7 @@ def test_notify(base):
             "with its reason, no example line; claude items only counted", "Lutron Pico buttons went silent" in nt
             and "Log line: [Lutron] Failed to re-subscribe" in nt and "* Below its alert bar: Failed Vaultwarden logins" in nt
             and "Failed Vaultwarden logins" in nt and "3 needed" in nt and "incorrect" not in nt
-            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude working on 1" in nt, nt)
+            and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude: 1 waiting" in nt, nt)
         hrec = dict(r)
         hrec["alerts"] = dict(r["alerts"], owner=[dict(r["alerts"]["owner"][0], do="Restart <the> bridge")])
         hrec["extra"] = [{"app": "resell", "title": "Resell", "lines": ["ALERT 2 new <orders>"], "needs_you": True}]
@@ -1647,13 +1664,13 @@ def test_resolved_and_status():
           new_for_claude=[{"id": "n1", "container": "c", "count": 1, "text": "t"}])}
     d2 = {"day": "2026-12-08", "containers": {}, "alerts": dict(none, claude=[{"what": "K2"}]), "before": ED.day_keys(d1)}
     _, t2 = ED.notify_text(d2)
-    chk("(d) Claude working on N", "Claude fixed 2 since" in t2 and ", working on 1" in t2
-        and "for Claude" not in t2 and "cleared" not in t2 and ", working on 1" in ED.notify_html(d2), t2)
+    chk("(d) Claude N waiting", "Claude: fixed 2 since" in t2 and ", 1 waiting" in t2
+        and "for Claude" not in t2 and "cleared" not in t2 and ", 1 waiting" in ED.notify_html(d2), t2)
     rl = ED._rest_line({"lines": 5, "containers": 1, "claude": 1, "cleared": 2, "since_wd": "Wed", "held": 0})
-    chk("(d) wins shown: fixed since + still working", "Claude fixed 2 since Wed, working on 1" in rl, rl)
+    chk("(d) wins shown: fixed since + still working", "Claude: fixed 2 since Wed, 1 waiting" in rl, rl)
     old = dict(d2, before={"day": "2026-12-07", "items": {}})
     to = ED.notify_text(old)[1]
-    chk("(d) an old record without the claude keys: open count only", "Claude working on 1" in to and "cleared" not in to, to)
+    chk("(d) an old record without the claude keys: open count only", "Claude: 1 waiting" in to and "cleared" not in to, to)
 
 
 def main():

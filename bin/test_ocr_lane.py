@@ -96,6 +96,31 @@ class LaneTests(unittest.TestCase):
         self.assertEqual((out[0][0], out[0][1]), (200, ANSWER))
         self.assertEqual(post(self.base, "/api/ocr/%s/result" % hd["X-OCR-Job"], ANSWER, {"X-OCR-Status": "200"})[0], 404)
 
+    def test_stats_counts_and_seconds_only(self):
+        lane = self.srv.lane
+        s = lane.stats()
+        self.assertEqual((s["waiting"], s["reading_s"], s["worker_seen_s_ago"]), (0, [], None))
+        out = []
+        t = threading.Thread(target=self.caller, args=("/api/ocr", 20, out))
+        t.start()
+        st, body, hd = post(self.base, "/api/ocr/claim")
+        self.assertEqual(st, 200)
+        s = lane.stats()
+        self.assertEqual((s["waiting"], len(s["reading_s"])), (0, 1))
+        self.assertIsNotNone(s["worker_seen_s_ago"])
+        post(self.base, "/api/ocr/%s/result" % hd["X-OCR-Job"], ANSWER, {"X-OCR-Status": "200"})
+        t.join(5)
+        s = lane.stats()
+        self.assertEqual((s["reading_s"], s["hour"]["ok"]), ([], 1))
+        self.assertIsNotNone(s["avg_read_s"])
+        blob = repr(s)
+        for secret in (hd["X-OCR-Job"], ANSWER.decode(errors="replace"), PHOTO.decode(errors="replace")):
+            self.assertNotIn(secret, blob)
+        late = []
+        self.caller("/api/ocr", 0.3, late)          # nobody claims it: the caller's deadline passes
+        self.assertEqual(late[0][0], 504)
+        self.assertEqual(lane.stats()["hour"]["timeout"], 1)
+
     def test_worker_status_is_relayed_and_orient_kind(self):
         out = []
         t = threading.Thread(target=self.caller, args=("/api/ocr/orient", 20, out))

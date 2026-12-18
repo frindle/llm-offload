@@ -30,6 +30,12 @@ check("has_profile reads the real file (no probe mode)", m.DB_PROBE_CMD is None)
 check("real profiles: qwen3.5-35b-a3b is profiled", m.has_profile("qwen3.5-35b-a3b") is True)
 check("real profiles: qwen3.6-35b-a3b-vl-mtp-mxfp8 is profiled", m.has_profile("qwen3.6-35b-a3b-vl-mtp-mxfp8") is True)
 check("real profiles: a made-up name is not", m.has_profile("no-such-model-xyz-99b") is False)
+# the Darkbloom catalog models the lane must be able to try (2026-12-17): each has a profile, and the 8-bit Gemma resolves to its own entry
+for _cat in ("EigenLabs/Qwen3.8-27B-4bit-mtp", "gpt-oss-20b", "gemma-4-26b-8bit", "gemma-4-26b-qat-4bit", "qwen4-35b-a3b"):
+    check(f"real profiles: catalog model {_cat} is profiled", m.has_profile(_cat) is True)
+import model_profile as _mp
+_pd = _mp.load_profiles()
+check("gemma-4-26b-8bit resolves to the gemma-4-26b (8-bit) entry, not the 4-bit QAT one", _mp._find_entry(_pd, "gemma-4-26b-8bit")[0] == "gemma-4-26b", str(_mp._find_entry(_pd, "gemma-4-26b-8bit")[0]))
 before = sys.path.count(str(HERE))
 m.has_profile("qwen3.5-35b-a3b"); m.has_profile("qwen3.5-35b-a3b")
 try:
@@ -174,7 +180,7 @@ check("status.json issues: tried A, running B, nothing remaining", d["issues"][K
 OUTCOME[last_job()] = "failed"
 GH.clear(); tick()
 check("failed on all served: local-failed", "local-failed" in labels_added(), str(GH))
-check("comment lists the models tried (names only)", comments() == ["failed\n\ntried: A, B"], str(comments()))
+check("comment lists the models tried (names only)", comments() == ["failed\n\ntried: A (failed), B (failed)"], str(comments()))
 st = m.load_state()
 check("final state failed", st["jobs"][K]["status"] == "failed" and st["tries"][K]["pending"] is False or st["jobs"][K]["status"] == "failed")
 n = len(SUBMITS); GH.clear(); tick()
@@ -191,7 +197,7 @@ d = json.loads((T / "home" / "status.json").read_text())
 check("status.json: waiting, remaining names C", d["issues"][K]["state"] == "waiting" and d["issues"][K]["remaining"] == ["C"] and d["issues"][K]["tried"] == ["A"], str(d["issues"]))
 Clock.now += 600; GH.clear(); tick()
 check("after try_all_wait_s: escalates local-failed", "local-failed" in labels_added(), str(GH))
-check("comment names the tried model and says the rest were not served in time", comments() == ["failed\n\ntried: A; the remaining models were not served in time"], str(comments()))
+check("comment names the tried model and says the rest were not served in time", comments() == ["failed\n\ntried: A (failed); the remaining models were not served in time"], str(comments()))
 # ... and while waiting, C getting served ends the wait with an attempt on C
 reset({"try_all_wait_s": 1000}, served=("A",), catalog=("A", "C"))
 tick(); OUTCOME[last_job()] = "failed"; tick()
@@ -208,7 +214,7 @@ reset({"max_local_attempts": 2}, served=("A", "B", "C", "D"))
 tick(); OUTCOME[last_job()] = "failed"; tick()
 OUTCOME[last_job()] = "failed"; GH.clear(); tick()
 check("ceiling 2: stops after two models though C, D are untried and served", SUBMITS == ["A", "B"] and "local-failed" in labels_added(), str((SUBMITS, GH)))
-check("ceiling comment says so", comments() == ["failed\n\ntried: A, B; stopped at the limit of 2 attempts"], str(comments()))
+check("ceiling comment says so", comments() == ["failed\n\ntried: A (failed), B (failed); stopped at the limit of 2 attempts"], str(comments()))
 reset(served=tuple("ABCDEFGHIJKLMN"))
 for i in range(16):
     tick()
@@ -252,7 +258,28 @@ check("the retry's refusal does not refund a cap it never spent", m.accepted_tod
 # 7. exclude_models and no-profile models are not owed an attempt
 reset({"exclude_models": ["B"]}, served=("A", "B", "noprofX"))
 tick(); OUTCOME[last_job()] = "failed"; GH.clear(); tick()
-check("excluded and unprofiled models are not candidates: local-failed after A", SUBMITS == ["A"] and "local-failed" in labels_added() and comments() == ["failed\n\ntried: A"], str((SUBMITS, GH)))
+check("excluded and unprofiled models are not candidates: local-failed after A", SUBMITS == ["A"] and "local-failed" in labels_added() and comments() == ["failed\n\ntried: A (failed)"], str((SUBMITS, GH)))
+
+# 7b. final failure = hand-off to a Claude Code session (owner rule 12-10: no Claude API): local-failed + claude-fix in one edit,
+# a comment naming each model with its failure class, and an open ESCALATIONS.md row
+ESC = T / "escalations" / "ESCALATIONS.md"
+ESC.unlink(missing_ok=True)
+reset(served=("A", "B"))
+tick(); OUTCOME[last_job()] = "guard"; tick(); tick(); OUTCOME[last_job()] = "failed"
+GH.clear(); tick()
+all_labels = [c[i + 1] for c in GH if c[:2] == ["issue", "edit"] for i, x in enumerate(c) if x == "--add-label"]
+check("final failure: local-failed and claude-fix both added", "local-failed" in all_labels and "claude-fix" in all_labels, str(GH))
+check("comment lists each model with its failure class", comments() == ["failed\n\ntried: A (guard stop), B (failed)"], str(comments()))
+row = ESC.read_text() if ESC.exists() else ""
+check("ESCALATIONS.md gets one open row for the issue, with the classes", row.count("\n") == 1 and row.startswith("- [ ] ") and "frindle/priv#1" in row and "A (guard stop), B (failed)" in row and "claude-fix" in row, row)
+check("the claude-fix lister does not alert again for it", K in (m.load_state().get("claude_seen") or [K]))
+n = len(SUBMITS); GH.clear(); tick()
+check("hand-off is once: no second row or label on a later tick", len(SUBMITS) == n and not GH and ESC.read_text() == row)
+# an unwritable index must not break the final write
+os.environ["POLLER_ESC_INDEX"] = "/proc/nope/ESCALATIONS.md"
+reset(served=("A",)); tick(); OUTCOME[last_job()] = "failed"; GH.clear(); tick()
+check("an index write error never blocks local-failed", "local-failed" in [c[i + 1] for c in GH if c[:2] == ["issue", "edit"] for i, x in enumerate(c) if x == "--add-label"] and m.load_state()["jobs"][K]["status"] == "failed", str(GH))
+os.environ.pop("POLLER_ESC_INDEX")
 
 # 8. the real catalog readers
 os.environ["POLLER_CATALOG_CMD"] = "printf C\\nD\\n"

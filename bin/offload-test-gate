@@ -17,12 +17,19 @@ A pass is cached in ~/.ollama-dispatch/test-gate-green.json under (bin sha, dash
 fixture/ref dirs); the same key again exits 0 without touching the sandbox. The file also keeps per-test seconds: the next
 run starts the slowest tests first, and tests the baseline lists as failing are not re-run serially after the pool.
 
-Exit: 0 pass (no newly failing test) | 1 a test newly fails | 2 no baseline (run --take-baseline) or bad usage |
+Exit: 0 pass | 1 a test fails or is missing | 2 no baseline (run --take-baseline) or bad usage |
 3 hidden data on the sandbox | 4 the sandbox could not be reached or the run broke.
-A test that failed in the baseline and still fails is listed but does not block. A test that now passes is moved to
-passing in the baseline (only on an overall pass). A test missing from the baseline that fails blocks like a new fail.
+Every failing test blocks, whatever the baseline says (no known failures; a test that fails beside the others but passes
+when re-run alone is listed as FLAKY and does not block). The baseline only says which tests exist: a test in it that
+this run did not produce (missing) blocks too; a test not in it that passes is added (only on an overall pass).
 
-Usage: offload-test-gate [--take-baseline] [--commit SHA] [--dash-commit SHA] [--json] [--keep] [--wait-timeout SECS]
+--local [TREE] runs the same suite in place (no ssh, no sandbox; TREE defaults to ~/bin) with this python, for CI: it
+compares with --baseline FILE (a committed JSON, same format; default the baseline above), never touches the green
+cache or the lock, never rewrites the baseline (except with --take-baseline), and exits 0 | 1 a failure or missing test | 2 no
+baseline. Tests that need the untracked inputs (fixtures, model cards, vault shim) skip themselves when those are
+absent, so a skip is a pass here; the summary counts tests whose output mentions a skip.
+
+Usage: offload-test-gate [--local [TREE]] [--baseline FILE] [--take-baseline] [--commit SHA] [--dash-commit SHA] [--json] [--keep] [--wait-timeout SECS]
 Env (tests): OFFLOAD_GATE_BIN, OFFLOAD_GATE_DASH, OFFLOAD_GATE_BASELINE, OFFLOAD_GATE_CARDS, OFFLOAD_GATE_SHIM, OFFLOAD_GATE_HOST
 (default claude-sandbox), OFFLOAD_GATE_LOCK.
 The tests themselves run only on the sandbox; here we only run ssh and git archive.
@@ -32,8 +39,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -58,11 +67,12 @@ TAIL = 20
 RUNNER = r'''
 import json, os, re, subprocess, sys, tempfile, shutil, signal, time
 from concurrent.futures import ThreadPoolExecutor
-home = os.path.expanduser("~"); base = os.path.join(home, %(work)r); py = os.path.join(home, %(py)r)
+try: CFG   # run_gate prepends "CFG = {...}": times (name -> seconds of the last run), --local: work, py
+except NameError: CFG = {}
+# paths are joined onto HOME, so an absolute work/py (the --local run) replaces it
+home = os.path.expanduser("~"); base = os.path.join(home, CFG.get("work", %(work)r)); py = os.path.join(home, CFG.get("py", %(py)r))
 B = os.path.join(base, "bin"); D = os.path.join(base, "dash", "tests"); out = os.path.join(base, "out")
 os.makedirs(out, exist_ok=True)
-try: CFG   # run_gate prepends "CFG = {...}": known_fail (names), times (name -> seconds of the last run)
-except NameError: CFG = {}
 # ~/bin links into the dashboard repo name the Mac's checkout, which the sandbox lacks: point them at the dash/ copy.
 for n in os.listdir(B):
     p = os.path.join(B, n)
@@ -162,11 +172,10 @@ def run(j):
 with ThreadPoolExecutor(%(jobs)d) as ex:
     res = list(ex.map(run, jobs))
 # Load flakes: a test that failed beside the others gets one more run alone. Passing alone = flaky (first rc and
-# tail kept for the cause); failing alone stays a failure with the rerun's tail. A test the baseline already lists as
-# failing is not re-run: it would only add its full time (up to the timeout) again.
+# tail kept for the cause); failing alone stays a failure with the rerun's tail.
 flaky = {}
 for i, (n, rc, t, s) in enumerate(res):
-    if rc != 0 and n not in CFG.get("known_fail", ()):
+    if rc != 0:
         n2, rc2, t2, s2 = run(jobs[i])
         if rc2 == 0: flaky[n] = [rc, t]
         res[i] = (n2, rc2, t2, s2)
@@ -230,10 +239,8 @@ def compare(baseline, results):
                 fixed.append(n)
             elif was is None:
                 new_pass.append(n)
-        elif was == "fail":
-            still.append(n)
         else:
-            new_fail.append(n)     # passed before, or not in the baseline at all
+            new_fail.append(n)     # any failure blocks, whatever the baseline says
     return {"new_fail": new_fail, "still_fail": still, "fixed": fixed, "new_pass": new_pass,
             "removed": sorted(set(baseline) - set(results)),
             "passing": sum(1 for v in results.values() if v == 0),
@@ -386,6 +393,57 @@ def run_gate(commit, keep, dash_commit="HEAD", cfg=None):
             ssh("rm -rf %s" % WORK, timeout=120)
 
 
+def skipped(results):
+    """Names of tests that passed but whose output tail mentions a skip."""
+    return sorted(n for n, (rc, tail) in results.items() if rc == 0 and any(re.search(r"(?i)\bskipp?(ed)?\b", t) for t in tail))
+
+
+def run_local(tree, cfg):
+    """Run the runner on this machine over `tree` (a ~/bin-shaped dir). -> (results, flaky, times)."""
+    tree = os.path.realpath(tree)
+    with tempfile.TemporaryDirectory(prefix="gate-local-") as work:
+        os.symlink(tree, os.path.join(work, "bin"))
+        cfg = dict(cfg, work=work, py=sys.executable)
+        r = subprocess.run([sys.executable, "-"], input=("CFG = %r\n" % cfg + RUNNER).encode(),
+                           capture_output=True, timeout=3600)
+        out = r.stdout.decode("utf-8", "replace")
+        if r.returncode:
+            raise GateError("the local run failed (%d): %s" % (r.returncode, (r.stderr.decode("utf-8", "replace") or out).strip()[-300:]))
+        return parse_results(out), parse_flaky(out), parse_times(out)
+
+
+def main_local(a):
+    base = {} if a.take_baseline else load_baseline(a.baseline or BASELINE)
+    if base is None:
+        print("no baseline at %s" % (a.baseline or BASELINE), file=sys.stderr)
+        return 2
+    t0 = time.time()
+    try:
+        res, flaky, _ = run_local(a.local, {})
+    except (GateError, subprocess.TimeoutExpired) as e:
+        print("test gate error: %s" % e, file=sys.stderr)
+        return 4
+    rcs = {n: v[0] for n, v in res.items()}
+    if a.take_baseline:
+        save_baseline(a.baseline or BASELINE, updated_baseline({}, rcs), "local")
+    c = compare(base, rcs)
+    sk = skipped(res)
+    print("test gate local %s: %d tests, %d passing (%d mention a skip), %d failing, %d missing, %ds" % (
+        "FAILED" if c["new_fail"] or c["removed"] else "ok", len(rcs), c["passing"], len(sk), c["failing"], len(c["removed"]),
+        round(time.time() - t0)))
+    for n in sorted(flaky):
+        print("FLAKY (failed in parallel, passed alone): %s" % n)
+    for n in c["new_fail"]:
+        print("\nNEW FAILURE: %s (exit %d)" % (n, rcs[n]))
+        for line in res[n][1][-TAIL:]:
+            print("  | " + line)
+    if c["removed"]:
+        print("MISSING from this run (in the baseline): " + ", ".join(c["removed"]))
+    if c["new_pass"] or c["fixed"]:
+        print("not in the baseline or fixed (update it): " + ", ".join(c["new_pass"] + c["fixed"]))
+    return 1 if c["new_fail"] or c["removed"] else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="offload-test-gate", description="test gate before the GitHub sync")
     ap.add_argument("--take-baseline", action="store_true", help="run, then write the baseline")
@@ -394,10 +452,14 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="machine-readable summary on stdout")
     ap.add_argument("--keep", action="store_true", help="keep the sandbox dir")
     ap.add_argument("--wait-timeout", type=int, default=1200, help="give up (exit 4) after this many seconds waiting for another run")
+    ap.add_argument("--local", nargs="?", const=str(BIN), metavar="TREE", help="run in place on this machine (CI mode), no ssh")
+    ap.add_argument("--baseline", help="baseline file to compare with (default the real one)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return 2 if e.code else 0
+    if a.local:
+        return main_local(a)
     # One gate run at a time on this Mac: runs share the sandbox dir and the baseline file. Held until exit.
     BASELINE.parent.mkdir(parents=True, exist_ok=True)
     LOCK.parent.mkdir(parents=True, exist_ok=True)
@@ -434,9 +496,8 @@ def main(argv=None):
             if a.json:
                 print(json.dumps({"state": "pass", "exit": 0, "commit": sha, "cached": True, "seconds": 0}))
             return 0
-        known = [n for n, v in (base or {}).items() if v == "fail"]
         state, res, flaky, times = run_gate(a.commit, a.keep, a.dash_commit,
-                                            {"known_fail": known, "times": green.get("times", {})})
+                                            {"times": green.get("times", {})})
     except GateError as e:
         print("test gate error: %s" % e, file=sys.stderr)
         return 4
@@ -464,16 +525,16 @@ def main(argv=None):
             print(json.dumps(summary))
         return 0
     c = compare(base, rcs)
-    code = 1 if c["new_fail"] else 0
-    if code == 0 and (c["fixed"] or c["new_pass"] or c["removed"]):
+    code = 1 if c["new_fail"] or c["removed"] else 0
+    if code == 0 and (c["fixed"] or c["new_pass"]):
         save_baseline(BASELINE, updated_baseline(base, rcs), sha)
     summary = {"state": "pass" if code == 0 else "fail", "exit": code, "commit": sha, "total": len(rcs),
                "passing": c["passing"], "failing": c["failing"], "new_fail": c["new_fail"],
                "still_fail": c["still_fail"], "fixed": c["fixed"], "new_pass": c["new_pass"],
                "removed": c["removed"], "flaky": sorted(flaky), "seconds": secs}
-    print("test gate %s (%s): %d tests, %d passing, %d failing (%d new, %d known), %d fixed, %ds" % (
-        "FAILED" if code else "ok", sha, len(rcs), c["passing"], c["failing"], len(c["new_fail"]),
-        len(c["still_fail"]), len(c["fixed"]), secs))
+    print("test gate %s (%s): %d tests, %d passing, %d failing, %d missing, %d fixed, %ds" % (
+        "FAILED" if code else "ok", sha, len(rcs), c["passing"], c["failing"], len(c["removed"]),
+        len(c["fixed"]), secs))
     save_green(gkey if code == 0 else None, times)
     if times:
         print("slowest: " + ", ".join("%s %ss" % kv for kv in sorted(times.items(), key=lambda kv: -kv[1])[:10]))
@@ -485,8 +546,8 @@ def main(argv=None):
         print("\nNEW FAILURE: %s (exit %d)" % (n, rcs[n]))
         for line in tails[n][-TAIL:]:
             print("  | " + line)
-    if code and c["still_fail"]:
-        print("\nalready failing (not blocking): " + ", ".join(c["still_fail"]))
+    if c["removed"]:
+        print("\nMISSING from this run (in the baseline): " + ", ".join(c["removed"]))
     if a.json:
         print(json.dumps(summary))
     return code

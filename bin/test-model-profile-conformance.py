@@ -585,6 +585,8 @@ def run_e2e_subprocess():
 
 
 def run_drift():
+    if not mp.cards_root().joinpath("models").is_dir() and os.environ.get("GITHUB_ACTIONS"):   # the vendored model cards are untracked: absent in CI
+        return print("SKIP: model cards absent (untracked, not in CI)")
     probs = mp.check_profiles(PROFILES)
     check("model-card drift: every profile cites an existing, unchanged card", probs, [])
     # the detector itself must bite: a corrupted card_sha256 / an edited card number is reported

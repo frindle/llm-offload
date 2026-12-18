@@ -48,3 +48,75 @@ def test_job_with_both_lanes_passes_so_the_loop_can_narrow_it_to_lane_b():
 def test_without_lane_facts_the_old_global_hold_applies():
     assert skips(B_JOB, ["laneB"], None) is True
     assert skips(B_JOB, None, {"laneA"}) is True
+
+
+def _bo(job, label):
+    return dict(job, label=label)
+
+
+def _skip_bo(job, commit_bakeoff):
+    return q.focus_skips_job(job, pk(job), "A", True, "A", set(), None, None,
+                             job_lanes=["laneA"], commit_lanes={"laneA"}, commit_bakeoff=commit_bakeoff)
+
+
+def test_bakeoff_not_held_by_bakeoff_commitment():
+    assert _skip_bo(_bo(B_JOB, "bakeoff-x"), True) is False
+
+
+def test_bakeoff_still_held_by_non_bakeoff_commitment():
+    assert _skip_bo(_bo(B_JOB, "bakeoff-x"), False) is True
+
+
+def test_non_bakeoff_still_held_by_bakeoff_commitment():
+    assert _skip_bo(_bo(B_JOB, "work-x"), True) is True
+
+
+# ---- B: lane sharing ----
+_ST = {"unfinished": 0, "usable_gb": 100.0, "default_cap": 4}
+_CFG = {"same_model_slots": 1, "reserve_gb": 3.0}
+
+
+def _slot(job_bo, run_bo, cfg=_CFG, st=_ST, resident=("m",), kv=2.0):
+    q.darkbloom_slot_cap_known = lambda st, m: st.get("default_cap")   # avoid the worker import
+    job = {"model": "m", "bakeoff": job_bo, "no_speed_source": job_bo}
+    run = [{"id": "r", "model": "m", "bakeoff": run_bo, "no_speed_source": run_bo}]
+    guard = {"levels": {}, "baselines": {}, "hold": {}, "live": {}}
+    return q.same_model_slot_decision(job, run, cfg, "L", st, kv, resident=set(resident), guard=guard)[0]
+
+
+def test_bakeoff_pair_shares_at_default_slots():
+    assert _slot(True, True) is True
+
+
+def test_non_bakeoff_limit_unchanged():
+    assert _slot(False, False) is False
+    assert _slot(True, False) is False
+    assert _slot(False, True) is False
+
+
+def test_bakeoff_share_still_needs_residency_and_headroom():
+    assert _slot(True, True, resident=()) is False
+    assert _slot(True, True, kv=None) is False
+    assert _slot(True, True, st=dict(_ST, usable_gb=None)) is False
+
+
+def test_busy_candidate_bakeoff_pair():
+    jobs = [{"status": "running", "lane": "http://x", "label": "bakeoff-a"}]
+    lane = "L"
+    q_ext = q._extra_lane_route
+    q._extra_lane_route = lambda u: object()
+    q._lane_name = lambda u: "L"
+    try:
+        assert q.same_model_busy_candidate({"label": "bakeoff-b"}, "http://x", lane, jobs, _CFG) is True
+        assert q.same_model_busy_candidate({"label": "other"}, "http://x", lane, jobs, _CFG) is False
+    finally:
+        q._extra_lane_route = q_ext
+
+
+def test_default_same_model_slots_is_two():
+    assert q.SLOT_CONFIG_DEFAULT["same_model_slots"] == 2
+
+
+def test_non_bakeoff_second_job_refused_when_headroom_unknown_at_default():
+    cfg = {"same_model_slots": q.SLOT_CONFIG_DEFAULT["same_model_slots"], "reserve_gb": 3.0}
+    assert _slot(False, False, cfg=cfg, st=dict(_ST, usable_gb=None)) is False

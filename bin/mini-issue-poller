@@ -94,10 +94,11 @@ mini-lane's describe step (judge_describe), which writes the job description; th
 Test hooks (env): POLLER_CLONE_BASE (clone URL prefix), POLLER_HOME, POLLER_GH, POLLER_MINI_AUTO, POLLER_QUEUE_CLI, POLLER_DB_PROBE (a command; exit 0 = up and
 serving the model named in $POLLER_MODEL), POLLER_NOTIFY (the notify command; it gets --dedupe-key K title message).
 
-Next rung: an issue this poller leaves as local-failed (3rd failure) or hands over as claude-fix (must-not-offload refusal),
-when it also carries auto-escalated and sits in a PUBLIC repo, gets ONE paid Sonnet attempt on the owner's API credits from
-~/bin/local-fix-escalator (Mac only, launchd every 15 min; labels api-queued / api-review / api-failed / api-skip; ends in a
-draft PR). Nothing in this poller depends on it.
+Next rung (owner rule 12-10: no Claude API): a final failure (every local model failed, a spec problem, the PR step failed) is a
+hand-off to a Claude Code session on the subscription: the issue gets local-failed AND claude-fix, one comment "failed" that lists
+each model tried with its failure class, and one open row in ~/.ollama-dispatch/escalations/ESCALATIONS.md (the index the
+SessionStart hook reads; env POLLER_ESC_INDEX overrides the path). Nothing here calls the Claude API or any paid path.
+(The old paid API rung, local-fix-escalator, was removed 2026-12-17.)
 
 Later: when ~/bin/mini-lane exists, the submit+report steps (submit_issue, outcome_of) can be replaced by one
 `mini-lane run` call with a judge that returns the same three words; the lock, allow-list, author check, cap and Darkbloom
@@ -421,8 +422,12 @@ def next_step(cfg, st, key, now=None):
 
 def escalation_detail(cfg, st, key, reason):
     """The comment text after "failed" for an escalation: model names only, never output, paths or hosts."""
-    tried = tried_models(st, key)
-    names = ", ".join(dict.fromkeys(tried)) or "none"
+    classes = {}
+    for e in ((st.get("tries") or {}).get(key) or {}).get("models", []):
+        if e.get("model"):
+            classes[str(e["model"])] = str(e.get("class") or "failed")          # the last try on a model decides
+    names = ", ".join(f"{m} ({'guard stop' if c == 'guard' else c})" for m, c in classes.items()) or "none"
+    names = names[:300]                                                         # DETAIL_RE allows 400 characters in all
     if reason == "ceiling":
         return f"tried: {names}; stopped at the limit of {int(cfg.get('max_local_attempts', 12))} attempts"
     if reason == "not-served":
@@ -510,12 +515,14 @@ def ensure_label(repo, name, force=True):
 DETAIL_RE = re.compile(r"[A-Za-z0-9 .,;:_/+()-]{1,400}")
 
 
-def set_status(repo, n, word, label, extra=None, detail=None):
+def set_status(repo, n, word, label, extra=None, detail=None, also_label=None):
     """The only writes to GitHub: one label and one status-word comment (extra: a validated PR link after the passed word;
     detail: after "failed" only, model names and a fixed phrase, validated against DETAIL_RE)."""
     assert word in (WORD_QUEUED, WORD_PASSED, WORD_FAILED)
     ensure_label(repo, label)
-    gh("issue", "edit", str(n), "-R", repo, "--add-label", label)
+    if also_label:
+        ensure_label(repo, also_label, force=False)
+    gh("issue", "edit", str(n), "-R", repo, "--add-label", label, *(["--add-label", also_label] if also_label else []))
     body = word + (f"\n\n{extra}" if extra and PR_URL_RE.fullmatch(extra) else "")
     if detail and word == WORD_FAILED and DETAIL_RE.fullmatch(detail):
         body += f"\n\n{detail}"
@@ -1287,19 +1294,39 @@ def _gh_pending(st, key, rec, pending, final, what):
     return True
 
 
+def escalation_row(repo, n, detail):
+    """One open row in ESCALATIONS.md (format of dispatch-escalation-watcher.append_index) so the next Claude Code session
+    sees the issue. Best effort: a write error is logged, never raised. Text is repo#n plus the validated detail only."""
+    idx = Path(os.environ.get("POLLER_ESC_INDEX") or HOME.parent / "escalations" / "ESCALATIONS.md")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    what = detail if detail and DETAIL_RE.fullmatch(detail) else "see the issue"
+    row = (f"- [ ] `local-fix` **{repo}#{n}** L - {stamp} - local-failed, labelled claude-fix: {what}; "
+           f"a Claude Code session should take it - `https://github.com/{repo}/issues/{n}`\n")
+    try:
+        idx.parent.mkdir(parents=True, exist_ok=True)
+        with idx.open("a") as fh:
+            fh.write(row)
+    except Exception as e:  # noqa: BLE001
+        log(f"escalation index write failed ({type(e).__name__})")
+
+
 def finalize_failed(st, repo, n, key, rec):
     """A final failure: local-failed, the comment "failed", one notification. The notification (and the final state) wait for
     the GitHub write: if gh fails the job stays "failed-pending" and a later tick tries again."""
     rec.setdefault("finished", now_str())
     st["jobs"][key] = rec
     try:
-        set_status(repo, n, WORD_FAILED, LABEL_FAILED, detail=rec.get("fail_detail"))
+        set_status(repo, n, WORD_FAILED, LABEL_FAILED, detail=rec.get("fail_detail"), also_label=LABEL_CLAUDE)
     except Exception as e:
         log(f"{key}: failed and label/comment failed ({e}); retry next tick")
         _gh_pending(st, key, rec, "failed-pending", "failed", "the local fix failed")
         return
     rec["status"] = "failed"
     save_state(st)
+    escalation_row(repo, n, rec.get("fail_detail"))
+    if st.get("claude_seen") is not None and key not in st["claude_seen"]:
+        st["claude_seen"].append(key)               # the claude-fix lister must not alert a second time for this issue
+        save_state(st)
     notify(st, f"fail-{key}", "Local fix failed", f"{key}: the local fix failed; look at the issue")
     save_state(st)
 
@@ -1335,7 +1362,8 @@ def retry_on_next_model(st, cfg, key, rec, out):
     when it is final: rec["fail_detail"] then holds the names for the comment."""
     tr = st.setdefault("tries", {}).setdefault(key, {"models": [], "infra": 0})
     if out == "failed":
-        tr["models"].append({"model": rec.get("model"), "outcome": "failed", "job": rec.get("job"), "at": now_str()})
+        tr["models"].append({"model": rec.get("model"), "outcome": "failed", "class": rec.get("fail_class") or "failed",
+                             "job": rec.get("job"), "at": now_str()})
     else:
         tr["infra"] = int(tr.get("infra") or 0) + 1
     step, detail, _info = next_step(cfg, st, key)
@@ -1411,6 +1439,7 @@ def report_finished(st, dry):
             if dry:
                 continue
             guard_brake(st, out, key)
+            rec["fail_class"] = out                 # failed | guard | spec | infra: the comment names it per model
             if out == "guard":
                 out = "failed"
             if out == "spec":

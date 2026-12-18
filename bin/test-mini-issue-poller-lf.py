@@ -184,7 +184,7 @@ def pr(repo, n, rec, checkout=None):
     return "https://github.com/frindle/priv/pull/12"
 m.open_draft_pr = pr
 real_status = m.set_status
-m.set_status = lambda repo, n, word, label, extra=None, detail=None: (order.append(word), real_status(repo, n, word, label, extra, detail))
+m.set_status = lambda repo, n, word, label, extra=None, detail=None, also_label=None: (order.append(word), real_status(repo, n, word, label, extra, detail, also_label))
 GH.clear()
 run_main(); run_main()
 check("PR failing: no 'awaiting review', no local-review", not any("local-review" in json.dumps(c) for c in GH) and "passed checks, awaiting review" not in comments(), str(GH))
@@ -213,14 +213,14 @@ opens = []
 m.open_draft_pr = lambda *a, **k: opens.append(1) or "https://github.com/frindle/priv/pull/3"
 m.set_status = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gh down"))
 run_main()
-m.set_status = lambda repo, n, word, label, extra=None, detail=None: real_status(repo, n, word, label, extra, detail)
+m.set_status = lambda repo, n, word, label, extra=None, detail=None, also_label=None: real_status(repo, n, word, label, extra, detail, also_label)
 run_main()
 check("PR exists, comment retried without a second PR", len(opens) == 1 and m.load_state()["jobs"]["frindle/priv#13"]["status"] == "passed")
 reset(issues=[14])
 run_main()
 OUTCOME["job1"] = "failed"
 GH.clear(); run_main()
-check("failed job (its only model tried): 'failed' + tried names, local-failed, notified", comments() == ["failed\n\ntried: m1"] and len(notes()) == 1, str(comments()))
+check("failed job (its only model tried): 'failed' + tried names, local-failed, notified", comments() == ["failed\n\ntried: m1 (failed)"] and len(notes()) == 1, str(comments()))
 
 # 4. WAIT episodes
 reset(issues=[15])
@@ -330,7 +330,7 @@ check("final failure with gh down: failed-pending, no notification", st["jobs"][
 m.gh = fake_gh
 GH.clear(); run_main()
 st = m.load_state()
-check("failed write retried: failed, comment, one notification", st["jobs"]["frindle/priv#61"]["status"] == "failed" and comments() == ["failed\n\ntried: m1"] and len(notes()) == 1)
+check("failed write retried: failed, comment, one notification", st["jobs"]["frindle/priv#61"]["status"] == "failed" and comments() == ["failed\n\ntried: m1 (failed)"] and len(notes()) == 1)
 reset(issues=[62])
 SUBMIT[:] = [(None, "paused")]
 run_main()

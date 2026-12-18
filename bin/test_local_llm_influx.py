@@ -139,7 +139,12 @@ class T(unittest.TestCase):
 
     def test_default_write_without_token_skips(self):
         env = {k: os.environ.pop(k) for k in ("BLOOM_INFLUX_TOKEN",) if k in os.environ}
-        import bloom_influx as bi
+        try:
+            import bloom_influx as bi
+        except ImportError:
+            if os.environ.get("GITHUB_ACTIONS"):   # CI only: bloom_influx is a separate project, left out of the public repo
+                self.skipTest("bloom_influx is not in the public repo")
+            raise
         orig = bi.Ctx.token; bi.Ctx.token = lambda self: None
         try:
             self.assertEqual(L._default_write("x")[0], "skip")
@@ -150,6 +155,40 @@ class T(unittest.TestCase):
         s = (Path(__file__).resolve().parent / "ollama-worker.py").read_text()
         self.assertIn("_lli.record_job(metrics, _INFLUX_TASK_KIND", s)
         self.assertIn("_INFLUX_TASK_KIND = args.task_kind", s)
+
+
+    def test_request_line(self):
+        ln = L.build_request_line("Isla Nublar", "qwen3.6, x", "darkbloom", "coding", ttft_ms=812.7, duration_ms=9000,
+                                  prompt_tokens=100, completion_tokens=20, cached_tokens=64, ok=True, ts_ns=7)
+        self.assertEqual(ln, "local_llm_request,kind=coding,lane=darkbloom,machine=Isla\\ Nublar,model=qwen3.6\\,\\ x "
+                             "ttft_ms=812i,duration_ms=9000i,prompt_tokens=100i,completion_tokens=20i,cached_tokens=64i,ok=t 7")
+
+    def test_request_optional_fields_omitted_and_clamped(self):
+        ln = L.build_request_line("m\nx", "mo\x00del", "evil", "free text", None, 5, 1, None, None, ts_ns=1)
+        self.assertNotIn("ttft_ms", ln); self.assertNotIn("cached_tokens", ln)
+        self.assertIn("lane=other", ln); self.assertIn("kind=other", ln)
+        self.assertEqual(len(ln.splitlines()), 1); self.assertTrue(ln.endswith("ok=f 1"))
+        self.assertEqual(L.cached_from_usage({"prompt_tokens_details": {"cached_tokens": 3}}), 3)
+        self.assertIsNone(L.cached_from_usage({"prompt_tokens_details": None}))
+
+    def test_record_request_hung_write_is_short(self):
+        t = time.time()
+        self.assertFalse(L.record_request("http://h:1", "m", "coding", log=lambda m: None, host_map=({}, set()),
+                                          write=lambda l: time.sleep(5)))
+        self.assertLess(time.time() - t, L.WRITE_BUDGET_S)
+
+    def test_record_request_write_and_kill_switch(self):
+        got = []
+        kw = dict(write=lambda l: got.append(l) or ("ok", ""), host_map=({}, set()), ttft_ms=5)
+        self.assertTrue(L.record_request("http://h:1", "m", "coding", **kw))
+        self.assertTrue(got[0].startswith("local_llm_request,") and "machine=unknown" in got[0])
+        os.environ["LOCAL_LLM_INFLUX"] = "0"
+        try:
+            self.assertFalse(L.record_request("http://h:1", "m", "coding", **kw))
+        finally:
+            del os.environ["LOCAL_LLM_INFLUX"]
+        self.assertEqual(len(got), 1)
+        self.assertFalse(L.record_request("h", "m", write=lambda l: 1 / 0, host_map=({}, set())))
 
 
 if __name__ == "__main__":

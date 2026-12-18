@@ -8,14 +8,24 @@ For every failed run (failure / timed_out / cancelled) of an allowlisted repo, o
              signature (runner shutdown/lost, ECONNRESET, registry 5xx, no space left, qemu, ...).
              Action: `gh run rerun <id> --failed` at most ONCE per run id (the state is written BEFORE the call).
   legit      anything else on the current head.
-             Action: ONE local attempt if the log names exactly one failing pytest file (1-3 test ids) and the repo
-             has a checkout in config: `mini-auto new --review-test F --review-ids I --submit` (the existing failing
-             test is the frozen check; the model writes only the fix). On a later tick a PASS job is landed in a
-             fresh temp worktree of the PR head, committed (no attribution), scanned for private info and pushed
-             with `git push origin HEAD:<branch>` (never main, never forced, never merged). A FAIL, a timeout, a
-             scan hit, or a failure that does not fit the frozen-test form (tsc, lint, build) is ESCALATED: one
-             ESCALATIONS.md row through ollama-queue's _control_alert (tag CI TRIAGE). No Claude API is called.
+             Action: up to `local_attempts` (default 3) local attempts when the repo has a checkout in config, each
+             with the next model of `local_models` (default [local_model], cycled). If the log names exactly one
+             failing pytest file (1-3 test ids): `mini-auto new --review-test F --review-ids I --submit` (the
+             existing failing test is the frozen check; the model writes only the fix). Any other failure (tsc,
+             lint, build, several files): mini-auto's description mode (no --review-test: the model diagnoses and
+             writes the test and the fix from the failing log lines; mini-auto has no arbitrary check-command mode).
+             On a FAIL or timeout, while attempts remain and the PR head has not moved, the next attempt is submitted
+             with a short summary of the previous failure in its description. On a later tick a frozen-test PASS job is landed in
+             a fresh temp worktree of the PR head, committed (no attribution), scanned for private info and pushed
+             with `git push origin HEAD:<branch>` (never main, never forced, never merged). After the last failed
+             attempt, a scan hit, no checkout, or an empty failing log (nothing to describe) the run is ESCALATED
+             for Claude to review, then fix or requeue: one ESCALATIONS.md row through ollama-queue's
+             _control_alert (tag CI TRIAGE). No Claude API is called.
 One failing sha is handled once: a second legit run of the same (repo, sha) is recorded as covered.
+Evaluation data ($OFFLOAD_HOME/ci-triage-attempts.jsonl, no log text): one "attempt" row per local attempt (model, failure_kind,
+verdict PASS|PASS-review|FAIL|timeout|submit-failed|scan-hit, wall_s, files_changed/diff_lines/pushed_sha when landed), an "escalation" row
+per escalation, a "ci_after" row once a pushed fix's CI is final (a PASS that CI then fails is a false pass), and an "outcome"
+row from `ci-triage outcome RUN --by claude --result fixed|requeued|not-a-bug|infra [--note T]`. `mini-scorecard report` sums them.
 dry_run (default TRUE) only prints "WOULD ..." lines; it writes no state and changes nothing.
 Config: $CI_TRIAGE_CONFIG or ~/.config/ci-triage/config.json (see ci-triage-config.example.json).
 """
@@ -48,7 +58,10 @@ DEFAULTS = {
     "max_log_reads": 10,
     "local_enabled": True,
     "local_model": "qwen3.6-35b-a3b-vl-mtp-mxfp8",
+    "local_models": None,            # models for attempts 1..N, cycled; default [local_model]
+    "local_attempts": 3,
     "local_timeout_min": 90,
+    "attempts_path": None,           # evaluation rows; default $OFFLOAD_HOME/ci-triage-attempts.jsonl
     "scan_path": None,               # private-info scan script; default <bin>/queue-image/..., in the container /opt/queue/ci/scan-private-info.py
 }
 STATE_CAP = 500
@@ -151,6 +164,32 @@ def local_candidate(log):
     return (files.pop(), ids) if len(files) == 1 and 1 <= len(ids) <= 3 else None
 
 
+def attempts_path(cfg=None):
+    return (cfg or {}).get("attempts_path") or os.path.join(
+        os.environ.get("OFFLOAD_HOME") or os.path.expanduser("~/.ollama-dispatch"), "ci-triage-attempts.jsonl")
+
+
+def log_row(cfg, row):
+    p = os.path.expanduser(attempts_path(cfg))
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a") as fh:
+            fh.write(json.dumps(dict(row, ts=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), sort_keys=True) + "\n")
+    except OSError:
+        pass                                  # evaluation data never blocks the triage
+
+
+def failure_kind(log):
+    if PYFAIL.search(log):
+        return "pytest"
+    for k, rx in (("tsc", r"error TS\d+"), ("lint", r"eslint|ruff|flake8|pylint|\bprettier\b"),
+                  ("build", r"npm run build|vite build|webpack|Build failed|docker build|cargo build"),
+                  ("test-other", r"\bFAIL\b.*\.(test|spec)\.|Tests:\s+\d+ failed|jest|vitest")):
+        if re.search(rx, log, re.I):
+            return k
+    return "unknown"
+
+
 def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
 
@@ -174,12 +213,15 @@ class Triage(object):
 
     def escalate(self, repo, run, rec, why):
         key = "ci-triage-%s-%s" % (slug(repo.split("/")[-1]), run["id"])
-        msg = "%s PR #%s run %s (%s): %s. Log: gh run view %s -R %s --log-failed" % (
+        msg = "%s PR #%s run %s (%s): for Claude to review, then fix or requeue: %s. Log: gh run view %s -R %s --log-failed" % (
             repo, rec.get("pr"), run["id"], run.get("name") or "ci", why, run["id"], repo)
         if self.dry:
             return self.say(repo, run, "WOULD escalate: " + why)
         rec["action"] = "escalated"
+        log_row(self.cfg, {"type": "escalation", "repo": repo, "run": str(run["id"]), "pr": rec.get("pr"), "sha": rec.get("sha"),
+                           "failure_kind": rec.get("kind", "unknown"), "models": rec.get("models", []), "tries": rec.get("tries", 0)})
         self.save()
+        msg += ". After handling: ci-triage outcome %s --by claude --result fixed|requeued|not-a-bug|infra" % run["id"]
         self.alert(key, msg)
 
     def classify(self, repo, run, prs):
@@ -238,26 +280,57 @@ class Triage(object):
         if owner:
             rec["action"] = "covered by run %s" % owner
             return self.say(repo, run, rec["action"])
+        rec["kind"] = failure_kind(log)
         cand = local_candidate(log)
         co = self.cfg["checkouts"].get(repo)
-        if not (self.cfg["local_enabled"] and cand and co):
-            return self.fix_fallback(repo, run, rec, fixkey, "not a single failing pytest file" if not cand else "no checkout")
+        lines = [l for l in log.splitlines() if "FAILED" in l or "rror" in l or "assert" in l]
+        if not (self.cfg["local_enabled"] and co and lines):
+            return self.fix_fallback(repo, run, rec, fixkey, "mini-auto cannot express this failure" if co else "no checkout")
         if self.dry:
-            return self.say(repo, run, "WOULD fixing (local): %s :: %s" % cand)
+            return self.say(repo, run, "WOULD fixing (local, %s)" % ("frozen test %s :: %s" % cand if cand else "description mode"))
         co = os.path.expanduser(co)
         self.sh(["git", "-C", co, "fetch", "-q", "origin", run["head_branch"]])
-        name = "ci-%s-%s" % (slug(repo.split("/")[-1]), run["id"])
-        desc = "A CI check fails on this branch. Make the failing test(s) pass without editing the test.\n\n" + \
-            "\n".join(l for l in log.splitlines() if "FAILED" in l or "Error" in l or "assert" in l)[:3000]
-        rc, out = self.sh([MINI_AUTO, "new", "--repo", co, "--base", run["head_sha"], "--name", name,
-                           "--review-test", cand[0], "--review-ids", ",".join(cand[1]),
-                           "--submit", "--label", name, "--model", self.cfg["local_model"], desc])
+        rec.update(co=co, cand=cand, kind=failure_kind(log), tries=0, models=[], lines="\n".join(lines)[:3000])
+        self.st["fix"][fixkey] = run["id"]
+        if not self.submit(repo, run, rec, ""):
+            self.fix_fallback(repo, run, rec, fixkey, "local submit failed")
+
+    def attempt_row(self, repo, run, rec, n, model, verdict, out, **extra):
+        row = {"type": "attempt", "repo": repo, "run": str(run["id"]), "pr": rec.get("pr"), "sha": rec.get("sha"),
+               "failure_kind": rec.get("kind", "unknown"), "attempt": n, "model": model, "job": rec.get("job"),
+               "verdict": verdict}
+        if rec.get("submitted"):
+            row["wall_s"] = int((self.now - datetime.strptime(rec["submitted"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)).total_seconds())
+        m = re.search(r"\biterations?\W+(\d+)", out or "", re.I)
+        if m:
+            row["iterations"] = int(m.group(1))
+        log_row(self.cfg, dict(row, **extra))
+
+    def models(self):
+        return self.cfg["local_models"] or [self.cfg["local_model"]]
+
+    def submit(self, repo, run, rec, prev):
+        """Submit the next local attempt; False when mini-auto refuses."""
+        ms = self.models()
+        model = ms[rec["tries"] % len(ms)]
+        name = "ci-%s-%s-a%d" % (slug(repo.split("/")[-1]), run["id"], rec["tries"] + 1)
+        desc = "A CI check fails on this branch. " + (
+            "Make the failing test(s) pass without editing the test." if rec["cand"] else
+            "Diagnose it, write a failing test if it has none, and fix it.") + "\n\n" + rec["lines"]
+        if prev:
+            desc += "\n\nA previous attempt failed; its result:\n" + prev[:1500]
+        argv = [MINI_AUTO, "new", "--repo", rec["co"], "--base", rec["sha"], "--name", name]
+        if rec["cand"]:
+            argv += ["--review-test", rec["cand"][0], "--review-ids", ",".join(rec["cand"][1])]
+        rc, out = self.sh(argv + ["--submit", "--label", name, "--model", model, desc])
         m = JOB_ID.search(out)
         if rc or not m:
-            return self.fix_fallback(repo, run, rec, fixkey, "local submit failed")
-        rec.update(action="fixing (local)", job=m.group(1), co=co,
+            self.attempt_row(repo, run, rec, rec["tries"] + 1, model, "submit-failed", "")
+            return False
+        rec.update(action="fixing (local)", job=m.group(1), tries=rec["tries"] + 1,
                    submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
-        self.st["fix"][fixkey] = run["id"]
+        rec["models"].append(model)
+        return True
 
     def fix_fallback(self, repo, run, rec, fixkey, why):
         self.st["fix"][fixkey] = run["id"]
@@ -266,6 +339,8 @@ class Triage(object):
     def collect(self, prs_by_repo):
         """Advance local jobs: PASS -> land, commit, scan, push; FAIL / timeout -> escalate."""
         for key, rec in list(self.st["runs"].items()):
+            if rec.get("action") == "fixed (local), pushed" and rec.get("pushed_sha") and not rec.get("ci_after"):
+                self.ci_after(key, rec)
             if rec.get("action") != "fixing (local)":
                 continue
             repo, rid = key.split("#")
@@ -278,12 +353,23 @@ class Triage(object):
                 continue
             _, out = self.sh([MINI_AUTO, "show", rec["job"]])
             first = (out.splitlines() or [""])[0]
-            if " PASS" in first:
+            model = rec["models"][-1] if rec.get("models") else ""
+            if " PASS" in first and (not rec.get("cand") or "needs-review" in first):
+                # the model wrote its own test (description mode) or a soft gate failed: never pushed unreviewed
+                self.attempt_row(repo, run, rec, rec["tries"], model, "PASS-review", out)
+                ok, why = False, "local model's fix passed its own checks but needs review before it is pushed: ~/bin/mini-auto review %s ok|reject --note ..." % rec["job"]
+            elif " PASS" in first:
                 ok, why = self.land(repo, rec)
-            elif " FAIL" in first:
-                ok, why = False, "local attempt failed its check"
-            elif (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.cfg["local_timeout_min"]:
-                ok, why = False, "local job did not finish in %d min" % self.cfg["local_timeout_min"]
+                self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"),
+                                 out, **({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha") if k in rec} if ok else {}))
+            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.cfg["local_timeout_min"]:
+                why = "local attempt failed its check" if " FAIL" in first else \
+                    "local job did not finish in %d min" % self.cfg["local_timeout_min"]
+                self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL" if " FAIL" in first else "timeout", out)
+                if rec["tries"] < self.cfg["local_attempts"] and self.submit(repo, run, rec, out):
+                    self.save()
+                    continue
+                ok, why = False, "local model failed %d tries (models %s): %s" % (rec["tries"], ", ".join(rec["models"]), why)
             else:
                 continue
             if ok:
@@ -291,6 +377,20 @@ class Triage(object):
                 self.save()
             else:
                 self.escalate(repo, run, rec, why)
+
+    def ci_after(self, key, rec):
+        """One gh call: the final CI conclusion of the pushed fix; a row only once every run is completed."""
+        repo = key.split("#")[0]
+        try:
+            runs = json.loads(self.gh(["api", "repos/%s/actions/runs?head_sha=%s&per_page=50" % (repo, rec["pushed_sha"])])).get("workflow_runs", [])
+        except (Unreadable, ValueError, AttributeError):
+            return
+        if not runs or any(r.get("status") != "completed" for r in runs):
+            return
+        rec["ci_after"] = "success" if all(r.get("conclusion") in ("success", "skipped", "neutral") for r in runs) else "failure"
+        log_row(self.cfg, {"type": "ci_after", "repo": repo, "run": key.split("#")[1].split(":")[0], "job": rec["job"],
+                           "ci_after": rec["ci_after"]})
+        self.save()
 
     def land(self, repo, rec):
         tmp = tempfile.mkdtemp(prefix="ci-triage-")
@@ -307,11 +407,15 @@ class Triage(object):
                 return False, "land produced no changes"
             if self.sh(g + ["commit", "-q", "-m", "Fix failing CI test"])[0]:
                 return False, "commit failed"
+            stat = [l.split("\t") for l in self.sh(g + ["diff", "--numstat", "HEAD~1", "HEAD"])[1].splitlines()]
+            rec["files_changed"] = len(stat)
+            rec["diff_lines"] = sum(int(x[0]) + int(x[1]) for x in stat if len(x) > 2 and x[0].isdigit() and x[1].isdigit())
             scan = self.cfg["scan_path"] or os.path.join(HERE, "queue-image", "scan-private-info.py")
             if self.sh([sys.executable, scan, "--diff", "%s..HEAD" % rec["sha"]], cwd=wt)[0]:
                 return False, "private-info scan blocked the push"
             if self.sh(g + ["push", "-q", "origin", "HEAD:%s" % rec["branch"]])[0]:
                 return False, "push refused"
+            rec["pushed_sha"] = self.sh(g + ["rev-parse", "HEAD"])[1].strip()
             return True, ""
         finally:
             self.sh(["git", "-C", co, "worktree", "remove", "--force", wt])
@@ -353,7 +457,21 @@ def use_poller_gh_token(env=os.environ):
         env["GH_TOKEN"] = t
 
 
+def outcome(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="ci-triage outcome", description="record how Claude handled an escalated CI failure")
+    ap.add_argument("run")
+    ap.add_argument("--by", default="claude")
+    ap.add_argument("--result", required=True, choices=["fixed", "requeued", "not-a-bug", "infra"])
+    ap.add_argument("--note", default="")
+    a = ap.parse_args(argv)
+    log_row(None, {"type": "outcome", "run": str(a.run), "by": a.by, "result": a.result, "note": a.note})
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["outcome"]:
+        return outcome(sys.argv[2:])
     use_poller_gh_token()
     try:
         cfg = load_config()

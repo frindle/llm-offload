@@ -205,6 +205,7 @@ def scan_sidecars(st):
                         pass
     except OSError:
         return []
+    files.sort(key=lambda f: (f[1], f[0]))   # oldest first, ties by id: scandir order differs between filesystems
     top = max([wm or 0.0] + [m for _, m in files])
     new = []
     if wm is not None:

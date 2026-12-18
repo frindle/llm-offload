@@ -132,7 +132,7 @@ def main():
     check("a request with the truncated tool result was sent",
           any(r["has_tool_msg"] and not r["full"] and r["tools"] for r in REQS), True)
     check("not paused", "PAUSED FOR REVIEW" in log, False)
-    tr = sorted((Path(os.environ["HOME"]) / "bin" / "ollama-worker-logs").glob("*.json")) if (Path(os.environ["HOME"]) / "bin" / "ollama-worker-logs").exists() else []
+    tr = sorted((Path(os.environ["HOME"]) / "bin" / "ollama-worker-logs").glob("2*.json")) if (Path(os.environ["HOME"]) / "bin" / "ollama-worker-logs").exists() else []
     if tr:
         t = json.loads(tr[-1].read_text())
         tools = [x["content"] for x in t["messages"] if x.get("role") == "tool"]
@@ -143,7 +143,7 @@ def main():
     check("paused for review", "PAUSED FOR REVIEW" in log, True)
     n = (met.get("recovery_422") or {}).get("attempts", 0)
     check("recovery attempts bounded (<= cap)", 0 < n <= m.RECOVERY_422_MAX_ATTEMPTS, True)
-    trs = sorted((Path(os.environ["HOME"]) / "bin" / "ollama-worker-logs").glob("*.json"))
+    trs = sorted((Path(os.environ["HOME"]) / "bin" / "ollama-worker-logs").glob("2*.json"))
     check("transcript saved resumable (chat_request_failed)", json.loads(trs[-1].read_text()).get("pause_reason"), "chat_request_failed")
     print("== D: per-run cap (unit, _recover_422) ==")
     calls = []

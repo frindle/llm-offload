@@ -221,7 +221,10 @@ def main():
           "reasoning_parser" in mp.build_request_fields(Q36, "author", "ollama", reasoning_parser="qwen3"), False)
     check("A: a backend the profile does not list never gets it (ollama-backend qwen3.8, no lane)",
           "reasoning_parser" in mp.build_request_fields("qwen3.8:27b-q4_K_M", "author", "openai", reasoning_parser="qwen3"), False)
-    check("A: --check passes with the declaration", mp.check_profiles(), [])
+    if mp.cards_root().joinpath("models").is_dir() or not os.environ.get("GITHUB_ACTIONS"):   # the vendored model cards are untracked: absent in CI
+        check("A: --check passes with the declaration", mp.check_profiles(), [])
+    else:
+        print("SKIP: model cards absent (untracked, not in CI)")
     base = mp.load_profiles()
     import copy
     for what, edit in (("entry backend is not darkbloom", lambda e: e.update(backend="ollama")),

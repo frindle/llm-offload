@@ -213,4 +213,20 @@ assert sc["totals"]["rev_n"] == fix_before, "an auto verdict is not a sampled-fi
 assert S.main(["review", "add", "--job", "au1", "--verdict", "ok", "--kind", "fix"]) == 0 and S.read_jsonl(S.REVIEWS)[-1]["kind"] == "fix"
 assert "au1" not in run("sample", "list")[1], "a reviewed auto pass leaves the to-review list"
 del os.environ["MINI_SAMPLE_PCT"]
+
+
+# CI triage section: synthetic rows
+_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+for _r in [{"type": "attempt", "model": "m1", "failure_kind": "tsc", "verdict": "PASS", "job": "c1", "wall_s": 60},
+           {"type": "attempt", "model": "m1", "failure_kind": "tsc", "verdict": "PASS", "job": "c2", "wall_s": 100},
+           {"type": "attempt", "model": "m1", "failure_kind": "tsc", "verdict": "FAIL", "job": "c3", "wall_s": 30},
+           {"type": "ci_after", "job": "c1", "ci_after": "success"}, {"type": "ci_after", "job": "c2", "ci_after": "failure"},
+           {"type": "escalation", "run": "9", "models": ["m1"], "failure_kind": "tsc"},
+           {"type": "outcome", "run": "9", "result": "fixed"}]:
+    S.append(S.CI_TRIAGE, dict(_r, ts=_ts))
+_c = S.ci_triage_stats(14)[0]
+assert (_c["model"], _c["failure_kind"], _c["attempts"], _c["pass"], _c["false_pass"], _c["ci_success"]) == ("m1", "tsc", 3, 2, 1, 1), _c
+assert _c["ci_confirmed_rate"] == 0.5 and _c["median_wall_s"] == 60 and _c["escalations"] == 1 and _c["takeover"] == {"fixed": 1}
+assert "ci_triage" in json.loads(__import__("subprocess").run(["python3", str(HERE / "mini-scorecard"), "report", "--json"], capture_output=True, text=True, env=os.environ).stdout)
+assert S.main(["report"]) == 0
 print("test-mini-scorecard ok")

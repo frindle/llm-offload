@@ -1,0 +1,42 @@
+# Becomes .github/workflows/tests.yml in the public repo (frindle/llm-offload), on main and queue-pre
+# (`offload-repo-sync` copies it on every sync). Runs ~/bin's test suite on the self-hosted Unraid runner:
+# `bin/offload-test-gate --local` over bin/ with dashboard/src/*.py overlaid (as the image workflow does), compared
+# with bin/queue-image/ci-test-baseline.json (which tests exist). Any failing or missing test fails the run.
+# Tests that need private inputs (job fixtures, model cards, vault shim) are not in this repo and skip themselves here;
+# the claude-sandbox gate still runs them before every sync.
+name: tests
+on:
+  push:
+    branches: [main, queue-pre]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    # self-hosted is primary; fork PRs never reach it
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "26"  # what the gate's tools use (node type-stripping for the TS tests)
+      - name: Install the image's pinned Python packages
+        run: pip install -r bin/queue-image/requirements-mac.txt
+      - name: ts-mutator's typescript (the image installs it from the lockfile; the repo ships no node_modules)
+        run: npm ci --omit=dev --no-audit --no-fund
+        working-directory: bin/ts-mutator
+      - name: Run the suite
+        run: |
+          set -eu
+          src=$(mktemp -d)
+          cp -a bin/. "$src/"
+          cp -p dashboard/src/*.py "$src/"
+          python bin/offload-test-gate --local "$src" --baseline bin/queue-image/ci-test-baseline.json

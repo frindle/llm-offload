@@ -464,9 +464,29 @@ def main():
         sh(repo, "git", "checkout", "--", "sidecar/lib.js")
 
         (repo / "extra.js").write_text("x\n")
+        (repo / "lnk").symlink_to(Path(t))  # never followed
         ok, fails = D.check(repo, "DIAGNOSIS.md", SPEC)
-        expect("untracked extra file fails", ok, fails, False, "untracked files")
-        (repo / "extra.js").unlink()
+        expect("untracked scratch file passes (deleted, noted)", ok, fails, True)
+        assert not (repo / "extra.js").exists() and not (repo / "lnk").is_symlink() and Path(t).is_dir()
+        (repo / "extra.js").write_text("x\n")
+        (repo / "sidecar/lib.js").write_text(LIB + "// edit\n")
+        expect("scratch file plus tracked edit still fails", *D.check(repo, "DIAGNOSIS.md", SPEC), False, "tracked files changed")
+        sh(repo, "git", "checkout", "--", "sidecar/lib.js")
+
+        # types on a Constant:/Function: line
+        tsrc = ((repo / "sidecar/lib.js").read_text()
+                + "export type EmailKind = 'a' | 'b'\ninterface Opts { x: number }\nexport declare enum E { A }\n")
+        (repo / "sidecar/lib.js").write_text(tsrc)
+        sh(repo, "git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "types")
+        fn = [l for l in GOOD.splitlines() if l.startswith("- Function:")][0]
+        for nm in ("EmailKind", "Opts", "E"):
+            rep.write_text(GOOD.replace(fn, fn + f"\n- Constant: `{nm}`"))
+            expect(f"type {nm} on a Constant: line passes", *D.check(repo, "DIAGNOSIS.md", SPEC), True)
+        rep.write_text(GOOD.replace(fn, "- Function: `EmailKind`"))
+        expect("type on a Function: line passes", *D.check(repo, "DIAGNOSIS.md", SPEC), True)
+        rep.write_text(GOOD.replace(fn, fn + "\n- Constant: `Nowhere`"))
+        expect("name defined nowhere still fails", *D.check(repo, "DIAGNOSIS.md", SPEC), False, "top-level type")
+        rep.write_text(GOOD)
 
         rep.write_text("Let me write the diagnosis now, here is what I found in the code and all of it follows below.\n")
         n = len(rep.read_bytes())

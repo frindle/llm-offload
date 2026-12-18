@@ -23,7 +23,6 @@
 !mini-lane
 !lane-bakeoff
 !mini-issue-poller
-!local-fix-escalator
 !runner-submit
 !mini-scorecard
 !mini-testdraft
@@ -97,3 +96,5 @@ cashback-unwrap/
 !ci-failover-watch
 !ci-failover-config.example.json
 !ci-failover-workflows/*.yml
+!queue-image/github-workflow-tests.yml
+!queue-image/ci-test-baseline.json

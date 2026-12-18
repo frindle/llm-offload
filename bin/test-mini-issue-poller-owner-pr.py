@@ -60,7 +60,7 @@ chk("body says it awaits review", bool(pr) and "Awaiting review" in pr[0][pr[0].
 chk("branch is issue-7 and pushed", subprocess.run(["git", "-C", str(origin), "rev-parse", "--verify", "issue-7"], capture_output=True).returncode == 0)
 chk("temporary worktree removed", "poller-pr-" not in subprocess.run(["git", "-C", str(co), "worktree", "list"], capture_output=True, text=True).stdout)
 # a diff carrying private info is not pushed
-(t / "payload").write_text("host 198.51.100.43\n")
+(t / "payload").write_text("host " + ".".join(["192", "168", "1", "50"]) + "\n")   # built, so the public repo's IP scrub leaves it a private IP
 try:
     m.open_draft_pr("frindle/found", 8, {"job": "abc"}, checkout=rm["frindle/found"]); blocked = False
 except RuntimeError as e:

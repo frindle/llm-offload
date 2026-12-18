@@ -48,7 +48,8 @@ the dashboard's) to a branch of the public repo for the queue image's pre-releas
 tree is staged from REF and run through the same secret guard, runtime check, private-info scan and test gate; it is
 committed in a temporary git worktree of the repo (the main checkout is never switched, its files and
 .sync-state.json are never written), the branch is created from main on first use, and `bin/queue-image/
-github-workflow-image.yml` is copied to `.github/workflows/queue-image.yml` on the branch. The push is
+github-workflow-image.yml` is copied to `.github/workflows/queue-image.yml` on the branch. `bin/queue-image/
+github-workflow-tests.yml` is copied to `.github/workflows/tests.yml` on main and on the branch. The push is
 fast-forward only. BRANCH may not be main or master.
 
 Usage: offload-repo-sync [--dry-run] [--no-push] [--no-gate] [--bin-ref REF --branch BRANCH [--dash-ref REF]]
@@ -661,6 +662,10 @@ def sync(args, opts):
             if (stage / d).exists():
                 (out_repo / d).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(stage / d, out_repo / d)
+        wf = stage / "bin" / "queue-image" / "github-workflow-tests.yml"   # the test workflow goes on main and on build branches
+        if wf.is_file():
+            (out_repo / ".github/workflows").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(wf, out_repo / ".github/workflows/tests.yml")
         if branch:   # the image workflow of this tree (scrubbed and scanned with the rest) builds the branch
             wf = stage / "bin" / "queue-image" / "github-workflow-image.yml"
             if wf.is_file():

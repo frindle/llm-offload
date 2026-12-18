@@ -211,6 +211,7 @@ guard("wiring", wiring)
 # ---- I. real Costco s3 harness (copied files) + fail-closed dynamic path ------------------------
 def costco():
     FX = HERE / "test-fixtures-harness-admission"
+    if not FX.exists() and os.environ.get("GITHUB_ACTIONS"): return print("SKIP: costco fixtures absent (untracked, not in CI)")
     import shutil
     wt = TMP / "costco"
     shutil.copytree(FX / "costco" / "base", wt)
@@ -288,6 +289,7 @@ guard("costco", costco)
 # ---- K. BASE-ONLY static checks (an in-progress author's edits to the target must not matter) ---
 def base_only():
     FX = HERE / "test-fixtures-harness-admission"
+    if not FX.exists() and os.environ.get("GITHUB_ACTIONS"): return print("SKIP: costco fixtures absent (untracked, not in CI)")
     import shutil
     wt = TMP / "costco-mod"
     shutil.copytree(FX / "costco" / "base", wt)
@@ -476,6 +478,7 @@ guard("interactions", interactions)
 def untraceable_precision():
     import shutil, json as _j
     FX = HERE / "test-fixtures-harness-admission" / "untraceable"
+    if not FX.exists() and os.environ.get("GITHUB_ACTIONS"): return print("SKIP: untraceable fixtures absent (untracked, not in CI)")
     for name, tok in (("replay-endorse-s1-normalize-tracking", "  ABC123  "),
                       ("rt-egift-link-s1-s1-parse-link", "memberedelivery.evil.io"),
                       ("rt-egift-link-s1-s4-api-route", "must not return a link field")):

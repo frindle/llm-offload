@@ -50,6 +50,7 @@ class EnvSetting(unittest.TestCase):
         self.assertEqual(qc.env_file_entry("DEMO_B"), (False, ""))
         self.assertEqual(qc.env_setting("DEMO_B", "d"), "d")             # absent, no env: default
         self.use("OTHER=1\n")                                            # line gone: env applies again
+        bump(self.f)                                                     # same size as before: a coarse fs clock must not hide the change
         self.assertEqual(qc.env_setting("DEMO_A"), "from-env")
 
     def test_hand_replaced_file_new_inode_is_seen(self):

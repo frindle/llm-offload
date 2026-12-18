@@ -17,6 +17,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GATE = Path(os.environ.get("GATE") or HERE / "gate-on-complete.py")
 FX = HERE / "test-fixtures-gate-verify-exit"
+if not FX.exists() and os.environ.get("GITHUB_ACTIONS"):   # skip only in CI; a missing input fails the sandbox gate
+    print("SKIP: fixtures absent (untracked input, not in CI)")
+    raise SystemExit(0)
 sys.path.insert(0, str(HERE))
 FAILS = []
 

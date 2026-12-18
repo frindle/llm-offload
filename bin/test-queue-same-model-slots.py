@@ -31,13 +31,13 @@ RES = {M.lower()}
 d = lambda job=J, running=(R,), c=cfg, st=ST, kv=2.0, resident=RES, guard=None: q.same_model_slot_decision(job, list(running), c, "studio-db-x", st, kv, resident, guard)
 
 # config
-chk("default is off", q.SLOT_CONFIG_DEFAULT["same_model_slots"], 1)
+chk("default is 2 (owner 12-14, full capacity)", q.SLOT_CONFIG_DEFAULT["same_model_slots"], 2)
 p = Path(HOME) / "slots.json"
 p.write_text(json.dumps({"same_model_slots": 3}))
 chk("file sets it", q.load_slot_config(p, {})["same_model_slots"], 3)
 for bad in ("x", -1, True, None):
     p.write_text(json.dumps({"same_model_slots": bad}))
-    chk(f"bad value {bad!r} -> default", q.load_slot_config(p, {})["same_model_slots"], 1)
+    chk(f"bad value {bad!r} -> default", q.load_slot_config(p, {})["same_model_slots"], 2)
 
 chk("allow: 1 running, limit 3", d()[0], True)
 chk("allow: 2 running (3rd job)", d(running=(R, R), st=dict(ST, unfinished=2))[0], True)

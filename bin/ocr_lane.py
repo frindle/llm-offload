@@ -19,12 +19,13 @@ MAX_WAIT_S = 900.0          # whatever deadline a caller sends, never hold a thr
 
 
 class Job:
-    __slots__ = ("id", "kind", "query", "ctype", "body", "deadline", "result")
+    __slots__ = ("id", "kind", "query", "ctype", "body", "deadline", "result", "queued")
 
     def __init__(self, kind, query, ctype, body, deadline):
         self.id = uuid.uuid4().hex
         self.kind, self.query, self.ctype, self.body, self.deadline = kind, query, ctype, body, deadline
         self.result = None      # (status, bytes) once a worker answered
+        self.queued = time.time()
 
 
 class OcrLane:
@@ -32,6 +33,10 @@ class OcrLane:
         self._cv = threading.Condition()
         self._fifo = collections.deque()
         self._jobs = {}
+        # Dashboard counts (stats()): times and outcomes only, never an id, a body or an answer.
+        self._busy = {}                                   # job id -> when a worker claimed it, until it answers
+        self._recent = collections.deque(maxlen=500)      # (when, outcome, read seconds or None)
+        self._last_poll = None
 
     def deadline_from(self, header_ms, now=None):
         """Epoch seconds from an X-OCR-Deadline value (epoch ms); absent or bad -> default wait; capped."""
@@ -64,6 +69,7 @@ class OcrLane:
                         return ("done",) + job.result
                     left = job.deadline - time.time()
                     if left <= 0:
+                        self._recent.append((time.time(), "timeout", None))
                         return ("timeout",)
                     if stop():
                         return ("stop",)
@@ -76,11 +82,12 @@ class OcrLane:
         end = time.time() + wait_s
         with self._cv:
             while True:
-                now = time.time()
+                now = self._last_poll = time.time()
                 while self._fifo and self._fifo[0].deadline <= now:
                     self._fifo.popleft().body = None      # its caller times out on its own; nothing to hand out
                 if self._fifo:
                     j = self._fifo.popleft()
+                    self._busy[j.id] = now
                     out = {"id": j.id, "kind": j.kind, "query": j.query, "ctype": j.ctype, "body": j.body,
                            "deadline": j.deadline}
                     j.body = None                         # the worker holds the only copy now
@@ -92,6 +99,10 @@ class OcrLane:
     def result(self, job_id, status, body):
         """Deliver a worker's answer. False when the job is unknown (its caller already gave up or was answered)."""
         with self._cv:
+            now = self._last_poll = time.time()
+            t0 = self._busy.pop(job_id, None)
+            if t0 is not None:      # counted even when its caller already gave up: the worker did the read
+                self._recent.append((now, "ok" if status < 400 else "error", now - t0))
             j = self._jobs.get(job_id)
             if j is None or j.result is not None:
                 return False
@@ -99,6 +110,26 @@ class OcrLane:
             j.body = None
             self._cv.notify_all()
             return True
+
+    def stats(self, now=None):
+        """For the dashboard: counts and seconds only."""
+        now = time.time() if now is None else now
+        with self._cv:
+            for k in [k for k, t in self._busy.items() if now - t > MAX_WAIT_S]:
+                del self._busy[k]                         # a worker that died mid-read never answers
+            waiting = [now - j.queued for j in self._fifo if j.deadline > now]
+            reading = sorted((now - t for t in self._busy.values()), reverse=True)
+            hour = [r for r in self._recent if now - r[0] <= 3600]
+            last = self._recent[-1][0] if self._recent else None
+            poll = self._last_poll
+        reads = [r[2] for r in hour if r[2] is not None]
+        r1 = lambda x: None if x is None else round(x, 1)
+        return {"waiting": len(waiting), "oldest_wait_s": r1(max(waiting, default=None)),
+                "reading_s": [r1(x) for x in reading],
+                "hour": {k: sum(1 for r in hour if r[1] == k) for k in ("ok", "error", "timeout")},
+                "avg_read_s": r1(sum(reads) / len(reads)) if reads else None,
+                "last_s_ago": r1(None if last is None else now - last),
+                "worker_seen_s_ago": r1(None if poll is None else now - poll)}
 
 
 # ---- HTTP glue (called from ollama-queue-api.py's Handler.do_POST before the queue's own token check) -------------
