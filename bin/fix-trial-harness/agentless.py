@@ -145,9 +145,14 @@ def regress_new(base_file):
     base's own failures, saved in base_file before aider starts, never count); rc 0 otherwise."""
     rc, out = run(REGRESS)
     new = sorted(keys(out) - set(Path(base_file).read_text().split("\n"))) if rc else []
-    if new:
-        print(f"{len(new)} other test(s) now fail that passed before your edit; keep them passing:\n" + "\n".join(new[:20])
-              + "\n" + out[-3000:])
+    lines = out.splitlines()
+    for k in new[:5]:       # each failure's own lines, not the suite's tail (c7-G: 3600 "ok" lines, and gemma read it as a pass)
+        i = next((i for i, ln in enumerate(lines) if k.split("::")[-1] in ln and re.search(r"not ok|FAILED|error", ln)), None)
+        if i is not None:
+            print("\n".join(lines[i:i + 25]))
+    if new:                 # last, so it is what the model reads after the check's passing output
+        print(f"\nFAILED: your edit makes {len(new)} other test(s) fail that passed before it:\n" + "\n".join(new[:20])
+              + "\nThe task is not done until these pass too: change the code so the failing command and these tests all pass.")
     return 1 if new else 0
 
 

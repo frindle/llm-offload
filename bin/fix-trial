@@ -334,8 +334,9 @@ def brief(c, setup, diagnosis=""):
          f"code only. eslint-disable, @ts-ignore/@ts-expect-error, `any` casts, skipped or .only tests and loosened asserts are rejected. "
          f"Fixture and snapshot files are the tests' inputs: rewriting them to fit the code is rejected too, unless you restore lines "
          f"this branch's own diff (below) removed.\n"
-         f"If no code change can fix it (for example a dependency conflict that needs a person's decision), change nothing and end with "
-         f"`DIAGNOSIS: <cause>`.\nWhen the command passes, stop and end with `DONE: <root cause in one sentence>`.\n\n"
+         f"Test files are read-only in your copy, and a copy of one under another name never reaches the grader.\n"
+         f"If no code change can fix it (for example a dependency conflict that needs a person's decision, or a test whose own "
+         f"expectation is stale while the code does what it should), change nothing and end with `DIAGNOSIS: <cause>`.\nWhen the command passes, stop and end with `DONE: <root cause in one sentence>`.\n\n"
          f"Failing CI log (excerpt):\n```\n{log}\n```\n")
     if pd := pr_diff(c):
         t += (f"\nWhat this branch changed (diff from where it left the default branch; the copy you work in has no git history). "
