@@ -91,7 +91,8 @@ check("stray: the frozen-test copy and the empty file, not an edit, a package ma
                                 ("test_file.txt", "empty new file")])
 check("scratch: a .tmp/.bak/.orig copy is left out of the landed patch (the lane's real PR #596 commit); real files are not",
       [f for f in ("lib/amazonVisitPlan.ts.tmp", "lib/a.ts.bak", "x.py.orig", "lib/a.ts~", "lib/amazonVisitPlan.ts", "lib/templates.tmpl.ts",
-                   "lib/newHelper.ts", "config/old.json") if ft.SCRATCH.search(f)] == ["lib/amazonVisitPlan.ts.tmp", "lib/a.ts.bak", "x.py.orig", "lib/a.ts~"])
+                   "lib/newHelper.ts", "config/old.json", "reproduce.mjs", "repro_issue.py", "lib/reproduceUtil.ts") if ft.SCRATCH.search(f)]
+      == ["lib/amazonVisitPlan.ts.tmp", "lib/a.ts.bak", "x.py.orig", "lib/a.ts~", "reproduce.mjs", "repro_issue.py"])
 # regress: real excerpts from the sandbox (c4 bloom-ledger pytest, c2-C resell-tracker tsc, the PR #593 TAP run)
 C4_BASE = ("FAILED ingest/test_e2e_smoke.py::test_clean_install_to_data - playwright._imp...\n"
            "FAILED ingest/test_tax_month_shares.py::test_twelve_months_always_present_and_keyed\n"

@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 WT, OUT, CHECK, REGRESS = Path(os.environ["WT"]), Path(os.environ["OUT"]), os.environ["CHECK"], os.environ.get("REGRESS", "")
-SAMPLES = int(os.environ.get("SAMPLES") or 6)
+SAMPLES = int(os.environ.get("SAMPLES") or 4)     # c7-H: ~3.5 lane minutes a sample with a 1500-line file in the prompt
 TEMPS = [0.7] + [1.0] * 31      # low temperature looped gemma on one block until max_tokens (c7, sample 1 at 0.2)
 FILE_CAP, PROMPT_CAP = 40000, 90000
 SRC = re.compile(r"\.(?:[cm]?[jt]sx?|py|go|rs|cs|java|rb|sql|prisma)$")

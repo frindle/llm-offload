@@ -51,7 +51,8 @@ JUNK = (".aider", ".openhands", ".claude", "TASK.md", "trajectory", ".mini",
         ".venv", "node_modules", "*__pycache__", "*.pytest_cache")     # untracked in the base too (prep installs them there)
 # a model's scratch or backup copy (gemma's lib/amazonVisitPlan.ts.tmp landed on PR #596): left out of the checked and landed
 # patch, so the post check proves the fix works without it; a copy of a frozen file is still flagged by stray_files
-SCRATCH = re.compile(r"\.(tmp|temp|bak|orig|rej|old|new|swp|save)$|~$")
+# and a top-level repro script (gemma left reproduce.js and reproduce.mjs in the c1 copy: TS syntax in an .mjs)
+SCRATCH = re.compile(r"\.(tmp|temp|bak|orig|rej|old|new|swp|save)$|~$|^(repro|reproduce|scratch)[^/]*$")
 
 
 def die(msg):

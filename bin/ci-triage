@@ -134,7 +134,7 @@ def alive(pid):
     return True
 
 
-SCRATCH = re.compile(r"\.(tmp|temp|bak|orig|rej|old|new|swp|save)$|~$")   # same list as fix-trial's SCRATCH
+SCRATCH = re.compile(r"\.(tmp|temp|bak|orig|rej|old|new|swp|save)$|~$|^(repro|reproduce|scratch)[^/]*$")   # same list as fix-trial's SCRATCH
 
 
 def git_auth_env():
