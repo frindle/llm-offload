@@ -104,9 +104,17 @@ def main():
     check("token and key never printed", tok not in out and "lane-key" not in out, out)
 
     port2 = free_port()
-    p2, cwd2 = start(tmp, port2, lp, tok, idle_s=2)
-    p2.communicate(timeout=30)
+    p2, cwd2 = start(tmp, port2, lp, tok, idle_s=4, beat_s=1)
+    out2, _ = p2.communicate(timeout=30)
     check("idle job ends by itself", json.loads((cwd2 / "run.json").read_text())["ended"] == "idle")
+    check("no alive line without requests (a silent harness still stalls)", "alive" not in out2, out2)
+
+    port3 = free_port()
+    p3, _ = start(tmp, port3, lp, tok, beat_s=1)
+    req(port3, "/v1/models", tok); time.sleep(3.5)
+    req(port3, "/release", tok, {})
+    out3, _ = p3.communicate(timeout=20)
+    check("alive line while the harness uses the lane", "lane-hold: alive requests=1" in out3, out3)
     lane.shutdown()
     print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing")
     return 1 if FAILS else 0

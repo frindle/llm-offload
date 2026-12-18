@@ -129,6 +129,8 @@ def t_snapshot_basic():
     check("snap.provider_alive", d.provider_pid == 100 and d.provider_alive in (True, False, None))
     sha1 = s.sources_sha
     b.local(key=KEY2)
+    st = b.src.local_json.stat()   # same size, and a coarse clock can give the same mtime: move it so the change shows
+    os.utime(b.src.local_json, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     check("snap.sources_sha_changes", L.take_snapshot(None, 1.0, b.src).sources_sha != sha1)
     b.clean()
 

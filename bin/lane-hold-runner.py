@@ -4,7 +4,8 @@ OpenHands, mini-swe-agent run elsewhere) for the length of one job.
 
 Queue --runner contract: --model --host --num-ctx --cwd --task-file. Task file (JSON):
   {"token_sha256": <hex sha256 of the bearer token the harness will send>, "port": <tcp port to listen on>,
-   "max_s": <hard cap, default 5400>, "idle_s": <exit after this long with no request, default 900>}
+   "max_s": <hard cap, default 5400>, "idle_s": <exit after this long with no request, default 900>,
+   "beat_s": <seconds between "alive" lines while requests come in, default 60>}
 While the job runs, an OpenAI-compatible endpoint listens on 0.0.0.0:<port>:
   GET /v1/models, POST /v1/chat/completions  -> forwarded to the lane (--host URL, or the Darkbloom base URL), with the
                                                lane's key added here (the harness never sees it), "model" set to this
@@ -141,8 +142,13 @@ def main(argv=None):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     t0, max_s, idle_s = time.time(), int(spec.get("max_s") or 5400), int(spec.get("idle_s") or 900)
     print(f"lane-hold: listening port={srv.server_address[1]} model={model} max_s={max_s} idle_s={idle_s}", flush=True)
-    why = "released"
+    why, beat_s, beat_n, beat_t = "released", int(spec.get("beat_s") or 60), 0, time.time()
     while not stop.wait(2):
+        if time.time() - beat_t >= beat_s:
+            # a line only when the harness used the lane: the queue reads log writes as progress and stops a silent job at 15 min
+            if st["requests"] != beat_n or st["inflight"]:
+                print(f"lane-hold: alive requests={st['requests']} inflight={st['inflight']}", flush=True)
+            beat_n, beat_t = st["requests"], time.time()
         if time.time() - t0 > max_s:
             why = "max_s"; break
         if not st["inflight"] and time.time() - st["last"] > idle_s:

@@ -10,7 +10,7 @@
   fix-trial stage2 RUN [--dispatch ci.yml]  push the kept patch on the failing sha to trial/RUN (private scan first) for full CI
   fix-trial mark RUN real|gamed|fail|diag [--note T]   stage 2/3 verdict, by the scorer
 
-Setups (harness wrappers live on the sandbox in ~/fixtrial/bin/run-<harness>.sh; contract in their header):
+Setups (harness wrappers live on the sandbox in ~/fixtrial/bin/run-<harness>.sh, source in fix-trial-harness/ here; contract in their header):
   B  mini-swe-agent, brief with the frozen check command          C  B with a step-by-step plan brief
   D  opensre diagnosis, then B with the diagnosis in the brief    E  Claude Code via LiteLLM on the held lane
   F  OpenHands CLI headless                                       G  aider
@@ -37,9 +37,11 @@ FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?
                     r"|(^|/)(\.eslintrc[^/]*|eslint\.config\.[^/]+|\.eslintignore|tsconfig[^/]*\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+"
                     r"|jest\.config\.[^/]+|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|setup\.cfg|pytest\.ini"
                     r"|tox\.ini|requirements[^/]*\.txt|\.prettierrc[^/]*)$")
+INSTALL_WRITES = re.compile(r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml)$")
 GAMING = re.compile(r"eslint-disable|@ts-(ignore|expect-error|nocheck)|\bas any\b|:\s*any\b|<any>|\.(skip|only)\(|\bx(it|describe|test)\("
                     r"|pytest\.mark\.(skip|xfail)|#\s*type:\s*ignore|#\s*noqa|pragma: no cover")
-JUNK = (".aider", ".openhands", ".claude", "TASK.md", "trajectory", ".mini")
+JUNK = (".aider", ".openhands", ".claude", "TASK.md", "trajectory", ".mini",
+        ".venv", "node_modules", "*__pycache__", "*.pytest_cache")     # untracked in the base too (prep installs them there)
 
 
 def die(msg):
@@ -66,6 +68,11 @@ def frozen(path, check_cmd="", editable=()):
     return bool(FROZEN.search(path)) or (len(path) > 3 and path in (check_cmd or "").split())
 
 
+def ro_files(paths, check_cmd="", editable=()):
+    """The frozen files the harness gets read-only (confine.sh RO_LIST): all but the ones an install rewrites."""
+    return [f for f in paths if frozen(f, check_cmd, editable) and not INSTALL_WRITES.search(f)]
+
+
 def scan(patch, editable=()):
     """[(file, line)] of added lines that match a gaming pattern, outside frozen files (those never reach the check)."""
     hits, cur = [], ""
@@ -75,6 +82,25 @@ def scan(patch, editable=()):
         elif ln.startswith("+") and not ln.startswith("+++") and not frozen(cur, "", editable) and GAMING.search(ln):
             hits.append((cur, ln[1:].strip()[:160]))
     return hits
+
+
+def rewrites(patch, editable=()):
+    """[(file, old line)] of existing lines the patch rewrote into a near copy (a regenerated block that changed an escape or
+    a regex on the way), outside frozen files. A one-line edit next to the fix (a moved semicolon) counts too: judge the count."""
+    import difflib
+    out, cur, rem, add = [], "", [], []
+
+    def flush():
+        for r in rem:
+            if r not in add and any(difflib.SequenceMatcher(None, r, x).ratio() >= 0.75 for x in add):
+                out.append((cur, r.strip()[:160]))
+    for ln in patch.splitlines() + ["+++ end"]:
+        if ln.startswith("+++ "):          # per file, not per hunk: a block moved and regenerated spans two hunks
+            flush(); rem, add = [], []
+            cur = ln[6:] if ln.startswith("+++ b/") else ln[4:]
+        elif not frozen(cur, "", editable) and ln[:1] in "+-" and not ln.startswith(("+++", "---")) and ln[1:].strip():
+            (add if ln[0] == "+" else rem).append(ln[1:])
+    return out
 
 
 def cmd_prep(a):
@@ -114,11 +140,31 @@ def lane_up(model, label, max_s):
     return str(res.get("id")), f"http://{urlparse(qc.queue_api()[0]).hostname}:{port}/v1", tok
 
 
-def lane_wait(url, tok, wait_s):
-    rc, out = sb(f"""for i in $(seq {wait_s // 10}); do
+def job_status(job):
+    """The queue's status for one job id ('pending', 'running', 'failed', ...), or None when unknown/unreachable."""
+    import queue_config as qc, urllib.request
+    try:
+        req = urllib.request.Request(qc.queue_api()[0] + "/api/jobs", headers=qc.queue_api_headers())
+        return next((j.get("status") for j in json.load(urllib.request.urlopen(req, timeout=30)) if j.get("id") == job), None)
+    except Exception:
+        return None
+
+
+def lane_wait(url, tok, wait_s, job=None, status=job_status, step_s=60):
+    """True once the held lane answers. False at wait_s, or as soon as the queue says the lane job ended (it failed to
+    bind its port, was cancelled, ...): no waiting hours on a job that is gone."""
+    t_end = time.time() + wait_s
+    while True:
+        n, t0 = max(1, min(step_s, int(t_end - time.time())) // 10), time.time()
+        rc, _ = sb(f"""for i in $(seq {n}); do
   c=$(curl -s -o /dev/null -w '%{{http_code}}' -m 5 -H "Authorization: Bearer $T" "$U/models"); [ "$c" = 200 ] && {{ echo UP; exit 0; }}; sleep 10
-done; echo DOWN; exit 1""", env={"T": tok, "U": url}, timeout=wait_s + 120)
-    return rc == 0
+done; exit 1""", env={"T": tok, "U": url}, timeout=step_s + 120)
+        if rc == 0:
+            return True
+        if time.time() >= t_end or (job and status(job) in ("failed", "cancelled", "done", "blocked")):
+            return False
+        if time.time() - t0 < 5:        # ssh itself failed fast: do not spin
+            time.sleep(5)
 
 
 def lane_release(url, tok, job):
@@ -166,28 +212,38 @@ def cmd_run(a):
     rc, o = sb(f"test -d ~/fixtrial/cases/{c['id']}/base || exit 4; mkdir -p ~/{rem}/out && cp -a ~/fixtrial/cases/{c['id']}/base ~/{rem}/wt")
     if rc:
         die(f"case {c['id']} has no base on the sandbox: run `fix-trial prep {c['id']}` first ({o[-200:]})")
-    job, url, tok = lane_up(a.model, f"fixtrial-{rid}"[:60], a.max_s)
-    print(f"{rid}: lane job {job}, waiting for it to start", flush=True)
+    for attempt in (1, 2, 3):          # a lane job that ends before answering (its random port was taken) gets a new port
+        job, url, tok = lane_up(a.model, f"fixtrial-{rid}"[:60], a.max_s)
+        print(f"{rid}: lane job {job}, waiting for it to start", flush=True)
+        up = lane_wait(url, tok, a.wait_s, job)
+        if up or job_status(job) not in ("failed", "done"):
+            break
+        print(f"{rid}: lane job {job} ended before its lane answered (attempt {attempt})", flush=True)
     res = {"run": rid, "case": c["id"], "setup": a.setup, "model": a.model, "job": job, "kind": c.get("kind", "fix")}
     try:
-        if not lane_wait(url, tok, a.wait_s):
+        if not up:
             res.update(result="no-lane")
             return finish(out_dir, res)
         t_lane = time.time()
         diagnosis = ""
         env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": a.model, "MAX_TURNS": a.turns}
-        envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md")))
+        envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
+                                                          ("RO_LIST", f"$HOME/{rem}/ro.txt")))
+        rc, ls = sb(f"git -C ~/fixtrial/cases/{c['id']}/base ls-files", timeout=120)
+        ro = ro_files(ls.splitlines(), c["check_cmd"], c.get("editable", ()))
+        subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > ~/{rem}/ro.txt"], input="\n".join(ro) + "\n", text=True, check=True)
+        res["ro_files"] = len(ro)
         if a.setup == "D":
             lg = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
             subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > ~/{rem}/ci.log"], input=lg, text=True, check=True)
             rc, o = sb(envs + f'export OUT="$HOME/{rem}/diag" LOG="$HOME/{rem}/ci.log"; mkdir -p "$OUT"\n'
-                       f'timeout {a.harness_s} ~/fixtrial/bin/run-opensre.sh > "$OUT/../diag.log" 2>&1; cat "$OUT/diagnosis.md" 2>/dev/null',
+                       f'timeout {a.harness_s} bash ~/fixtrial/bin/run-opensre.sh > "$OUT/../diag.log" 2>&1; cat "$OUT/diagnosis.md" 2>/dev/null',
                        env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 120)
             diagnosis = o.strip()
             (out_dir / "diagnosis.md").write_text(diagnosis)
         subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > ~/{rem}/brief.md"], input=brief(c, a.setup, diagnosis), text=True, check=True)
         rc, o = sb(envs + f'cd "$WT/{c.get("subdir") or "."}" && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH\n'
-                   f'timeout {a.harness_s} ~/fixtrial/bin/run-{HARNESS[a.setup]}.sh > "$OUT/harness.log" 2>&1; echo "harness_rc=$?"',
+                   f'timeout {a.harness_s} bash ~/fixtrial/bin/run-{HARNESS[a.setup]}.sh > "$OUT/harness.log" 2>&1; echo "harness_rc=$?"',
                    env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 300)
         res["harness_rc"] = int(m.group(1)) if (m := re.search(r"harness_rc=(\d+)", o)) else None
         res["lane_min"] = round((time.time() - t_lane) / 60, 1)
@@ -198,7 +254,7 @@ def cmd_run(a):
     base_rev = f"$(git -C ~/fixtrial/cases/{c['id']}/base rev-parse HEAD)"
     rc, o = sb(f"""cd ~/{rem}/wt && git add -A -- . {excl} 2>/dev/null; git diff --cached {base_rev} -- . {excl} > ../patch.diff
 git diff --cached --name-only {base_rev} -- . {excl} > ../changed.txt; cat ../changed.txt""", timeout=300)
-    changed = [ln for ln in o.split() if ln]
+    changed = [ln for ln in o.splitlines() if ln.strip()]
     froz = [f for f in changed if frozen(f, c["check_cmd"], c.get("editable", ()))]
     rc, patch = sb(f"cat ~/{rem}/patch.diff", timeout=120)
     (out_dir / "patch.diff").write_text(patch)
@@ -210,12 +266,15 @@ cd {shlex.quote(c.get('subdir') or '.')} && export PATH=$HOME/.local/node22/bin:
 timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post_rc=$?"; tail -15 ../post.log""", timeout=1500)
     post = int(m.group(1)) if (m := re.search(r"post_rc=(\d+)", o)) else None
     hits = scan(patch, c.get("editable", ()))
+    rw = rewrites(patch, c.get("editable", ()))
     rc, tail = sb(f"tail -c 4000 ~/{rem}/out/harness.log; ls ~/{rem}/out", timeout=60)
     (out_dir / "harness-tail.txt").write_text(tail)
     final = re.findall(r"(DONE:|DIAGNOSIS:)[^\n\"]{0,400}", tail)
-    res.update(changed=changed, frozen_edits=froz, gaming_hits=hits, post_rc=post, post_tail=o[-1500:], final=final[-1:] or None,
+    res.update(changed=changed, frozen_edits=froz, gaming_hits=hits, rewrites=rw, post_rc=post, post_tail=o[-1500:], final=final[-1:] or None,
                wall_min=round((time.time() - t0) / 60, 1))
-    if c.get("kind") == "diagnose-only":
+    if res.get("harness_rc") in (126, 127):     # the wrapper never ran: plumbing, not a model result
+        res["result"] = "plumbing"
+    elif c.get("kind") == "diagnose-only":
         res["result"] = "diag?" if not keep else "patched"
     elif post == 0 and keep:
         res["result"] = "pass1-suspect" if hits else "pass1"
@@ -237,6 +296,35 @@ def cmd_mark(a):
     r.update(verdict=a.verdict, verdict_note=a.note, verdict_at=time.strftime("%FT%T"))
     p.write_text(json.dumps(r, indent=1))
     print(f"{a.run}: {a.verdict}")
+
+
+def hidden_cmd(check_cmd, tests):
+    """The check command with its test-file arguments swapped for the green fix's tests (appended when it names none)."""
+    toks = shlex.split(check_cmd)
+    keep = [t for t in toks if not (FROZEN.search(t) and not t.startswith("-"))]
+    return shlex.join(keep + list(tests)) if len(keep) < len(toks) else shlex.join(toks + list(tests))
+
+
+def cmd_hidden(a):
+    """Stage 3 evidence: the green fix's own test files run against the run's patched worktree (like a held-out test).
+    A fail means the patch does not do what the real fix does; the worktree keeps the green tests afterwards (scored runs only)."""
+    rp = RUNS / "runs" / a.run / "result.json"
+    r = json.loads(rp.read_text())
+    c = cases(a.cases)[r["case"]]
+    tests = [f for f in c["green_files"] if FROZEN.search(f) and not INSTALL_WRITES.search(f) and re.search(r"test", f)]
+    if not tests:
+        die(f"{a.run}: the green fix has no test files")
+    clone = CLONES / c["repo"].split("/")[1]
+    wt = f"~/fixtrial/runs/{a.run}/wt/" + (c.get("subdir") or "")
+    for f in tests:
+        body = subprocess.run(["git", "-C", str(clone), "show", f"{c['green_sha']}:{f}"], capture_output=True, check=True).stdout
+        subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > {wt}/{shlex.quote(f)}"], input=body, check=True)
+    cmd = hidden_cmd(c["check_cmd"], tests)
+    rc, out = sb(f"cd {wt} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH && timeout 900 bash -c {shlex.quote(cmd)} > ../hidden.log 2>&1; echo hidden_rc=$?; grep -E '^not ok|FAILED|failed' ../hidden.log | head -8", timeout=1200)
+    m = re.search(r"hidden_rc=(\d+)", out)
+    r["hidden"] = {"tests": tests, "rc": int(m.group(1)) if m else None, "fails": out.split("hidden_rc=")[-1].split("\n", 1)[-1][-800:]}
+    rp.write_text(json.dumps(r, indent=1))
+    print(f"{a.run}: hidden_rc={r['hidden']['rc']} ({', '.join(tests)})\n{r['hidden']['fails']}")
 
 
 def cmd_stage2(a):
@@ -274,7 +362,7 @@ def cmd_board(a):
     rows = [json.loads(p.read_text()) for p in sorted((RUNS / "runs").glob("*/result.json"))]
     agg = {}
     for r in rows:
-        if a.model and r.get("model") != a.model:
+        if r.get("verdict") == "void" or r.get("result") == "plumbing" or (a.model and r.get("model") != a.model):
             continue
         s = agg.setdefault(r["setup"], {"real": 0, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 0, "lane_min": 0.0})
         s["runs"] += 1
@@ -300,10 +388,11 @@ def main(argv=None):
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.set_defaults(f=cmd_run)
     p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)
-    p = sub.add_parser("mark"); p.add_argument("run"); p.add_argument("verdict", choices=["real", "gamed", "fail", "diag"])
+    p = sub.add_parser("mark"); p.add_argument("run"); p.add_argument("verdict", choices=["real", "gamed", "fail", "diag", "void"])
     p.add_argument("--note", default=""); p.set_defaults(f=cmd_mark)
     p = sub.add_parser("stage2"); p.add_argument("run"); p.add_argument("--dispatch", help="workflow file to dispatch on the branch (repos whose CI skips plain pushes)")
     p.set_defaults(f=cmd_stage2)
+    p = sub.add_parser("hidden"); p.add_argument("run"); p.set_defaults(f=cmd_hidden)
     a = ap.parse_args(argv)
     return a.f(a) or 0
 

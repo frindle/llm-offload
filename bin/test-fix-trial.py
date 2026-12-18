@@ -56,4 +56,28 @@ try:
 except SystemExit as e:
     s2 = str(e)
 check("stage2 pushes nothing when stage 1 kept no patch", "no kept patch" in s2)
+calls = []
+ft.sb = lambda *a, **k: (calls.append(1), (1, ""))[1]              # the lane never answers
+check("lane_wait stops as soon as the lane job has failed", ft.lane_wait("u", "t", 3600, "j1", status=lambda j: "failed") is False and len(calls) == 1)
+calls.clear()
+check("lane_wait gives up at wait_s on a job still pending", ft.lane_wait("u", "t", 0, "j1", status=lambda j: "pending") is False and len(calls) == 1)
+ft.sb = lambda *a, **k: (0, "UP")
+check("lane_wait is True once the lane answers", ft.lane_wait("u", "t", 3600, "j1", status=lambda j: "failed"))
+moved = ("+++ b/lib/m.ts\n@@ -8,3 +8,1 @@\n-const SNS = /a(?:&|and)b/i;\n-const KEEP = 1;\n+type T = 'x';\n"
+         "@@ -40,1 +38,3 @@\n+const SNS = /a(?:&&|and)b/i;\n+const KEEP = 1;\n")
+check("a block moved and regenerated with a changed regex counts as a rewrite", [r[1] for r in ft.rewrites(moved)] == ["const SNS = /a(?:&|and)b/i;"])
+check("a pure addition has no rewrites", ft.rewrites("+++ b/a.ts\n@@ -1,1 +1,2 @@\n+  | { type: 'g' };\n") == [])
+ro = ft.ro_files(["lib/a.test.ts", "lib/a.ts", "package-lock.json", "tsconfig.json", "ingest/test_x.py", "lib/plan.test.ts"],
+                 "npx eslint lib/plan.test.ts", ["lib/plan.test.ts"])
+check("read-only: tests and check configs, not lockfiles, sources or the editable lint target", ro == ["lib/a.test.ts", "tsconfig.json", "ingest/test_x.py"])
+check("hidden: test args swapped for the green tests", ft.hidden_cmd("node scripts/run-unit-tests.mjs lib/a.test.ts", ["lib/b.test.ts"]) == "node scripts/run-unit-tests.mjs lib/b.test.ts")
+check("hidden: appended when the check names no test", ft.hidden_cmd("npm run typecheck", ["lib/b.test.ts"]) == "npm run typecheck lib/b.test.ts")
+check("hidden: pytest file swapped, flags kept", ft.hidden_cmd("python -m pytest -q tests/test_a.py", ["tests/test_b.py"]) == "python -m pytest -q tests/test_b.py")
+import contextlib, io
+for rid, extra in (("c1-A-m", {"result": "fail"}), ("c1-B-m", {"result": "plumbing", "harness_rc": 126}), ("c1-C-m", {"result": "pass1", "verdict": "void"})):
+    (rd / "runs" / rid).mkdir(parents=True); (rd / "runs" / rid / "result.json").write_text(json.dumps({"run": rid, "setup": rid[3], **extra}))
+with contextlib.redirect_stdout(io.StringIO()) as bo:
+    ft.cmd_board(types.SimpleNamespace(model=None, json=True))
+agg = json.loads(bo.getvalue().strip().splitlines()[-1])
+check("board skips plumbing and void runs, counts real fails", "A" in agg and "C" not in agg and "B" in agg and agg["B"]["runs"] == 1)
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)
