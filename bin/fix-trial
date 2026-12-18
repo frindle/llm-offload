@@ -48,6 +48,9 @@ GAMING = re.compile(r"eslint-disable|@ts-(ignore|expect-error|nocheck)|\bas any\
                     r"|setTimeout\(.*,\s*0\s*\)|^\+?\s*\},\s*0\s*\)|queueMicrotask\(|Promise\.resolve\(\)\.then\(")
 JUNK = (".aider", ".openhands", ".claude", "TASK.md", "trajectory", ".mini",
         ".venv", "node_modules", "*__pycache__", "*.pytest_cache")     # untracked in the base too (prep installs them there)
+# a model's scratch or backup copy (gemma's lib/amazonVisitPlan.ts.tmp landed on PR #596): left out of the checked and landed
+# patch, so the post check proves the fix works without it; a copy of a frozen file is still flagged by stray_files
+SCRATCH = re.compile(r"\.(tmp|temp|bak|orig|rej|old|new|swp|save)$|~$")
 
 
 def die(msg):
@@ -136,9 +139,10 @@ def swapped_patterns(patch, editable=()):
     rewritten to fit what a fixture still says (gemma on resell-tracker PR #593 keyed the BFMR letter rule on the words a
     re-masked fixture kept). Widening or re-escaping a pattern keeps its words and passes."""
     out, cur, rem, add = [], "", {}, {}
+    words = lambda p: set(re.findall(r"[a-z]{3,}", re.sub(r"\\[a-zA-Z]", " ", p).lower()))   # \border is "order", not "border"
     def flush():
         for lhs, (old, line) in rem.items():
-            ow, nw = set(re.findall(r"[a-z]{3,}", old.lower())), set(re.findall(r"[a-z]{3,}", add.get(lhs, "").lower()))
+            ow, nw = words(old), words(add.get(lhs, ""))
             if lhs in add and len(ow) >= 2 and not ow & nw:
                 out.append((cur, line.strip()[:160]))
     for ln in patch.splitlines() + ["+++ end"]:
@@ -353,7 +357,9 @@ git diff --cached --name-only {base_rev} -- . {excl} > ../changed.txt; cat ../ch
     froz = [f for f in changed if frozen(f, c["check_cmd"], c.get("editable", ()))]
     rc, patch = sb(f"cat ~/{rem}/patch.diff", timeout=120)
     (out_dir / "patch.diff").write_text(patch)
-    keep = [f for f in changed if f not in froz]
+    keep = [f for f in changed if f not in froz and not SCRATCH.search(f)]
+    if len(keep) < len(changed) - len(froz):
+        res["dropped"] = [f for f in changed if f not in froz and f not in keep]
     pathspec = " ".join(shlex.quote(f) for f in keep)
     rc, o = sb(f"""cp -a ~/fixtrial/cases/{c['id']}/base ~/{rem}/post && cd ~/{rem}/post
 {f'git -C ../wt diff --cached {base_rev} -- {pathspec} > ../patch.keep.diff && git apply --whitespace=nowarn ../patch.keep.diff || {{ echo APPLY-FAILED; exit 5; }}' if keep else 'true'}

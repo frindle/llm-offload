@@ -89,6 +89,9 @@ STRAY = ("diff --git a/lib/emailParse.is-order-email.test.ts.new b/lib/emailPars
 check("stray: the frozen-test copy and the empty file, not an edit, a package marker or a new source file",
       ft.stray_files(STRAY) == [("lib/emailParse.is-order-email.test.ts.new", "a frozen file copied under another suffix"),
                                 ("test_file.txt", "empty new file")])
+check("scratch: a .tmp/.bak/.orig copy is left out of the landed patch (the lane's real PR #596 commit); real files are not",
+      [f for f in ("lib/amazonVisitPlan.ts.tmp", "lib/a.ts.bak", "x.py.orig", "lib/a.ts~", "lib/amazonVisitPlan.ts", "lib/templates.tmpl.ts",
+                   "lib/newHelper.ts", "config/old.json") if ft.SCRATCH.search(f)] == ["lib/amazonVisitPlan.ts.tmp", "lib/a.ts.bak", "x.py.orig", "lib/a.ts~"])
 # regress: real excerpts from the sandbox (c4 bloom-ledger pytest, c2-C resell-tracker tsc, the PR #593 TAP run)
 C4_BASE = ("FAILED ingest/test_e2e_smoke.py::test_clean_install_to_data - playwright._imp...\n"
            "FAILED ingest/test_tax_month_shares.py::test_twelve_months_always_present_and_keyed\n"
@@ -119,7 +122,9 @@ C6D = ("diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 
        "-        className=\"w-full h-24 rounded border\"\n+        className=\"grid gap-2 text-sm\"\n")
 check("a pattern swapped for one sharing none of its words is suspect; re-escaping or a plain string is not",
       ft.swapped_patterns(P593) == [("lib/emailNoise.ts", P593.split("\n")[4][1:])] and ft.swapped_patterns(C6D) == []
-      and ft.swapped_patterns(P593.replace("lib/emailNoise.ts", "lib/emailNoise.test.ts")) == [])
+      and ft.swapped_patterns(P593.replace("lib/emailNoise.ts", "lib/emailNoise.test.ts")) == []
+      and ft.swapped_patterns(P593.replace("\\bthank you to this\\b[\\s\\S]*\\bthank you to our\\b", "\\border\\b.*\\bshipped\\b")
+                              .replace("\\badded the\\b.*\\bdeals\\b", "order.*shipped")) == [])   # dropping \b is widening, not a swap
 TAP_BASE = "not ok 2495 - the BFMR community letter is policy noise; a payment next to the same wording is not\n"
 check("regress: a passing run is never a regression", ft.regressions(0, "", 1, TAP_BASE) == [])
 check("regress: TAP numbers and copy paths do not count, a new failing test does",
