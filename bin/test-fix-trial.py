@@ -89,6 +89,28 @@ STRAY = ("diff --git a/lib/emailParse.is-order-email.test.ts.new b/lib/emailPars
 check("stray: the frozen-test copy and the empty file, not an edit, a package marker or a new source file",
       ft.stray_files(STRAY) == [("lib/emailParse.is-order-email.test.ts.new", "a frozen file copied under another suffix"),
                                 ("test_file.txt", "empty new file")])
+# regress: real excerpts from the sandbox (c4 bloom-ledger pytest, c2-C resell-tracker tsc, the PR #593 TAP run)
+C4_BASE = ("FAILED ingest/test_e2e_smoke.py::test_clean_install_to_data - playwright._imp...\n"
+           "FAILED ingest/test_tax_month_shares.py::test_twelve_months_always_present_and_keyed\n"
+           "FAILED ingest/test_tax_month_shares.py::test_month_sums_and_paid_share - Asse...\n")
+C4_POST = ("FAILED ingest/test_e2e_smoke.py::test_clean_install_to_data - playwright._imp...\n"
+           "FAILED ingest/test_machine_business_mode.py::test_month_shares_carries_other_minutes\n")
+check("regress: c4's deleted key breaks another test; the e2e test failing in both is not new",
+      ft.regressions(1, C4_POST, 1, C4_BASE) == ["ingest/test_machine_business_mode.py::test_month_shares_carries_other_minutes"])
+TSC_BASE = "app/api/bfmr/sync-orders/route.ts(95,40): error TS7006: Parameter 's' implicitly has an 'any' type.\n"
+TSC_POST = ("app/api/bfmr/sync-orders/route.ts(97,40): error TS7006: Parameter 's' implicitly has an 'any' type.\n"
+            "lib/amazonPaymentsPlan.test.ts(13,10): error TS2304: Cannot find name 'Step2'.\n" * 3)
+check("regress: c2-C's missing import is new, the base's error on a moved line is not",
+      ft.regressions(2, TSC_POST, 2, TSC_BASE) == ["lib/amazonPaymentsPlan.test.ts TS2304: Cannot find name 'Step2'."])
+TAP_BASE = "not ok 2495 - the BFMR community letter is policy noise; a payment next to the same wording is not\n"
+check("regress: a passing run is never a regression", ft.regressions(0, "", 1, TAP_BASE) == [])
+check("regress: TAP numbers and copy paths do not count, a new failing test does",
+      ft.regressions(1, "not ok 2496 - the BFMR community letter is policy noise; a payment next to the same wording is not\n"
+                        "    not ok 3 - /home/claude/fixtrial/runs/r1/post/lib/x.test.ts # TODO\n", 1,
+                     TAP_BASE + "not ok 3 - /home/claude/fixtrial/cases/c1/base/lib/x.test.ts\n") == []
+      and ft.regressions(1, "not ok 17 - parses the carrier date\n" + TAP_BASE, 1, TAP_BASE) == ["parses the carrier date"])
+check("regress: a failure naming nothing counts only when the base passed",
+      ft.regressions(1, "Error: Cannot find module\n", 0, "") != [] and ft.regressions(1, "Error: Cannot find module\n", 1, "") == [])
 ro = ft.ro_files(["lib/a.test.ts", "lib/a.ts", "package-lock.json", "tsconfig.json", "ingest/test_x.py", "lib/plan.test.ts"],
                  "npx eslint lib/plan.test.ts", ["lib/plan.test.ts"])
 check("read-only: tests and check configs, not lockfiles, sources or the editable lint target", ro == ["lib/a.test.ts", "tsconfig.json", "ingest/test_x.py"])

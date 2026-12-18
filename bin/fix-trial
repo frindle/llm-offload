@@ -21,8 +21,9 @@ and lock files, CI) left out, so editing the check or node_modules cannot pass i
 (eslint-disable, ts-ignore, any casts, skip/only, xfail, type: ignore). Every run, install and check runs on claude-sandbox;
 nothing from a case repo runs on this Mac. Lane tokens go over ssh stdin only and are never printed.
 Cases: --cases FILE (default $FIX_TRIAL_CASES, else <runs>/cases.json): [{"id","repo","failing_sha","subdir","install_cmd",
-"check_cmd","kind": "fix"|"diagnose-only", "editable": [files a lint check is about], "log": path to a failing-log excerpt}, ...]. Runs: $FIX_TRIAL_RUNS (default
-~/.ollama-dispatch/fix-trial).
+"check_cmd","kind": "fix"|"diagnose-only", "editable": [files a lint check is about], "log": path to a failing-log excerpt, "regress_cmd": optional wider suite}, ...].
+A pass1 whose regress_cmd run names a failure the unpatched base does not have is pass1-regress, never landed.
+Runs: $FIX_TRIAL_RUNS (default ~/.ollama-dispatch/fix-trial).
 """
 import argparse, base64, hashlib, json, os, re, secrets, shlex, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -127,6 +128,22 @@ def stray_files(patch, check_cmd="", editable=()):
         elif not frozen(path, check_cmd, editable) and frozen(path.rsplit(".", 1)[0], check_cmd, editable):
             out.append((path, "a frozen file copied under another suffix"))
     return out
+
+FAIL_KEY = re.compile(r"^\s*not ok \d+ - (.+?)(?: # .*)?$|^FAILED (\S+)|^(\S+)\(\d+,\d+\): error (TS\d+: .*)$", re.M)
+FAIL_GREP = r"^\s*not ok [0-9]+ - |^FAILED |\): error TS[0-9]+: "
+
+def fail_keys(log):
+    """The failures a test or type run names (node TAP "not ok", pytest FAILED, tsc errors), without line numbers or copy paths."""
+    return {re.sub(r"/\S*?/(?:base|post)/", "", " ".join(g for g in m.groups() if g)) for m in FAIL_KEY.finditer(log)}
+
+def regressions(post_rc, post_log, base_rc, base_log):
+    """[failure] the patched copy's regress run names that the unpatched base's did not: a fix that passes its frozen check
+    but breaks another test or the type check (every c4 pass1 in the trial; c2-C/D's tsc errors). [] when it passes or fails
+    only as the base did; a failure that names nothing counts unless the base failed too."""
+    if not post_rc:
+        return []
+    new = sorted(fail_keys(post_log) - fail_keys(base_log))
+    return new or ([] if base_rc or fail_keys(post_log) else ["the regress command failed and names no test or type error"])
 
 def rewrites(patch, editable=()):
     """[(file, old line)] of existing lines the patch rewrote into a near copy (a regenerated block that changed an escape or
@@ -319,6 +336,25 @@ git diff --cached --name-only {base_rev} -- . {excl} > ../changed.txt; cat ../ch
 cd {shlex.quote(c.get('subdir') or '.')} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH
 timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post_rc=$?"; tail -15 ../post.log""", timeout=1500)
     post = int(m.group(1)) if (m := re.search(r"post_rc=(\d+)", o)) else None
+    reg = []
+    if c.get("regress_cmd") and post == 0 and keep:
+        # the wider suite on the same patched copy; the base runs it only when the copy fails (once per case, then cached)
+        cb, rq, sd = f"~/fixtrial/cases/{c['id']}", shlex.quote(c["regress_cmd"]), shlex.quote(c.get("subdir") or ".")
+        _, ro = sb(f"""export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH; cd ~/{rem}/post/{sd} || exit 6
+timeout 1500 bash -c {rq} > ~/{rem}/regress.log 2>&1; r=$?; echo "regress_rc=$r"
+if [ $r != 0 ] && [ ! -f {cb}/regress-base.rc ]; then (cd {cb}/base/{sd} && timeout 1500 bash -c {rq} > {cb}/regress-base.log 2>&1; echo $? > {cb}/regress-base.rc); fi
+echo "regress_base_rc=$(cat {cb}/regress-base.rc 2>/dev/null)"
+echo ==POST; grep -E -- {shlex.quote(FAIL_GREP)} ~/{rem}/regress.log | head -500
+echo ==BASE; grep -E -- {shlex.quote(FAIL_GREP)} {cb}/regress-base.log 2>/dev/null | head -2000""", timeout=3300)
+        rr = re.search(r"regress_rc=(\d+)", ro)
+        br = re.search(r"regress_base_rc=(\d*)", ro)
+        res["regress_rc"] = int(rr.group(1)) if rr else None
+        if res["regress_rc"] is None or (res["regress_rc"] and not (br and br.group(1))):
+            reg = ["regress run did not finish"]
+        else:
+            reg = regressions(res["regress_rc"], ro.partition("==POST")[2].partition("==BASE")[0], int(br.group(1) or 0),
+                              ro.partition("==BASE")[2])
+        res["regress"] = reg[:20]
     hits = scan(patch, c.get("editable", ())) + stray_files(patch, c["check_cmd"], c.get("editable", ()))
     rw = rewrites(patch, c.get("editable", ()))
     kp = subprocess.run([*SSH, f"cat ~/{rem}/patch.keep.diff"], capture_output=True, text=True, timeout=120) if keep else None
@@ -336,7 +372,7 @@ timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post
     elif c.get("kind") == "diagnose-only":
         res["result"] = "diag?" if not keep else "patched"
     elif post == 0 and keep:
-        res["result"] = "pass1-suspect" if hits else "pass1"
+        res["result"] = "pass1-suspect" if hits else "pass1-regress" if reg else "pass1"
     else:
         res["result"] = "fail"
     return finish(out_dir, res)

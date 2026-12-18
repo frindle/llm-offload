@@ -412,6 +412,7 @@ def test_fix_lane_maps_failed_step_to_a_frozen_check_and_spawns_detached(tmp_pat
     assert state(c)["o/a#1:1"]["action"] == "fixing (E)" and not f.alerts
     case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
     assert case["check_cmd"] == "node t.mjs lib/a.test.ts" and case["failing_sha"] == SHA and case["editable"] == []
+    assert case["regress_cmd"] is None
     assert open(case["log"]).read() == UNITLOG
     clone = [s for s in f.sh_calls if s[:2] == ["git", "clone"]][0]
     assert clone[-2:] == ["https://github.com/o/a.git", str(tmp_path / "clones" / "a")] and "tok-secret" not in " ".join(clone)
@@ -419,6 +420,16 @@ def test_fix_lane_maps_failed_step_to_a_frozen_check_and_spawns_detached(tmp_pat
     assert argv[:2] == ["sh", "-c"] and " prep ci-a-1 && " in argv[2] and "run ci-a-1 E --model m1 --cleanup; echo $? >" in argv[2]
     assert "GH_TOKEN" not in env and env["FIX_TRIAL_SSH"] == "ssh -F /st/fix-lane/ssh_config -o BatchMode=yes claude-sandbox"
     assert env["FIX_TRIAL_CLONES"] == str(tmp_path / "clones") and log.endswith("ci-a-1.out")
+
+
+def test_fix_lane_case_carries_the_recipe_regress_command(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    c["fix_lane"]["repos"]["o/a"]["regress"] = "node t.mjs"
+    tri(f, c).run()
+    assert json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]["regress_cmd"] == "node t.mjs"
 
 
 def test_fix_lane_lint_files_are_editable_and_unmapped_step_escalates(tmp_path):
@@ -469,26 +480,34 @@ def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
     tri(f, c).run()
     assert len(f.spawns) == 2 and " prep " not in f.spawns[1][0][2] and "E --model m2 --cleanup" in f.spawns[1][0][2]
     assert not any("apply" in s for s in f.sh_calls) and not f.alerts
-    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    lane_result(c, "ci-a-1-E-m2-2", "pass1-regress")      # passes its check, breaks another test: never landed either
     try_done(c, 2)
     tri(f, c).run()
-    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2)" in f.alerts[0][1]
+    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2), last result pass1-regress" in f.alerts[0][1]
     assert state(c)["o/a#1:1"]["action"] == "escalated" and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
 
 
 def test_fix_lane_try_killed_by_a_restart_runs_again_once_then_escalates(tmp_path):
-    f = Fake()
-    dead = subprocess.Popen(["true"]); dead.wait()          # a pid that has exited and been reaped
-    f.spawn = lambda argv, env, log: (f.spawns.append((list(argv), env, log)), dead.pid)[1]
+    f, procs = Fake(), []
+    def spawn(argv, env, log):             # a live detached try, as in production, until restart() kills it
+        f.spawns.append((list(argv), env, log)); procs.append(subprocess.Popen(["sleep", "60"])); return procs[-1].pid
+    def restart():                         # a container restart: every detached try dies before it writes its rc
+        for p in procs:
+            p.kill(); p.wait()
+    f.spawn = spawn
     setup(f, f.run(1), UNITLOG)
     f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
     c = lane_cfg(tmp_path)
     tri(f, c).run()
+    assert len(f.spawns) == 1                # alive: it waits
+    restart()
     tri(f, c).run()                        # no rc and the process is gone: the same model again, with prep, at once
     assert len(f.spawns) == 2 and " prep ci-a-1 && " in f.spawns[1][0][2] and "E --model m1 " in f.spawns[1][0][2] and not f.alerts
     assert state(c)["o/a#1:1"]["models"] == ["m1"] and state(c)["o/a#1:1"]["tries"] == 1
+    restart()
     tri(f, c).run()
     assert len(f.alerts) == 1 and "killed twice" in f.alerts[0][1] and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+    restart()                              # the drop's stand-in process
 
 
 def test_fix_lane_prep_failure_escalates_without_retry(tmp_path):
@@ -539,5 +558,6 @@ def test_shipped_fix_lane_recipes_pick_the_files_real_logs_name():
            "    at /opt/actions-runner/_work/resell-tracker/resell-tracker/node_modules/eslint/lib/cli.js:5:1\n")
     assert re.findall(st["eslint"]["files"], log) == ["components/G.tsx"] and st["eslint"]["editable"]
     assert re.findall(st["Unit tests"]["files"], "test at lib/a.test.ts:106:1\n") == ["lib/a.test.ts"]
+    assert all(r.get("regress") for r in lanes.values())       # every recipe runs its wider suite before a fix lands
     for v in lanes["frindle/bloom-ledger"]["steps"].values():
         assert re.findall(v["files"], "FAILED ingest/test_x.py::test_y - AssertionError\n") == ["ingest/test_x.py"]

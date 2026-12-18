@@ -27,7 +27,8 @@ jobs API) map to frozen check commands through the repo's recipe; a step with no
 log and the head sha become a fix-trial case, and a detached `fix-trial prep` + `fix-trial run CASE E --model M --cleanup`
 runs Claude Code on a queue-held lane against the case on claude-sandbox (confined; frozen files read-only; no GitHub token
 leaves this process). A pass1 result (the check passes on a clean copy with tests/configs restored and no gaming pattern) is
-landed from its patch.keep.diff like a PASS above; anything else retries with the next model, then escalates.
+landed from its patch.keep.diff like a PASS above; anything else retries with the next model, then escalates. A recipe's
+"regress" command (the repo's wider suite) runs on that copy too: a failure it names that the base lacks is pass1-regress.
 A log whose TypeScript errors are all misspellings ("Did you mean") in frozen files escalates before any lane runs: only
 the frozen file can be wrong. CI failing on a sha ci-triage pushed is escalated, never fixed again.
 One failing sha is handled once: a second legit run of the same (repo, sha) is recorded as covered.
@@ -78,7 +79,7 @@ DEFAULTS = {
     "local_timeout_min": 90,
     "attempts_path": None,           # evaluation rows; default $OFFLOAD_HOME/ci-triage-attempts.jsonl
     "scan_path": None,               # private-info scan script; default <bin>/queue-image/..., in the container /opt/queue/ci/scan-private-info.py
-    "fix_lane": None,                # {"repos": {"owner/repo": {"install", "subdir", "steps": {step: {"cmd", "files", "editable"}}}}, ...}
+    "fix_lane": None,                # {"repos": {"owner/repo": {"install", "subdir", "regress", "steps": {step: {"cmd", "files", "editable"}}}}, ...}
 }
 FIX_LANE = {"runs": "~/.ollama-dispatch/ci-fix", "clones": "~/.ollama-dispatch/ci-fix/repos", "ssh_config": "",
             "sandbox": "claude-sandbox", "timeout_min": 240}
@@ -394,7 +395,7 @@ class Triage(object):
         with open(base + ".json", "w") as fh:
             json.dump([{"id": cid, "repo": repo, "failing_sha": run["head_sha"], "subdir": lane.get("subdir") or ".",
                         "install_cmd": lane["install"], "check_cmd": check, "kind": "fix", "editable": editable,
-                        "log": base + ".log"}], fh, indent=1)
+                        "regress_cmd": lane.get("regress"), "log": base + ".log"}], fh, indent=1)
         rec.update(co=co, cid=cid, check=check, tries=0, models=[])
         self.st["fix"][fixkey] = run["id"]
         self.e_spawn(rec)
