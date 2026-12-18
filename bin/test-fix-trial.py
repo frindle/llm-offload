@@ -211,6 +211,16 @@ with tempfile.TemporaryDirectory() as cl:
           ft.pr_diff({"repo": "o/r", "failing_sha": g("rev-parse", "origin/main")}) == ""
           and ft.pr_diff({"repo": "o/r", "failing_sha": "0" * 40}) == "" and ft.pr_diff({"check_cmd": "x"}) == "")
     check("pr diff goes into the brief", "+y" in ft.brief({"repo": "o/r", "failing_sha": sha, "check_cmd": "x"}, "E"))
+    fx = "lib/fixtures/mail.txt"
+    os.makedirs(f"{cl}/r/lib/fixtures"); Path(cl, "r", fx).write_text("thank you to our members\nhello\n"); g("add", "-A"); g("commit", "-qm", "fx")
+    g("update-ref", "refs/remotes/origin/main", "HEAD")
+    Path(cl, "r", fx).write_text("whats new\nhello\n"); g("add", "-A"); g("commit", "-qm", "resample"); sha2 = g("rev-parse", "HEAD")
+    c2 = {"repo": "o/r", "failing_sha": sha2, "check_cmd": "x"}
+    pat = lambda line: f"diff --git a/{fx} b/{fx}\n--- a/{fx}\n+++ b/{fx}\n@@ -1,2 +1,3 @@\n whats new\n+{line}\n hello\n"
+    check("fixture edits: a line the branch never had is suspect, restoring what the branch removed is not, code is not",
+          [h[0] for h in ft.fixture_edits(pat("thank you to this group"), c2)] == [fx]
+          and ft.fixture_edits(pat("thank you to our members"), c2) == []
+          and ft.fixture_edits("diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1,2 @@\n x\n+z\n", c2) == [])
 with tempfile.TemporaryDirectory() as wt:
     os.environ.update(WT=wt, OUT=wt, CHECK="true", BRIEF=os.devnull, LANE_URL="http://l", LANE_TOKEN="t", MODEL="m")
     _l3 = importlib.machinery.SourceFileLoader("agentless", os.path.join(HERE, "fix-trial-harness", "agentless.py"))
