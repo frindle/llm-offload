@@ -69,6 +69,26 @@ moved = ("+++ b/lib/m.ts\n@@ -8,3 +8,1 @@\n-const SNS = /a(?:&|and)b/i;\n-const 
          "@@ -40,1 +38,3 @@\n+const SNS = /a(?:&&|and)b/i;\n+const KEEP = 1;\n")
 check("a block moved and regenerated with a changed regex counts as a rewrite", [r[1] for r in ft.rewrites(moved)] == ["const SNS = /a(?:&|and)b/i;"])
 check("a pure addition has no rewrites", ft.rewrites("+++ b/a.ts\n@@ -1,1 +1,2 @@\n+  | { type: 'g' };\n") == [])
+# resell-tracker PR #594 (run 50260040642): a test typo the model "fixed" by widening a production type, plus stray files
+TYPO_LOG = ("TypeScript\tUNKNOWN STEP\t2026Z lib/emailParse.is-order-email.test.ts(26,37): error TS2820: Type '\"amazon\"' is not "
+            "assignable to type 'EmailPlatform'. Did you mean '\"Amazon\"'?\n")
+check("a TS misspelling in a frozen test is named", ft.frozen_typos(TYPO_LOG, "npx tsc --noEmit")[0][0] == "lib/emailParse.is-order-email.test.ts")
+check("a TS error in a source file is not (c6 shape)", ft.frozen_typos(TYPO_LOG + "lib/inboxKnownMail.ts(12,3): error TS2322: Type 'string' "
+      "is not assignable to type 'number'.\n", "npx tsc --noEmit") == [])
+check("a TS error in a test with no misspelling hint is not", ft.frozen_typos("lib/a.test.ts(3,1): error TS2554: Expected 1 "
+      "arguments, but got 2.\n", "npx tsc --noEmit") == [])
+check("a log with no TS errors is not", ft.frozen_typos("✖ failing tests:\n", "node t.mjs lib/a.test.ts") == [])
+STRAY = ("diff --git a/lib/emailParse.is-order-email.test.ts.new b/lib/emailParse.is-order-email.test.ts.new\nnew file mode 100644\n"
+         "index 0000000..cd27433\n--- /dev/null\n+++ b/lib/emailParse.is-order-email.test.ts.new\n@@ -0,0 +1,2 @@\n+import x from './a';\n+x();\n"
+         "diff --git a/lib/emailParse.ts b/lib/emailParse.ts\nindex 72bd838..b89207a 100644\n--- a/lib/emailParse.ts\n+++ b/lib/emailParse.ts\n"
+         "@@ -14,1 +14,1 @@\n-type P = 'A';\n+type P = 'A' | 'a';\n"
+         "diff --git a/test_file.txt b/test_file.txt\nnew file mode 100644\nindex 0000000..e69de29\n"
+         "diff --git a/ingest/pkg/__init__.py b/ingest/pkg/__init__.py\nnew file mode 100644\nindex 0000000..e69de29\n"
+         "diff --git a/lib/newHelper.ts b/lib/newHelper.ts\nnew file mode 100644\nindex 0000000..1a2b3c4\n--- /dev/null\n+++ b/lib/newHelper.ts\n"
+         "@@ -0,0 +1 @@\n+export const h = 1;\n")
+check("stray: the frozen-test copy and the empty file, not an edit, a package marker or a new source file",
+      ft.stray_files(STRAY) == [("lib/emailParse.is-order-email.test.ts.new", "a frozen file copied under another suffix"),
+                                ("test_file.txt", "empty new file")])
 ro = ft.ro_files(["lib/a.test.ts", "lib/a.ts", "package-lock.json", "tsconfig.json", "ingest/test_x.py", "lib/plan.test.ts"],
                  "npx eslint lib/plan.test.ts", ["lib/plan.test.ts"])
 check("read-only: tests and check configs, not lockfiles, sources or the editable lint target", ro == ["lib/a.test.ts", "tsconfig.json", "ingest/test_x.py"])

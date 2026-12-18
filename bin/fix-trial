@@ -102,6 +102,32 @@ def scan(patch, editable=()):
     return hits
 
 
+TS_ERR = re.compile(r"([\w./-]+\.[cm]?[jt]sx?)\(\d+,\d+\): error TS\d+: ([^\n]*)")
+
+
+def frozen_typos(log, check_cmd="", editable=()):
+    """The TypeScript errors of a failing log when each one is in a frozen file and TS calls it a misspelling ("Did you
+    mean"): the frozen file is out of step with the code, so no edit the lane may make is a real fix (resell-tracker PR #594:
+    a test passed platform 'amazon'; gemma widened the EmailPlatform type to take it). [] otherwise."""
+    errs = sorted(set(TS_ERR.findall(log)))
+    return errs if errs and all(frozen(f, check_cmd, editable) and "Did you mean" in m for f, m in errs) else []
+
+
+def stray_files(patch, check_cmd="", editable=()):
+    """[(file, why)] of files the patch adds that no fix needs: an empty file (a package marker excepted), or a frozen file
+    copied under another suffix (`x.test.ts.new`, gemma's way round a read-only test on resell-tracker PR #594)."""
+    out = []
+    for chunk in patch.split("diff --git ")[1:]:
+        head = chunk.split("\n@@", 1)[0]
+        if "\nnew file mode" not in head:
+            continue
+        path = head.split("\n", 1)[0].rsplit(" b/", 1)[-1]
+        if re.search(r"^index 0+\.\.e69de29", head, re.M) and path.rsplit("/", 1)[-1] not in ("__init__.py", "py.typed", ".gitkeep"):
+            out.append((path, "empty new file"))
+        elif not frozen(path, check_cmd, editable) and frozen(path.rsplit(".", 1)[0], check_cmd, editable):
+            out.append((path, "a frozen file copied under another suffix"))
+    return out
+
 def rewrites(patch, editable=()):
     """[(file, old line)] of existing lines the patch rewrote into a near copy (a regenerated block that changed an escape or
     a regex on the way), outside frozen files. A one-line edit next to the fix (a moved semicolon) counts too: judge the count."""
@@ -293,7 +319,7 @@ git diff --cached --name-only {base_rev} -- . {excl} > ../changed.txt; cat ../ch
 cd {shlex.quote(c.get('subdir') or '.')} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH
 timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post_rc=$?"; tail -15 ../post.log""", timeout=1500)
     post = int(m.group(1)) if (m := re.search(r"post_rc=(\d+)", o)) else None
-    hits = scan(patch, c.get("editable", ()))
+    hits = scan(patch, c.get("editable", ())) + stray_files(patch, c["check_cmd"], c.get("editable", ()))
     rw = rewrites(patch, c.get("editable", ()))
     kp = subprocess.run([*SSH, f"cat ~/{rem}/patch.keep.diff"], capture_output=True, text=True, timeout=120) if keep else None
     # what ci-triage lands (frozen files left out); stdout only, so an ssh warning can never end up in the patch

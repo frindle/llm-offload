@@ -502,6 +502,24 @@ def test_fix_lane_prep_failure_escalates_without_retry(tmp_path):
     assert len(f.alerts) == 1 and "prep or run failed" in f.alerts[0][1] and len(f.spawns) == 2
 
 
+def test_fix_lane_skips_a_ts_misspelling_in_a_frozen_test(tmp_path):
+    """resell-tracker PR #594: the test passed 'amazon'; with the test read-only the only "fix" widens a production type."""
+    typo = ("TypeScript\tUNKNOWN STEP\t2026Z lib/a.test.ts(26,37): error TS2820: Type '\"amazon\"' is not assignable to type "
+            "'EmailPlatform'. Did you mean '\"Amazon\"'?\n")
+    f = Fake()
+    setup(f, f.run(1), typo)
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "misspelling in a frozen file (lib/a.test.ts: " in f.alerts[0][1] and not f.spawns
+    f = Fake()
+    setup(f, f.run(2), typo.replace("a.test.ts", "a.ts"))
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path, state_path=str(tmp_path / "s2.json"))
+    tri(f, c).run()
+    assert not f.alerts and len(f.spawns) == 1          # the same error in a source file is the lane's to fix
+
+
 def test_ci_failing_on_a_pushed_fix_is_escalated_not_refixed(tmp_path):
     f = Fake()
     setup(f, f.run(9), UNITLOG)

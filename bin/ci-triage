@@ -27,8 +27,9 @@ jobs API) map to frozen check commands through the repo's recipe; a step with no
 log and the head sha become a fix-trial case, and a detached `fix-trial prep` + `fix-trial run CASE E --model M --cleanup`
 runs Claude Code on a queue-held lane against the case on claude-sandbox (confined; frozen files read-only; no GitHub token
 leaves this process). A pass1 result (the check passes on a clean copy with tests/configs restored and no gaming pattern) is
-landed from its patch.keep.diff like a PASS above; anything else retries with the next model, then escalates. CI failing
-on a sha ci-triage pushed is escalated, never fixed again.
+landed from its patch.keep.diff like a PASS above; anything else retries with the next model, then escalates.
+A log whose TypeScript errors are all misspellings ("Did you mean") in frozen files escalates before any lane runs: only
+the frozen file can be wrong. CI failing on a sha ci-triage pushed is escalated, never fixed again.
 One failing sha is handled once: a second legit run of the same (repo, sha) is recorded as covered.
 Evaluation data ($OFFLOAD_HOME/ci-triage-attempts.jsonl, no log text): one "attempt" row per local attempt (model, failure_kind,
 verdict PASS|PASS-review|FAIL|timeout|submit-failed|scan-hit, wall_s, files_changed/diff_lines/pushed_sha when landed), an "escalation" row
@@ -56,6 +57,9 @@ _l = importlib.machinery.SourceFileLoader("cifo_for_triage", os.path.join(HERE, 
 _s = importlib.util.spec_from_loader("cifo_for_triage", _l)
 cifo = importlib.util.module_from_spec(_s)
 _l.exec_module(cifo)
+_l = importlib.machinery.SourceFileLoader("fix_trial_for_triage", os.path.join(HERE, "fix-trial"))
+ft = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial_for_triage", _l))
+_l.exec_module(ft)
 Unreadable = cifo.Unreadable
 
 DEFAULTS = {
@@ -371,6 +375,10 @@ class Triage(object):
         check, editable = self.lane_check(repo, run, lane, log)
         if not check:
             return self.fix_fallback(repo, run, rec, fixkey, "no fix-lane check for the failed step(s)")
+        typos = ft.frozen_typos(log, check, editable)
+        if typos:
+            return self.fix_fallback(repo, run, rec, fixkey, "fix lane skipped: TypeScript calls it a misspelling in a frozen file "
+                                     "(%s: %s), so the test is out of step with the code and no lane edit is a real fix" % typos[0])
         if self.dry:
             return self.say(repo, run, "WOULD fix (lane E): " + check)
         name = repo.split("/")[-1]
