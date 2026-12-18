@@ -17,7 +17,8 @@
   "scan_path": "/opt/queue/ci/scan-private-info.py",
   "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json",
   "local_models": [
-    "gemma-4-26b-qat-4bit"
+    "gemma-4-26b-qat-4bit",
+    "nvidia-nemotron-3.5-lightning"
   ],
   "local_attempts": 2,
   "fix_lane": {
