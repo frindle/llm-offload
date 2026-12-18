@@ -104,4 +104,24 @@ def litellm_yaml(think):
 on, off = litellm_yaml(""), litellm_yaml("off")
 check("E: THINK=off sends enable_thinking false on every model route", off.count("chat_template_kwargs: {enable_thinking: false}}") == 3
       and "chat_template_kwargs" not in on and on.count('api_key: "os.environ/LANE_TOKEN"}') == 3)
+with tempfile.TemporaryDirectory() as home:
+    real_sb = ft.sb
+    ft.sb = lambda script, env=None, timeout=0: (lambda p: (p.returncode, p.stdout + p.stderr))(
+        subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ, HOME=home)))
+    try:
+        ft.sync_harness(); ft.sync_harness()     # twice: the second run overwrites in place
+    finally:
+        ft.sb = real_sb
+    ft.sb = lambda script, env=None, timeout=0: (1, "base64: invalid input")
+    try:
+        ft.sync_harness(); check("a failed harness sync stops the run", False)
+    except SystemExit:
+        check("a failed harness sync stops the run", True)
+    finally:
+        ft.sb = real_sb
+    hd, sd = Path(HERE, "fix-trial-harness"), Path(home, "fixtrial", "bin")
+    check("harness sync lands every wrapper byte for byte and executable (confine.sh is run directly), no temp files left",
+          sorted(os.listdir(sd)) == sorted(f.name for f in hd.iterdir() if f.is_file())
+          and all((sd / f.name).read_bytes() == f.read_bytes() for f in hd.iterdir() if f.is_file())
+          and all(os.access(sd / f.name, os.X_OK) for f in hd.iterdir() if f.is_file()))
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

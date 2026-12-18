@@ -11,7 +11,7 @@
   fix-trial mark RUN real|gamed|fail|diag [--note T]   stage 2/3 verdict, by the scorer
   fix-trial drop CASE                  remove the case's base copy on the sandbox (ci-triage, when done with a failure)
 
-Setups (harness wrappers live on the sandbox in ~/fixtrial/bin/run-<harness>.sh, source in fix-trial-harness/ here; contract in their header):
+Setups (harness wrappers run on the sandbox from ~/fixtrial/bin/run-<harness>.sh; each run pushes fix-trial-harness/ there first; contract in their header):
   B  mini-swe-agent, brief with the frozen check command          C  B with a step-by-step plan brief
   D  opensre diagnosis, then B with the diagnosis in the brief    E  Claude Code via LiteLLM on the held lane
   F  OpenHands CLI headless                                       G  aider
@@ -24,7 +24,7 @@ Cases: --cases FILE (default $FIX_TRIAL_CASES, else <runs>/cases.json): [{"id","
 "check_cmd","kind": "fix"|"diagnose-only", "editable": [files a lint check is about], "log": path to a failing-log excerpt}, ...]. Runs: $FIX_TRIAL_RUNS (default
 ~/.ollama-dispatch/fix-trial).
 """
-import argparse, hashlib, json, os, re, secrets, shlex, subprocess, sys, tempfile, time
+import argparse, base64, hashlib, json, os, re, secrets, shlex, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -60,6 +60,19 @@ def sb(script, env=None, timeout=3600):
                        capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 
+
+def sync_harness():
+    """Push fix-trial-harness/ (shipped beside this script) to ~/fixtrial/bin, so the sandbox copy never drifts from the
+    deployed one. Each file lands by rename: a run already executing a wrapper keeps reading its old copy."""
+    hd = HERE / "fix-trial-harness"
+    if not hd.is_dir():
+        return
+    s = "set -e\nmkdir -p ~/fixtrial/bin\ncd ~/fixtrial/bin\n" + "".join(   # one command per line: set -e skips && chains
+        f"echo {base64.b64encode(f.read_bytes()).decode()} | base64 -d > .{f.name}.$$\nchmod 755 .{f.name}.$$\n"
+        f"mv -f .{f.name}.$$ {f.name}\n" for f in sorted(hd.iterdir()) if f.is_file() and not f.name.startswith("."))
+    rc, o = sb(s, timeout=120)
+    if rc:
+        die(f"harness sync to the sandbox failed: {o.strip()[-300:]}")
 
 def cases(path):
     p = Path(path or os.environ.get("FIX_TRIAL_CASES") or RUNS / "cases.json")
@@ -240,6 +253,7 @@ def cmd_run(a):
         ro = ro_files(ls.splitlines(), c["check_cmd"], c.get("editable", ()))
         subprocess.run([*SSH, f"cat > ~/{rem}/ro.txt"], input="\n".join(ro) + "\n", text=True, check=True)
         res["ro_files"] = len(ro)
+        sync_harness()
         if a.setup == "D":
             lg = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
             subprocess.run([*SSH, f"cat > ~/{rem}/ci.log"], input=lg, text=True, check=True)
