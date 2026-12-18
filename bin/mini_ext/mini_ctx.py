@@ -485,6 +485,27 @@ class _TooLong(Exception):
         self.orig = orig
 
 
+def _record_request(model, kwargs, resp, secs):
+    """One local_llm_request point per litellm request: duration + tokens + cached tokens, NO ttft_ms. A real TTFT needs
+    stream=True, which would change how litellm assembles the response (tool calls, usage, retries); not worth the risk.
+    Never raises; skipped when local_llm_influx is not next to mini_ext (e.g. inside a container)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        try:
+            import local_llm_influx as lli
+        finally:
+            sys.path.pop(0)
+        mk = {**(getattr(model.config, "model_kwargs", None) or {}), **kwargs}
+        u = getattr(resp, "usage", None)
+        u = u.model_dump() if hasattr(u, "model_dump") else (u or {})
+        name = str(model.config.model_name)
+        lli.record_request(mk.get("api_base"), name[len("openai/"):] if name.startswith("openai/") else name, "coding",
+                           duration_ms=secs * 1000.0, prompt_tokens=u.get("prompt_tokens"),
+                           completion_tokens=u.get("completion_tokens"), cached_tokens=lli.cached_from_usage(u), ok=True)
+    except BaseException:   # noqa: BLE001
+        pass
+
+
 class CtxLitellmModel(LitellmModel):
     # RETRY STORM (2026-12-01, Darkbloom): one 6523-token request went out 54 times in 7.5 min, because mini-swe-agent 2.4.6's tenacity
     # retry (10 attempts, wait 4..60s; MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT) and the openai client's own 2 retries (max_retries) multiplied
@@ -495,8 +516,11 @@ class CtxLitellmModel(LitellmModel):
     def _query(self, messages, **kwargs):
         kwargs.setdefault("max_retries", 0)
         kwargs.setdefault("num_retries", 0)
+        t0 = time.time()
         try:
-            return super()._query(messages, **kwargs)
+            resp = super()._query(messages, **kwargs)
+            _record_request(self, kwargs, resp, time.time() - t0)
+            return resp
         except Exception as e:
             if is_too_long(e):
                 raise _TooLong(e) from e

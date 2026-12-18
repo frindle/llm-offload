@@ -395,6 +395,7 @@ def build_argv(model, task_text, traj, cwd=None, steps=None, wall=None, no_think
     extra = ["-c", str(overlay)] if overlay and Path(overlay).is_file() else []
     pin = ["-c", f"environment.cwd={Path(cwd).resolve()}"] if cwd else []  # upstream environment config: commands start here
     lim = ["-c", f"agent.step_limit={int(steps)}"] if steps else []
+    wall = 0 if os.environ.get("MINI_NO_WALL") == "1" else wall   # queue sets it for bakeoff- rows: they run while they progress (owner 12-14)
     lim += ["-c", f"agent.wall_time_limit_seconds={int(wall)}"] if wall else []  # mini stops itself at the cap: exit_status TimeExceeded (a LimitsExceeded subclass; the step cap gives plain LimitsExceeded)
     lim += ["-c", f"model.ceiling_tokens={int(ceiling_tokens)}"] if ceiling_tokens else []
     lim += ["-c", NO_THINK_CFG] if no_think else []  # overrides the overlay's enable_thinking: true for this run only

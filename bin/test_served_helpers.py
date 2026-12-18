@@ -5,6 +5,13 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if os.environ.get("GITHUB_ACTIONS"):   # CI only: plex_bypass is a separate project, left out of the public repo
+    import importlib.util
+    if importlib.util.find_spec("plex_bypass") is None:
+        if "pytest" in sys.modules:   # run by pytest: a module skip; run as a script: a clean exit
+            sys.modules["pytest"].skip("plex_bypass is not in the public repo", allow_module_level=True)
+        print("SKIP: plex_bypass is not in the public repo")
+        raise SystemExit(0)
 import plex_bypass as pb
 
 

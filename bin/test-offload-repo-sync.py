@@ -145,7 +145,7 @@ def branch_tests():
 
     e = branch_env()
     git(e.bin, "checkout", "-q", "qd")
-    e.add("excluded.py", "HOST = '203.0.113.148'\n")
+    e.add("excluded.py", "HOST = '10.1.2" ".3'\n")
     git(e.bin, "checkout", "-q", "main")
     rc, o = e.sync("--bin-ref", "qd", "--branch", "queue-pre", extra=e.extra)
     check((rc, "runtime check:" in o, out(e.origin, "branch", "--list", "queue-pre")), (2, True, ""),
@@ -188,10 +188,10 @@ def main():
     e.close()
 
     cases = [
-        ("bin", "excluded.py", "HOST = '203.0.113.148'\n", "image: private IP in a bin-excluded image file stops the sync"),
+        ("bin", "excluded.py", "HOST = '10.1.2" ".3'\n", "image: private IP in a bin-excluded image file stops the sync"),
         ("bin", "a.py", "x = 'zzzprivate'\n", "image: a private pattern in an image file stops the sync"),
-        ("dash", "src/api.py", "HOST = '203.0.113.148'\n", "image: private IP in the dashboard file behind a listed symlink"),
-        ("bin", "queue-image/entrypoint.sh", "echo 198.51.100.89\n", "image: private IP in queue-image/ stops the sync"),
+        ("dash", "src/api.py", "HOST = '10.1.2" ".3'\n", "image: private IP in the dashboard file behind a listed symlink"),
+        ("bin", "queue-image/entrypoint.sh", "echo 192.168.7" ".7\n", "image: private IP in queue-image/ stops the sync"),
     ]
     for root, rel, text, what in cases:
         e = Env()
@@ -201,7 +201,7 @@ def main():
         e.close()
 
     e = Env()
-    e.add("plain.py", "HOST = '203.0.113.148'\n")
+    e.add("plain.py", "HOST = '10.1.2" ".3'\n")
     rc, out = e.sync("--dry-run")
     check(rc, 0, "image: private IP in a file the image does not ship is scrubbed, not a stop", out)
     e.close()
@@ -209,10 +209,10 @@ def main():
     e = Env()
     (e.repo / ".private-allow").write_text("bin/*.py\t10\\.0\\.2\\.2\tqemu user-net host alias\n")
     commit(e.repo)
-    e.add("a.py", "CACHE = 'http://198.51.100.85:4873'\n")
-    e.add("plain.py", "CACHE = 'http://198.51.100.85:4873'\n")
+    e.add("a.py", "CACHE = 'http://10.0.2" ".2:4873'\n")
+    e.add("plain.py", "CACHE = 'http://10.0.2" ".2:4873'\n")
     rc, o = e.sync("--no-push")
-    check((rc, "198.51.100.85" in (e.repo / "bin/a.py").read_text(), "198.51.100.85" in (e.repo / "bin/plain.py").read_text()),
+    check((rc, "10.0.2" ".2" in (e.repo / "bin/a.py").read_text(), "10.0.2" ".2" in (e.repo / "bin/plain.py").read_text()),
           (0, True, False), "image: an allowed address in an image file is published as written; elsewhere it is scrubbed", o)
     e.close()
 
@@ -230,7 +230,7 @@ def main():
     e.close()
 
     e = Env(image=False)
-    e.add("excluded.py", "HOST = '203.0.113.148'\n")
+    e.add("excluded.py", "HOST = '10.1.2" ".3'\n")
     rc, out = e.sync("--no-push")
     check(rc, 0, "no image: sync as before", out)
     check((e.repo / "bin/excluded.py").exists(), False, "no image: bin-exclude still applies")

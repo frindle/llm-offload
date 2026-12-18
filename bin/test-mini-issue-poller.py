@@ -245,7 +245,7 @@ def main():
     mk(e.t / "served", "#!/bin/sh\necho m1\n")           # the one served model was the one that failed: nothing left to try
     e.run(extra_env={"POLLER_SERVED_CMD": str(e.t / "served")})
     words = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]
-    check("failed job reported as 'failed' (+ the tried model names)", words == ["failed\n\ntried: m1"], words)
+    check("failed job reported as 'failed' (+ the tried model names)", words == ["failed\n\ntried: m1 (failed)"], words)
     e = Env()
     e.issues([issue(60)])
     e.run(extra_env={"T_REFUSE": "1"})

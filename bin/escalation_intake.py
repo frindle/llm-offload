@@ -86,6 +86,13 @@ FN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.]{0,59}\Z")
 STEP_RE = re.compile(r"\A[A-Za-z][A-Za-z-]{0,23}\Z")
 MAX_POINTER_FILES = 6
 EXPECTED_DEFAULT = "The sample is handled correctly, and every input that already worked behaves the same."
+# Failures of the environment, not the code (extension reloaded mid-run, host or network down): never a fix issue.
+ENV_RE = re.compile(r"extension context invalidated|receiving end does not exist|no tab with id|econnrefused|econnreset|enotfound|"
+                    r"fetch failed|network error|failed to fetch|timed? ?out|connection (?:refused|reset|closed)|host (?:is )?(?:down|unreachable)|"
+                    r"\b50[234]\b|service unavailable", re.I)
+OTHER_OUTCOME = ("- other outcome: if the sample is mail another ingest path already handles (for example Amazon gift-card delivery mail), "
+                 "or the failure came from the environment (a host off, an extension reloaded mid-run), do not change the parser. "
+                 "Say so in the PR and add a test that this input is recognized as handled elsewhere.\n")
 FIXTURE_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\.(?:txt|html|json|xml)\Z")
 DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -415,6 +422,7 @@ def issue_text(rec, comp=None):
         if p.get("test"):
             where += "- test to add or extend: `%s`%s\n" % (p["test"], (", run with `%s`" % p["test_cmd"]) if p.get("test_cmd") else "")
         where += "- expected after the fix: %s\n" % p["expected"]
+        where += OTHER_OUTCOME
     return TITLE.format(**rec), BODY.format(**{**rec, "fields": fields, "fixture": fixture + where})
 
 
@@ -465,6 +473,8 @@ def decide(rec, cfg, st, today):
         cooled = (today - dt.date.fromisoformat(seen["day"])).days >= int(cfg["cooldown_days"])
     if rec["error_class"] in HUMAN_CLASSES or lane not in LANES:
         return ("notify", "human-class") if cooled else ("skip", "already-notified")
+    if any(ENV_RE.search(str(v)) for v in list((rec.get("fields") or {}).values()) + [rec.get("signal", "")]):
+        return "skip", "environmental"
     if rec["count"] < int(comp.get("min_count") or cfg["min_count"]):
         return "wait", "below-min-count"
     if seen.get("status") == "filed":

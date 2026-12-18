@@ -5,9 +5,9 @@ Covers the relocation-suppressor false-positive class (2026-09-04) alongside the
 case the guard exists for (payout902). Each fixture is a unified diff plus a
 `fires` expectation: True = a finding must be emitted, False = it must be
 suppressed. The two REAL false positives from machine-config 1d4db91 are pulled
-import os
 from git at runtime so the harness tracks the actual hunks, not a paraphrase.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path

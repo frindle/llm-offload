@@ -277,7 +277,7 @@ models:
   gemma-4-26b-qat-4bit:        # currently the only model Darkbloom serves outside the pair
     card: models/google_gemma-4-26B-A4B-it.md
     card_sha256: "4f463225c4fe49ec120115b0f9bb6713ff1556293a909903ffdae3df7bf974da"
-    names: [gemma-4-26b-8bit]   # gemma-4-26b (8-bit) has its own entry below since 2026-11-07
+    # catalog name gemma-4-26b-8bit belongs to the 8-bit entry below (was matched here by mistake until 2026-12-17)
     backend: darkbloom
     tool_call_format: native
     ctx_native: 262144           # card L58 (256K for medium models)
@@ -294,6 +294,7 @@ models:
                                # Own entry so the review test can compare the two builds; same card, so same sampling.
     card: models/google_gemma-4-26B-A4B-it.md
     card_sha256: "4f463225c4fe49ec120115b0f9bb6713ff1556293a909903ffdae3df7bf974da"
+    names: [gemma-4-26b-8bit]   # the Darkbloom catalog id of this build
     backend: darkbloom
     tool_call_format: native
     ctx_native: 262144           # card L58 (256K for medium models)

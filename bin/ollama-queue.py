@@ -3374,9 +3374,14 @@ def commit_footprint_lanes(jobs, commit_key, pk, lane_of_running, lanes_of_pendi
         return None
 
 
+def _is_bakeoff_job(job):
+    """PURE. A bakeoff row (label starts with "bakeoff-")."""
+    return str((job or {}).get("label") or "").startswith("bakeoff-")
+
+
 def focus_skips_job(job, job_key, active, hold, commit_key, barrier_exempt_ids,
                     active_lane, job_lane, backfill_ok=False, gate_ok=False, prompt_ok=False,
-                    job_lanes=None, commit_lanes=None):
+                    job_lanes=None, commit_lanes=None, commit_bakeoff=False):
     """PURE. Must the launch loop skip `job` this tick because another bundle owns
     the lanes? Under a COMMITMENT (commit_key set) only the committed bundle launches,
     plus a gate a held job of it is barrier-waiting on -- no yield-resume or
@@ -3394,8 +3399,12 @@ def focus_skips_job(job, job_key, active, hold, commit_key, barrier_exempt_ids,
     LANE-SCOPED HOLD (owner rule 2026-12-10: never leave a Mac idle while runnable work waits): the commitment holds
     other bundles only on the lanes the committed bundle can use right now. `commit_lanes` = those lane names (None =
     unknown, hold every lane); `job_lanes` = the lanes this job could run on. A job with a candidate lane outside
-    `commit_lanes` is not skipped (the launch loop then removes the committed lanes from its candidates)."""
+    `commit_lanes` is not skipped (the launch loop then removes the committed lanes from its candidates).
+    BAKEOFF EXCEPTION (owner 12-14, capability > speed): a bakeoff job is never held by a committed bundle whose jobs are
+    all bakeoffs (`commit_bakeoff`); the normal lane logic decides."""
     if not hold or job_key == active or job.get("id") in (barrier_exempt_ids or ()):
+        return False
+    if commit_key is not None and commit_bakeoff and _is_bakeoff_job(job):
         return False
     if prompt_ok and _is_prompt_job(job):
         return False
@@ -3513,12 +3522,12 @@ def gate_alt_lane_urls(job, w):
 SLOT_CONFIG_PATH = Path.home() / ".ollama-dispatch" / "queue-slots.json"
 SLOT_MEASURE_PATH = Path.home() / ".ollama-dispatch" / "slot-measure.jsonl"
 # same_model_slots: jobs ONE Darkbloom lane (local or any extra lane) may run at once on its
-# already-loaded model (same_model_slot_decision). 0 or 1 = off (one job per lane).
+# already-loaded model (same_model_slot_decision). 0 or 1 = off (one job per lane). Default 2 (owner 12-14: use the machines at full capacity).
 # Speed guard (owner goal: more jobs per Mac WITHOUT slowing any run): min_speed_ratio = the fraction
 # of its solo baseline every running job must keep; speed_level_k = finished jobs at a level that must
 # all hold it before the level goes up; speed_cooldown_min = hold after a drop before probing up.
 SLOT_CONFIG_DEFAULT = {"gate_slots": 1, "coding_slots": 1, "max_total": 2, "reserve_gb": 3.0,
-                       "same_model_slots": 1, "min_speed_ratio": 0.9, "speed_level_k": 3,
+                       "same_model_slots": 2, "min_speed_ratio": 0.9, "speed_level_k": 3,
                        "speed_cooldown_min": 30.0}
 
 
@@ -3884,10 +3893,15 @@ def same_model_slot_decision(job, running, cfg, lane, st=None, kv_need_gb=None, 
     subtracted from the usable memory (a status read cannot be known to include them: a job between calls holds no
     in-flight request and no KV at that moment, and the worst case is every one of ours busy). A second job is allowed
     only when `resident` lists the candidate's model (never a load/swap/eviction). Everything unknown denies, a serving
-    cap included."""
+    cap included. BAKEOFF EXCEPTION (owner 12-14, capability > speed): when the candidate and every running job are bakeoffs
+    ("bakeoff": True), the slot limit is max(same_model_slots, 2) and the speed guard / no_speed_source rule (a bakeoff has
+    no speed source and never feeds a baseline) is waived; residency, cap, memory and gpu_exclusive checks all stay."""
     if not running:
         return True, "lane empty -- normal first claim"
     limit = int(cfg.get("same_model_slots", 1) or 0)
+    all_bo = bool(job.get("bakeoff")) and all(r.get("bakeoff") for r in running)
+    if all_bo:
+        limit = max(limit, 2)
     if limit <= 1:
         return False, f"{lane}: same_model_slots={limit} -- one job per lane"
     model = job.get("model")
@@ -3895,7 +3909,7 @@ def same_model_slot_decision(job, running, cfg, lane, st=None, kv_need_gb=None, 
         return False, f"{lane}: candidate model unknown -- serialize"
     if job.get("gpu_exclusive") or any(r.get("gpu_exclusive") for r in running):
         return False, f"{lane}: GPU-exclusive job -- never shares"
-    if job.get("no_speed_source") or any(r.get("no_speed_source") for r in running):
+    if not all_bo and (job.get("no_speed_source") or any(r.get("no_speed_source") for r in running)):
         return False, f"{lane}: a runner that is not a sharing runner (bench / bakeoff / exclusive / other) runs alone -- never shares"
     if len(running) + 1 > limit:
         return False, f"{lane}: {len(running)} running, same_model_slots={limit} reached"
@@ -3919,7 +3933,7 @@ def same_model_slot_decision(job, running, cfg, lane, st=None, kv_need_gb=None, 
     if usable < kv_need_gb + reserve:
         return False, (f"{lane}: {usable:g} GB usable < KV {kv_need_gb:g} GB + reserve "
                        f"{reserve:g} GB")
-    if guard is not None:
+    if guard is not None and not all_bo:
         ok, why = speed_guard_decision(guard, model, running, float(cfg.get("min_speed_ratio", 0.9)),
                                        job_runner=bool(job.get("runner")))
         if not ok:
@@ -3931,9 +3945,14 @@ def same_model_slot_decision(job, running, cfg, lane, st=None, kv_need_gb=None, 
 def same_model_busy_candidate(job, lane_url, name, jobs, cfg):
     """True when the launch loop must treat the BUSY Darkbloom lane `name` as a candidate
     for `job` (same_model_slots > 1, lane runs something, not a prompt job) instead of
-    skipping it; the lane's own rule (lane_same_model_gate) then decides."""
+    skipping it; the lane's own rule (lane_same_model_gate) then decides. Bakeoff exception (owner 12-14): when `job` and
+    every job running on the lane are bakeoffs the slot limit is max(same_model_slots, 2)."""
     try:
-        if int(cfg.get("same_model_slots", 1) or 0) <= 1:
+        lim = int(cfg.get("same_model_slots", 1) or 0)
+        if _is_bakeoff_job(job) and all(_is_bakeoff_job(j) for j in jobs if j.get("status") == "running"
+                                        and j.get("lane") and _lane_name(j.get("lane")) == name):
+            lim = max(lim, 2)
+        if lim <= 1:
             return False
         if not (_extra_lane_route(lane_url) is not None
                 or (_darkbloom_url() is not None and lane_url == _darkbloom_url())):
@@ -3957,9 +3976,11 @@ def lane_same_model_gate(job, lane_name, peer, running_here, cfg, now=None, spee
     """Impure, cache-only (no subprocess/network): same_model_slot_decision for the lane
     `lane_name` whose Mac is `peer` ("local" or an extra-lane peer name), using that
     Mac's own probe from _XL["obs"] and the persisted speed state (small local file reads only).
-    Never raises: an error denies."""
+    Never raises: an error denies. Bakeoff exception (owner 12-14): all-bakeoff lanes get max(same_model_slots, 2)
+    (see same_model_slot_decision), so the early return below is skipped for them."""
     try:
-        if int(cfg.get("same_model_slots", 1) or 0) <= 1:
+        _bo = _is_bakeoff_job(job) and all(_is_bakeoff_job(r) for r in running_here)
+        if int(cfg.get("same_model_slots", 1) or 0) <= 1 and not _bo:
             return False, f"{lane_name}: same_model_slots<=1 -- one job per lane"
         now = time.time() if now is None else now
         o = _XL["obs"].get(peer) or {}
@@ -3980,7 +4001,7 @@ def lane_same_model_gate(job, lane_name, peer, running_here, cfg, now=None, spee
             kv = None
         run = [{"id": r.get("id"), "model": _darkbloom_model(r.get("model")),
                 "gpu_exclusive": _is_gpu_exclusive_job(r), "no_speed_source": _no_speed_source(r),
-                "runner": _shares_as_runner(r)}
+                "bakeoff": _is_bakeoff_job(r), "runner": _shares_as_runner(r)}
                for r in running_here]
         # our own jobs on the lane, from the queue's state (not the peer status): always added to the in-flight count
         # and the memory use (no "the status already counts them" assumption: it cannot be proven)
@@ -4018,7 +4039,7 @@ def lane_same_model_gate(job, lane_name, peer, running_here, cfg, now=None, spee
             guard["hold"][m] = now < float(rec.get("hold_until") or 0)
         return same_model_slot_decision(
             {"model": mdl, "gpu_exclusive": _is_gpu_exclusive_job(job), "no_speed_source": _no_speed_source(job),
-             "runner": _shares_as_runner(job)},
+             "bakeoff": _is_bakeoff_job(job), "runner": _shares_as_runner(job)},
             run, cfg, lane_name, st, kv, resident=resident, guard=guard,
             own_n=own_n, own_gb=own_gb)
     except Exception as e:  # noqa: BLE001
@@ -5628,7 +5649,7 @@ def _finish_force_stopped(state, job, gated_jobs, recovered=False, reason=None, 
                "preempt_kind", "force_stop"):
         job[_k] = None
     if recovered:
-        for _k in ("wall_cap", "pid", "lane"):
+        for _k in ("wall_cap", "bench_stalled", "pid", "lane"):
             job[_k] = None
     if gated_jobs is not None:
         gated_jobs.append(job)
@@ -8804,7 +8825,7 @@ _FAILURE_CONTEXT_REASONS = frozenset({"context_starved", "read_thrash", "write_t
 # INFRA: the model host / transport broke under the lane; transient, retry-safe. There is no
 # separate retry class in the failure taxonomy, so it is the HARNESS class with an explicit
 # "infra" detail (the ledger tags it fixed-lane-transport-error).
-_FAILURE_INFRA_REASONS = frozenset({"fixed_lane_transport_error"})
+_FAILURE_INFRA_REASONS = frozenset({"fixed_lane_transport_error", "bench_stalled"})
 _FAILURE_OPERATOR_REASONS = frozenset({"cancelled", "force_stopped"})
 _FAILURE_ITER_RE = re.compile(r"--- iteration (\d+)/(\d+) ---")
 _FAILURE_VERIFY_RE = re.compile(r"^\[worker\] VERIFY (PASSED|FAILED[^\n]*)$", re.M)
@@ -9622,7 +9643,7 @@ def continuation_decide(job, transcript_ok, max_rounds=None, task_cap_s=None):
     if not isinstance(al, dict):
         return ("skip", "no continuation_allowance recorded")
     if job.get("force_stop") or job.get("terminal_reason") in _FAILURE_OPERATOR_REASONS \
-            or job.get("terminal_reason") == BENCH_WALL_CAP_REASON:
+            or job.get("terminal_reason") in (BENCH_WALL_CAP_REASON, BENCH_STALLED_REASON):
         return ("skip", "operator stop")
     cap = continuation_max_rounds() if max_rounds is None else max_rounds
     done = list(job.get("continuations") or [])
@@ -17336,13 +17357,16 @@ def _preempt_should_escalate(job, now=None):
     return elapsed is not None and elapsed >= PREEMPT_SIGKILL_GRACE_S
 
 
-BAKEOFF_JOB_MAX_S_DEFAULT = 1200
+BAKEOFF_JOB_MAX_S_DEFAULT = 0   # off: a bakeoff runs while it makes progress (owner 12-14); the stall stop below ends a stuck one
+BAKEOFF_STALL_S_DEFAULT = 600
+BENCH_STALLED_REASON = "bench_stalled"
+_STEP_MARK_RE = re.compile(r"^(?:\[mini-runner\] step \d+:.*|--- iteration \d+/\d+ ---)$", re.M)
 BENCH_WALL_CAP_REASON = "bench_wall_cap"
 
 
 def bakeoff_job_max_s(env=None):
-    """PURE. Default wall cap (seconds) for a `bakeoff-` job, from env BAKEOFF_JOB_MAX_S
-    (default 1200; 0 = off; unparseable = the default). Read at tick time, so a changed
+    """PURE. Wall cap (seconds) for a `bakeoff-` job, from env BAKEOFF_JOB_MAX_S
+    (default 0 = off since owner 12-14: capability > speed, a progressing bakeoff is never capped; see bakeoff_stall_s; unparseable = the default). Read at tick time, so a changed
     value reaches jobs that were enqueued long ago."""
     env = os.environ if env is None else env
     raw = str(env.get("BAKEOFF_JOB_MAX_S", "")).strip()
@@ -17355,6 +17379,40 @@ def bakeoff_job_max_s(env=None):
     if v != v or v in (float("inf"), float("-inf")):    # non-finite (inf, 1e999, nan): cap off, like negatives
         return 0
     return max(0, int(v))
+
+
+def bakeoff_stall_s(env=None):
+    """PURE. Seconds a running `bakeoff-` job's step count may stand still before the queue stops it
+    (env BAKEOFF_STALL_S, default 600, 0 = off, unparseable = the default)."""
+    env = os.environ if env is None else env
+    try:
+        return max(0, int(float(str(env.get("BAKEOFF_STALL_S", "")).strip() or BAKEOFF_STALL_S_DEFAULT)))
+    except (ValueError, OverflowError):
+        return BAKEOFF_STALL_S_DEFAULT
+
+
+def bench_stall_due(job, now=None, env=None):
+    """Stamps job["bench_prog_tok"/"bench_prog_at"] from the last step marker in the job log (a mini-runner step line or
+    a worker iteration line) and returns True when a RUNNING `bakeoff-` row (no explicit max_wall_s, not a driver
+    wrapper / gpu-exclusive row, which print no steps) has shown no new marker for BAKEOFF_STALL_S since its last
+    advance (or launch)."""
+    if job.get("status") != "running" or not job.get("pid") or job.get("force_stop") or job.get("wall_cap"):
+        return False
+    if not str(job.get("label") or "").startswith("bakeoff-") or _is_pos_num(job.get("max_wall_s")):
+        return False
+    if _is_gpu_exclusive_job(job) or os.path.basename(str(job.get("runner") or "")) in RUNNER_DRIVER_WRAPPERS:
+        return False
+    stall = bakeoff_stall_s(env)
+    t0 = _parse_iso_ts(job.get("launched_at"))
+    if not stall or t0 is None:
+        return False
+    now = time.time() if now is None else now
+    marks = _STEP_MARK_RE.findall(_log_tail(job.get("log_path") or job.get("live_log_path"), 262144))
+    tok = marks[-1] if marks else None
+    if tok != job.get("bench_prog_tok") or job.get("bench_prog_at") is None:
+        job["bench_prog_tok"], job["bench_prog_at"] = tok, now
+        return False
+    return now - max(float(job["bench_prog_at"]), t0) >= stall
 
 
 def _bakeoff_runner_max_s(task_text, env, runner_path=None):
@@ -17461,12 +17519,16 @@ def bench_wall_cap_tick(state, now=None, env=None, persist=None):
     stamp and BEFORE the SIGTERM. Returns True when state changed."""
     changed = False
     for j in state["jobs"]:
+        stalled = False
         if not bench_wall_cap_due(j, now=now, env=env):
-            continue
-        j["wall_cap"] = True
+            stalled = bench_stall_due(j, now=now, env=env)
+            if not stalled:
+                continue
+        j["bench_stalled" if stalled else "wall_cap"] = True
         pid = _stamp_force_stop(j)
-        print(f"[queue] bench wall cap: {j['id']} ({j.get('label')}, pid {pid}) ran past "
-              f"{j.get('bench_wall_cap_s')}s (BAKEOFF_JOB_MAX_S) -- stopping it ({BENCH_WALL_CAP_REASON})")
+        print(f"[queue] bench {'stall' if stalled else 'wall cap'}: {j['id']} ({j.get('label')}, pid {pid}) "
+              + (f"made no step progress for {bakeoff_stall_s(env)}s (BAKEOFF_STALL_S) -- stopping it ({BENCH_STALLED_REASON})"
+                 if stalled else f"ran past {j.get('bench_wall_cap_s') or j.get('max_wall_s')}s -- stopping it ({BENCH_WALL_CAP_REASON})"))
         if persist:
             persist()
         _sigterm_for_stop(j, pid)
@@ -17477,6 +17539,8 @@ def bench_wall_cap_tick(state, now=None, env=None, persist=None):
 def force_stop_terminal_reason(job):
     """PURE. terminal_reason the reap records for a force_stop'd job: bench_wall_cap when the
     wall cap stopped it, force_stopped for an operator stop."""
+    if job.get("bench_stalled"):
+        return BENCH_STALLED_REASON
     return BENCH_WALL_CAP_REASON if job.get("wall_cap") else "force_stopped"
 
 
@@ -19822,7 +19886,7 @@ def cmd_run(args):
                     _force_settled = True
                     print(f"[queue] {job['id']} ({job['label']}) FORCE-STOPPED on "
                           f"{_lane_name(lane_url)}, exit {ret} -- "
-                          + ("bench wall cap reached" if job.get("wall_cap") else "operator stop honored"))
+                          + ("bench stall stop" if job.get("bench_stalled") else "bench wall cap reached" if job.get("wall_cap") else "operator stop honored"))
                 elif job.get("driver_dead"):
                     # H1/item 5: the runner's DRIVER died (or reported a fatal shell error and
                     # went silent) while the runner process stayed up; the lease lapsed and we
@@ -20721,6 +20785,8 @@ def cmd_run(args):
                 _commit_lanes = commit_footprint_lanes(
                     state["jobs"], _commit_key, _pk, lambda j: _lane_name(j["lane"]),
                     lambda j: [_lane_name(u) for u in _candidate_lanes(j, w)])
+            _commit_bo = _commit_key is not None and all(
+                _is_bakeoff_job(j) for j in state["jobs"] if _pk(j) == _commit_key)
             # GATE PRIORITY (operator 2026-10-06): the committed bundle's gates sort first.
             for job in gate_priority_order(
                     yield_resume_first(pending_launch_order(state["jobs"], state.get("pinned_group"), _fair),
@@ -20769,7 +20835,7 @@ def cmd_run(args):
                 else:
                     _fs_args = (job, _pk(job), _active, _hold, _commit_key, _barrier_exempt_ids, _active_lane,
                                 _pinned_lane_of(job))
-                    _fs_kw = dict(backfill_ok=_backfill_ok, gate_ok=True,
+                    _fs_kw = dict(backfill_ok=_backfill_ok, gate_ok=True, commit_bakeoff=_commit_bo,
                                   prompt_ok=not any(_is_prompt_job(r) and r.get("status") == "running"
                                                     for r in state["jobs"]))
                     _jl = None
@@ -21221,6 +21287,8 @@ def cmd_run(args):
                     _env.update(job_env_overrides(job))
                     if _is_mini_runner_job(job) and _mr_move_on() and _mr_eligible(job):   # router-placed: the runner parks after this, the queue moves it; wins over any override (0 would mean 7 days there)
                         _env["MINI_OUTAGE_MAX_S"] = str(max(1, int(MAC_ROUTER_MOVE_AFTER_S)))
+                    if _is_bakeoff_job(job) and _is_mini_runner_job(job):   # no per-phase wall for bakeoffs (step limits stay)
+                        _env["MINI_NO_WALL"] = "1"
                     _lcap = size_lane_cap(state, _lane_name(chosen)) if _is_mini_runner_job(job) else 0
                     if _lcap:                      # mini starts with its context ceiling at this lane's cap
                         _env["MINI_LANE_PROMPT_CAP"] = str(_lcap)
@@ -25626,7 +25694,7 @@ def main():
     e.add_argument("--task-file", required=True)
     e.add_argument("--max-wall-s", type=float, default=None,
                     help="Wall-clock cap in seconds for this row's run: past it the daemon stops it (force-stop path, "
-                         "terminal_reason bench_wall_cap). Unset = no cap (bakeoff- rows keep their own default cap).")
+                         "terminal_reason bench_wall_cap). Unset = no cap (bakeoff- rows are stopped only after BAKEOFF_STALL_S without step progress).")
     e.add_argument("--runner", default=None,
                     help="Allowlisted alternate executable to run instead of ollama-worker.py "
                          "(allowlisted: see ALLOWED_RUNNERS, e.g. ~/bin/studio-research.py). The queue passes ONLY "

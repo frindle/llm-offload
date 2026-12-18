@@ -302,6 +302,15 @@ def main():
         work += [(f"r2-{i}", fn, old, new, R2_TESTS) for i, (fn, old, new) in enumerate(SEAL_M)]
     if not ("--round1" in argv or "--round2" in argv) or "--all" in argv:
         work += [(f"r3-{i}", fn, old, new, tests) for i, (fn, old, new, tests) in enumerate(R3)]
+    if os.environ.get("GITHUB_ACTIONS"):
+        # CI's container has no usable user namespaces: the Confined tests skip there, so a mutant only they kill cannot be judged
+        sys.path.insert(0, str(HERE))
+        import test_mini_review_fix_e2e as E
+        if not E.host_has_userns():
+            only_confined = lambda tests: all(sel and all(x.startswith("Confined.") for x in sel) for _, sel in tests)
+            skipped = [w[0] for w in work if only_confined(w[4])]
+            print(f"SKIP (no user namespaces on this CI host): {skipped}")
+            work = [w for w in work if w[0] not in skipped]
     if "--only" in argv:
         keep = set(argv[argv.index("--only") + 1].split(","))
         work = [w for w in work if w[0] in keep]

@@ -119,6 +119,14 @@ def ollama_chat(base, model, num_ctx, system, user, want_json, max_tokens, timeo
             USAGE["pt"] += int(d.get("prompt_eval_count") or 0)
             USAGE["ct"] += int(d.get("eval_count") or 0)
             USAGE["dec"] += float(d.get("eval_duration") or 0) / 1e9
+            try:      # one local_llm_request point; TTFT = Ollama's load + prompt-eval time. Never raises, bounded.
+                import local_llm_influx as _lli
+                _ld = (d.get("load_duration") or 0) + (d.get("prompt_eval_duration") or 0)
+                _lli.record_request(base, model, "other", ttft_ms=_ld / 1e6 if _ld else None,
+                                    duration_ms=(time.time() - t1) * 1000.0, prompt_tokens=d.get("prompt_eval_count"),
+                                    completion_tokens=d.get("eval_count"), ok=True)
+            except BaseException:   # noqa: BLE001
+                pass
             return (d.get("message") or {}).get("content") or ""
         except urllib.error.HTTPError as e:
             # a model without thinking support refuses the field: once more without it

@@ -3420,6 +3420,21 @@ def write_dispatch_metrics(metrics: dict) -> None:
         log(f"[worker] local-llm-influx unavailable (non-fatal): {type(e).__name__}")
 
 
+def _influx_req(host, model, t0, ttft_s=None, pt=None, ct=None, usage=None, ok=True):
+    """One local_llm_request InfluxDB point per model request (TTFT per machine/model). t0 = time.monotonic() at send.
+    Never raises, bounded, honors LOCAL_LLM_INFLUX=0; only numbers and the endpoint/model names leave this function."""
+    try:
+        import local_llm_influx as _lli
+        _lli.record_request(host, model, _INFLUX_TASK_KIND, log=log, state_dir=LOG_DIR,
+                            darkbloom_hosts=queue_config.darkbloom_lane_hosts(),
+                            studio_url=STUDIO_OLLAMA_URL, unraid_url=UNRAID_OLLAMA_URL,
+                            ttft_ms=None if ttft_s is None else ttft_s * 1000.0,
+                            duration_ms=(time.monotonic() - t0) * 1000.0, prompt_tokens=pt, completion_tokens=ct,
+                            cached_tokens=_lli.cached_from_usage(usage or {}), ok=ok)
+    except BaseException:   # noqa: BLE001
+        pass
+
+
 # --- Darkbloom (local OpenAI endpoint) auth -------------------------------------
 # Darkbloom's `--local-endpoint` is API-key gated. The key lives in
 # ~/.darkbloom/local.json (rewritten on every provider restart, so it is read at
@@ -3766,6 +3781,12 @@ def call_ollama(host: str, model: str, messages: list, temperature: float, num_c
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = json.loads(resp.read())
                 _conf_rec(host, url[len(host):], api_style, model, payload, req, role, 200, _t0, raw=raw, step=sampling_step)
+                if api_style == "openai":
+                    _u = raw.get("usage") or {}
+                    _influx_req(host, model, _t0, None, _u.get("prompt_tokens"), _u.get("completion_tokens"), _u)
+                else:     # Ollama reports its own load + prompt-eval time: that is the time to the first token
+                    _ld = (raw.get("load_duration") or 0) + (raw.get("prompt_eval_duration") or 0)
+                    _influx_req(host, model, _t0, _ld / 1e9 if _ld else None, raw.get("prompt_eval_count"), raw.get("eval_count"))
                 if api_style == "openai":
                     # Normalize {"choices": [{"message": {...}}]} to Ollama's
                     # {"message": {...}} shape so the rest of run_task's loop
@@ -4325,6 +4346,7 @@ def call_ollama_streaming(host: str, model: str, messages: list, temperature: fl
     completion_tokens = 0
     done_reason = None
     _eval_dur_ns = None
+    _ttft = None
 
     def emit(line, color):
         if live is not None:
@@ -4359,6 +4381,8 @@ def call_ollama_streaming(host: str, model: str, messages: list, temperature: fl
             think = msg.get('thinking', '')
             content = msg.get('content', '')
             tcs = msg.get('tool_calls') or []
+            if _ttft is None and (think or content or tcs):
+                _ttft = time.monotonic() - _t0
             if tcs:
                 # Ollama delivers tool_calls in the final message chunk(s)
                 # before the done chunk; accumulate so a split delivery
@@ -4447,6 +4471,7 @@ def call_ollama_streaming(host: str, model: str, messages: list, temperature: fl
                     real_rate = completion_tokens / (d['eval_duration'] / 1e9)
                     live.write_rate(f'{model}: {real_rate:.1f} tok/s (last run, done)')
 
+    _influx_req(host, model, _t0, _ttft, prompt_tokens, completion_tokens)
     full_content = ''.join(content_parts)
     full_thinking = think_buf
     elapsed = time.time() - start
@@ -4619,6 +4644,8 @@ def call_openai_streaming(host: str, model: str, messages: list, temperature: fl
     done_reason = None
     saw_first_delta = False
     saw_terminator = False
+    _ttft = None
+    _usage = None
 
     def emit(line, color):
         if live is not None:
@@ -4665,7 +4692,7 @@ def call_openai_streaming(host: str, model: str, messages: list, temperature: fl
                 if isinstance(d.get("usage"), dict):
                     # With include_usage the final chunk carries real counts (and an
                     # empty choices list); some servers also repeat usage per chunk.
-                    _u = d["usage"]
+                    _u = _usage = d["usage"]
                     prompt_tokens = _u.get("prompt_tokens") or prompt_tokens
                     completion_tokens = _u.get("completion_tokens") or completion_tokens
                 choices = d.get("choices") or []
@@ -4683,6 +4710,8 @@ def call_openai_streaming(host: str, model: str, messages: list, temperature: fl
                 tcds = delta.get("tool_calls") or []
                 if content or think or tcds:
                     saw_first_delta = True
+                    if _ttft is None:
+                        _ttft = time.monotonic() - _t0
 
                 for tcd in tcds:
                     # Tool calls stream as fragments: the first chunk usually carries
@@ -4828,6 +4857,7 @@ def call_openai_streaming(host: str, model: str, messages: list, temperature: fl
         raise OpenAIStreamUnavailable("stream closed without producing any content, "
                                       "reasoning or tool call")
 
+    _influx_req(host, model, _t0, _ttft, prompt_tokens, completion_tokens, _usage)
     elapsed = time.time() - start
     if live is not None:
         n_lines = full_content.count(chr(10)) + 1 if full_content else 0

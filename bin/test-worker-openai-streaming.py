@@ -49,6 +49,7 @@ def _load():
     # the real ledgers (same guard as test-worker-think-cap-recovery.py).
     os.environ["HOME"] = tempfile.mkdtemp(prefix="sselane-home-")
     os.environ.pop("VAULT_TOKEN_FILE", None)
+    os.environ["LOCAL_LLM_INFLUX"] = "0"   # request points: never write from a test
     spec = importlib.util.spec_from_file_location("ollama_worker_sselane", WORKER)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
@@ -145,6 +146,9 @@ class Handler(BaseHTTPRequestHandler):
         mode = MODE[0]
         if mode == "happy":
             self._stream(HAPPY)
+        elif mode == "slow_first":
+            _time.sleep(0.3)      # server "prefill" before the first delta: this is the TTFT the worker must report
+            self._stream(HAPPY)
         elif mode == "split_tool":
             self._stream(SPLIT_TOOL)
         elif mode == "reasoning":
@@ -186,6 +190,21 @@ def main():
     def call(**kw):
         kw.setdefault("live", live)
         return m.call_openai_streaming(host, "stub", msgs, 0.0, 8192, timeout=20, **kw)
+
+    print("== TTFT point: time to the first delta, measured on the real stream ==")
+    MODE[0] = "slow_first"
+    seen = []
+    orig = m._influx_req
+    m._influx_req = lambda *a, **k: seen.append((a, k))
+    try:
+        call()
+    finally:
+        m._influx_req = orig
+    ok("one request point recorded", len(seen) == 1, seen)
+    if seen:
+        a = seen[0][0]    # (host, model, t0, ttft_s, prompt_tokens, completion_tokens, usage)
+        ok("ttft covers the server's 0.3s prefill and is below total", a[3] is not None and 0.25 <= a[3] < 5, a[3])
+        ok("tokens from the usage block", (a[4], a[5]) == (111, 22), a[4:6])
 
     print("== happy path: content deltas + include_usage ==")
     MODE[0] = "happy"
