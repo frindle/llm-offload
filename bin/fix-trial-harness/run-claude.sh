@@ -1,0 +1,43 @@
+#!/bin/bash
+. "$(dirname "$0")/lib.sh"
+PORT=$((30000 + RANDOM % 9000))
+cat > "$OUT/litellm.yaml" <<YAML
+model_list:
+  - model_name: "*"
+    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"}
+  - model_name: "$MODEL"
+    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"}
+  - model_name: "claude-*"
+    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"}
+litellm_settings: {telemetry: false, drop_params: true, num_retries: 0}
+general_settings: {disable_spend_logs: true, disable_error_logs: true}
+YAML
+export LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES=1  # else litellm uses /v1/responses for openai/
+export LITELLM_MASTER_KEY=sk-local-$RANDOM$RANDOM$RANDOM$RANDOM  # local-only proxy key
+"$FT/venv/claude_lite/bin/litellm" --config "$OUT/litellm.yaml" --host 127.0.0.1 --port $PORT > "$OUT/litellm.log" 2>&1 &
+LP=$!; trap 'kill $LP 2>/dev/null' EXIT
+for i in $(seq 120); do curl -sf -o /dev/null http://127.0.0.1:$PORT/health/liveliness && OK=1 && break; sleep 1; done
+[ "$OK" = 1 ] || { echo "litellm failed to start" >&2; finish_stats 0 0; exit 1; }
+export ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT ANTHROPIC_AUTH_TOKEN=$LITELLM_MASTER_KEY ANTHROPIC_API_KEY=$LITELLM_MASTER_KEY
+export ANTHROPIC_MODEL=$MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL=$MODEL ANTHROPIC_DEFAULT_SONNET_MODEL=$MODEL \
+  ANTHROPIC_DEFAULT_OPUS_MODEL=$MODEL ANTHROPIC_SMALL_FAST_MODEL=$MODEL CLAUDE_CODE_SUBAGENT_MODEL=$MODEL
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 \
+  DISABLE_BUG_COMMAND=1 CLAUDE_CONFIG_DIR=$OUT/cc TMPDIR=/tmp
+mkdir -p "$CLAUDE_CONFIG_DIR"
+cd "$WT"
+# --bare: no CLAUDE.md/AGENTS.md discovery, hooks, keychain/OAuth. Writes confined by confine.sh (bwrap unusable here).
+"$FT/bin/confine.sh" "$FT/npm/node_modules/.bin/claude" --bare -p "$(cat "$BRIEF")" --max-turns "$MAX_TURNS" \
+  --output-format stream-json --verbose --no-session-persistence --permission-mode acceptEdits \
+  --allowedTools Bash Edit Write Read Glob Grep --disallowedTools WebFetch WebSearch \
+  > "$OUT/transcript.jsonl" 2> "$OUT/transcript.err"
+python3 - "$OUT/transcript.jsonl" > "$OUT/.n" <<'PY'
+import json,sys
+a=t=0
+for l in open(sys.argv[1]):
+    try: e=json.loads(l)
+    except Exception: continue
+    if e.get("type")=="assistant":
+        a+=1; t+=sum(1 for c in e["message"].get("content",[]) if c.get("type")=="tool_use")
+print(a,t)
+PY
+finish_stats $(cat "$OUT/.n"); exit 0
