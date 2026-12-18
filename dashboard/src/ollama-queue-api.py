@@ -821,7 +821,7 @@ def _needs_attention_ids(rows, state_of=None, log_dir=None,
 # label that resolves to a row still in the payload; superseded = a LATER run of the same
 # slice is done (verdict not FAIL) or queued/running, or the queue's own
 # superseded_by chain ends in one. Anything else stays top-level.
-_ATTN_EXPERIMENT_PREFIXES = ("absamp-", "cr:")
+_ATTN_EXPERIMENT_PREFIXES = ("absamp-", "cr:", "fixtrial-")
 _ATTN_LIVE_STATUSES = ("running", "pending", "queued")
 _ATTN_CHILD_RES = (re.compile(r"^secondop-([0-9a-f]{12})$"),
                    re.compile(r"^esc-review-.*-job-([0-9a-f]{12})$"),

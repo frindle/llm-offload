@@ -390,7 +390,8 @@ def cmd_board(a):
     for r in rows:
         if r.get("verdict") == "void" or r.get("result") == "plumbing" or (a.model and r.get("model") != a.model):
             continue
-        s = agg.setdefault(r["setup"], {"real": 0, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 0, "lane_min": 0.0})
+        # a --think off run is its own row (E/think-off), so the A/B never blends into E's count
+        s = agg.setdefault(r["setup"] + ("/think-" + r["think"] if r.get("think") else ""), {"real": 0, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 0, "lane_min": 0.0})
         s["runs"] += 1
         s["lane_min"] += r.get("lane_min") or 0
         v = r.get("verdict")

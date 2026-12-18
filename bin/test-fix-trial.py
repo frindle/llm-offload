@@ -76,12 +76,14 @@ check("hidden: test args swapped for the green tests", ft.hidden_cmd("node scrip
 check("hidden: appended when the check names no test", ft.hidden_cmd("npm run typecheck", ["lib/b.test.ts"]) == "npm run typecheck lib/b.test.ts")
 check("hidden: pytest file swapped, flags kept", ft.hidden_cmd("python -m pytest -q tests/test_a.py", ["tests/test_b.py"]) == "python -m pytest -q tests/test_b.py")
 import contextlib, io
-for rid, extra in (("c1-A-m", {"result": "fail"}), ("c1-B-m", {"result": "plumbing", "harness_rc": 126}), ("c1-C-m", {"result": "pass1", "verdict": "void"})):
+for rid, extra in (("c1-A-m", {"result": "fail"}), ("c1-B-m", {"result": "plumbing", "harness_rc": 126}), ("c1-C-m", {"result": "pass1", "verdict": "void"}),
+                   ("c1-E-m", {"result": "pass1", "verdict": "real"}), ("c2-E-m", {"result": "pass1", "verdict": "real", "think": "off"})):
     (rd / "runs" / rid).mkdir(parents=True); (rd / "runs" / rid / "result.json").write_text(json.dumps({"run": rid, "setup": rid[3], **extra}))
 with contextlib.redirect_stdout(io.StringIO()) as bo:
     ft.cmd_board(types.SimpleNamespace(model=None, json=True))
 agg = json.loads(bo.getvalue().strip().splitlines()[-1])
 check("board skips plumbing and void runs, counts real fails", "A" in agg and "C" not in agg and "B" in agg and agg["B"]["runs"] == 1)
+check("board keeps --think off runs in their own row", agg["E"]["real"] == 1 and agg["E/think-off"]["real"] == 1)
 os.environ["FIX_TRIAL_SSH"] = "ssh -F /q/state/fix-lane/ssh_config -o BatchMode=yes sbx"
 _l2 = importlib.machinery.SourceFileLoader("fix_trial2", os.path.join(HERE, "fix-trial"))
 ft2 = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial2", _l2)); _l2.exec_module(ft2)
