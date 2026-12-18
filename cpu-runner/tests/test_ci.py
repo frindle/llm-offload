@@ -567,9 +567,9 @@ class TestPoller(Base):
         refused = [l for l in self.logs if l["event"] == "ci_refused"]
         self.assertEqual(len(refused), 2)
         self.assertEqual(self.gh.count("POST", "generate-jitconfig"), 0)
-        # refusal listing needs only the metadata token; the administration token is never minted
+        # refusal listing needs only the actions-read token (a private repo refuses a metadata-only one with 403); the administration token is never minted
         mints = [c[3]["permissions"] for c in self.gh.calls if c[1].endswith("/access_tokens")]
-        self.assertTrue(all(m == {"metadata": "read"} for m in mints))
+        self.assertTrue(all(m == {"actions": "read"} for m in mints))
         s.scan_repo("owner/proj")                                            # handled: refused once only
         self.assertEqual(len([l for l in self.logs if l["event"] == "ci_refused"]), 2)
 

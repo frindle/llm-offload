@@ -1,10 +1,62 @@
 {
-  "repos": ["frindle/resell-tracker", "frindle/home-dashboards", "frindle/bloom-ledger", "frindle/clamshell",
-            "frindle/Pentair-Homebridge", "frindle/resell-tracker-extension"],
-  "exclude_repos": ["homelab-database", "homelab-dr"],
+  "repos": [
+    "frindle/resell-tracker",
+    "frindle/home-dashboards",
+    "frindle/bloom-ledger",
+    "frindle/clamshell",
+    "frindle/Pentair-Homebridge",
+    "frindle/resell-tracker-extension"
+  ],
+  "exclude_repos": [
+    "homelab-database",
+    "homelab-dr"
+  ],
   "checkouts": {},
   "dry_run": false,
-  "local_enabled": false,
+  "local_enabled": true,
   "scan_path": "/opt/queue/ci/scan-private-info.py",
-  "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json"
+  "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json",
+  "local_models": [
+    "gemma-4-26b-qat-4bit",
+    "nvidia-nemotron-3.5-lightning"
+  ],
+  "local_attempts": 2,
+  "fix_lane": {
+    "runs": "~/.ollama-dispatch/ci-fix",
+    "clones": "~/.ollama-dispatch/ci-fix/repos",
+    "ssh_config": "$QUEUE_STATE_DIR/fix-lane/ssh_config",
+    "timeout_min": 240,
+    "repos": {
+      "frindle/resell-tracker": {
+        "install": "npm ci && DATABASE_URL=file:./ci.db npx prisma generate",
+        "steps": {
+          "Type check": {
+            "cmd": "npx tsc --noEmit"
+          },
+          "Unit tests": {
+            "cmd": "node scripts/run-unit-tests.mjs {files}",
+            "files": "\\btest at (\\S+\\.test\\.[cm]?[jt]sx?):\\d+"
+          },
+          "eslint": {
+            "cmd": "npx eslint --no-warn-ignored {files}",
+            "files": "/_?work/[^/\\s]+/[^/\\s]+/((?!node_modules/)\\S+?\\.[cm]?[jt]sx?):\\d+",
+            "editable": true
+          }
+        }
+      },
+      "frindle/bloom-ledger": {
+        "install": "python3 -m venv .venv && .venv/bin/pip install -q pytest playwright",
+        "steps": {
+          "Run PYTHONPATH=lib python -m pytest ingest -q": {
+            "cmd": "PYTHONPATH=lib .venv/bin/python -m pytest -q {files}",
+            "files": "\\bFAILED (\\S+?\\.py)::"
+          },
+          "Run PYTHONPATH=lib python -m pytest lib -q": {
+            "cmd": "PYTHONPATH=lib .venv/bin/python -m pytest -q {files}",
+            "files": "\\bFAILED (\\S+?\\.py)::"
+          }
+        }
+      }
+    }
+  }
 }

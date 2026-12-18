@@ -126,6 +126,7 @@ land_ground.py
 land_packet.py
 ci-failover-watch
 ci-triage
+fix-trial      # ci-triage's fix lane (setup E): runs a failure as a case on claude-sandbox over ssh
 mini-auto
 mini-finish
 mini-graph

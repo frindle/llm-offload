@@ -424,7 +424,7 @@ class GitHub:
 
     def job_on_runner(self, repo, runner_name):
         """-> (run, job) of the in-progress job that runs on the runner of that name, or None (not found yet)."""
-        perms = {"metadata": "read"}
+        perms = {"actions": "read"}
         st, _, d = self.get(repo, perms, "/repos/%s/actions/runs?status=in_progress&per_page=30" % repo)
         if st != 200 or not isinstance(d, dict):
             raise GhError(st, "run list refused")
@@ -439,7 +439,7 @@ class GitHub:
         return None
 
     def job(self, repo, job_id):
-        st, _, d = self.get(repo, {"metadata": "read"}, "/repos/%s/actions/jobs/%d" % (repo, job_id))
+        st, _, d = self.get(repo, {"actions": "read"}, "/repos/%s/actions/jobs/%d" % (repo, job_id))
         if st != 200 or not isinstance(d, dict):
             raise GhError(st, "job lookup refused")
         return d
@@ -2341,7 +2341,7 @@ class CiService:
         total = None
         for page in (1, 2, 3):                                  # a matrix has at most 256 jobs
             try:
-                st, _, d = self.gh.get(repo, {"metadata": "read"}, "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100"
+                st, _, d = self.gh.get(repo, {"actions": "read"}, "/repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100"
                                        "&page=%d" % (repo, int(run_id), page))
             except Exception:
                 return None, None
@@ -2406,7 +2406,7 @@ class CiService:
     # ---- polling -----------------------------------------------------------------------------------------------
     def _get_etagged(self, repo, path):
         et, cached = self.etags.get(path, (None, None))
-        st, hd, d = self.gh.get(repo, {"metadata": "read"}, path, etag=et)
+        st, hd, d = self.gh.get(repo, {"actions": "read"}, path, etag=et)
         if st == 304 and cached is not None:
             return cached
         if st != 200 or not isinstance(d, dict):
@@ -3223,7 +3223,7 @@ class CiService:
                 self._unbump(key, "ci_rerun_gave_up", reruns=self.reruns.get(key, 0))
                 continue
             try:
-                st, _, run = self.gh.get(repo, {"metadata": "read"}, "/repos/%s/actions/runs/%d" % (repo, rid))
+                st, _, run = self.gh.get(repo, {"actions": "read"}, "/repos/%s/actions/runs/%d" % (repo, rid))
             except GhError:
                 continue
             if st in (404, 410):

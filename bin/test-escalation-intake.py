@@ -162,6 +162,7 @@ def test_decide():
     chk("same fingerprint already filed -> skip", E.decide(r, cfg, st, TODAY) == ("skip", "already-filed"))
     st["fp"][key]["day"] = "2026-11-20"
     chk("back after the cooldown -> file once more", E.decide(r, cfg, st, TODAY)[0] == "file")
+    chk("an old report resent after the cooldown -> no refile", E.decide(report(last_day="2026-11-19"), cfg, st, TODAY) == ("skip", "no-recurrence"))
     st["fp"][key]["refiled"] = True
     chk("back again after a refile -> a person", E.decide(r, cfg, st, TODAY) == ("notify", "recurred-after-fix"))
     st = {"fp": {}, "filed": {TODAY.isoformat(): {"_local": 20}}, "issues": {}}

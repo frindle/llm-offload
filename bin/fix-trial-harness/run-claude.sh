@@ -16,8 +16,8 @@ export LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES=1  # else litellm
 export LITELLM_MASTER_KEY=sk-local-$RANDOM$RANDOM$RANDOM$RANDOM  # local-only proxy key
 "$FT/venv/claude_lite/bin/litellm" --config "$OUT/litellm.yaml" --host 127.0.0.1 --port $PORT > "$OUT/litellm.log" 2>&1 &
 LP=$!; trap 'kill $LP 2>/dev/null' EXIT
-for i in $(seq 120); do curl -sf -o /dev/null http://127.0.0.1:$PORT/health/liveliness && OK=1 && break; sleep 1; done
-[ "$OK" = 1 ] || { echo "litellm failed to start" >&2; finish_stats 0 0; exit 1; }
+for i in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:$PORT/health/liveliness && OK=1 && break; sleep 1; done
+[ "$OK" = 1 ] || { echo "litellm failed to start in 300s" >&2; finish_stats 0 0; exit 1; }
 export ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT ANTHROPIC_AUTH_TOKEN=$LITELLM_MASTER_KEY ANTHROPIC_API_KEY=$LITELLM_MASTER_KEY
 export ANTHROPIC_MODEL=$MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL=$MODEL ANTHROPIC_DEFAULT_SONNET_MODEL=$MODEL \
   ANTHROPIC_DEFAULT_OPUS_MODEL=$MODEL ANTHROPIC_SMALL_FAST_MODEL=$MODEL CLAUDE_CODE_SUBAGENT_MODEL=$MODEL

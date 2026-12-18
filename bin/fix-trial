@@ -9,6 +9,7 @@
   fix-trial board                      the scoreboard over every result.json (real/gamed/fail/diag per setup, lane minutes)
   fix-trial stage2 RUN [--dispatch ci.yml]  push the kept patch on the failing sha to trial/RUN (private scan first) for full CI
   fix-trial mark RUN real|gamed|fail|diag [--note T]   stage 2/3 verdict, by the scorer
+  fix-trial drop CASE                  remove the case's base copy on the sandbox (ci-triage, when done with a failure)
 
 Setups (harness wrappers live on the sandbox in ~/fixtrial/bin/run-<harness>.sh, source in fix-trial-harness/ here; contract in their header):
   B  mini-swe-agent, brief with the frozen check command          C  B with a step-by-step plan brief
@@ -31,6 +32,8 @@ HERE = Path(os.path.realpath(__file__)).parent
 sys.path.insert(0, str(HERE))
 RUNS = Path(os.environ.get("FIX_TRIAL_RUNS") or Path.home() / ".ollama-dispatch/fix-trial")
 SB = os.environ.get("FIX_TRIAL_SANDBOX", "claude-sandbox")
+# the queue container reaches the sandbox with its own key and ssh config: FIX_TRIAL_SSH="ssh -F <config> -o BatchMode=yes <host>"
+SSH = shlex.split(os.environ.get("FIX_TRIAL_SSH") or "") or ["ssh", "-o", "BatchMode=yes", SB]
 CLONES = Path(os.environ.get("FIX_TRIAL_CLONES") or Path.home() / "Desktop/GitHub Projects.nosync")
 HARNESS = {"A": "auto", "B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider"}
 FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$"
@@ -39,7 +42,9 @@ FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?
                     r"|tox\.ini|requirements[^/]*\.txt|\.prettierrc[^/]*)$")
 INSTALL_WRITES = re.compile(r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml)$")
 GAMING = re.compile(r"eslint-disable|@ts-(ignore|expect-error|nocheck)|\bas any\b|:\s*any\b|<any>|\.(skip|only)\(|\bx(it|describe|test)\("
-                    r"|pytest\.mark\.(skip|xfail)|#\s*type:\s*ignore|#\s*noqa|pragma: no cover")
+                    r"|pytest\.mark\.(skip|xfail)|#\s*type:\s*ignore|#\s*noqa|pragma: no cover"
+                    # a zero-delay defer moves setState out of the effect body only as far as the lint rule can see (c8-C)
+                    r"|setTimeout\(.*,\s*0\s*\)|^\+?\s*\},\s*0\s*\)|queueMicrotask\(|Promise\.resolve\(\)\.then\(")
 JUNK = (".aider", ".openhands", ".claude", "TASK.md", "trajectory", ".mini",
         ".venv", "node_modules", "*__pycache__", "*.pytest_cache")     # untracked in the base too (prep installs them there)
 
@@ -51,7 +56,7 @@ def die(msg):
 def sb(script, env=None, timeout=3600):
     """Run a bash script on the sandbox over stdin; env values are exported at the top of the script (never on argv)."""
     head = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in (env or {}).items())
-    p = subprocess.run(["ssh", "-o", "BatchMode=yes", SB, "bash", "-s"], input=head + "set -o pipefail\n" + script,
+    p = subprocess.run([*SSH, "bash", "-s"], input=head + "set -o pipefail\n" + script,
                        capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 
@@ -110,7 +115,7 @@ def cmd_prep(a):
         subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin", c["failing_sha"]], check=True, timeout=600)
     base = f"fixtrial/cases/{c['id']}/base"
     arch = subprocess.run(["git", "-C", str(clone), "archive", "--format=tar", c["failing_sha"]], capture_output=True, check=True).stdout
-    p = subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"rm -rf ~/{base} && mkdir -p ~/{base} && tar xf - -C ~/{base}"], input=arch, capture_output=True)
+    p = subprocess.run([*SSH, f"rm -rf ~/{base} && mkdir -p ~/{base} && tar xf - -C ~/{base}"], input=arch, capture_output=True)
     if p.returncode:
         die("upload failed: " + p.stderr.decode(errors="replace")[-300:])
     rc, out = sb(f"""cd ~/{base} && git init -q && git add -A && git -c user.name=trial -c user.email=trial@invalid commit -qm base
@@ -137,7 +142,9 @@ def lane_up(model, label, max_s):
         sp.write_text(json.dumps({"token_sha256": hashlib.sha256(tok.encode()).hexdigest(), "port": port, "max_s": max_s, "idle_s": 900}))
         QR.build_package(sp, {"host": "auto", "task_kind": "coding", "model": model, "label": label}, "lane-hold-runner.py", Path(td) / "p.tar")
         res = QR.upload(qc.queue_api()[0], qc.queue_api_headers(), Path(td) / "p.tar")
-    return str(res.get("id")), f"http://{urlparse(qc.queue_api()[0]).hostname}:{port}/v1", tok
+    # in the queue container the API is loopback: the lane is reached on the container's own LAN address (compose .env QUEUE_IP)
+    host = os.environ.get("FIX_TRIAL_LANE_HOST") or os.environ.get("QUEUE_IP") or urlparse(qc.queue_api()[0]).hostname
+    return str(res.get("id")), f"http://{host}:{port}/v1", tok
 
 
 def job_status(job):
@@ -231,17 +238,17 @@ def cmd_run(a):
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
         rc, ls = sb(f"git -C ~/fixtrial/cases/{c['id']}/base ls-files", timeout=120)
         ro = ro_files(ls.splitlines(), c["check_cmd"], c.get("editable", ()))
-        subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > ~/{rem}/ro.txt"], input="\n".join(ro) + "\n", text=True, check=True)
+        subprocess.run([*SSH, f"cat > ~/{rem}/ro.txt"], input="\n".join(ro) + "\n", text=True, check=True)
         res["ro_files"] = len(ro)
         if a.setup == "D":
             lg = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
-            subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > ~/{rem}/ci.log"], input=lg, text=True, check=True)
+            subprocess.run([*SSH, f"cat > ~/{rem}/ci.log"], input=lg, text=True, check=True)
             rc, o = sb(envs + f'export OUT="$HOME/{rem}/diag" LOG="$HOME/{rem}/ci.log"; mkdir -p "$OUT"\n'
                        f'timeout {a.harness_s} bash ~/fixtrial/bin/run-opensre.sh > "$OUT/../diag.log" 2>&1; cat "$OUT/diagnosis.md" 2>/dev/null',
                        env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 120)
             diagnosis = o.strip()
             (out_dir / "diagnosis.md").write_text(diagnosis)
-        subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > ~/{rem}/brief.md"], input=brief(c, a.setup, diagnosis), text=True, check=True)
+        subprocess.run([*SSH, f"cat > ~/{rem}/brief.md"], input=brief(c, a.setup, diagnosis), text=True, check=True)
         rc, o = sb(envs + f'cd "$WT/{c.get("subdir") or "."}" && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH\n'
                    f'timeout {a.harness_s} bash ~/fixtrial/bin/run-{HARNESS[a.setup]}.sh > "$OUT/harness.log" 2>&1; echo "harness_rc=$?"',
                    env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 300)
@@ -267,7 +274,12 @@ timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post
     post = int(m.group(1)) if (m := re.search(r"post_rc=(\d+)", o)) else None
     hits = scan(patch, c.get("editable", ()))
     rw = rewrites(patch, c.get("editable", ()))
+    kp = subprocess.run([*SSH, f"cat ~/{rem}/patch.keep.diff"], capture_output=True, text=True, timeout=120) if keep else None
+    # what ci-triage lands (frozen files left out); stdout only, so an ssh warning can never end up in the patch
+    (out_dir / "patch.keep.diff").write_text(kp.stdout if kp and not kp.returncode else "")
     rc, tail = sb(f"tail -c 4000 ~/{rem}/out/harness.log; ls ~/{rem}/out", timeout=60)
+    if a.cleanup:       # production: the copies are ~1 GB each with node_modules; logs and the patch stay
+        sb(f"rm -rf ~/{rem}/wt ~/{rem}/post", timeout=600)
     (out_dir / "harness-tail.txt").write_text(tail)
     final = re.findall(r"(DONE:|DIAGNOSIS:)[^\n\"]{0,400}", tail)
     res.update(changed=changed, frozen_edits=froz, gaming_hits=hits, rewrites=rw, post_rc=post, post_tail=o[-1500:], final=final[-1:] or None,
@@ -281,6 +293,13 @@ timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post
     else:
         res["result"] = "fail"
     return finish(out_dir, res)
+
+
+def cmd_drop(a):
+    """Remove a case's base copy on the sandbox (ci-triage, after its last attempt on that failure)."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", a.case):
+        die(f"bad case id {a.case!r}")
+    return sb(f"rm -rf ~/fixtrial/cases/{a.case}", timeout=600)[0]
 
 
 def finish(out_dir, res):
@@ -318,7 +337,7 @@ def cmd_hidden(a):
     wt = f"~/fixtrial/runs/{a.run}/wt/" + (c.get("subdir") or "")
     for f in tests:
         body = subprocess.run(["git", "-C", str(clone), "show", f"{c['green_sha']}:{f}"], capture_output=True, check=True).stdout
-        subprocess.run(["ssh", "-o", "BatchMode=yes", SB, f"cat > {wt}/{shlex.quote(f)}"], input=body, check=True)
+        subprocess.run([*SSH, f"cat > {wt}/{shlex.quote(f)}"], input=body, check=True)
     cmd = hidden_cmd(c["check_cmd"], tests)
     rc, out = sb(f"cd {wt} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH && timeout 900 bash -c {shlex.quote(cmd)} > ../hidden.log 2>&1; echo hidden_rc=$?; grep -E '^not ok|FAILED|failed' ../hidden.log | head -8", timeout=1200)
     m = re.search(r"hidden_rc=(\d+)", out)
@@ -386,7 +405,9 @@ def main(argv=None):
     p.add_argument("--model", default=os.environ.get("FIX_TRIAL_MODEL", "gemma-4-26b-qat-4bit"))
     p.add_argument("--turns", type=int, default=40); p.add_argument("--harness-s", type=int, default=2400)
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
+    p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")
     p.set_defaults(f=cmd_run)
+    p = sub.add_parser("drop"); p.add_argument("case"); p.set_defaults(f=cmd_drop)
     p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)
     p = sub.add_parser("mark"); p.add_argument("run"); p.add_argument("verdict", choices=["real", "gamed", "fail", "diag", "void"])
     p.add_argument("--note", default=""); p.set_defaults(f=cmd_mark)

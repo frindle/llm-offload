@@ -27,9 +27,13 @@ class Fake(object):
         self.abs_mini = False
         self.after = []     # runs of the pushed sha
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
+        self.jobs = []      # the jobs API's jobs for any run
+        self.spawns = []    # (argv, env, log) of detached processes
 
     def gh(self, argv):
         self.calls.append(list(argv))
+        if argv[0] == "api" and "/jobs" in argv[1]:
+            return json.dumps({"jobs": self.jobs})
         if argv[0] == "api" and "head_sha=" in argv[1]:
             return json.dumps({"workflow_runs": self.after})
         if argv[0] == "api":
@@ -56,6 +60,9 @@ class Fake(object):
             return (1, "")              # the landed fix has staged changes
         return self.sh_out.get(" ".join(argv[:2]), (0, "job_id: j1\n"))
 
+    def spawn(self, argv, env, log):
+        self.spawns.append((list(argv), env, log))
+
     def alert(self, key, msg):
         self.alerts.append((key, msg))
 
@@ -73,7 +80,7 @@ def cfg(tmp_path, **kw):
 
 
 def tri(f, c, out=None):
-    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=(out or (lambda s: None)))
+    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=(out or (lambda s: None)), spawn=f.spawn)
 
 
 def setup(f, run, log=""):
@@ -351,3 +358,147 @@ def test_frozen_test_needs_review_pass_is_not_pushed(tmp_path):
     f.sh_out["git -C"] = (0, "")
     tri(f, c).run()
     assert not [s for s in f.sh_calls if "push" in s] and len(f.alerts) == 1
+
+
+def test_dependency_conflict_escalates_without_local_attempt(tmp_path):
+    log = ("static-checks\tInstall\t2026Z npm error code ERESOLVE\n"
+           "static-checks\tInstall\t2026Z npm error Could not resolve dependency: peerOptional typescript@\">=4.8.4 <6.1.0\" "
+           "from eslint-config-next@16.5.1\n")
+    assert ct.failure_kind(log) == "dependency"
+    f = Fake()
+    setup(f, f.run(1), log)
+    c = cfg(tmp_path)
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "dependency conflict" in f.alerts[0][1] and not f.sh_calls
+
+
+UNITLOG = "TypeScript\tUNKNOWN STEP\t2026Z test at lib/a.test.ts:10:1\nTypeScript\tUNKNOWN STEP\t2026Z ##[error]Process completed with exit code 1.\n"
+
+
+def lane_cfg(tmp_path, **kw):
+    fl = {"runs": str(tmp_path / "runs"), "clones": str(tmp_path / "clones"), "ssh_config": "/st/fix-lane/ssh_config",
+          "repos": {"o/a": {"install": "npm ci", "steps": {
+              "Unit tests": {"cmd": "node t.mjs {files}", "files": r"\btest at (\S+\.test\.ts):\d+"},
+              "eslint": {"cmd": "npx eslint {files}", "files": r"/_?work/[^/\s]+/[^/\s]+/(\S+?\.tsx?)[:\s]", "editable": True},
+              "Type check": {"cmd": "npx tsc --noEmit"}}}}}
+    return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2"], local_attempts=2, **kw)
+
+
+def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n"):
+    d = os.path.join(c["fix_lane"]["runs"], "runs", run_name)
+    os.makedirs(d)
+    json.dump({"run": run_name, "result": result, "lane_min": 3.0}, open(os.path.join(d, "result.json"), "w"))
+    open(os.path.join(d, "patch.keep.diff"), "w").write(patch)
+    return d
+
+
+def try_done(c, n, cid="ci-a-1"):
+    open(os.path.join(c["fix_lane"]["runs"], "ci-cases", "%s.try%d.rc" % (cid, n)), "w").write("0\n")
+
+
+def test_fix_lane_maps_failed_step_to_a_frozen_check_and_spawns_detached(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "tok-secret")
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Install", "conclusion": "success"}, {"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    assert state(c)["o/a#1:1"]["action"] == "fixing (E)" and not f.alerts
+    case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
+    assert case["check_cmd"] == "node t.mjs lib/a.test.ts" and case["failing_sha"] == SHA and case["editable"] == []
+    assert open(case["log"]).read() == UNITLOG
+    clone = [s for s in f.sh_calls if s[:2] == ["git", "clone"]][0]
+    assert clone[-2:] == ["https://github.com/o/a.git", str(tmp_path / "clones" / "a")] and "tok-secret" not in " ".join(clone)
+    (argv, env, log), = f.spawns
+    assert argv[:2] == ["sh", "-c"] and " prep ci-a-1 && " in argv[2] and "run ci-a-1 E --model m1 --cleanup; echo $? >" in argv[2]
+    assert "GH_TOKEN" not in env and env["FIX_TRIAL_SSH"] == "ssh -F /st/fix-lane/ssh_config -o BatchMode=yes claude-sandbox"
+    assert env["FIX_TRIAL_CLONES"] == str(tmp_path / "clones") and log.endswith("ci-a-1.out")
+
+
+def test_fix_lane_lint_files_are_editable_and_unmapped_step_escalates(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), "x\t  /opt/actions-runner/_work/a/a/components/B.tsx:198 react-hooks/x Error\n")
+    f.jobs = [{"steps": [{"name": "eslint", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
+    assert case["check_cmd"] == "npx eslint components/B.tsx" and case["editable"] == ["components/B.tsx"]
+    f = Fake()
+    setup(f, f.run(2), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}, {"steps": [{"name": "Books DB tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path, state_path=str(tmp_path / "s2.json"))
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "no fix-lane check" in f.alerts[0][1] and not f.spawns
+
+
+def test_fix_lane_pass1_lands_the_kept_patch_and_drops_the_case(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "tok-secret")
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    tri(f, c).run()                        # not finished yet: nothing happens
+    assert state(c)["o/a#1:1"]["action"] == "fixing (E)" and len(f.spawns) == 1
+    d = lane_result(c, "ci-a-1-E-m1-1", "pass1")
+    try_done(c, 1)
+    tri(f, c).run()
+    assert ["git", "-C", [s for s in f.sh_calls if "apply" in s][0][2], "apply", "--whitespace=nowarn", d + "/patch.keep.diff"] in f.sh_calls
+    pushes = [s for s in f.sh_calls if "push" in s]
+    assert pushes and pushes[0][-1] == "HEAD:feat" and "--force" not in pushes[0]
+    assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and not f.alerts
+    assert f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+    rows = [json.loads(l) for l in open(c["attempts_path"])]
+    assert rows[-1]["verdict"] == "PASS" and rows[-1]["model"] == "m1" and rows[-1]["result"] == "pass1"
+
+
+def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1-suspect")      # a gaming pattern: never landed
+    try_done(c, 1)
+    tri(f, c).run()
+    assert len(f.spawns) == 2 and " prep " not in f.spawns[1][0][2] and "E --model m2 --cleanup" in f.spawns[1][0][2]
+    assert not any("apply" in s for s in f.sh_calls) and not f.alerts
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    try_done(c, 2)
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2)" in f.alerts[0][1]
+    assert state(c)["o/a#1:1"]["action"] == "escalated" and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+
+
+def test_fix_lane_prep_failure_escalates_without_retry(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    try_done(c, 1)                         # ended with no result.json: prep failed (check passes at baseline, install broke)
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "prep or run failed" in f.alerts[0][1] and len(f.spawns) == 2
+
+
+def test_ci_failing_on_a_pushed_fix_is_escalated_not_refixed(tmp_path):
+    f = Fake()
+    setup(f, f.run(9), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    json.dump({"runs": {"o/a#1:1": {"action": "fixed (local), pushed", "pushed_sha": SHA, "ci_after": "failure"}}, "fix": {}},
+              open(c["state_path"], "w"))
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "fix ci-triage pushed" in f.alerts[0][1] and not f.spawns
+
+
+def test_shipped_fix_lane_recipes_pick_the_files_real_logs_name():
+    import re
+    lanes = json.load(open(os.path.join(HERE, "queue-image", "ci-triage.json")))["fix_lane"]["repos"]
+    st = lanes["frindle/resell-tracker"]["steps"]
+    log = ("  /opt/actions-runner/_work/resell-tracker/resell-tracker/components/G.tsx:198 react-hooks/x Error\n"
+           "    at /opt/actions-runner/_work/resell-tracker/resell-tracker/node_modules/eslint/lib/cli.js:5:1\n")
+    assert re.findall(st["eslint"]["files"], log) == ["components/G.tsx"] and st["eslint"]["editable"]
+    assert re.findall(st["Unit tests"]["files"], "test at lib/a.test.ts:106:1\n") == ["lib/a.test.ts"]
+    for v in lanes["frindle/bloom-ledger"]["steps"].values():
+        assert re.findall(v["files"], "FAILED ingest/test_x.py::test_y - AssertionError\n") == ["ingest/test_x.py"]
