@@ -133,6 +133,9 @@ def alive(pid):
     return True
 
 
+SCRATCH = re.compile(r"\.(tmp|temp|bak|orig|rej|old|new|swp|save)$|~$")   # same list as fix-trial's SCRATCH
+
+
 def git_auth_env():
     """Environment that gives one git command the gh token as an http header for github.com only (no argv, .git/config or
     logs), as mini-issue-poller's git_auth_env; the container has no credential helper. No token = plain env."""
@@ -591,6 +594,11 @@ class Triage(object):
                 return False, "land refused"
             g = ["git", "-C", wt]
             self.sh(g + ["add", "-A"])
+            # a model's scratch copy never lands (lib/amazonVisitPlan.ts.tmp rode in on PR #596); fix-trial drops them too
+            new = self.sh(g + ["diff", "--cached", "--name-only", "--diff-filter=A"])[1].splitlines()
+            scratch = [f for f in new if SCRATCH.search(f)]
+            if scratch:
+                self.sh(g + ["rm", "-q", "--cached", "--"] + scratch)
             if self.sh(g + ["diff", "--cached", "--quiet"])[0] == 0:
                 return False, "land produced no changes"
             if self.sh(g + ["commit", "-q", "-m", "Fix failing CI test"])[0]:

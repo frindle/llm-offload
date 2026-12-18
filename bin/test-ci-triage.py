@@ -563,3 +563,35 @@ def test_shipped_fix_lane_recipes_pick_the_files_real_logs_name():
     assert all(r.get("regress") for r in lanes.values())       # every recipe runs its wider suite before a fix lands
     for v in lanes["frindle/bloom-ledger"]["steps"].values():
         assert re.findall(v["files"], "FAILED ingest/test_x.py::test_y - AssertionError\n") == ["ingest/test_x.py"]
+
+
+def test_land_never_commits_a_scratch_copy(tmp_path):
+    """The lane's real PR #596 commit: a one-line fix to lib/amazonVisitPlan.ts plus a 373-line .ts.tmp copy beside it.
+    land (real git, a local origin) pushes the fix and leaves the copy out; a tracked file is still landed."""
+    def git(*a, cwd=None):
+        subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+    origin, co, ed = tmp_path / "origin.git", tmp_path / "co", tmp_path / "ed"
+    git("init", "-q", "--bare", "-b", "main", str(origin))
+    git("clone", "-q", str(origin), str(co))
+    for k, v in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        git("config", k, v, cwd=co)
+    (co / "lib").mkdir()
+    (co / "lib" / "amazonVisitPlan.ts").write_text("export const backoff = (n: number) => n * 1000\n")
+    git("add", "-A", cwd=co)
+    git("commit", "-q", "-m", "base", cwd=co)
+    git("push", "-q", "origin", "HEAD:feat", cwd=co)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=co, capture_output=True, text=True).stdout.strip()
+    git("clone", "-q", "-b", "feat", str(origin), str(ed))
+    (ed / "lib" / "amazonVisitPlan.ts").write_text("export const backoff = (n: number) => n * AUTO_SLOW_RETRY_MS\n")
+    (ed / "lib" / "amazonVisitPlan.ts.tmp").write_text("export const backoff = (n: number) => n * 1000\n" * 373)
+    git("add", "-A", cwd=ed)
+    patch = tmp_path / "patch.keep.diff"
+    patch.write_text(subprocess.run(["git", "diff", "--cached"], cwd=ed, capture_output=True, text=True).stdout)
+    scan = tmp_path / "scan.py"
+    scan.write_text("import sys; sys.exit(0)\n")
+    t = ct.Triage(cfg(tmp_path, scan_path=str(scan)), gh=Fake().gh, alert=lambda *a: None, now=NOW, out=lambda s: None)
+    rec = {"co": str(co), "sha": sha, "branch": "feat"}
+    ok, why = t.land("o/a", rec, patch=str(patch))
+    assert ok, why
+    landed = subprocess.run(["git", "ls-tree", "-r", "--name-only", "feat"], cwd=origin, capture_output=True, text=True).stdout.split()
+    assert landed == ["lib/amazonVisitPlan.ts"] and rec["files_changed"] == 1
