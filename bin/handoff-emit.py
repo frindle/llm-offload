@@ -584,6 +584,7 @@ def reconcile_removals(jobs, acted):
 # is real work, `rt-qwen38` is an arm. Extended 2026-09-02 after ~35 scored arms
 # piled into the action buckets: pa2-/bo2-/automerge-ladder- were all missing.
 EVAL_LABEL_PREFIXES = ("bo-", "bo2-", "pa2-", "rt-qwen", "rt2-qwen",
+                       "fixtrial-",   # fix-trial measurement runs: scored on its board, not landed
                        "automerge-ladder-", "bakeoff-", "canary-", "gate-",
                        # Diagnosis CALIBRATION/EVAL runs measure whether the method
                        # works; they produce a DIAGNOSIS.json we read once and score,

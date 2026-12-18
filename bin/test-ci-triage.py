@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import subprocess
 import os
 from datetime import datetime, timezone
 
@@ -335,6 +336,11 @@ def test_outcome_and_escalation_rows(tmp_path, monkeypatch):
     r = [json.loads(l) for l in open(tmp_path / "ci-triage-attempts.jsonl")]
     assert r[-1]["type"] == "outcome" and r[-1]["result"] == "requeued" and r[-1]["by"] == "claude"
     assert ct.failure_kind("error TS2322") == "tsc" and ct.failure_kind("x") == "unknown"
+    # PR 594 run 50260040642: a tsc failure whose npm ci output warns ERESOLVE; it must reach the fix lane, not escalate as a conflict
+    warn = ("TypeScript\tUNKNOWN STEP\t2026Z npm warn ERESOLVE overriding peer dependency\n"
+            "TypeScript\tUNKNOWN STEP\t2026Z npm warn Conflicting peer dependency: eslint@9.39.5\n")
+    assert ct.failure_kind(warn + "TypeScript\tUNKNOWN STEP\t2026Z lib/a.test.ts(26,37): error TS2820: x\n") == "tsc"
+    assert ct.failure_kind(warn) == "unknown"
 
 
 def test_description_mode_pass_is_reviewed_not_pushed(tmp_path):
@@ -468,6 +474,21 @@ def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
     tri(f, c).run()
     assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2)" in f.alerts[0][1]
     assert state(c)["o/a#1:1"]["action"] == "escalated" and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+
+
+def test_fix_lane_try_killed_by_a_restart_runs_again_once_then_escalates(tmp_path):
+    f = Fake()
+    dead = subprocess.Popen(["true"]); dead.wait()          # a pid that has exited and been reaped
+    f.spawn = lambda argv, env, log: (f.spawns.append((list(argv), env, log)), dead.pid)[1]
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    tri(f, c).run()                        # no rc and the process is gone: the same model again, with prep, at once
+    assert len(f.spawns) == 2 and " prep ci-a-1 && " in f.spawns[1][0][2] and "E --model m1 " in f.spawns[1][0][2] and not f.alerts
+    assert state(c)["o/a#1:1"]["models"] == ["m1"] and state(c)["o/a#1:1"]["tries"] == 1
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "killed twice" in f.alerts[0][1] and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
 
 
 def test_fix_lane_prep_failure_escalates_without_retry(tmp_path):

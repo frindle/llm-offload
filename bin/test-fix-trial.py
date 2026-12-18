@@ -91,4 +91,15 @@ try:
     ft.cmd_drop(types.SimpleNamespace(case="../x")); check("drop refuses a path-like case id", False)
 except SystemExit:
     check("drop refuses a path-like case id", True)
+import subprocess, tempfile
+def litellm_yaml(think):
+    """run-claude.sh's config step only (up to the YAML heredoc), with THINK set or not."""
+    sh = Path(HERE, "fix-trial-harness", "run-claude.sh").read_text()
+    step = sh[sh.index("PORT="):sh.index("\nYAML\n") + 6]
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(["bash", "-c", step], check=True, env=dict(os.environ, OUT=td, MODEL="m", LANE_URL="http://l", THINK=think))
+        return Path(td, "litellm.yaml").read_text()
+on, off = litellm_yaml(""), litellm_yaml("off")
+check("E: THINK=off sends enable_thinking false on every model route", off.count("chat_template_kwargs: {enable_thinking: false}}") == 3
+      and "chat_template_kwargs" not in on and on.count('api_key: "os.environ/LANE_TOKEN"}') == 3)
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)
