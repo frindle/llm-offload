@@ -652,7 +652,7 @@ class Triage(object):
                     rule = "ci-triage-pr-closed"
                     ev = "PR #%s state=%s merged=%s" % (n, pr.get("state"), pr.get("merged"))
                     if pr.get("state") != "closed":
-                        rec = next((v for k, v in self.st["runs"].items() if k.startswith("%s#%s:" % (repo, m.group("run")))
+                        rec = next((v for k, v in self.st.get("runs", {}).items() if k.startswith("%s#%s:" % (repo, m.group("run")))
                                     and v.get("sha")), None)
                         sha = rec["sha"] if rec else api("repos/%s/actions/runs/%s" % (repo, m.group("run"))).get("head_sha")
                         head = (pr.get("head") or {}).get("sha")

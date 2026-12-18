@@ -189,4 +189,23 @@ with tempfile.TemporaryDirectory() as home:
           sorted(os.listdir(sd)) == sorted(f.name for f in hd.iterdir() if f.is_file())
           and all((sd / f.name).read_bytes() == f.read_bytes() for f in hd.iterdir() if f.is_file())
           and all(os.access(sd / f.name, os.X_OK) for f in hd.iterdir() if f.is_file()))
+with tempfile.TemporaryDirectory() as cl:
+    g = lambda *a: subprocess.run(["git", "-C", f"{cl}/r", "-c", "user.name=t", "-c", "user.email=t@invalid", *a], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+    os.makedirs(f"{cl}/r"); g("init", "-q", "-b", "main")
+    Path(cl, "r", "a.ts").write_text("x\n"); g("add", "-A"); g("commit", "-qm", "m"); g("update-ref", "refs/remotes/origin/main", "HEAD")
+    for f, body in (("a.ts", "x\ny\n"), ("package-lock.json", "LOCKBODY\n"), ("notes.md", "n\n"), ("a.test.ts", "t\n")):
+        Path(cl, "r", f).write_text(body)
+    g("add", "-A"); g("commit", "-qm", "pr"); sha = g("rev-parse", "HEAD")
+    ft.CLONES = Path(cl)
+    d = ft.pr_diff({"repo": "o/r", "failing_sha": sha})
+    check("pr diff: the branch's change, code then test then docs, no lock file body",
+          "+y" in d and "LOCKBODY" not in d and d.index("b/a.ts") < d.index("b/a.test.ts") < d.index("b/notes.md"))
+    check("pr diff: nothing for a sha already on the default branch, an unknown sha or no repo",
+          ft.pr_diff({"repo": "o/r", "failing_sha": g("rev-parse", "origin/main")}) == ""
+          and ft.pr_diff({"repo": "o/r", "failing_sha": "0" * 40}) == "" and ft.pr_diff({"check_cmd": "x"}) == "")
+    check("pr diff goes into the brief", "+y" in ft.brief({"repo": "o/r", "failing_sha": sha, "check_cmd": "x"}, "E"))
+check("the wider suite is in the brief when the case has one, and absent otherwise",
+      "    npm run all-tests\n" in ft.brief({"check_cmd": "x", "regress_cmd": "npm run all-tests"}, "E")
+      and "wider suite" not in ft.brief({"check_cmd": "x"}, "E"))
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

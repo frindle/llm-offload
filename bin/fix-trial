@@ -264,6 +264,32 @@ def lane_release(url, tok, job):
     subprocess.run([sys.executable, str(HERE / "ollama-queue.py"), "cancel", job], capture_output=True, timeout=120)
 
 
+def pr_diff(c, cap=20000):
+    """What the branch itself changed (merge base with the clone's default branch .. failing sha): stat, then the diff without
+    lock files, cut at cap chars. The base copy has no history, and the change that turned CI red is the best pointer to the
+    cause (c7: the PR added bare `shipping` to the shipped rule; every model without it patched a different branch instead).
+    "" when the clone, the sha or a merge base is missing, or the sha is already on the default branch."""
+    if not c.get("repo") or not c.get("failing_sha"):
+        return ""
+    g = ["git", "-C", str(CLONES / c["repo"].split("/")[1])]
+    for ref in (c.get("base_ref"), "origin/HEAD", "origin/main", "origin/master"):
+        mb = subprocess.run(g + ["merge-base", ref, c["failing_sha"]], capture_output=True, text=True) if ref else None
+        if mb and not mb.returncode:
+            break
+    else:
+        return ""
+    mb = mb.stdout.strip()
+    if mb == c["failing_sha"]:
+        return ""
+    stat = subprocess.run(g + ["diff", "--stat", mb, c["failing_sha"]], capture_output=True, text=True).stdout
+    d = subprocess.run(g + ["diff", mb, c["failing_sha"], "--", ".", ":(exclude)*package-lock.json", ":(exclude)*pnpm-lock.yaml",
+                            ":(exclude)*yarn.lock"], capture_output=True, text=True).stdout
+    # code first, then tests, then data and docs, so the cut drops a fixture or a changelog before the code
+    rank = lambda f: 2 if re.search(r"\.(json|md|txt|ya?ml|csv|snap|html?)$", f) else 1 if frozen(f) else 0
+    d = "".join(sorted(re.split(r"(?m)^(?=diff --git )", d), key=lambda p: rank(p.split("\n", 1)[0].rsplit(" b/", 1)[-1])))
+    return stat + "\n" + (d if len(d) <= cap else d[:cap] + "\n... (cut)\n") if d.strip() else ""
+
+
 def brief(c, setup, diagnosis=""):
     full = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
     if setup == "A":    # ci-triage submit()'s own description-mode text, with its failing-line filter
@@ -278,6 +304,14 @@ def brief(c, setup, diagnosis=""):
          f"If no code change can fix it (for example a dependency conflict that needs a person's decision), change nothing and end with "
          f"`DIAGNOSIS: <cause>`.\nWhen the command passes, stop and end with `DONE: <root cause in one sentence>`.\n\n"
          f"Failing CI log (excerpt):\n```\n{log}\n```\n")
+    if pd := pr_diff(c):
+        t += (f"\nWhat this branch changed (diff from where it left the default branch; the copy you work in has no git history). "
+              f"The failure most likely comes from these changes, so read them first:\n```diff\n{pd}```\n")
+    if c.get("regress_cmd"):
+        t += (f"\nThe grader also runs the wider suite{where}:\n\n    {c['regress_cmd']}\n\nRun it once before you edit (some tests may "
+              f"already fail; note which) and again before DONE: your patch must not make any other test fail. If the failing command "
+              f"cannot pass without breaking another test (two frozen tests want opposite things), undo your edits and end with "
+              f"`DIAGNOSIS: <which tests contradict and why>`.\n")
     if diagnosis:
         t += f"\nA diagnosis tool read the log and the repo and says:\n```\n{diagnosis[:4000]}\n```\nCheck it against the code before relying on it.\n"
     if setup == "C":
