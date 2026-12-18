@@ -48,11 +48,14 @@ from pathlib import Path
 os.environ["DISPATCH_VERIFY_SANDBOX"] = "1"
 os.environ["OLLAMA_QUEUE_NO_NOTIFY"] = "1"
 RESULTS = []
+FAILED = []
 
 
 def check(name, got, want):
     ok = got == want
     RESULTS.append(ok)
+    if not ok:
+        FAILED.append(f"{name}: got={got!r} want={want!r}"[:400])
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"\n     got={got!r}\n    want={want!r}"))
 
 
@@ -1578,6 +1581,8 @@ def main():
     remote_lane(api, cpu_lane, tmp)
 
     bad = RESULTS.count(False)
+    for line in FAILED:  # again at the end: the gate keeps only the output's tail
+        print("again: FAIL " + line)
     print("CPU_LANE_API_TEST_OK" if not bad else f"{bad} FAILED")
     return 1 if bad else 0
 

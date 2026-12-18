@@ -120,3 +120,30 @@ def test_default_same_model_slots_is_two():
 def test_non_bakeoff_second_job_refused_when_headroom_unknown_at_default():
     cfg = {"same_model_slots": q.SLOT_CONFIG_DEFAULT["same_model_slots"], "reserve_gb": 3.0}
     assert _slot(False, False, cfg=cfg, st=dict(_ST, usable_gb=None)) is False
+
+
+# ---- MAC_ROUTER rows: the hold sees the router's Macs (a free peer Mac lets the row past a commitment on Ingen) ----
+def _macs(peer_fresh=True, peer_private=False):
+    return [{"name": "local", "lane": "laneA", "fresh": True, "takes_private": True},
+            {"name": "peer", "lane": "laneB", "fresh": peer_fresh, "takes_private": peer_private}]
+
+
+def test_router_hold_lanes_are_the_fresh_macs():
+    assert q.router_hold_lanes(_macs(), False) == ["laneA", "laneB"]
+    assert q.router_hold_lanes(_macs(peer_fresh=False), False) == ["laneA"]
+    assert q.router_hold_lanes(_macs(), True) == ["laneA"]                     # private row: peer lacks private_ok
+    assert q.router_hold_lanes(_macs(peer_private=True), True) == ["laneA", "laneB"]
+    assert q.router_hold_lanes(None, False) == []
+
+
+def test_router_row_passes_a_commitment_on_ingen_only_with_a_free_peer():
+    assert skips(B_JOB, ["laneA"] + q.router_hold_lanes(_macs(), False), {"laneA"}) is False
+    assert skips(B_JOB, ["laneA"] + q.router_hold_lanes(_macs(peer_fresh=False), False), {"laneA"}) is True
+
+
+def test_launch_loop_lets_the_router_narrow_and_strips_held_lanes_after_it():
+    src = (Path(__file__).parent / "ollama-queue.py").read_text()
+    i = src.index("router_hold_lanes(_mr_macs(job")
+    j = src.index("if _commit_narrow and not (_mr_enabled() and _mr_eligible(job)):", i)
+    k = src.index("_mac_router_step(job, state, _lanes_try,", j)
+    src.index("_lanes_try = [u for u in _lanes_try if _lane_name(u) not in _commit_lanes]\n                    if _commit_narrow and not _lanes_try:", k)

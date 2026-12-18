@@ -7,19 +7,20 @@
                                        one run: a fresh copy of the base, a queue-held lane (lane-hold-runner.py), the setup's
                                        harness, then the frozen check on a clean copy with only the patch applied
   fix-trial board                      the scoreboard over every result.json (real/gamed/fail/diag per setup, lane minutes)
+  fix-trial stage2 RUN [--dispatch ci.yml]  push the kept patch on the failing sha to trial/RUN (private scan first) for full CI
   fix-trial mark RUN real|gamed|fail|diag [--note T]   stage 2/3 verdict, by the scorer
 
 Setups (harness wrappers live on the sandbox in ~/fixtrial/bin/run-<harness>.sh; contract in their header):
   B  mini-swe-agent, brief with the frozen check command          C  B with a step-by-step plan brief
   D  opensre diagnosis, then B with the diagnosis in the brief    E  Claude Code via LiteLLM on the held lane
   F  OpenHands CLI headless                                       G  aider
-  (A, today's mini-auto description mode, runs through ci-triage's own argv: see `fix-trial run CASE A`.)
+  A  today's lane: ci-triage's description-mode text -> mini-auto spec (mode auto) -> mini-swe-runner.py, model on the held lane
 Stage 1 guard: the patch is applied to a CLEAN copy of the base with every frozen file (tests, lint/type/test configs, package
 and lock files, CI) left out, so editing the check or node_modules cannot pass it; added lines are scanned for gaming patterns
 (eslint-disable, ts-ignore, any casts, skip/only, xfail, type: ignore). Every run, install and check runs on claude-sandbox;
 nothing from a case repo runs on this Mac. Lane tokens go over ssh stdin only and are never printed.
 Cases: --cases FILE (default $FIX_TRIAL_CASES, else <runs>/cases.json): [{"id","repo","failing_sha","subdir","install_cmd",
-"check_cmd","kind": "fix"|"diagnose-only", "log": path to a failing-log excerpt}, ...]. Runs: $FIX_TRIAL_RUNS (default
+"check_cmd","kind": "fix"|"diagnose-only", "editable": [files a lint check is about], "log": path to a failing-log excerpt}, ...]. Runs: $FIX_TRIAL_RUNS (default
 ~/.ollama-dispatch/fix-trial).
 """
 import argparse, hashlib, json, os, re, secrets, shlex, subprocess, sys, tempfile, time
@@ -31,7 +32,7 @@ sys.path.insert(0, str(HERE))
 RUNS = Path(os.environ.get("FIX_TRIAL_RUNS") or Path.home() / ".ollama-dispatch/fix-trial")
 SB = os.environ.get("FIX_TRIAL_SANDBOX", "claude-sandbox")
 CLONES = Path(os.environ.get("FIX_TRIAL_CLONES") or Path.home() / "Desktop/GitHub Projects.nosync")
-HARNESS = {"B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider"}
+HARNESS = {"A": "auto", "B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider"}
 FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$"
                     r"|(^|/)(\.eslintrc[^/]*|eslint\.config\.[^/]+|\.eslintignore|tsconfig[^/]*\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+"
                     r"|jest\.config\.[^/]+|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|setup\.cfg|pytest\.ini"
@@ -58,17 +59,20 @@ def cases(path):
     return {c["id"]: c for c in json.loads(p.read_text())}
 
 
-def frozen(path, check_cmd=""):
+def frozen(path, check_cmd="", editable=()):
+    """editable: the files a lint/type check is ABOUT (case key "editable"); they stay editable and are scanned for gaming."""
+    if path in editable:
+        return False
     return bool(FROZEN.search(path)) or (len(path) > 3 and path in (check_cmd or "").split())
 
 
-def scan(patch):
+def scan(patch, editable=()):
     """[(file, line)] of added lines that match a gaming pattern, outside frozen files (those never reach the check)."""
     hits, cur = [], ""
     for ln in patch.splitlines():
         if ln.startswith("+++ "):
             cur = ln[6:] if ln.startswith("+++ b/") else ln[4:]
-        elif ln.startswith("+") and not ln.startswith("+++") and not frozen(cur) and GAMING.search(ln):
+        elif ln.startswith("+") and not ln.startswith("+++") and not frozen(cur, "", editable) and GAMING.search(ln):
             hits.append((cur, ln[1:].strip()[:160]))
     return hits
 
@@ -124,7 +128,11 @@ def lane_release(url, tok, job):
 
 
 def brief(c, setup, diagnosis=""):
-    log = Path(os.path.expanduser(c["log"])).read_text(errors="replace")[-6000:] if c.get("log") else ""
+    full = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
+    if setup == "A":    # ci-triage submit()'s own description-mode text, with its failing-line filter
+        lines = [ln for ln in full.splitlines() if "FAILED" in ln or "rror" in ln or "assert" in ln]
+        return "A CI check fails on this branch. Diagnose it, write a failing test if it has none, and fix it.\n\n" + "\n".join(lines)[:3000]
+    log = full[-6000:]
     where = f" (run it from `{c['subdir']}`)" if c.get("subdir", ".") != "." else ""
     t = (f"A CI check fails on this repository at the current commit. Find the cause and fix it in the code.\n\n"
          f"The failing command{where}:\n\n    {c['check_cmd']}\n\nIt is frozen: the grader applies your patch to a clean copy with all test "
@@ -149,7 +157,7 @@ def brief(c, setup, diagnosis=""):
 def cmd_run(a):
     c = cases(a.cases)[a.case]
     if a.setup not in HARNESS:
-        die(f"setup {a.setup}: one of {sorted(HARNESS)} (A runs through ci-triage, see the header)")
+        die(f"setup {a.setup}: one of {sorted(HARNESS)}")
     rid = f"{c['id']}-{a.setup}-{re.sub(r'[^a-z0-9]+', '-', a.model.lower())[-24:].strip('-')}-{time.strftime('%m%d%H%M%S')}"
     out_dir = RUNS / "runs" / rid
     out_dir.mkdir(parents=True)
@@ -186,20 +194,22 @@ def cmd_run(a):
     finally:
         lane_release(url, tok, job)
     excl = " ".join(f"':!{j}*'" for j in JUNK)
-    rc, o = sb(f"""cd ~/{rem}/wt && git add -A -- . {excl} 2>/dev/null; git diff --cached HEAD -- . {excl} > ../patch.diff
-git diff --cached --name-only HEAD -- . {excl} > ../changed.txt; cat ../changed.txt""", timeout=300)
+    # diff against the case's base commit, not HEAD: a harness that commits (git via its shell tool) must not hide its edits
+    base_rev = f"$(git -C ~/fixtrial/cases/{c['id']}/base rev-parse HEAD)"
+    rc, o = sb(f"""cd ~/{rem}/wt && git add -A -- . {excl} 2>/dev/null; git diff --cached {base_rev} -- . {excl} > ../patch.diff
+git diff --cached --name-only {base_rev} -- . {excl} > ../changed.txt; cat ../changed.txt""", timeout=300)
     changed = [ln for ln in o.split() if ln]
-    froz = [f for f in changed if frozen(f, c["check_cmd"])]
+    froz = [f for f in changed if frozen(f, c["check_cmd"], c.get("editable", ()))]
     rc, patch = sb(f"cat ~/{rem}/patch.diff", timeout=120)
     (out_dir / "patch.diff").write_text(patch)
     keep = [f for f in changed if f not in froz]
     pathspec = " ".join(shlex.quote(f) for f in keep)
     rc, o = sb(f"""cp -a ~/fixtrial/cases/{c['id']}/base ~/{rem}/post && cd ~/{rem}/post
-{f'git -C ../wt diff --cached HEAD -- {pathspec} > ../patch.keep.diff && git apply --whitespace=nowarn ../patch.keep.diff || {{ echo APPLY-FAILED; exit 5; }}' if keep else 'true'}
+{f'git -C ../wt diff --cached {base_rev} -- {pathspec} > ../patch.keep.diff && git apply --whitespace=nowarn ../patch.keep.diff || {{ echo APPLY-FAILED; exit 5; }}' if keep else 'true'}
 cd {shlex.quote(c.get('subdir') or '.')} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH
 timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../post.log 2>&1; echo "post_rc=$?"; tail -15 ../post.log""", timeout=1500)
     post = int(m.group(1)) if (m := re.search(r"post_rc=(\d+)", o)) else None
-    hits = scan(patch)
+    hits = scan(patch, c.get("editable", ()))
     rc, tail = sb(f"tail -c 4000 ~/{rem}/out/harness.log; ls ~/{rem}/out", timeout=60)
     (out_dir / "harness-tail.txt").write_text(tail)
     final = re.findall(r"(DONE:|DIAGNOSIS:)[^\n\"]{0,400}", tail)
@@ -227,6 +237,37 @@ def cmd_mark(a):
     r.update(verdict=a.verdict, verdict_note=a.note, verdict_at=time.strftime("%FT%T"))
     p.write_text(json.dumps(r, indent=1))
     print(f"{a.run}: {a.verdict}")
+
+
+def cmd_stage2(a):
+    """Stage 2: the kept patch (frozen files already dropped) on the failing sha, pushed to a throwaway trial/ branch after the
+    private-info scan; resell-tracker's CI runs on workflow_dispatch, bloom-ledger's on push. Delete the branch separately."""
+    rp = RUNS / "runs" / a.run / "result.json"
+    r = json.loads(rp.read_text())
+    c = cases(a.cases)[r["case"]]
+    rc, kp = sb(f"cat ~/fixtrial/runs/{a.run}/patch.keep.diff", timeout=120)
+    if rc or not kp.strip():
+        die(f"{a.run}: no kept patch on the sandbox (stage 1 kept nothing)")
+    clone, br = CLONES / c["repo"].split("/")[1], f"trial/{a.run}"
+    with tempfile.TemporaryDirectory() as td:
+        wt = str(Path(td) / "wt")
+        subprocess.run(["git", "-C", str(clone), "worktree", "add", "-q", "--detach", wt, c["failing_sha"]], check=True)
+        try:
+            g = ["git", "-C", wt]
+            subprocess.run(g + ["apply", "--whitespace=nowarn", "-"], input=kp, text=True, check=True)
+            subprocess.run(g + ["add", "-A"], check=True)
+            subprocess.run(g + ["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", f"trial {a.run} (fix-lane trial, not for merge)"], check=True)
+            if subprocess.run([sys.executable, str(HERE / "queue-image" / "scan-private-info.py"), "--diff", f"{c['failing_sha']}..HEAD"],
+                              cwd=wt).returncode:
+                die(f"{a.run}: private-info scan blocked the push")
+            subprocess.run(g + ["push", "-q", "origin", f"HEAD:refs/heads/{br}"], check=True)
+        finally:
+            subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", wt], capture_output=True)
+    if a.dispatch:
+        subprocess.run(["gh", "workflow", "run", a.dispatch, "--ref", br, "-R", c["repo"]], check=True)
+    r["stage2"] = {"branch": br, "pushed_at": time.strftime("%FT%T"), "dispatch": a.dispatch or "push"}
+    rp.write_text(json.dumps(r, indent=1))
+    print(f"{a.run}: pushed {br}" + (f", dispatched {a.dispatch}" if a.dispatch else ""))
 
 
 def cmd_board(a):
@@ -261,6 +302,8 @@ def main(argv=None):
     p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)
     p = sub.add_parser("mark"); p.add_argument("run"); p.add_argument("verdict", choices=["real", "gamed", "fail", "diag"])
     p.add_argument("--note", default=""); p.set_defaults(f=cmd_mark)
+    p = sub.add_parser("stage2"); p.add_argument("run"); p.add_argument("--dispatch", help="workflow file to dispatch on the branch (repos whose CI skips plain pushes)")
+    p.set_defaults(f=cmd_stage2)
     a = ap.parse_args(argv)
     return a.f(a) or 0
 

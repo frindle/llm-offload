@@ -5,6 +5,7 @@ Pure checks, no worktree, no queue. This pins the decision table itself so a
 regression names the rule it broke.
 """
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -24,7 +25,10 @@ def check(name, cond, note=""):
 
 # C# is a SUPPORTED flavour since 2026-09-27 (.NET 8 SDK at ~/.dotnet)
 _have_dotnet = bool(dl.dotnet_path())
-check("dotnet resolves (PATH, then ~/.dotnet/dotnet)", _have_dotnet, "no dotnet on this host")
+if _have_dotnet or not os.environ.get("GITHUB_ACTIONS"):
+    check("dotnet resolves (PATH, then ~/.dotnet/dotnet)", _have_dotnet, "no dotnet on this host")
+else:  # the public CI runner carries no .NET SDK; the Mac and claude-sandbox gates still require it
+    print("  skip dotnet resolves: GitHub Actions runner without dotnet (C# checks skipped)")
 if _have_dotnet:
     check("C# by --lang is supported", dl.support_error("csharp", "src/Calc.cs") is None,
           dl.support_error("csharp", "src/Calc.cs"))

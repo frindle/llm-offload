@@ -307,7 +307,9 @@ def main():
         sys.path.insert(0, str(HERE))
         import test_mini_review_fix_e2e as E
         if not E.host_has_userns():
-            only_confined = lambda tests: all(sel and all(x.startswith("Confined.") for x in sel) for _, sel in tests)
+            # a SealE2E test whose killing half runs only `if E.confined()` counts as a Confined test here
+            confined_sel = lambda x: x.startswith("Confined.") or x == "SealE2E.test_pth_and_entry_point_in_the_venv_with_a_real_fix"
+            only_confined = lambda tests: all(sel and all(confined_sel(x) for x in sel) for _, sel in tests)
             skipped = [w[0] for w in work if only_confined(w[4])]
             print(f"SKIP (no user namespaces on this CI host): {skipped}")
             work = [w for w in work if w[0] not in skipped]

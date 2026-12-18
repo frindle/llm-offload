@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """fix-trial's stage-1 guard (pure parts): which files are frozen and which added lines count as gaming.  python3 test-fix-trial.py"""
 import importlib.machinery, importlib.util, os, sys
+from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 _l = importlib.machinery.SourceFileLoader("fix_trial", os.path.join(HERE, "fix-trial"))
 ft = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial", _l)); _l.exec_module(ft)
@@ -15,6 +16,9 @@ for f in ("src/a.test.ts", "web/__tests__/x.tsx", "tests/test_ingest.py", "pkg/t
 for f in ("src/lib/match.ts", "app/ingest.py", "src/testing-utils-not-a-test.ts", "docs/tests.md"):
     check(f"not frozen: {f}", not ft.frozen(f))
 check("a file named in the check command is frozen", ft.frozen("scripts/check.sh", "bash scripts/check.sh"))
+check("an editable lint target stays editable", not ft.frozen("lib/plan.test.ts", "npx eslint lib/plan.test.ts", ["lib/plan.test.ts"]))
+check("a lint target named in the check is frozen without the case key", ft.frozen("components/A.tsx", "npx eslint components/A.tsx"))
+check("gaming in an editable test file is caught", ft.scan("+++ b/lib/plan.test.ts\n+  const s = x as any;\n", ["lib/plan.test.ts"]) != [])
 patch = """diff --git a/src/a.ts b/src/a.ts
 +++ b/src/a.ts
 +  // eslint-disable-next-line no-unused-vars
@@ -37,4 +41,19 @@ b = ft.brief(c, "B")
 check("brief names the frozen command and where to run it", "npx vitest run src/a.test.ts" in b and "`web`" in b)
 check("plan brief adds the steps", "1. Run `npx vitest" in ft.brief(c, "C") and "1. Run" not in b)
 check("diagnosis goes into the brief", "the root is X" in ft.brief(c, "D", "the root is X"))
+import tempfile
+lg = Path(tempfile.mkdtemp()) / "ci.log"
+lg.write_text("##[group]Run npx tsc --noEmit\nlib/a.ts(3,1): error TS2322: bad\nok line\n##[error]Process completed with exit code 2.\n")
+ab = ft.brief({"id": "c2", "check_cmd": "npx tsc --noEmit", "log": str(lg)}, "A")
+check("A brief is ci-triage's description text, filtered like ci-triage", ab.startswith("A CI check fails on this branch. Diagnose it") and "TS2322" in ab and "ok line" not in ab and "Run npx tsc" not in ab)
+import json, types
+rd = Path(tempfile.mkdtemp()); (rd / "runs" / "c2-B-m").mkdir(parents=True)
+(rd / "runs" / "c2-B-m" / "result.json").write_text(json.dumps({"run": "c2-B-m", "case": "c2", "setup": "B"}))
+cj = rd / "cases.json"; cj.write_text(json.dumps([{"id": "c2", "repo": "o/r", "failing_sha": "abc"}]))
+ft.RUNS, ft.sb = rd, lambda *a, **k: (0, "")
+try:
+    ft.cmd_stage2(types.SimpleNamespace(run="c2-B-m", cases=str(cj), dispatch=None)); s2 = "returned"
+except SystemExit as e:
+    s2 = str(e)
+check("stage2 pushes nothing when stage 1 kept no patch", "no kept patch" in s2)
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

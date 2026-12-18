@@ -146,6 +146,11 @@ def run(j):
     env = dict(os.environ, HOME=h, OLLAMA_PIPELINE_BIN=B,
                PATH=os.pathsep.join([os.path.dirname(py), os.path.join(home, "gate-tools", "bin"),
                                      os.environ.get("PATH", "/usr/bin:/bin")]))
+    # mini-finish/-validate/-spec run checks on the queue daemon's fixed PATH, ~/.local/bin first: link this run's node
+    # there (CI's setup-node puts it outside those dirs, so their node checks found none)
+    nd = shutil.which("node", path=env["PATH"])
+    if nd:
+        os.makedirs(os.path.join(h, ".local", "bin")); os.symlink(nd, os.path.join(h, ".local", "bin", "node"))
     for var, rel, probe in %(refs_env)r:
         if os.path.exists(os.path.join(base, probe)):
             env[var] = os.path.join(base, rel)
