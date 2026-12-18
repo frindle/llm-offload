@@ -3,11 +3,16 @@
 export AIDER_ANALYTICS_DISABLE=1 OPENAI_API_KEY=$LANE_TOKEN OPENAI_API_BASE=$LANE_URL
 # pre-seed a fresh model-metadata cache so aider never fetches it from github
 mkdir -p "$HOME/.aider/caches"; echo "{\"_\":{}}" > "$HOME/.aider/caches/model_prices_and_context_window.json"
-cd "$WT"; echo '.aider*' >> "$(git rev-parse --git-path info/exclude)" 2>/dev/null
+START=$PWD; cd "$WT"; echo '.aider*' >> "$(git rev-parse --git-path info/exclude)" 2>/dev/null
+# the files the brief names go in up front (editable ones as chat files, frozen tests read-only): no repo map;
+# whole-file edits; the frozen check is aider's test command, re-run after every edit with its output fed back
+ADD=(); while IFS= read -r f; do [ -n "$f" ] && ADD+=("$f"); done < <(python3 "$(dirname "$0")/agentless.py" --files)
+while IFS= read -r f; do [ -n "$f" ] && ADD+=(--read "$f"); done < <(python3 "$(dirname "$0")/agentless.py" --read)
 # aider is a single-message run (--message-file); MAX_TURNS has no equivalent
 "$FT/bin/confine.sh" "$FT/venv/aider/bin/aider" --yes-always --no-auto-commits --no-analytics --no-check-update \
   --no-show-release-notes --no-show-model-warnings --no-detect-urls --no-gitignore --no-pretty --no-stream \
   --model "openai/$MODEL" --openai-api-base "$LANE_URL" --openai-api-key "$LANE_TOKEN" \
+  --edit-format whole --map-tokens 0 --test-cmd "cd '$START' && $CHECK" --auto-test \
   --chat-history-file "$OUT/transcript.md" --llm-history-file "$OUT/transcript.llm" --input-history-file "$OUT/.in" \
-  --message-file "$BRIEF" > "$OUT/transcript.log" 2>&1
+  --message-file "$BRIEF" "${ADD[@]}" > "$OUT/transcript.log" 2>&1
 finish_stats "$(grep -c '^TO LLM' "$OUT/transcript.llm" 2>/dev/null)" "$(grep -c '^<<<<<<< SEARCH' "$OUT/transcript.md" 2>/dev/null)"; exit 0

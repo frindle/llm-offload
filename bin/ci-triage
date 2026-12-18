@@ -394,7 +394,11 @@ class Triage(object):
         cid, co, env = "ci-%s-%s" % (slug(name), run["id"]), os.path.join(self.fx("clones"), name), git_auth_env()
         if not os.path.isdir(os.path.join(co, ".git")) and self.sh(["git", "clone", "-q", "https://github.com/%s.git" % repo, co], env=env)[0]:
             return self.fix_fallback(repo, run, rec, fixkey, "fix lane: clone failed")
-        if self.sh(["git", "-C", co, "fetch", "-q", "origin", run["head_branch"]], env=env)[0]:
+        # the default branch too: fix-trial's brief carries the PR's diff from its merge base, and a default branch left at
+        # clone time would pull every later main commit into that diff
+        rc, out = self.sh(["git", "-C", co, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        dflt = (out.strip().partition("/")[2] if not rc else "") or "main"
+        if self.sh(["git", "-C", co, "fetch", "-q", "origin"] + list(dict.fromkeys([run["head_branch"], dflt])), env=env)[0]:
             return self.fix_fallback(repo, run, rec, fixkey, "fix lane: fetch failed")
         base = os.path.join(self.fx("runs"), "ci-cases", cid)
         os.makedirs(os.path.dirname(base), exist_ok=True)

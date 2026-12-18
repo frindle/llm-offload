@@ -15,6 +15,7 @@ Setups (harness wrappers run on the sandbox from ~/fixtrial/bin/run-<harness>.sh
   B  mini-swe-agent, brief with the frozen check command          C  B with a step-by-step plan brief
   D  opensre diagnosis, then B with the diagnosis in the brief    E  Claude Code via LiteLLM on the held lane
   F  OpenHands CLI headless                                       G  aider
+  H  agentless-lite: no agent loop; SAMPLES answers to one prompt (brief + named files), the frozen check keeps the first that passes
   A  today's lane: ci-triage's description-mode text -> mini-auto spec (mode auto) -> mini-swe-runner.py, model on the held lane
 Stage 1 guard: the patch is applied to a CLEAN copy of the base with every frozen file (tests, lint/type/test configs, package
 and lock files, CI) left out, so editing the check or node_modules cannot pass it; added lines are scanned for gaming patterns
@@ -36,7 +37,7 @@ SB = os.environ.get("FIX_TRIAL_SANDBOX", "claude-sandbox")
 # the queue container reaches the sandbox with its own key and ssh config: FIX_TRIAL_SSH="ssh -F <config> -o BatchMode=yes <host>"
 SSH = shlex.split(os.environ.get("FIX_TRIAL_SSH") or "") or ["ssh", "-o", "BatchMode=yes", SB]
 CLONES = Path(os.environ.get("FIX_TRIAL_CLONES") or Path.home() / "Desktop/GitHub Projects.nosync")
-HARNESS = {"A": "auto", "B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider"}
+HARNESS = {"A": "auto", "B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider", "H": "agentless"}
 FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$"
                     r"|(^|/)(\.eslintrc[^/]*|eslint\.config\.[^/]+|\.eslintignore|tsconfig[^/]*\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+"
                     r"|jest\.config\.[^/]+|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|setup\.cfg|pytest\.ini"
@@ -307,7 +308,7 @@ def brief(c, setup, diagnosis=""):
     if pd := pr_diff(c):
         t += (f"\nWhat this branch changed (diff from where it left the default branch; the copy you work in has no git history). "
               f"The failure most likely comes from these changes, so read them first:\n```diff\n{pd}```\n")
-    if c.get("regress_cmd"):
+    if c.get("regress_cmd") and setup != "H":    # H runs it itself on every sample that passes
         t += (f"\nThe grader also runs the wider suite{where}:\n\n    {c['regress_cmd']}\n\nRun it once before you edit (some tests may "
               f"already fail; note which) and again before DONE: your patch must not make any other test fail. If the failing command "
               f"cannot pass without breaking another test (two frozen tests want opposite things), undo your edits and end with "
@@ -351,7 +352,8 @@ def cmd_run(a):
             return finish(out_dir, res)
         t_lane = time.time()
         diagnosis = ""
-        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": a.model, "MAX_TURNS": a.turns, "THINK": a.think or ""}
+        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": a.model, "MAX_TURNS": a.turns, "THINK": a.think or "",
+               "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or ""}
         envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
         rc, ls = sb(f"git -C ~/fixtrial/cases/{c['id']}/base ls-files", timeout=120)
@@ -529,7 +531,8 @@ def cmd_board(a):
     rows = [json.loads(p.read_text()) for p in sorted((RUNS / "runs").glob("*/result.json"))]
     agg = {}
     for r in rows:
-        if r.get("verdict") == "void" or r.get("result") == "plumbing" or (a.model and r.get("model") != a.model):
+        if r.get("verdict") == "void" or r.get("result") == "plumbing" or (a.model and r.get("model") != a.model) \
+                or (a.since and (re.findall(r"-(\d{10})$", r["run"]) or [""])[0] < a.since.ljust(10, "0")):
             continue
         # a --think off run is its own row (E/think-off), so the A/B never blends into E's count
         s = agg.setdefault(r["setup"] + ("/think-" + r["think"] if r.get("think") else ""), {"real": 0, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 0, "lane_min": 0.0})
@@ -558,7 +561,7 @@ def main(argv=None):
     p.add_argument("--think", choices=["off"], help="turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false)")
     p.set_defaults(f=cmd_run)
     p = sub.add_parser("drop"); p.add_argument("case"); p.set_defaults(f=cmd_drop)
-    p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)
+    p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--since", help="only runs started at or after MMDDHHMM"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)
     p = sub.add_parser("mark"); p.add_argument("run"); p.add_argument("verdict", choices=["real", "gamed", "fail", "diag", "void"])
     p.add_argument("--note", default=""); p.set_defaults(f=cmd_mark)
     p = sub.add_parser("stage2"); p.add_argument("run"); p.add_argument("--dispatch", help="workflow file to dispatch on the branch (repos whose CI skips plain pushes)")

@@ -145,10 +145,16 @@ for rid, extra in (("c1-A-m", {"result": "fail"}), ("c1-B-m", {"result": "plumbi
                    ("c1-E-m", {"result": "pass1", "verdict": "real"}), ("c2-E-m", {"result": "pass1", "verdict": "real", "think": "off"})):
     (rd / "runs" / rid).mkdir(parents=True); (rd / "runs" / rid / "result.json").write_text(json.dumps({"run": rid, "setup": rid[3], **extra}))
 with contextlib.redirect_stdout(io.StringIO()) as bo:
-    ft.cmd_board(types.SimpleNamespace(model=None, json=True))
+    ft.cmd_board(types.SimpleNamespace(model=None, since=None, json=True))
 agg = json.loads(bo.getvalue().strip().splitlines()[-1])
 check("board skips plumbing and void runs, counts real fails", "A" in agg and "C" not in agg and "B" in agg and agg["B"]["runs"] == 1)
 check("board keeps --think off runs in their own row", agg["E"]["real"] == 1 and agg["E/think-off"]["real"] == 1)
+for rid in ("c3-E-m-1218090000", "c3-E-m-1218150000"):
+    (rd / "runs" / rid).mkdir(parents=True); (rd / "runs" / rid / "result.json").write_text(json.dumps({"run": rid, "setup": "H", "verdict": "real"}))
+with contextlib.redirect_stdout(io.StringIO()) as bo:
+    ft.cmd_board(types.SimpleNamespace(model=None, since="12181200", json=True))
+check("board --since counts only runs started from then (the run id's MMDDHHMMSS)", json.loads(bo.getvalue().strip().splitlines()[-1]) == {"H": {
+      "real": 1, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 1, "lane_min": 0.0}})
 os.environ["FIX_TRIAL_SSH"] = "ssh -F /q/state/fix-lane/ssh_config -o BatchMode=yes sbx"
 _l2 = importlib.machinery.SourceFileLoader("fix_trial2", os.path.join(HERE, "fix-trial"))
 ft2 = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial2", _l2)); _l2.exec_module(ft2)
@@ -205,6 +211,33 @@ with tempfile.TemporaryDirectory() as cl:
           ft.pr_diff({"repo": "o/r", "failing_sha": g("rev-parse", "origin/main")}) == ""
           and ft.pr_diff({"repo": "o/r", "failing_sha": "0" * 40}) == "" and ft.pr_diff({"check_cmd": "x"}) == "")
     check("pr diff goes into the brief", "+y" in ft.brief({"repo": "o/r", "failing_sha": sha, "check_cmd": "x"}, "E"))
+with tempfile.TemporaryDirectory() as wt:
+    os.environ.update(WT=wt, OUT=wt, CHECK="true", BRIEF=os.devnull, LANE_URL="http://l", LANE_TOKEN="t", MODEL="m")
+    _l3 = importlib.machinery.SourceFileLoader("agentless", os.path.join(HERE, "fix-trial-harness", "agentless.py"))
+    al = importlib.util.module_from_spec(importlib.util.spec_from_loader("agentless", _l3)); _l3.exec_module(al)
+    Path(wt, "lib").mkdir(); Path(wt, "lib", "a.ts").write_text("const A = 1;  \nconst B = 2;\n"); Path(wt, "lib", "a.test.ts").write_text("t\n")
+    ans = ("Fix:\n\n```ts\nlib/a.ts\n<<<<<<< SEARCH\nconst A = 1;\n=======\nconst A = 3;\n>>>>>>> REPLACE\n```\n"
+           "**lib/new.ts**\n<<<<<<< SEARCH\n=======\nexport const N = 1;\n>>>>>>> REPLACE\nDONE: A was 1\n")
+    orig, why = al.apply(ans, set())
+    check("agentless: fenced and bold file names, a whitespace-tolerant match and a new file all apply",
+          why is None and Path(wt, "lib", "a.ts").read_text() == "const A = 3;\nconst B = 2;\n" and Path(wt, "lib", "new.ts").exists())
+    al.undo(orig)
+    check("agentless: undo restores the file and removes the new one",
+          Path(wt, "lib", "a.ts").read_text() == "const A = 1;  \nconst B = 2;\n" and not Path(wt, "lib", "new.ts").exists())
+    orig, why = al.apply("lib/a.test.ts\n<<<<<<< SEARCH\nt\n=======\nu\n>>>>>>> REPLACE\n", {"lib/a.test.ts"})
+    check("agentless: an edit to a frozen file is refused, a missing SEARCH text fails the sample",
+          "frozen" in why and Path(wt, "lib", "a.test.ts").read_text() == "t\n"
+          and "not found" in al.apply("lib/a.ts\n<<<<<<< SEARCH\nnope\n=======\nx\n>>>>>>> REPLACE\n", set())[1])
+    check("agentless: a block with no file line takes the previous block's file; a no-op block is dropped (gemma's c7 loop)",
+          al.blocks("lib/a.ts\n<<<<<<< SEARCH\nA\n=======\nB\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nC\n=======\nD\n>>>>>>> REPLACE\n"
+                    "<<<<<<< SEARCH\nE\n=======\nE\n>>>>>>> REPLACE\n") == [("lib/a.ts", "A\n", "B\n"), ("lib/a.ts", "C\n", "D\n")]
+          and al.blocks("<<<<<<< SEARCH\nA\n=======\nB\n>>>>>>> REPLACE\n") == [(None, "A\n", "B\n")])
+    check("agentless: a restated block over the same lines replaces the earlier one (c7 sample 2); a short shared line does not",
+          al.blocks("lib/a.ts\n<<<<<<< SEARCH\n  if (x) return 1;\n}\n=======\n  if (y) return 1;\n}\n>>>>>>> REPLACE\n"
+                    "lib/a.ts\n<<<<<<< SEARCH\n  if (x) return 1;\n=======\n  if (z) return 1;\n>>>>>>> REPLACE\n"
+                    "lib/a.ts\n<<<<<<< SEARCH\n  other();\n}\n=======\n  more();\n}\n>>>>>>> REPLACE\n")
+          == [("lib/a.ts", "  if (x) return 1;\n", "  if (z) return 1;\n"), ("lib/a.ts", "  other();\n}\n", "  more();\n}\n")])
+    check("agentless: regress keys drop the copy path", al.keys("FAILED /h/fixtrial/runs/r/wt/ingest/test_a.py::t\n") == {"ingest/test_a.py::t"})
 check("the wider suite is in the brief when the case has one, and absent otherwise",
       "    npm run all-tests\n" in ft.brief({"check_cmd": "x", "regress_cmd": "npm run all-tests"}, "E")
       and "wider suite" not in ft.brief({"check_cmd": "x"}, "E"))

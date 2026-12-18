@@ -422,6 +422,8 @@ def test_fix_lane_maps_failed_step_to_a_frozen_check_and_spawns_detached(tmp_pat
     assert open(case["log"]).read() == UNITLOG
     clone = [s for s in f.sh_calls if s[:2] == ["git", "clone"]][0]
     assert clone[-2:] == ["https://github.com/o/a.git", str(tmp_path / "clones" / "a")] and "tok-secret" not in " ".join(clone)
+    fetch = [s for s in f.sh_calls if s[3:4] == ["fetch"]][0]
+    assert fetch[-1] == "main" and len(fetch) == 8      # the failing branch and the default branch (the brief's PR diff base)
     (argv, env, log), = f.spawns
     assert argv[:2] == ["sh", "-c"] and " prep ci-a-1 && " in argv[2] and "run ci-a-1 E --model m1 --cleanup; echo $? >" in argv[2]
     assert "GH_TOKEN" not in env and env["FIX_TRIAL_SSH"] == "ssh -F /st/fix-lane/ssh_config -o BatchMode=yes claude-sandbox"
