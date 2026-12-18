@@ -10435,8 +10435,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         spool_dir.mkdir(parents=True, exist_ok=True)
         up = spool_dir / (".standby-upload-%s.tar" % uuid.uuid4().hex[:8])
         try:
-            queue_upload.stream_to_file(self.rfile, length, up, queue_standby.upload_max_bytes())
-            self._json(do(up, sha))
+            # the spool goes before the answer: a client that lists the dir right after the reply must not find it
+            try:
+                queue_upload.stream_to_file(self.rfile, length, up, queue_standby.upload_max_bytes())
+                out = do(up, sha)
+            finally:
+                try:
+                    up.unlink()
+                except OSError:
+                    pass
+            self._json(out)
         except queue_standby.StandbyError as e:
             self.close_connection = True
             self._json({"ok": False, "error": e.msg}, e.status)
@@ -10447,11 +10455,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             sys.stderr.write("[queue-api] standby %s failed: %s: %s\n" % (what, type(e).__name__, str(e)[:300]))
             self._json({"ok": False, "error": "%s failed: %s" % (what, type(e).__name__)}, 500)
-        finally:
-            try:
-                up.unlink()
-            except OSError:
-                pass
 
     def _standby_backtest_start(self):
         """POST /api/standby/backtest: start queue-backtest on scratch state. Body (optional JSON): {"parts": ["B1", ...],

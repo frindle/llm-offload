@@ -237,18 +237,20 @@ def main():
     e.close()
 
     e = Env(image=False)
+    # the scrubbed addresses are split in this source (as above): offload-repo-sync scrubs this test file too, and a
+    # scrubbed copy would hand the public CI documentation-range stand-ins, which pass the scan, so the check fails there
     e.add("plain.py", 'NETS = [{"addr": "10.0.0.0", "len": 8}, {"addr": "172.16.0.0", "len": 12}, "192.168.0.0/16"]\n'
-                      'VM_MAC = "52:54:00:12:34:56"\nHOST = "203.0.113.148"\nNIC = "00:00:5e:ef:10:55"\nNET = "203.0.113.20/24"\n'
-                      'SUB = [{"addr": "203.0.113.20", "len": 24}, {"addr": "198.51.100.117", "len": 8}, {"addr": "192.0.2.169", "len": 24}]\n'
-                      'APART = "203.0.113.20 /24"\nROUTE = "-net 203.0.113.20 netmask 255.255.255.0"\n')
+                      'VM_MAC = "52:54:00:12:34:56"\nHOST = "10.1.2' '.3"\nNIC = "52:54:00:aa:bb' ':cc"\nNET = "10.0.0' '.0/24"\n'
+                      'SUB = [{"addr": "10.0.0' '.0", "len": 24}, {"addr": "10.0.5' '.0", "len": 8}, {"addr": "192.168.0' '.0", "len": 24}]\n'
+                      'APART = "10.0.0' '.0 /24"\nROUTE = "-net 10.0.0' '.0 netmask 255.255.255.0"\n')
     rc, o = e.sync("--no-push")
     pub = (e.repo / "bin/plain.py").read_text() if rc == 0 else ""
     check(rc, 0, "generic: a private range's network address and qemu's default MAC pass the scan", o)
     check(all(x in pub for x in ('{"addr": "10.0.0.0", "len": 8}', '{"addr": "172.16.0.0", "len": 12}', '"192.168.0.0/16"',
                                  '"52:54:00:12:34:56"')),
           True, "generic: range network addresses and qemu's default MAC are published as written", pub)
-    check(any(x in pub for x in ("203.0.113.148", "00:00:5e:ef:10:55", "203.0.113.20/24", '"203.0.113.20", "len": 24', "198.51.100.117",
-                                 '"192.0.2.169", "len": 24', "203.0.113.20 /24", "-net 203.0.113.20")), False,
+    check(any(x in pub for x in ("10.1.2" ".3", "52:54:00:aa:bb" ":cc", "10.0.0" ".0/24", '"10.0.0' '.0", "len": 24', "10.0.5" ".0",
+                                 '"192.168.0' '.0", "len": 24', "10.0.0" ".0 /24", "-net 10.0.0" ".0")), False,
           "generic: host addresses, other MACs and sub-ranges (a longer prefix, in any form) are still scrubbed", pub)
     e.close()
 

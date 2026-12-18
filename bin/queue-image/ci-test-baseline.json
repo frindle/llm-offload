@@ -82,6 +82,7 @@
   "test-events-collapse-routine.py": "pass",
   "test-exo-cluster.py": "pass",
   "test-failure-ledger.py": "pass",
+  "test-fix-trial.py": "pass",
   "test-fixed-lane.py": "pass",
   "test-focus-release-log-once.py": "pass",
   "test-gate-barrier-nodiff.py": "pass",
