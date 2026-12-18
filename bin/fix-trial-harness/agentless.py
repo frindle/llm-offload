@@ -60,11 +60,16 @@ def ask(prompt, temp):
                                                   "messages": [{"role": "user", "content": prompt}]}).encode())
     for i in range(12):                      # Darkbloom 502/503 capacity spells: back off, about 10 minutes in all
         try:
-            return json.load(urllib.request.urlopen(req, timeout=900))["choices"][0]["message"].get("content") or ""
+            ch = json.load(urllib.request.urlopen(req, timeout=900))["choices"][0]
+            break
         except Exception as e:  # noqa: BLE001 - any lane error gets the same retry
             err = e
             time.sleep(min(10 * 2 ** i, 60))
-    raise SystemExit(f"lane error: {err}")
+    else:
+        raise SystemExit(f"lane error: {err}")
+    m = ch.get("message") or {}
+    # nemotron (c7-H): an empty answer, the whole reply in the reasoning field, when its think block never closes
+    return (m.get("content") or "").strip() or m.get("reasoning_content") or m.get("reasoning") or "", ch.get("finish_reason")
 
 
 def blocks(text):
@@ -135,7 +140,23 @@ def keys(log):
     return {re.sub(r"/\S*?/(?:wt|base|post)/", "", " ".join(g for g in m.groups() if g)) for m in FAIL_KEY.finditer(log)}
 
 
+def regress_new(base_file):
+    """Setup G's test command tail: rc 1 and the new failures when REGRESS fails tests the untouched copy passed (the
+    base's own failures, saved in base_file before aider starts, never count); rc 0 otherwise."""
+    rc, out = run(REGRESS)
+    new = sorted(keys(out) - set(Path(base_file).read_text().split("\n"))) if rc else []
+    if new:
+        print(f"{len(new)} other test(s) now fail that passed before your edit; keep them passing:\n" + "\n".join(new[:20])
+              + "\n" + out[-3000:])
+    return 1 if new else 0
+
+
 def main():
+    if sys.argv[1:2] == ["--regress-base"]:            # setup G: the untouched copy's failing regress tests, one a line
+        print("\n".join(sorted(keys(run(REGRESS)[1]))) if REGRESS else "")
+        return
+    if sys.argv[1:2] == ["--regress-new"]:
+        sys.exit(regress_new(sys.argv[2]) if REGRESS else 0)
     ro = ro_set()
     brief = Path(os.environ["BRIEF"]).read_text()
     files = pick_files(brief + "\n" + CHECK, ro)
@@ -148,8 +169,8 @@ def main():
     log, seen, finals, checks, base_reg = open(OUT / "samples.jsonl", "a"), set(), [], 0, None
     n = 0
     for n in range(1, SAMPLES + 1):
-        ans = ask(prompt, TEMPS[n - 1])
-        rec = {"sample": n, "temp": TEMPS[n - 1], "answer": ans[-6000:]}
+        ans, fin = ask(prompt, TEMPS[n - 1])
+        rec = {"sample": n, "temp": TEMPS[n - 1], "finish": fin, "answer": ans[-6000:]}
         finals += re.findall(r"(?:DONE:|DIAGNOSIS:)[^\n]{0,400}", ans)[-1:]
         key = json.dumps(blocks(ans))
         orig, why = apply(ans, ro) if key not in seen else ({}, "same edits as an earlier sample")

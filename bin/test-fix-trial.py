@@ -249,6 +249,11 @@ with tempfile.TemporaryDirectory() as wt:
                     "lib/a.ts\n<<<<<<< SEARCH\n  other();\n}\n=======\n  more();\n}\n>>>>>>> REPLACE\n")
           == [("lib/a.ts", "  if (x) return 1;\n", "  if (z) return 1;\n"), ("lib/a.ts", "  other();\n}\n", "  more();\n}\n")])
     check("agentless: regress keys drop the copy path", al.keys("FAILED /h/fixtrial/runs/r/wt/ingest/test_a.py::t\n") == {"ingest/test_a.py::t"})
+    Path(wt, "base").write_text("ingest/test_a.py::old\n")
+    al.REGRESS = "x"; al.run = lambda cmd: (1, "FAILED ingest/test_a.py::old\nFAILED ingest/test_a.py::new\n")
+    rn_new = al.regress_new(Path(wt, "base"))
+    al.run = lambda cmd: (1, "FAILED ingest/test_a.py::old\n")
+    check("agentless: G's regress tail fails only on a test the untouched copy passed", rn_new == 1 and al.regress_new(Path(wt, "base")) == 0)
 check("the wider suite is in the brief when the case has one, and absent otherwise",
       "    npm run all-tests\n" in ft.brief({"check_cmd": "x", "regress_cmd": "npm run all-tests"}, "E")
       and "wider suite" not in ft.brief({"check_cmd": "x"}, "E"))
