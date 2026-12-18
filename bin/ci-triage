@@ -69,6 +69,7 @@ DEFAULTS = {
     "default_branches": ["main", "master"],
     "checkouts": {},                 # "owner/repo": local clone path (resell-tracker: the .nosync one)
     "dry_run": True,
+    "index_path": "~/.ollama-dispatch/escalations/ESCALATIONS.md",   # where real_alert writes; the container's canonical index
     "state_path": "~/.local/state/ci-triage/state.json",
     "max_age_h": 24,
     "max_log_reads": 10,
@@ -178,6 +179,10 @@ def save_state(path, st):
     with open(path + ".tmp", "w") as fh:
         json.dump(st, fh, indent=1, sort_keys=True)
     os.replace(path + ".tmp", path)
+
+
+CI_ROW = re.compile(r"\*\*CI TRIAGE\*\* .* - needs \S+: (?P<repo>[\w.-]+/[\w.-]+) PR #(?P<n>\d+) run (?P<run>\d+) ")
+FIX_ROW = re.compile(r"^- \[ \] `local-fix` \*\*(?P<repo>[\w.-]+/[\w.-]+)#(?P<n>\d+)\*\*")
 
 
 def excluded(cfg, repo):
@@ -617,6 +622,61 @@ class Triage(object):
             self.sh(["git", "-C", co, "worktree", "remove", "--force", wt])
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def autoclose(self):
+        """Tick closed escalation rows whose resolution is positively shown (PR closed/merged or its head moved past
+        the failing run's sha; local-fix issue closed). Any failed lookup leaves the row open."""
+        idx = os.path.expanduser(self.cfg["index_path"])
+        try:
+            with open(idx) as fh:
+                text = fh.read()
+        except OSError:
+            return
+        jl = importlib.machinery.SourceFileLoader("janitor_for_triage", os.path.join(HERE, "escalation_index_janitor.py"))
+        jan = importlib.util.module_from_spec(importlib.util.spec_from_loader("janitor_for_triage", jl))
+        jl.exec_module(jan)
+        cache = {}
+
+        def api(path):
+            if path not in cache:
+                cache[path] = json.loads(self.gh(["api", path]))
+            return cache[path]
+
+        for off, line, _r in jan.scan(text):
+            m = CI_ROW.search(line) if "`ci-triage-" in line[:20] else FIX_ROW.match(line)
+            if not m or m.group("repo") not in self.cfg["repos"] or excluded(self.cfg, m.group("repo")):
+                continue
+            repo, n = m.group("repo"), m.group("n")
+            try:
+                if "run" in m.groupdict():
+                    pr = api("repos/%s/pulls/%s" % (repo, n))
+                    rule = "ci-triage-pr-closed"
+                    ev = "PR #%s state=%s merged=%s" % (n, pr.get("state"), pr.get("merged"))
+                    if pr.get("state") != "closed":
+                        rec = next((v for k, v in self.st["runs"].items() if k.startswith("%s#%s:" % (repo, m.group("run")))
+                                    and v.get("sha")), None)
+                        sha = rec["sha"] if rec else api("repos/%s/actions/runs/%s" % (repo, m.group("run"))).get("head_sha")
+                        head = (pr.get("head") or {}).get("sha")
+                        if not sha or not head or sha == head:
+                            continue
+                        rule, ev = "ci-triage-head-moved", "PR #%s head %s != run sha %s" % (n, head[:12], sha[:12])
+                else:
+                    st = api("repos/%s/issues/%s" % (repo, n)).get("state")
+                    if st != "closed":
+                        continue
+                    rule, ev = "local-fix-closed", "%s#%s state=closed" % (repo, n)
+            except (Unreadable, ValueError, TypeError, AttributeError):
+                continue
+            if self.dry:
+                self.out("WOULD close %s: %s" % (line[:100], ev))
+            elif jan._flip(idx, off, line):
+                self.out("closed %s: %s" % (line[:100], ev))
+                try:
+                    with open(os.path.join(os.path.dirname(idx), jan.LOG_NAME), "a") as fh:
+                        fh.write(json.dumps({"at": self.now.strftime("%Y-%m-%dT%H:%M:%SZ"), "file": idx, "row": line[:600],
+                                             "rule": rule, "evidence": ev}) + "\n")
+                except OSError:
+                    pass
+
     def run(self):
         prs_by_repo = {}
         for repo in self.cfg["repos"]:
@@ -635,6 +695,7 @@ class Triage(object):
                     self.out("%s run %s: gh failed; retried next tick" % (repo, r["id"]))
         if not self.dry:
             self.collect(prs_by_repo)
+        self.autoclose()
         return 0
 
 

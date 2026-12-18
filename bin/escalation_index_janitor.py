@@ -83,6 +83,8 @@ READY_MD = ESC_DIR / "READY-TO-LAND.md"
 RUNS_DIR = HOME / ".ollama-dispatch" / "slice-runs"
 PLANS_DIR = HOME / ".ollama-dispatch" / "slice-plans"
 QUEUE_STATE = queue_config.state_dir() / "ollama-queue-state.json"
+WAIT_STATE = HOME / ".ollama-dispatch" / "queue-wait.json"   # the daemon's per-job wait notes (rewritten at least every 60 s)
+WAIT_FRESH_S = 300
 LOG_NAME = "ESCALATIONS-AUTOCLOSE.jsonl"
 
 ROW_RE = re.compile(r"^- \[ \] `(?P<plan>[^`]*)` \*\*(?P<who>[^*]+)\*\* (?P<src>[A-Z]) - "
@@ -137,10 +139,11 @@ class Facts:
     None for 'unknown' (unreadable), which every rule treats as 'do not close'."""
 
     def __init__(self, runs_dir=RUNS_DIR, plans_dir=PLANS_DIR, queue_state=QUEUE_STATE,
-                 cancelled=None, bg_config=None):
+                 cancelled=None, bg_config=None, wait_state=WAIT_STATE):
         self.runs_dir = Path(runs_dir)
         self.plans_dir = Path(plans_dir)
         self._q = _load(queue_state)
+        self._w = _load(wait_state)
         self._runs = {}
         self._cancelled = cancelled
         self._bg_config = bg_config        # dict (tests) or None = bloomgauge_control.config()
@@ -235,6 +238,19 @@ class Facts:
             return None
         d = self._q.get("_mr_alerted")
         return [str(x) for x in d] if isinstance(d, list) else []
+
+    def infra_darkbloom_waiters(self):
+        """Ids of queued jobs whose recorded wait code is `infra-darkbloom` ([] = none), None when the queue state or
+        a fresh queue-wait.json is unreadable."""
+        w = self._w
+        if not self.queue_ok() or not isinstance(w, dict) or not isinstance(w.get("jobs"), dict):
+            return None
+        try:
+            if not 0 <= time.time() - float(w["updated_at"]) <= WAIT_FRESH_S:
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        return [j for j, n in w["jobs"].items() if isinstance(n, dict) and n.get("code") == "infra-darkbloom"]
 
     def lane_health(self):
         """The queue state's `_lane_health` ({lane: {"down": bool, ...}}; {} = none), None unreadable."""
@@ -398,6 +414,13 @@ def decide(row, facts, newest_q_ts=None):
             if not held:
                 return True, "a new process opens every path queued jobs use (no _path_blocked in queue state)"
             return False, f"still held: {', '.join(held)}"
+        if plan == "darkbloom-autopilot-hold":
+            waiters = facts.infra_darkbloom_waiters()
+            if waiters is None:
+                return False, "queue state or queue-wait.json unreadable or stale"
+            if not waiters:
+                return True, "no queued job waits with code infra-darkbloom (queue-wait.json)"
+            return False, f"{len(waiters)} job(s) still wait on a Darkbloom model"
         if plan.startswith("mac-router-wait-"):
             standing = facts.mr_alerted()
             if standing is None:

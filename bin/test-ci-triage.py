@@ -30,9 +30,15 @@ class Fake(object):
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
         self.jobs = []      # the jobs API's jobs for any run
         self.spawns = []    # (argv, env, log) of detached processes
+        self.api = {}       # "repos/o/a/pulls/7" etc -> dict | Exception (autoclose lookups)
 
     def gh(self, argv):
         self.calls.append(list(argv))
+        if argv[0] == "api" and argv[1] in self.api:
+            v = self.api[argv[1]]
+            if isinstance(v, Exception):
+                raise v
+            return json.dumps(v)
         if argv[0] == "api" and "/jobs" in argv[1]:
             return json.dumps({"jobs": self.jobs})
         if argv[0] == "api" and "head_sha=" in argv[1]:
@@ -595,3 +601,85 @@ def test_land_never_commits_a_scratch_copy(tmp_path):
     assert ok, why
     landed = subprocess.run(["git", "ls-tree", "-r", "--name-only", "feat"], cwd=origin, capture_output=True, text=True).stdout.split()
     assert landed == ["lib/amazonVisitPlan.ts"] and rec["files_changed"] == 1
+
+
+IDX_CI = "- [ ] `ci-triage-a-%s` **CI TRIAGE** Q - 2026-01-01T02:00:00Z - needs the owner: o/a PR #7 run %s (static): why. Log: x\n"
+IDX_FIX = "- [ ] `local-fix` **o/a#9** L - 2026-01-01T02:00:00Z - local-failed, labelled claude-fix: x\n"
+
+
+def idx_tri(tmp_path, f, rows, **kw):
+    idx = tmp_path / "ESCALATIONS.md"
+    idx.write_text("".join(rows))
+    c = cfg(tmp_path, index_path=str(idx), **kw)
+    lines = []
+    t = tri(f, c, lines.append)
+    t.autoclose()
+    return idx, lines
+
+
+def test_autoclose_pr_merged(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "merged": True, "head": {"sha": SHA}}
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5)])
+    assert idx.read_text().startswith("- [x] `ci-triage-a-5`")
+    log = json.loads((tmp_path / "ESCALATIONS-AUTOCLOSE.jsonl").read_text())
+    assert log["rule"] == "ci-triage-pr-closed" and set(log) >= {"at", "file", "row", "rule", "evidence"}
+
+
+def test_autoclose_head_moved_and_same(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "open", "head": {"sha": "b" * 40}}
+    f.api["repos/o/a/actions/runs/5"] = {"head_sha": SHA}
+    f.api["repos/o/a/actions/runs/6"] = {"head_sha": "b" * 40}
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5), IDX_CI % (6, 6)])
+    l = idx.read_text().splitlines()
+    assert l[0].startswith("- [x] ") and l[1].startswith("- [ ] ")
+
+
+def test_autoclose_lookup_error_stays_open(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = ct.Unreadable("boom")
+    f.api["repos/o/a/issues/9"] = ct.Unreadable("boom")
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5), IDX_FIX])
+    assert idx.read_text().count("- [ ] ") == 2
+
+
+def test_autoclose_dry_run_changes_nothing(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "head": {"sha": SHA}}
+    idx, lines = idx_tri(tmp_path, f, [IDX_CI % (5, 5)], dry_run=True)
+    assert idx.read_text() == IDX_CI % (5, 5) and any("WOULD close" in l for l in lines)
+    assert not (tmp_path / "ESCALATIONS-AUTOCLOSE.jsonl").exists()
+
+
+def test_autoclose_local_fix_issue_closed(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/issues/9"] = {"state": "closed"}
+    idx, _ = idx_tri(tmp_path, f, [IDX_FIX])
+    assert idx.read_text().startswith("- [x] `local-fix`")
+
+
+def test_autoclose_other_repo_untouched(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "head": {"sha": SHA}}
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5)], repos=["o/other"])
+    assert idx.read_text().startswith("- [ ] ")
+
+
+def test_autoclose_concurrent_append_preserved(tmp_path):
+    f = Fake()
+    idx = tmp_path / "ESCALATIONS.md"
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "head": {"sha": SHA}}
+    orig = f.gh
+
+    def gh(argv):
+        out = orig(argv)
+        with open(idx, "a") as fh:       # another writer appends between the read and the flip
+            fh.write("- [ ] `other` **X** Q - 2026-01-01T03:00:00Z - new\n")
+        return out
+    f.gh = gh
+    idx.write_text(IDX_CI % (5, 5))
+    t = tri(f, cfg(tmp_path, index_path=str(idx)))
+    t.autoclose()
+    l = idx.read_text().splitlines()
+    assert l[0].startswith("- [x] ") and l[1].startswith("- [ ] `other`")
