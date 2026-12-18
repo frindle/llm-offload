@@ -233,7 +233,7 @@ def cmd_run(a):
             return finish(out_dir, res)
         t_lane = time.time()
         diagnosis = ""
-        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": a.model, "MAX_TURNS": a.turns}
+        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": a.model, "MAX_TURNS": a.turns, "THINK": a.think or ""}
         envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
         rc, ls = sb(f"git -C ~/fixtrial/cases/{c['id']}/base ls-files", timeout=120)
@@ -253,6 +253,13 @@ def cmd_run(a):
                    f'timeout {a.harness_s} bash ~/fixtrial/bin/run-{HARNESS[a.setup]}.sh > "$OUT/harness.log" 2>&1; echo "harness_rc=$?"',
                    env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 300)
         res["harness_rc"] = int(m.group(1)) if (m := re.search(r"harness_rc=(\d+)", o)) else None
+        if a.think:
+            res["think"] = a.think
+        rc, st = sb(f"cat ~/{rem}/out/stats.json", timeout=120)      # turns, tool_calls, wall_s: steps per minute
+        try:
+            res["stats"] = json.loads(st) if not rc else None
+        except ValueError:
+            res["stats"] = None
         res["lane_min"] = round((time.time() - t_lane) / 60, 1)
     finally:
         lane_release(url, tok, job)
@@ -406,6 +413,7 @@ def main(argv=None):
     p.add_argument("--turns", type=int, default=40); p.add_argument("--harness-s", type=int, default=2400)
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")
+    p.add_argument("--think", choices=["off"], help="turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false)")
     p.set_defaults(f=cmd_run)
     p = sub.add_parser("drop"); p.add_argument("case"); p.set_defaults(f=cmd_drop)
     p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)

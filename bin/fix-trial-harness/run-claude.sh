@@ -1,14 +1,17 @@
 #!/bin/bash
 . "$(dirname "$0")/lib.sh"
 PORT=$((30000 + RANDOM % 9000))
+# THINK=off: the chat template's thinking switch (Darkbloom honours it for Qwen-family models); MAX_THINKING_TOKENS=0 so
+# Claude Code asks for no thinking budget either
+X=""; [ "$THINK" = off ] && X=", chat_template_kwargs: {enable_thinking: false}" && export MAX_THINKING_TOKENS=0
 cat > "$OUT/litellm.yaml" <<YAML
 model_list:
   - model_name: "*"
-    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"}
+    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"$X}
   - model_name: "$MODEL"
-    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"}
+    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"$X}
   - model_name: "claude-*"
-    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"}
+    litellm_params: {model: "openai/$MODEL", api_base: "$LANE_URL", api_key: "os.environ/LANE_TOKEN"$X}
 litellm_settings: {telemetry: false, drop_params: true, num_retries: 0}
 general_settings: {disable_spend_logs: true, disable_error_logs: true}
 YAML

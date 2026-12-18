@@ -115,7 +115,17 @@ def real_sh(argv, cwd=None, env=None):
 def real_spawn(argv, env, log):
     """Start a detached process that outlives this tick, output appended to log."""
     with open(log, "a") as fh:
-        subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+        return subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True).pid
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def git_auth_env():
@@ -211,6 +221,7 @@ def log_row(cfg, row):
 
 
 def failure_kind(log):
+    log = re.sub(r"(?m)^.*\bnpm warn\b.*$", "", log)    # npm ci's peer warnings (ERESOLVE overriding, peer eslint) are not the failure
     if PYFAIL.search(log):
         return "pytest"
     for k, rx in (("dependency", r"\bERESOLVE\b|Could not resolve dependency|conflicting peer dependency|ResolutionImpossible"),
@@ -399,7 +410,7 @@ class Triage(object):
         steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup")[1]]
         rec["tries"] += 1
         script = " && ".join(" ".join(shlex.quote(a) for a in s) for s in steps)
-        self.spawn(["sh", "-c", "%s; echo $? > %s" % (script, shlex.quote("%s.try%d.rc" % (base, rec["tries"])))], self.fix_env(), base + ".out")
+        rec["pid"] = self.spawn(["sh", "-c", "%s; echo $? > %s" % (script, shlex.quote("%s.try%d.rc" % (base, rec["tries"])))], self.fix_env(), base + ".out")
         rec.update(action="fixing (E)", submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         rec["models"].append(model)
 
@@ -417,6 +428,15 @@ class Triage(object):
             return self.e_end(repo, run, rec, "")
         base = self.e_case(rec)[0]
         if not os.path.exists("%s.try%d.rc" % (base, rec["tries"])):
+            # a container restart (any queue deploy) kills the detached try before it writes its rc: run it again once
+            # shortcut: a pid reused after the restart looks alive, so that try still waits out timeout_min
+            if rec.get("pid") and not alive(rec["pid"]):
+                if rec.get("relaunched"):
+                    self.attempt_row(repo, run, rec, rec["tries"], model, "killed", "")
+                    return self.e_end(repo, run, rec, "fix lane try killed twice before it finished (log %s.out)" % base)
+                rec["relaunched"], rec["tries"] = True, rec["tries"] - 1
+                rec["models"].pop()
+                return self.e_spawn(rec)
             if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= self.fx("timeout_min"):
                 return
             self.attempt_row(repo, run, rec, rec["tries"], model, "timeout", "")
