@@ -91,6 +91,7 @@ test-land-adjudicate.py
 test-land-go.py
 test-land-ground.py
 test-land-packet.py
+test-lane-hold-runner.py
 test-lane-plan.py
 test-lane-restart.py
 test-launch-baseline-creation-stub.py

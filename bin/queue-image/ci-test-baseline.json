@@ -127,6 +127,7 @@
   "test-land-ground.py": "pass",
   "test-land-packet.py": "pass",
   "test-lane-bakeoff.py": "pass",
+  "test-lane-hold-runner.py": "pass",
   "test-lane-plan.py": "pass",
   "test-lane-restart.py": "pass",
   "test-launch-baseline-creation-stub.py": "pass",

@@ -40,6 +40,7 @@ review-post.py
 review-config.json   # gate-on-complete.review_extras reads it (promoted variant); written by review-promote.py
 pr-agent-runner.py   # PR-Agent /review runner (bench comparison); runs /opt/pr-agent-venv
 open-code-review-runner.py   # Open Code Review runner (bench comparison); runs /opt/ocr/ocr
+lane-hold-runner.py          # holds one lane for an outside agent harness (token-gated OpenAI endpoint; fix-lane trial)
 copy-ollama-model-from-unraid.py
 darkbloom-field-probe-runner.py
 darkbloom-field-probe.py

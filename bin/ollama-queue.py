@@ -223,6 +223,9 @@ ALLOWED_RUNNERS = {
     str(Path.home() / "bin" / "pr-agent-runner.py"),
     # 2026-12-12: Open Code Review on one diff (PR-review bench comparison); same isolation idea, proxy+socket guard.
     str(Path.home() / "bin" / "open-code-review-runner.py"),
+    # 2026-12-17: holds one lane for an outside agent harness (fix-lane trial setups E/F): a token-gated OpenAI endpoint
+    # that forwards to this job's lane and adds the key; the job ends on release, max_s or idle_s.
+    str(Path.home() / "bin" / "lane-hold-runner.py"),
 }
 # RESOLVED FORMS TOO (2026-10-06, found by pipeline-canary.py): enqueue compares
 # Path(--runner).resolve() against these Path.home() strings, so a HOME that has a
