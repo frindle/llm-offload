@@ -11829,6 +11829,12 @@ def _mr_eligible(job):
         return False
 
 
+def router_hold_lanes(macs, private):
+    """PURE. The lanes of the Mac router's Macs (_mr_macs) that could take a row now: fresh facts, and cleared for
+    private rows when the row is private. The commitment hold compares these with the committed bundle's lanes."""
+    return [x["lane"] for x in macs or () if x.get("fresh") and x.get("lane") and (not private or x.get("takes_private"))]
+
+
 def _mr_router_active(job):
     """True when the Mac router decided this row's lanes this pass (it goes to a Mac, or waits on a recorded reason)."""
     return bool(_MR["go"].get(job.get("id"))) or bool(job.get("mac_router"))
@@ -20846,6 +20852,11 @@ def cmd_run(args):
                         try:
                             _jl = [_lane_name(u) for u in _candidate_lanes(job, w)]
                             _jl = commit_route_lanes(_jl, _commit_lanes, lambda: route_resident(job, state, cold_ok=False))
+                            if _mr_enabled() and _mr_eligible(job):
+                                # MAC_ROUTER on: the router picks the Mac at launch (and honours avoid_lanes), so its
+                                # fresh Macs are the row's lanes too; route_resident's remote lanes carry no URL then
+                                _jl = list(dict.fromkeys(list(_jl) + router_hold_lanes(_mr_macs(job, time.time(), state),
+                                                                                       _ql().is_private_row(job))))
                         except Exception:
                             _jl = None
                     if focus_skips_job(*_fs_args, **_fs_kw, job_lanes=_jl, commit_lanes=_commit_lanes):
@@ -20885,7 +20896,8 @@ def cmd_run(args):
                 _lanes_try = list(_candidate_lanes(job, w))
                 _lanes_try, _rt_changed = _route_launch_lanes(job, state, _lanes_try)
                 changed = changed or _rt_changed
-                if _commit_narrow:
+                # a router row is narrowed by the router itself (avoid_lanes below), which may move it to another Mac
+                if _commit_narrow and not (_mr_enabled() and _mr_eligible(job)):
                     _lanes_try = [u for u in _lanes_try if _lane_name(u) not in _commit_lanes]
                     if not _lanes_try:
                         if _focus_wait_note is not None:
@@ -20903,6 +20915,8 @@ def cmd_run(args):
                         continue
                     if job.get("status") == "failed":            # no Mac can ever hold the model: the router failed it
                         continue
+                    if _commit_narrow:      # never a committed lane, whatever the router returned (its error path keeps the Mac lanes)
+                        _lanes_try = [u for u in _lanes_try if _lane_name(u) not in _commit_lanes]
                     if _commit_narrow and not _lanes_try:        # only Macs the commitment holds could take it: wait
                         if _focus_wait_note is not None:
                             _job_wait[job["id"]] = _focus_wait_note

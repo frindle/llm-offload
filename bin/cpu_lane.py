@@ -151,7 +151,8 @@ def read_token(create=False, path=None):
             fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(secrets.token_hex(32) + "\n")
-        m = p.stat().st_mtime_ns
+        st = p.stat()
+        m = (st.st_mtime_ns, st.st_size, st.st_ino)     # mtime alone misses a rewrite within one clock tick (coarse fs timestamps)
         if _tok_cache["path"] != str(p) or _tok_cache["mtime"] != m:
             _tok_cache.update(path=str(p), mtime=m, val=p.read_text().strip())
         return _tok_cache["val"]
