@@ -35,6 +35,8 @@ diff --git a/app/m.py b/app/m.py
 hits = ft.scan(patch)
 check("disable comment, any cast and type: ignore are caught", [h[1][:12] for h in hits] == ["// eslint-di", "const x = y ", "v = load()  "])
 check("lines in frozen files are not scanned (they never reach the check)", not any(h[0].endswith(".test.ts") for h in hits))
+check("a zero-delay setTimeout around setState is caught", len(ft.scan("+++ b/c/R.tsx\n+    setTimeout(() => {\n+      setElapsed(0);\n+    }, 0);\n")) == 1
+      and ft.scan("+++ b/c/R.tsx\n+    const t = setTimeout(save, 500);\n") == [])
 check("a clean patch has no hits", ft.scan("+++ b/src/a.ts\n+  return parse(input);\n") == [])
 c = {"id": "c1", "check_cmd": "npx vitest run src/a.test.ts", "subdir": "web"}
 b = ft.brief(c, "B")
@@ -80,4 +82,13 @@ with contextlib.redirect_stdout(io.StringIO()) as bo:
     ft.cmd_board(types.SimpleNamespace(model=None, json=True))
 agg = json.loads(bo.getvalue().strip().splitlines()[-1])
 check("board skips plumbing and void runs, counts real fails", "A" in agg and "C" not in agg and "B" in agg and agg["B"]["runs"] == 1)
+os.environ["FIX_TRIAL_SSH"] = "ssh -F /q/state/fix-lane/ssh_config -o BatchMode=yes sbx"
+_l2 = importlib.machinery.SourceFileLoader("fix_trial2", os.path.join(HERE, "fix-trial"))
+ft2 = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial2", _l2)); _l2.exec_module(ft2)
+check("FIX_TRIAL_SSH replaces the ssh argv (the queue container's own key and config)", ft2.SSH == ["ssh", "-F", "/q/state/fix-lane/ssh_config", "-o", "BatchMode=yes", "sbx"]
+      and ft.SSH[-1] == ft.SB)
+try:
+    ft.cmd_drop(types.SimpleNamespace(case="../x")); check("drop refuses a path-like case id", False)
+except SystemExit:
+    check("drop refuses a path-like case id", True)
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

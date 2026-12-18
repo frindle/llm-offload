@@ -7,7 +7,8 @@ For every failed run (failure / timed_out / cancelled) of an allowlisted repo, o
   transient  conclusion cancelled/timed_out, or the failed-job log (`gh run view --log-failed`) matches an infra
              signature (runner shutdown/lost, ECONNRESET, registry 5xx, no space left, qemu, ...).
              Action: `gh run rerun <id> --failed` at most ONCE per run id (the state is written BEFORE the call).
-  legit      anything else on the current head.
+  legit      anything else on the current head. A dependency conflict (npm ERESOLVE, pip ResolutionImpossible) is
+             escalated at once as needing a decision: no local attempt.
              Action: up to `local_attempts` (default 3) local attempts when the repo has a checkout in config, each
              with the next model of `local_models` (default [local_model], cycled). If the log names exactly one
              failing pytest file (1-3 test ids): `mini-auto new --review-test F --review-ids I --submit` (the
@@ -21,6 +22,13 @@ For every failed run (failure / timed_out / cancelled) of an allowlisted repo, o
              attempt, a scan hit, no checkout, or an empty failing log (nothing to describe) the run is ESCALATED
              for Claude to review, then fix or requeue: one ESCALATIONS.md row through ollama-queue's
              _control_alert (tag CI TRIAGE). No Claude API is called.
+Fix lane (config "fix_lane", the fix-lane trial's winner, setup E): for a repo in fix_lane.repos the failed steps (the run's
+jobs API) map to frozen check commands through the repo's recipe; a step with no recipe escalates. The check, the failing
+log and the head sha become a fix-trial case, and a detached `fix-trial prep` + `fix-trial run CASE E --model M --cleanup`
+runs Claude Code on a queue-held lane against the case on claude-sandbox (confined; frozen files read-only; no GitHub token
+leaves this process). A pass1 result (the check passes on a clean copy with tests/configs restored and no gaming pattern) is
+landed from its patch.keep.diff like a PASS above; anything else retries with the next model, then escalates. CI failing
+on a sha ci-triage pushed is escalated, never fixed again.
 One failing sha is handled once: a second legit run of the same (repo, sha) is recorded as covered.
 Evaluation data ($OFFLOAD_HOME/ci-triage-attempts.jsonl, no log text): one "attempt" row per local attempt (model, failure_kind,
 verdict PASS|PASS-review|FAIL|timeout|submit-failed|scan-hit, wall_s, files_changed/diff_lines/pushed_sha when landed), an "escalation" row
@@ -29,11 +37,14 @@ row from `ci-triage outcome RUN --by claude --result fixed|requeued|not-a-bug|in
 dry_run (default TRUE) only prints "WOULD ..." lines; it writes no state and changes nothing.
 Config: $CI_TRIAGE_CONFIG or ~/.config/ci-triage/config.json (see ci-triage-config.example.json).
 """
+import base64
+import glob
 import importlib.machinery
 import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -63,7 +74,10 @@ DEFAULTS = {
     "local_timeout_min": 90,
     "attempts_path": None,           # evaluation rows; default $OFFLOAD_HOME/ci-triage-attempts.jsonl
     "scan_path": None,               # private-info scan script; default <bin>/queue-image/..., in the container /opt/queue/ci/scan-private-info.py
+    "fix_lane": None,                # {"repos": {"owner/repo": {"install", "subdir", "steps": {step: {"cmd", "files", "editable"}}}}, ...}
 }
+FIX_LANE = {"runs": "~/.ollama-dispatch/ci-fix", "clones": "~/.ollama-dispatch/ci-fix/repos", "ssh_config": "",
+            "sandbox": "claude-sandbox", "timeout_min": 240}
 STATE_CAP = 500
 MINI_AUTO = os.path.join(HERE, "mini-auto")   # the container's PATH has no ~/bin
 CONCLUSIONS = ("failure", "timed_out", "cancelled")
@@ -96,6 +110,23 @@ def real_sh(argv, cwd=None, env=None):
     except (OSError, subprocess.TimeoutExpired):
         return 127, ""
     return p.returncode, p.stdout
+
+
+def real_spawn(argv, env, log):
+    """Start a detached process that outlives this tick, output appended to log."""
+    with open(log, "a") as fh:
+        subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def git_auth_env():
+    """Environment that gives one git command the gh token as an http header for github.com only (no argv, .git/config or
+    logs), as mini-issue-poller's git_auth_env; the container has no credential helper. No token = plain env."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if env.get("GH_TOKEN"):
+        cred = base64.b64encode(("x-access-token:" + env["GH_TOKEN"]).encode()).decode()
+        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                   GIT_CONFIG_VALUE_0="Authorization: Basic " + cred)
+    return env
 
 
 def real_alert(key, msg):
@@ -182,7 +213,8 @@ def log_row(cfg, row):
 def failure_kind(log):
     if PYFAIL.search(log):
         return "pytest"
-    for k, rx in (("tsc", r"error TS\d+"), ("lint", r"eslint|ruff|flake8|pylint|\bprettier\b"),
+    for k, rx in (("dependency", r"\bERESOLVE\b|Could not resolve dependency|conflicting peer dependency|ResolutionImpossible"),
+                  ("tsc", r"error TS\d+"), ("lint", r"eslint|ruff|flake8|pylint|\bprettier\b"),
                   ("build", r"npm run build|vite build|webpack|Build failed|docker build|cargo build"),
                   ("test-other", r"\bFAIL\b.*\.(test|spec)\.|Tests:\s+\d+ failed|jest|vitest")):
         if re.search(rx, log, re.I):
@@ -195,8 +227,8 @@ def slug(s):
 
 
 class Triage(object):
-    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print):
-        self.cfg, self.gh, self.sh, self.alert, self.out = cfg, gh, sh, alert, out
+    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn):
+        self.cfg, self.gh, self.sh, self.alert, self.out, self.spawn = cfg, gh, sh, alert, out, spawn
         self.now = now or datetime.now(timezone.utc)
         self.dry = cfg["dry_run"]
         self.st = {} if self.dry else load_state(cfg["state_path"])
@@ -280,7 +312,15 @@ class Triage(object):
         if owner:
             rec["action"] = "covered by run %s" % owner
             return self.say(repo, run, rec["action"])
+        if run.get("head_sha") and run["head_sha"] in {r.get("pushed_sha") for r in self.st["runs"].values()}:
+            return self.fix_fallback(repo, run, rec, fixkey, "CI fails on the fix ci-triage pushed: no second local attempt")
         rec["kind"] = failure_kind(log)
+        if rec["kind"] == "dependency":      # every fix-lane trial setup "fixed" these by reverting the bump or forcing the install
+            return self.fix_fallback(repo, run, rec, fixkey, "dependency conflict: needs a decision (bump the blocking "
+                                     "package or close the bump PR); no local fix attempted")
+        lane = ((self.cfg.get("fix_lane") or {}).get("repos") or {}).get(repo)
+        if lane and self.cfg["local_enabled"]:
+            return self.e_start(repo, run, rec, log, lane, fixkey)
         cand = local_candidate(log)
         co = self.cfg["checkouts"].get(repo)
         lines = [l for l in log.splitlines() if "FAILED" in l or "rror" in l or "assert" in l]
@@ -294,6 +334,115 @@ class Triage(object):
         self.st["fix"][fixkey] = run["id"]
         if not self.submit(repo, run, rec, ""):
             self.fix_fallback(repo, run, rec, fixkey, "local submit failed")
+
+    def fx(self, k):
+        v = (self.cfg.get("fix_lane") or {}).get(k) or FIX_LANE[k]
+        return os.path.expandvars(os.path.expanduser(v)) if isinstance(v, str) else v
+
+    def lane_check(self, repo, run, lane, log):
+        """(check command, editable files) from the repo's recipe: the failed steps' commands joined with &&, {files} filled
+        from the log by the step's "files" regex. (None, []) when a failed step has no recipe or names no file it needs."""
+        try:
+            jobs = json.loads(self.gh(["api", "repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run["id"])])).get("jobs") or []
+        except (Unreadable, ValueError, AttributeError):
+            return None, []
+        cmds, editable = [], []
+        for name in [s.get("name") for j in jobs for s in (j.get("steps") or []) if s.get("conclusion") == "failure"]:
+            r = lane["steps"].get(name)
+            files = sorted({f for f in re.findall(r["files"], log) if ".." not in f}) if r and r.get("files") else []
+            if not r or ("{files}" in r["cmd"] and not files):
+                return None, []
+            cmds.append(r["cmd"].replace("{files}", " ".join(shlex.quote(f) for f in files)))
+            editable += files if r.get("editable") else []
+        return " && ".join(dict.fromkeys(cmds)) or None, sorted(set(editable))
+
+    def e_start(self, repo, run, rec, log, lane, fixkey):
+        check, editable = self.lane_check(repo, run, lane, log)
+        if not check:
+            return self.fix_fallback(repo, run, rec, fixkey, "no fix-lane check for the failed step(s)")
+        if self.dry:
+            return self.say(repo, run, "WOULD fix (lane E): " + check)
+        name = repo.split("/")[-1]
+        cid, co, env = "ci-%s-%s" % (slug(name), run["id"]), os.path.join(self.fx("clones"), name), git_auth_env()
+        if not os.path.isdir(os.path.join(co, ".git")) and self.sh(["git", "clone", "-q", "https://github.com/%s.git" % repo, co], env=env)[0]:
+            return self.fix_fallback(repo, run, rec, fixkey, "fix lane: clone failed")
+        if self.sh(["git", "-C", co, "fetch", "-q", "origin", run["head_branch"]], env=env)[0]:
+            return self.fix_fallback(repo, run, rec, fixkey, "fix lane: fetch failed")
+        base = os.path.join(self.fx("runs"), "ci-cases", cid)
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        with open(base + ".log", "w") as fh:
+            fh.write(log)
+        with open(base + ".json", "w") as fh:
+            json.dump([{"id": cid, "repo": repo, "failing_sha": run["head_sha"], "subdir": lane.get("subdir") or ".",
+                        "install_cmd": lane["install"], "check_cmd": check, "kind": "fix", "editable": editable,
+                        "log": base + ".log"}], fh, indent=1)
+        rec.update(co=co, cid=cid, check=check, tries=0, models=[])
+        self.st["fix"][fixkey] = run["id"]
+        self.e_spawn(rec)
+
+    def fix_env(self):
+        env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}     # nothing in the fix lane talks to GitHub
+        env.update(FIX_TRIAL_RUNS=self.fx("runs"), FIX_TRIAL_CLONES=self.fx("clones"))
+        if self.fx("ssh_config"):
+            env["FIX_TRIAL_SSH"] = "ssh -F %s -o BatchMode=yes %s" % (shlex.quote(self.fx("ssh_config")), self.fx("sandbox"))
+        return env
+
+    def e_case(self, rec, *more):
+        base = os.path.join(self.fx("runs"), "ci-cases", rec["cid"])
+        return base, [sys.executable, os.path.join(HERE, "fix-trial"), "--cases", base + ".json"] + list(more)
+
+    def e_spawn(self, rec):
+        """The next fix-lane try, detached: prep on the first try, then the run; <case>.try<N>.rc appears when it ends."""
+        ms = self.models()
+        model = ms[rec["tries"] % len(ms)]
+        base, prep = self.e_case(rec, "prep", rec["cid"])
+        steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup")[1]]
+        rec["tries"] += 1
+        script = " && ".join(" ".join(shlex.quote(a) for a in s) for s in steps)
+        self.spawn(["sh", "-c", "%s; echo $? > %s" % (script, shlex.quote("%s.try%d.rc" % (base, rec["tries"])))], self.fix_env(), base + ".out")
+        rec.update(action="fixing (E)", submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        rec["models"].append(model)
+
+    def e_end(self, repo, run, rec, why):
+        base, drop = self.e_case(rec, "drop", rec["cid"])
+        self.spawn(drop, self.fix_env(), base + ".out")     # the case's base copy on the sandbox (~1 GB with node_modules)
+        if why:
+            self.escalate(repo, run, rec, why)
+
+    def e_collect(self, key, rec, pr):
+        repo, run = key.split("#")[0], {"id": key.split("#")[1].split(":")[0]}
+        model = rec["models"][-1]
+        if not pr or pr["sha"] != rec["sha"]:
+            rec["action"] = "stale (head moved during fix)"
+            return self.e_end(repo, run, rec, "")
+        base = self.e_case(rec)[0]
+        if not os.path.exists("%s.try%d.rc" % (base, rec["tries"])):
+            if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= self.fx("timeout_min"):
+                return
+            self.attempt_row(repo, run, rec, rec["tries"], model, "timeout", "")
+            return self.e_end(repo, run, rec, "fix lane did not finish in %d min (log %s.out)" % (self.fx("timeout_min"), base))
+        res = sorted(glob.glob(os.path.join(self.fx("runs"), "runs", rec["cid"] + "-E-*", "result.json")), key=os.path.getmtime)
+        if len(res) < rec["tries"]:
+            self.attempt_row(repo, run, rec, rec["tries"], model, "harness-error", "")
+            return self.e_end(repo, run, rec, "fix lane prep or run failed (log %s.out)" % base)
+        with open(res[-1]) as fh:
+            r = json.load(fh)
+        patch = os.path.join(os.path.dirname(res[-1]), "patch.keep.diff")
+        extra = {"lane_min": r.get("lane_min"), "result": r.get("result"), "fix_run": r.get("run")}
+        if r.get("result") == "pass1" and os.path.exists(patch) and os.path.getsize(patch):
+            ok, why = self.land(repo, rec, patch=patch)
+            if ok:
+                extra.update({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha")})
+            self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"), "", **extra)
+            if ok:
+                rec["action"] = "fixed (local), pushed"
+                return self.e_end(repo, run, rec, "")
+            return self.e_end(repo, run, rec, why)
+        self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL", "", **extra)
+        if rec["tries"] < self.cfg["local_attempts"]:
+            return self.e_spawn(rec)
+        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)" % (
+            rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"]))
 
     def attempt_row(self, repo, run, rec, n, model, verdict, out, **extra):
         row = {"type": "attempt", "repo": repo, "run": str(run["id"]), "pr": rec.get("pr"), "sha": rec.get("sha"),
@@ -341,6 +490,10 @@ class Triage(object):
         for key, rec in list(self.st["runs"].items()):
             if rec.get("action") == "fixed (local), pushed" and rec.get("pushed_sha") and not rec.get("ci_after"):
                 self.ci_after(key, rec)
+            if rec.get("action") == "fixing (E)":
+                self.e_collect(key, rec, prs_by_repo.get(key.split("#")[0], {}).get(rec["branch"]))
+                self.save()
+                continue
             if rec.get("action") != "fixing (local)":
                 continue
             repo, rid = key.split("#")
@@ -388,18 +541,22 @@ class Triage(object):
         if not runs or any(r.get("status") != "completed" for r in runs):
             return
         rec["ci_after"] = "success" if all(r.get("conclusion") in ("success", "skipped", "neutral") for r in runs) else "failure"
-        log_row(self.cfg, {"type": "ci_after", "repo": repo, "run": key.split("#")[1].split(":")[0], "job": rec["job"],
+        log_row(self.cfg, {"type": "ci_after", "repo": repo, "run": key.split("#")[1].split(":")[0], "job": rec.get("job"),
                            "ci_after": rec["ci_after"]})
         self.save()
 
-    def land(self, repo, rec):
+    def land(self, repo, rec, patch=None):
+        """patch: a fix-lane patch.keep.diff to apply; else the mini-auto job's result is landed."""
         tmp = tempfile.mkdtemp(prefix="ci-triage-")
         wt, co = os.path.join(tmp, "w"), rec["co"]
         env = dict(os.environ, MINI_AUTO_ASSUME_OK="poller-draft-pr")   # the failing CI test IS the review
         try:
             if self.sh(["git", "-C", co, "worktree", "add", "--detach", wt, rec["sha"]])[0]:
                 return False, "worktree add failed"
-            if self.sh([MINI_AUTO, "land", rec["job"], "--into", wt, "--assume-ok"], env=env)[0]:
+            if patch:
+                if self.sh(["git", "-C", wt, "apply", "--whitespace=nowarn", patch])[0]:
+                    return False, "the fix-lane patch did not apply"
+            elif self.sh([MINI_AUTO, "land", rec["job"], "--into", wt, "--assume-ok"], env=env)[0]:
                 return False, "land refused"
             g = ["git", "-C", wt]
             self.sh(g + ["add", "-A"])
@@ -413,7 +570,7 @@ class Triage(object):
             scan = self.cfg["scan_path"] or os.path.join(HERE, "queue-image", "scan-private-info.py")
             if self.sh([sys.executable, scan, "--diff", "%s..HEAD" % rec["sha"]], cwd=wt)[0]:
                 return False, "private-info scan blocked the push"
-            if self.sh(g + ["push", "-q", "origin", "HEAD:%s" % rec["branch"]])[0]:
+            if self.sh(g + ["push", "-q", "origin", "HEAD:%s" % rec["branch"]], env=git_auth_env())[0]:
                 return False, "push refused"
             rec["pushed_sha"] = self.sh(g + ["rev-parse", "HEAD"])[1].strip()
             return True, ""

@@ -10,6 +10,7 @@ test-bundle-park-dedupe.py
 test-bundle-retired-queue.py
 test-bundle-verdicts.py
 test-cause-owners.py
+test-ci-triage.py
 test-code-review-spill-check.py
 test-conformance-log.py
 test-cpu-lane-api.py
@@ -54,6 +55,7 @@ test-escalation-review-blocked.py
 test-escalation-review-dedup.py
 test-escalation-verdict-fallback.py
 test-failure-ledger.py
+test-fix-trial.py
 test-fixed-lane.py
 test-focus-release-log-once.py
 test-gate-evidence-identity.py
