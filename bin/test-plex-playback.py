@@ -64,15 +64,18 @@ def ev(t, state, pos, item="a"):
 class FakeLoki:
     """Answers query_range by which query it is; lines are filtered to the asked window like Loki does."""
 
-    def __init__(self, timeline=(), parts=(), decisions=(), syslog=(), names=(), clients=(), fail_on=None):
+    def __init__(self, timeline=(), parts=(), decisions=(), syslog=(), names=(), clients=(), fail_on=None,
+                 clen=(), promote=(), tierlive=()):
         self.data = {"timeline": list(timeline), "parts": list(parts), "decision": list(decisions),
+                     "clen": list(clen), "promote": list(promote), "tierlive": list(tierlive),
                      "syslog": list(syslog), "names": list(names), "client": [x for x in clients if "Device is" not in x[1]],
                      "device": [x for x in clients if "Device is" in x[1]]}
         self.fail_on, self.calls = fail_on, []
 
     def get(self, path, **params):
         q = params.get("query", "")
-        kind = ("syslog" if 'job="syslog"' in q else "names" if "media-metrics" in q
+        kind = (("promote" if "plan: promote" in q else "tierlive") if 'container="tiering"' in q
+                else "clen" if "Content-Length of " in q else "syslog" if 'job="syslog"' in q else "names" if "media-metrics" in q
                 else "device" if "[Now] Device is" in q else "client" if "reporting timeline state" in q else "timeline" if "/:/timeline" in q
                 else "parts" if "/library/parts/" in q else "decision" if "transcode/universal" in q else "?")
         self.calls.append(kind)
@@ -390,6 +393,36 @@ def test_one_client_two_addresses():
     chk("one client, two addresses: file requests from both addresses are counted", ev["requests"] == 2, ev)
 
 
+def test_client_side_hidden():
+    t = T0 + 3600
+    tl = session_with_stalls(LAN2, t, 4, 20)
+    parts = [part_line(t + 30 + 20 * i, LAN2, 206, 40_000_000, 3000) for i in range(5)]     # answered normally
+    path = "/data/media/Movies/Some Film (2020)/Some Film.mkv"
+    clen = [(int((t + 40) * 1e9), "Dec 18, 2026 01:00:00.000 [55] DEBUG - Content-Length of %s is 999 (of total: 999)" % path)]
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=parts, clen=clen), DAY)
+    md = "\n".join(P.render_section(sm))
+    chk("hide: requests fine, nothing busy, file whole -> spell dropped and counted",
+        sm["spells"] == [] and sm.get("client_side_hidden") == 1 and "1 client-side wait hidden" in md
+        and "No buffering spells." in md and P.notify_lines(sm) == [], (sm["spells"], md))
+    promo = [(int((t - 1800) * 1e9), "tiering.runner: plan: promote /mnt/user/media/Movies/Some Film (2020)/Some Film.mkv")]
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=parts, clen=clen, promote=promo), DAY)
+    chk("hide: the file was promoted in the hour before -> kept", len(sm["spells"]) == 1
+        and sm["spells"][0]["verdict"] == P.CLIENT_SIDE and not sm.get("client_side_hidden"), sm["spells"])
+    old = [(int((t - 7200) * 1e9), promo[0][1])]
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=parts, clen=clen, promote=old), DAY)
+    chk("hide: a promote two hours before does not count", sm["spells"] == [], sm["spells"])
+    live = [(int((t + 60) * 1e9), "tierfs: read 4f2a: offset 1048576 len 65536")]
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=parts, clen=clen, tierlive=live), DAY)
+    chk("hide: a tierfs read during the spell -> kept", len(sm["spells"]) == 1, sm["spells"])
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=parts), DAY)
+    chk("hide: no file path logged -> kept (cannot tell)", len(sm["spells"]) == 1, sm["spells"])
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=parts, clen=clen, fail_on="tierlive"), DAY)
+    chk("hide: tiering logs unreachable -> kept", len(sm["spells"]) == 1, sm["spells"])
+    bad = parts + [part_line(t + 100, LAN2, 500, 0, 80000)]
+    sm = P.day_summary(FakeLoki(timeline=tl, parts=bad, clen=clen), DAY)
+    chk("hide: a failed request -> kept", len(sm["spells"]) == 1, sm["spells"])
+
+
 def test_verdict_transcode_with_requests():
     v = P.verdict({"mode": "transcode", "requests": 3}, [], [])
     chk("verdict: transcode mode with file requests uses the requests line", "transcode" not in v and "file requests" in v, v)
@@ -440,7 +473,7 @@ def test_wiring():
     chk("cli: unknown command -> rc 2", P.main(["plex_playback.py", "nope"]) == 2)
 
 
-for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_one_client_two_addresses, test_verdict_transcode_with_requests, test_render, test_wiring):
+for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_one_client_two_addresses, test_client_side_hidden, test_verdict_transcode_with_requests, test_render, test_wiring):
     try:
         f()
     except Exception as e:  # noqa: BLE001

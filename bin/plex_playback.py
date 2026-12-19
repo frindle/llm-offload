@@ -39,6 +39,7 @@ import calendar
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -356,6 +357,24 @@ def device_evidence(loki, ips, start, end):
             "exts": exts, "starved": starved, "failed": failed, "mode": mode}
 
 
+CLEN_Q = '{job="files",app="plex"} |= "Content-Length of "'
+CLEN_RE = re.compile(r"Content-Length of (?P<p>.+?) is \d+ \(of total: \d+\)")
+PROMOTE_Q = '{container="tiering"} |= "tiering.runner: plan: promote "'
+TIER_LIVE_Q = ('{container="tiering"} |~ "tierfs: read [^ ]+: offset|promote failed|tiering.livestitch: live stitch of|'
+               'promote start "')
+
+
+def offloaded(loki, start, end):
+    """False only when the logs show the file played in [start, end) was whole on disk: no tierfs read, promote or
+    live stitch near the spell, and no promote of that file in the hour before. Anything it cannot tell: True."""
+    # shortcut: every file served in the window counts, not only this device's (keeps more spells, never fewer)
+    names = {os.path.basename(m.group("p")) for _, line in _range(loki, CLEN_Q, start - 120, end + 120, 5000)[0]
+             for m in [CLEN_RE.search(line)] if m}
+    if not names or _range(loki, TIER_LIVE_Q, start - 120, end + 120, 1)[0]:
+        return True
+    return any(n in line for _, line in _range(loki, PROMOTE_Q, start - 3600, end + 120, 5000)[0] for n in names)
+
+
 def server_intervals(loki, start, end):
     """{"parity": [(a, b)], "mover": [(a, b)]} overlapping [start, end) from syslog markers (b None = still running)."""
     lines, _ = _range(loki, SYSLOG_Q, start - SYSLOG_LOOKBACK_S, end, 20000)
@@ -404,6 +423,9 @@ def _idle(glacier_known):
             else "no parity check or mover running (the Glacier copy was not sampled)")
 
 
+CLIENT_SIDE = "not clear: the file requests were answered normally and nothing else was busy (the device itself?)"
+
+
 def verdict(ev, others, busy, glacier_known=True):
     """One line saying which way the evidence points. ev: device_evidence; others: labels of other clients that
     stalled in the same spell; busy: ["parity check", "mover", "Glacier copy"] that ran during it; glacier_known:
@@ -424,7 +446,7 @@ def verdict(ev, others, busy, glacier_known=True):
     if ev.get("mode") == "transcode" and not ev.get("requests"):   # the mode may come from another device behind the address
         return "not clear: a transcode (the server reads the file itself, so there are no file requests to check)"
     if ev.get("requests"):
-        return "not clear: the file requests were answered normally and nothing else was busy (the device itself?)"
+        return CLIENT_SIDE
     return "not clear: no file requests seen from the device in the spell"
 
 
@@ -463,6 +485,13 @@ def day_summary(loki, day, evidence=True):
                                verdict=verdict(ev, others, busy, moving is not None))
                 except Exception as e:  # noqa: BLE001 - the spell is reported without its evidence
                     rec.update(others=others, verdict="no evidence (%s)" % type(e).__name__)
+                try:                                     # the server was fine and the file was whole: the device's wait
+                    client_side = rec.get("verdict") == CLIENT_SIDE and not offloaded(loki, sp["start"], sp["end"])
+                except Exception:  # noqa: BLE001 - not checked: the spell stays
+                    client_side = False
+                if client_side:
+                    sm["client_side_hidden"] = sm.get("client_side_hidden", 0) + 1
+                    continue
             sm["spells"].append(rec)
     sm["spells"].sort(key=lambda s: s["start"])
     return sm
@@ -501,6 +530,10 @@ def render_section(sm):
             out.append("    points to: %s" % s.get("verdict", "not checked"))
     else:
         out.append("- No buffering spells.")
+    if sm.get("client_side_hidden"):
+        n = sm["client_side_hidden"]
+        out.append("- %d client-side wait%s hidden (file requests answered normally, nothing busy, file not offloaded)"
+                   % (n, "" if n == 1 else "s"))
     for label, d in rows:
         bits = ["%d play%s, ~%d min" % (d["plays"], "" if d["plays"] == 1 else "s", d["play_min"])]
         bits.append("%d stall%s (%ss)" % (d["stalls"], "" if d["stalls"] == 1 else "s", d["stall_s"]))
