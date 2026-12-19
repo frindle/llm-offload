@@ -37,7 +37,7 @@ Contract (H2 headings, case-insensitive prefix match):
                    known keys); the file must assign each at top level. A Function: line naming such a value is rejected
                    with that hint: the Function: line names the function whose decision reads it.
   Regression test  non-empty
-  Not verified     non-empty
+  Not verified     non-empty (may say none)
 Other gates: file >= 800 bytes and not narration; bare `path:N` prose mentions must exist and N <= line count; a missing
 path's failure lists the real tracked files with that name, so a retry can correct it. A shortened path (`client.js:179`,
 `output.py:362-369`) resolves when exactly one tracked file ends with it or, when several do, the report names exactly one of
@@ -819,7 +819,7 @@ def check(repo, report, spec=None):
             if "\n\n" in body or "```" in body or len(re.findall(r"[.!?](?:\s+(?=[A-Z0-9`\"'(])|$)", flat.strip())) > 1:
                 fails.append("Root cause must be ONE sentence in one paragraph")
     for h in ("Second cause", "Regression test", "Not verified"):
-        if h in sections and len(sections[h].strip()) < (4 if h == "Second cause" else 20):
+        if h in sections and len(sections[h].strip()) < (20 if h == "Regression test" else 4):  # "None." is an honest Not verified (issue 601)
             fails.append(f"'{h}' is empty or too short")
     # gate 3: fix target
     if "Minimal fix" in sections:

@@ -127,6 +127,9 @@ land_packet.py
 ci-failover-watch
 ci-triage
 fix-trial      # ci-triage's fix lane (setup E): runs a failure as a case on claude-sandbox over ssh
+fix-trial-harness/run-claude.sh   # setup E's wrapper: fix-trial pushes these three to the sandbox before each run
+fix-trial-harness/lib.sh
+fix-trial-harness/confine.sh
 mini-auto
 mini-finish
 mini-graph

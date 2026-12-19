@@ -200,6 +200,23 @@ chk("lane-down row, lane up again -> close", l9[0].startswith("- [x] "), True)
 chk("lane-down row, lane still down -> OPEN", l9[1].startswith("- [ ] "), True)
 chk("lane-down row, lane not in _lane_health -> OPEN", l9[2].startswith("- [ ] "), True)
 
+# INFRA darkbloom-autopilot-hold: closes when queue-wait.json (fresh) lists no infra-darkbloom job; waiting/stale/unreadable stays open
+import time as _t
+def wfile(name, jobs, age=0):
+    f = T / name
+    f.write_text(json.dumps({"updated_at": _t.time() - age, "jobs": jobs}))
+    return f
+def hold(name, wf):
+    ix = T / name
+    ix.write_text(infra("darkbloom-autopilot-hold") + "\n")
+    J.run([ix], facts=J.Facts(runs_dir=runs, plans_dir=plans, queue_state=qld, cancelled=lambda p: None, wait_state=wf),
+          apply=True, log_path=T / (name + ".log"), out=lambda *_: None)
+    return ix.read_text().startswith("- [x] ")
+chk("autopilot-hold, no infra-darkbloom waiter -> close", hold("H1.md", wfile("w1.json", {"j1": {"code": "evaluating"}})), True)
+chk("autopilot-hold, a job waits infra-darkbloom -> OPEN", hold("H2.md", wfile("w2.json", {"j1": {"code": "infra-darkbloom"}})), False)
+chk("autopilot-hold, stale wait file -> OPEN", hold("H3.md", wfile("w3.json", {}, age=9999)), False)
+chk("autopilot-hold, wait file missing -> OPEN", hold("H4.md", T / "nope.json"), False)
+
 # WATCHER WIRING: run_once's index_janitor() ticks rows against the watcher's own
 # (overridable) SLICE_RUNS and index paths; the kill switch disables it.
 WATCHER = Path(os.environ.get("WATCHER", HERE / "dispatch-escalation-watcher.py"))

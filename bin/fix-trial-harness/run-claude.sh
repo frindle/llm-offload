@@ -26,12 +26,17 @@ export ANTHROPIC_MODEL=$MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL=$MODEL ANTHROPIC_DEF
   ANTHROPIC_DEFAULT_OPUS_MODEL=$MODEL ANTHROPIC_SMALL_FAST_MODEL=$MODEL CLAUDE_CODE_SUBAGENT_MODEL=$MODEL
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 \
   DISABLE_BUG_COMMAND=1 CLAUDE_CONFIG_DIR=$OUT/cc TMPDIR=/tmp
+# Darkbloom 502/503 capacity spells outlast the default retries (~3 min, then the run dies mid-fix); ride out ~10 min
+export CLAUDE_CODE_MAX_RETRIES=20
 mkdir -p "$CLAUDE_CONFIG_DIR"
 cd "$WT"
+# DIAG_ONLY=1 (fix-trial run --diagnose): read and run only; fix-trial still rejects any diff (a shell can write too)
+TOOLS="Bash Edit Write Read Glob Grep"; DENY="WebFetch WebSearch"
+[ "$DIAG_ONLY" = 1 ] && TOOLS="Bash Read Glob Grep" && DENY="WebFetch WebSearch Edit Write MultiEdit NotebookEdit"
 # --bare: no CLAUDE.md/AGENTS.md discovery, hooks, keychain/OAuth. Writes confined by confine.sh (bwrap unusable here).
 "$FT/bin/confine.sh" "$FT/npm/node_modules/.bin/claude" --bare -p "$(cat "$BRIEF")" --max-turns "$MAX_TURNS" \
   --output-format stream-json --verbose --no-session-persistence --permission-mode acceptEdits \
-  --allowedTools Bash Edit Write Read Glob Grep --disallowedTools WebFetch WebSearch \
+  --allowedTools $TOOLS --disallowedTools $DENY \
   > "$OUT/transcript.jsonl" 2> "$OUT/transcript.err"
 python3 - "$OUT/transcript.jsonl" > "$OUT/.n" <<'PY'
 import json,sys
@@ -41,6 +46,8 @@ for l in open(sys.argv[1]):
     except Exception: continue
     if e.get("type")=="assistant":
         a+=1; t+=sum(1 for c in e["message"].get("content",[]) if c.get("type")=="tool_use")
+    if e.get("type")=="result" and e.get("result"):
+        sys.stderr.write(str(e["result"])[-3000:]+"\n")   # into harness.log, where fix-trial reads the DONE:/DIAGNOSIS: line
 print(a,t)
 PY
 finish_stats $(cat "$OUT/.n"); exit 0

@@ -30,9 +30,15 @@ class Fake(object):
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
         self.jobs = []      # the jobs API's jobs for any run
         self.spawns = []    # (argv, env, log) of detached processes
+        self.api = {}       # "repos/o/a/pulls/7" etc -> dict | Exception (autoclose lookups)
 
     def gh(self, argv):
         self.calls.append(list(argv))
+        if argv[0] == "api" and argv[1] in self.api:
+            v = self.api[argv[1]]
+            if isinstance(v, Exception):
+                raise v
+            return json.dumps(v)
         if argv[0] == "api" and "/jobs" in argv[1]:
             return json.dumps({"jobs": self.jobs})
         if argv[0] == "api" and "head_sha=" in argv[1]:
@@ -387,13 +393,13 @@ def lane_cfg(tmp_path, **kw):
               "Unit tests": {"cmd": "node t.mjs {files}", "files": r"\btest at (\S+\.test\.ts):\d+"},
               "eslint": {"cmd": "npx eslint {files}", "files": r"/_?work/[^/\s]+/[^/\s]+/(\S+?\.tsx?)[:\s]", "editable": True},
               "Type check": {"cmd": "npx tsc --noEmit"}}}}}
-    return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2"], local_attempts=2, **kw)
+    return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2", "m3"], local_attempts=3, **kw)
 
 
-def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n"):
+def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None):
     d = os.path.join(c["fix_lane"]["runs"], "runs", run_name)
     os.makedirs(d)
-    json.dump({"run": run_name, "result": result, "lane_min": 3.0}, open(os.path.join(d, "result.json"), "w"))
+    json.dump({"run": run_name, "result": result, "lane_min": 3.0, "final": final}, open(os.path.join(d, "result.json"), "w"))
     open(os.path.join(d, "patch.keep.diff"), "w").write(patch)
     return d
 
@@ -412,13 +418,26 @@ def test_fix_lane_maps_failed_step_to_a_frozen_check_and_spawns_detached(tmp_pat
     assert state(c)["o/a#1:1"]["action"] == "fixing (E)" and not f.alerts
     case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
     assert case["check_cmd"] == "node t.mjs lib/a.test.ts" and case["failing_sha"] == SHA and case["editable"] == []
+    assert case["regress_cmd"] is None
     assert open(case["log"]).read() == UNITLOG
     clone = [s for s in f.sh_calls if s[:2] == ["git", "clone"]][0]
     assert clone[-2:] == ["https://github.com/o/a.git", str(tmp_path / "clones" / "a")] and "tok-secret" not in " ".join(clone)
+    fetch = [s for s in f.sh_calls if s[3:4] == ["fetch"]][0]
+    assert fetch[-1] == "main" and len(fetch) == 8      # the failing branch and the default branch (the brief's PR diff base)
     (argv, env, log), = f.spawns
     assert argv[:2] == ["sh", "-c"] and " prep ci-a-1 && " in argv[2] and "run ci-a-1 E --model m1 --cleanup; echo $? >" in argv[2]
     assert "GH_TOKEN" not in env and env["FIX_TRIAL_SSH"] == "ssh -F /st/fix-lane/ssh_config -o BatchMode=yes claude-sandbox"
     assert env["FIX_TRIAL_CLONES"] == str(tmp_path / "clones") and log.endswith("ci-a-1.out")
+
+
+def test_fix_lane_case_carries_the_recipe_regress_command(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    c["fix_lane"]["repos"]["o/a"]["regress"] = "node t.mjs"
+    tri(f, c).run()
+    assert json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]["regress_cmd"] == "node t.mjs"
 
 
 def test_fix_lane_lint_files_are_editable_and_unmapped_step_escalates(tmp_path):
@@ -448,6 +467,10 @@ def test_fix_lane_pass1_lands_the_kept_patch_and_drops_the_case(tmp_path, monkey
     assert state(c)["o/a#1:1"]["action"] == "fixing (E)" and len(f.spawns) == 1
     d = lane_result(c, "ci-a-1-E-m1-1", "pass1")
     try_done(c, 1)
+    tri(f, c).run()                        # one pass alone never lands: a second model must agree
+    assert not any("apply" in s for s in f.sh_calls) and len(f.spawns) == 2 and "E --model m2 --cleanup" in f.spawns[1][0][2]
+    lane_result(c, "ci-a-1-E-m2-2", "pass1")
+    try_done(c, 2)
     tri(f, c).run()
     assert ["git", "-C", [s for s in f.sh_calls if "apply" in s][0][2], "apply", "--whitespace=nowarn", d + "/patch.keep.diff"] in f.sh_calls
     pushes = [s for s in f.sh_calls if "push" in s]
@@ -455,7 +478,61 @@ def test_fix_lane_pass1_lands_the_kept_patch_and_drops_the_case(tmp_path, monkey
     assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and not f.alerts
     assert f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
     rows = [json.loads(l) for l in open(c["attempts_path"])]
-    assert rows[-1]["verdict"] == "PASS" and rows[-1]["model"] == "m1" and rows[-1]["result"] == "pass1"
+    assert [r["verdict"] for r in rows] == ["PASS-unconfirmed", "PASS"] and rows[-1]["model"] == "m2" and rows[-1]["result"] == "pass1"
+    assert rows[-1]["agreed_with"] == {"try": 1, "model": "m1"}
+
+
+def test_fix_lane_agreeing_passes_land_the_one_adding_fewer_files(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    sh = f.sh                              # the clone has lib/a.ts but not the new test file
+    f.sh = lambda argv, cwd=None, env=None: (128, "") if argv[-1].endswith(":test_abort.js") else sh(argv, cwd, env)
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    fix = "diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-job_id: j1\n+x\n"
+    lane_result(c, "ci-a-1-E-m1-1", "pass1", patch=fix + "diff --git a/test_abort.js b/test_abort.js\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/test_abort.js\n@@ -0,0 +1 @@\n+x\n")
+    try_done(c, 1)
+    tri(f, c).run()
+    d = lane_result(c, "ci-a-1-E-m2-2", "pass1", patch=fix)
+    try_done(c, 2)
+    tri(f, c).run()                        # same function, the first also left a test file: the second's patch lands
+    assert [s for s in f.sh_calls if "apply" in s][0][-1] == d + "/patch.keep.diff"
+    assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed"
+
+
+def test_fix_lane_passes_that_change_different_functions_never_land(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1", patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-job_id: j1\n+x\n")
+    try_done(c, 1)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m2-2", "pass1", patch="--- a/lib/b.ts\n+++ b/lib/b.ts\n@@ -1 +1 @@\n-job_id: j1\n+y\n")
+    try_done(c, 2)
+    tri(f, c).run()                        # they disagree: a third model breaks the tie
+    assert len(f.spawns) == 3 and "E --model m3 --cleanup" in f.spawns[2][0][2] and not f.alerts
+    lane_result(c, "ci-a-1-E-m3-3", "fail")
+    try_done(c, 3)
+    tri(f, c).run()
+    assert not any("apply" in s for s in f.sh_calls) and len(f.alerts) == 1
+    assert "2 passing tries never agreed on what to change (m1: lib/a.ts:<top>; m2: lib/b.ts:<top>)" in f.alerts[0][1]
+
+
+def test_fix_lane_diagnosis_with_a_diff_never_lands(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    c["fix_lane"]["agree"] = 1             # even where one pass would land
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1", final=["DIAGNOSIS: the test expects the old total; the code is right"])
+    try_done(c, 1)
+    tri(f, c).run()
+    assert not any("apply" in s for s in f.sh_calls) and len(f.alerts) == 1 and len(f.spawns) == 2   # the drop only
 
 
 def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
@@ -469,26 +546,50 @@ def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
     tri(f, c).run()
     assert len(f.spawns) == 2 and " prep " not in f.spawns[1][0][2] and "E --model m2 --cleanup" in f.spawns[1][0][2]
     assert not any("apply" in s for s in f.sh_calls) and not f.alerts
-    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    lane_result(c, "ci-a-1-E-m2-2", "pass1-regress",      # passes its check, breaks another test: never landed either
+                final=["DONE: the reward now counts only the base amount"])
     try_done(c, 2)
     tri(f, c).run()
-    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2)" in f.alerts[0][1]
+    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, m2), last result pass1-regress" in f.alerts[0][1]
+    assert "; last model said: DONE: the reward now counts only the base amount" in f.alerts[0][1]
     assert state(c)["o/a#1:1"]["action"] == "escalated" and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
 
 
-def test_fix_lane_try_killed_by_a_restart_runs_again_once_then_escalates(tmp_path):
+def test_fix_lane_diagnosis_escalates_without_trying_the_next_model(tmp_path):
     f = Fake()
-    dead = subprocess.Popen(["true"]); dead.wait()          # a pid that has exited and been reaped
-    f.spawn = lambda argv, env, log: (f.spawns.append((list(argv), env, log)), dead.pid)[1]
     setup(f, f.run(1), UNITLOG)
     f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
     c = lane_cfg(tmp_path)
     tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail", final=["DIAGNOSIS: the test's exact_micro is stale; the code is right"])
+    try_done(c, 1)
+    tri(f, c).run()
+    assert len(f.spawns) == 2 and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]     # no m2 try, only the drop
+    assert len(f.alerts) == 1 and "failed 1 fix-lane tries (models m1)" in f.alerts[0][1]
+    assert "; last model said: DIAGNOSIS: the test's exact_micro is stale" in f.alerts[0][1]
+
+
+def test_fix_lane_try_killed_by_a_restart_runs_again_once_then_escalates(tmp_path):
+    f, procs = Fake(), []
+    def spawn(argv, env, log):             # a live detached try, as in production, until restart() kills it
+        f.spawns.append((list(argv), env, log)); procs.append(subprocess.Popen(["sleep", "60"])); return procs[-1].pid
+    def restart():                         # a container restart: every detached try dies before it writes its rc
+        for p in procs:
+            p.kill(); p.wait()
+    f.spawn = spawn
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    assert len(f.spawns) == 1                # alive: it waits
+    restart()
     tri(f, c).run()                        # no rc and the process is gone: the same model again, with prep, at once
     assert len(f.spawns) == 2 and " prep ci-a-1 && " in f.spawns[1][0][2] and "E --model m1 " in f.spawns[1][0][2] and not f.alerts
     assert state(c)["o/a#1:1"]["models"] == ["m1"] and state(c)["o/a#1:1"]["tries"] == 1
+    restart()
     tri(f, c).run()
     assert len(f.alerts) == 1 and "killed twice" in f.alerts[0][1] and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+    restart()                              # the drop's stand-in process
 
 
 def test_fix_lane_prep_failure_escalates_without_retry(tmp_path):
@@ -500,6 +601,24 @@ def test_fix_lane_prep_failure_escalates_without_retry(tmp_path):
     try_done(c, 1)                         # ended with no result.json: prep failed (check passes at baseline, install broke)
     tri(f, c).run()
     assert len(f.alerts) == 1 and "prep or run failed" in f.alerts[0][1] and len(f.spawns) == 2
+
+
+def test_fix_lane_skips_a_ts_misspelling_in_a_frozen_test(tmp_path):
+    """resell-tracker PR #594: the test passed 'amazon'; with the test read-only the only "fix" widens a production type."""
+    typo = ("TypeScript\tUNKNOWN STEP\t2026Z lib/a.test.ts(26,37): error TS2820: Type '\"amazon\"' is not assignable to type "
+            "'EmailPlatform'. Did you mean '\"Amazon\"'?\n")
+    f = Fake()
+    setup(f, f.run(1), typo)
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    assert len(f.alerts) == 1 and "misspelling in a frozen file (lib/a.test.ts: " in f.alerts[0][1] and not f.spawns
+    f = Fake()
+    setup(f, f.run(2), typo.replace("a.test.ts", "a.ts"))
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path, state_path=str(tmp_path / "s2.json"))
+    tri(f, c).run()
+    assert not f.alerts and len(f.spawns) == 1          # the same error in a source file is the lane's to fix
 
 
 def test_ci_failing_on_a_pushed_fix_is_escalated_not_refixed(tmp_path):
@@ -521,5 +640,120 @@ def test_shipped_fix_lane_recipes_pick_the_files_real_logs_name():
            "    at /opt/actions-runner/_work/resell-tracker/resell-tracker/node_modules/eslint/lib/cli.js:5:1\n")
     assert re.findall(st["eslint"]["files"], log) == ["components/G.tsx"] and st["eslint"]["editable"]
     assert re.findall(st["Unit tests"]["files"], "test at lib/a.test.ts:106:1\n") == ["lib/a.test.ts"]
+    assert all(r.get("regress") for r in lanes.values())       # every recipe runs its wider suite before a fix lands
     for v in lanes["frindle/bloom-ledger"]["steps"].values():
         assert re.findall(v["files"], "FAILED ingest/test_x.py::test_y - AssertionError\n") == ["ingest/test_x.py"]
+
+
+def test_land_never_commits_a_scratch_copy(tmp_path):
+    """The lane's real PR #596 commit: a one-line fix to lib/amazonVisitPlan.ts plus a 373-line .ts.tmp copy beside it.
+    land (real git, a local origin) pushes the fix and leaves the copy out; a tracked file is still landed."""
+    def git(*a, cwd=None):
+        subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+    origin, co, ed = tmp_path / "origin.git", tmp_path / "co", tmp_path / "ed"
+    git("init", "-q", "--bare", "-b", "main", str(origin))
+    git("clone", "-q", str(origin), str(co))
+    for k, v in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        git("config", k, v, cwd=co)
+    (co / "lib").mkdir()
+    (co / "lib" / "amazonVisitPlan.ts").write_text("export const backoff = (n: number) => n * 1000\n")
+    git("add", "-A", cwd=co)
+    git("commit", "-q", "-m", "base", cwd=co)
+    git("push", "-q", "origin", "HEAD:feat", cwd=co)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=co, capture_output=True, text=True).stdout.strip()
+    git("clone", "-q", "-b", "feat", str(origin), str(ed))
+    (ed / "lib" / "amazonVisitPlan.ts").write_text("export const backoff = (n: number) => n * AUTO_SLOW_RETRY_MS\n")
+    (ed / "lib" / "amazonVisitPlan.ts.tmp").write_text("export const backoff = (n: number) => n * 1000\n" * 373)
+    git("add", "-A", cwd=ed)
+    patch = tmp_path / "patch.keep.diff"
+    patch.write_text(subprocess.run(["git", "diff", "--cached"], cwd=ed, capture_output=True, text=True).stdout)
+    scan = tmp_path / "scan.py"
+    scan.write_text("import sys; sys.exit(0)\n")
+    t = ct.Triage(cfg(tmp_path, scan_path=str(scan)), gh=Fake().gh, alert=lambda *a: None, now=NOW, out=lambda s: None)
+    rec = {"co": str(co), "sha": sha, "branch": "feat"}
+    ok, why = t.land("o/a", rec, patch=str(patch))
+    assert ok, why
+    landed = subprocess.run(["git", "ls-tree", "-r", "--name-only", "feat"], cwd=origin, capture_output=True, text=True).stdout.split()
+    assert landed == ["lib/amazonVisitPlan.ts"] and rec["files_changed"] == 1
+
+
+IDX_CI = "- [ ] `ci-triage-a-%s` **CI TRIAGE** Q - 2026-01-01T02:00:00Z - needs the owner: o/a PR #7 run %s (static): why. Log: x\n"
+IDX_FIX = "- [ ] `local-fix` **o/a#9** L - 2026-01-01T02:00:00Z - local-failed, labelled claude-fix: x\n"
+
+
+def idx_tri(tmp_path, f, rows, **kw):
+    idx = tmp_path / "ESCALATIONS.md"
+    idx.write_text("".join(rows))
+    c = cfg(tmp_path, index_path=str(idx), **kw)
+    lines = []
+    t = tri(f, c, lines.append)
+    t.autoclose()
+    return idx, lines
+
+
+def test_autoclose_pr_merged(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "merged": True, "head": {"sha": SHA}}
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5)])
+    assert idx.read_text().startswith("- [x] `ci-triage-a-5`")
+    log = json.loads((tmp_path / "ESCALATIONS-AUTOCLOSE.jsonl").read_text())
+    assert log["rule"] == "ci-triage-pr-closed" and set(log) >= {"at", "file", "row", "rule", "evidence"}
+
+
+def test_autoclose_head_moved_and_same(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "open", "head": {"sha": "b" * 40}}
+    f.api["repos/o/a/actions/runs/5"] = {"head_sha": SHA}
+    f.api["repos/o/a/actions/runs/6"] = {"head_sha": "b" * 40}
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5), IDX_CI % (6, 6)])
+    l = idx.read_text().splitlines()
+    assert l[0].startswith("- [x] ") and l[1].startswith("- [ ] ")
+
+
+def test_autoclose_lookup_error_stays_open(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = ct.Unreadable("boom")
+    f.api["repos/o/a/issues/9"] = ct.Unreadable("boom")
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5), IDX_FIX])
+    assert idx.read_text().count("- [ ] ") == 2
+
+
+def test_autoclose_dry_run_changes_nothing(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "head": {"sha": SHA}}
+    idx, lines = idx_tri(tmp_path, f, [IDX_CI % (5, 5)], dry_run=True)
+    assert idx.read_text() == IDX_CI % (5, 5) and any("WOULD close" in l for l in lines)
+    assert not (tmp_path / "ESCALATIONS-AUTOCLOSE.jsonl").exists()
+
+
+def test_autoclose_local_fix_issue_closed(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/issues/9"] = {"state": "closed"}
+    idx, _ = idx_tri(tmp_path, f, [IDX_FIX])
+    assert idx.read_text().startswith("- [x] `local-fix`")
+
+
+def test_autoclose_other_repo_untouched(tmp_path):
+    f = Fake()
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "head": {"sha": SHA}}
+    idx, _ = idx_tri(tmp_path, f, [IDX_CI % (5, 5)], repos=["o/other"])
+    assert idx.read_text().startswith("- [ ] ")
+
+
+def test_autoclose_concurrent_append_preserved(tmp_path):
+    f = Fake()
+    idx = tmp_path / "ESCALATIONS.md"
+    f.api["repos/o/a/pulls/7"] = {"state": "closed", "head": {"sha": SHA}}
+    orig = f.gh
+
+    def gh(argv):
+        out = orig(argv)
+        with open(idx, "a") as fh:       # another writer appends between the read and the flip
+            fh.write("- [ ] `other` **X** Q - 2026-01-01T03:00:00Z - new\n")
+        return out
+    f.gh = gh
+    idx.write_text(IDX_CI % (5, 5))
+    t = tri(f, cfg(tmp_path, index_path=str(idx)))
+    t.autoclose()
+    l = idx.read_text().splitlines()
+    assert l[0].startswith("- [x] ") and l[1].startswith("- [ ] `other`")

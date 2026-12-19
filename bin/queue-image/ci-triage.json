@@ -18,7 +18,7 @@
   "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json",
   "local_models": [
     "gemma-4-26b-qat-4bit",
-    "nvidia-nemotron-3.5-lightning"
+    "qwen3.6-35b-a3b-vl-mtp-mxfp8"
   ],
   "local_attempts": 2,
   "fix_lane": {
@@ -29,6 +29,7 @@
     "repos": {
       "frindle/resell-tracker": {
         "install": "npm ci && DATABASE_URL=file:./ci.db npx prisma generate",
+        "regress": "npx tsc --noEmit; t=$?; node scripts/run-unit-tests.mjs && exit $t",
         "steps": {
           "Type check": {
             "cmd": "npx tsc --noEmit"
@@ -46,6 +47,7 @@
       },
       "frindle/bloom-ledger": {
         "install": "python3 -m venv .venv && .venv/bin/pip install -q pytest playwright",
+        "regress": "PYTHONPATH=lib .venv/bin/python -m pytest -q ingest; t=$?; PYTHONPATH=lib .venv/bin/python -m pytest -q lib && exit $t",
         "steps": {
           "Run PYTHONPATH=lib python -m pytest ingest -q": {
             "cmd": "PYTHONPATH=lib .venv/bin/python -m pytest -q {files}",
