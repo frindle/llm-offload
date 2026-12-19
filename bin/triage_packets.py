@@ -101,11 +101,31 @@ class _lock:
             self.f.close()
 
 
+_IS_EVAL = None
+
+
+def _is_eval(label):
+    """handoff-emit.py's _label_is_eval (the one list of measurement-arm label prefixes): a bake-off or
+    fix-trial arm failing is a score on its own board, not a defect to triage. Fail-open: no filter."""
+    global _IS_EVAL
+    if _IS_EVAL is None:
+        _IS_EVAL = lambda _l: False
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_tp_handoff_emit", Path(__file__).resolve().parent / "handoff-emit.py")
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            _IS_EVAL = m._label_is_eval
+        except Exception:
+            pass
+    return _IS_EVAL(label)
+
+
 def _groups(rows):
     sup = {r.get("job_id") for r in rows if r.get("event") == "superseded"}
     g = {}
     for r in rows:
-        if r.get("event") or not r.get("signature") or r["signature"] in SKIP:
+        if r.get("event") or not r.get("signature") or r["signature"] in SKIP or _is_eval(r.get("label")):
             continue
         g.setdefault(r["signature"], []).append((r, r["job_id"] in sup))
     return g
