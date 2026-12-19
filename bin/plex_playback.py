@@ -229,8 +229,9 @@ def summarize(events_by_ip, names=None, tunnel=()):
     for _, evs in events_by_ip.items():
         evs = sorted(evs, key=lambda e: e["t"])
         ip = evs[-1]["ip"]
+        ips = sorted({e["ip"] for e in evs})
         cid = next((e["client"] for e in reversed(evs) if e.get("client")), None)
-        via = ip in tunnel
+        via = any(a in tunnel for a in ips)
         dev = next((e["dev"] for e in reversed(evs) if e.get("dev")), None)
         if dev and cid not in (names or {}):        # a media-metrics name wins; the log's own device line is the fallback
             names = dict(names or {}, **{cid: dev})
@@ -241,7 +242,7 @@ def summarize(events_by_ip, names=None, tunnel=()):
         if label in out:                       # two devices with one name: keep both
             label += " " + hashlib.sha1((cid or ip).encode()).hexdigest()[:4]
         out[label] = {
-            "ip": ip, "user": next((e["user"] for e in reversed(evs) if e.get("user")), None),
+            "ip": ip, "ips": ips, "user": next((e["user"] for e in reversed(evs) if e.get("user")), None),
             "local": False if via else evs[-1].get("local"), "plays": plays, "play_min": round(play_seconds(evs) / 60.0),
             "stalls": len(k["stall"]), "stall_s": round(sum(w["secs"] for w in k["stall"])),
             "blips": sum(1 for w in ws if w["kind"] == "blip"),
@@ -284,8 +285,8 @@ def media_names(loki, start, end):
 
 
 def timeline_events(loki, start, end, tunnel=()):
-    """-> ({device key: [events]}, capped). A device is its address, except behind a tunnel address, where every
-    client is its own device (told apart by the client id: the client line on the request's thread, just after it).
+    """-> ({device key: [events]}, capped). A device is its Plex client id (the client line on the request's thread,
+    just after it), so one client reaching the server from several addresses stays one device; with no id, its address.
     Each event gets "client" and "dev" (the Plex log's own "Product (Platform)" for that client)."""
     lines, capped = _range(loki, TIMELINE_Q, start, end, LINE_CAP)
     by_thread, dev_of = {}, {}                 # thread -> [(t, req, client id)]; req -> "Product (Platform)"
@@ -308,7 +309,7 @@ def timeline_events(loki, start, end, tunnel=()):
             continue
         hit = next((c for c in by_thread.get(e["thread"], ()) if 0 <= c[0] - e["t"] <= JOIN_S), None)
         e["client"], e["dev"] = (hit[2], dev_of.get(hit[1])) if hit else (None, None)
-        by_ip.setdefault(e["ip"] + "#" + (e["client"] or "") if e["ip"] in tunnel else e["ip"], []).append(e)
+        by_ip.setdefault(e["client"] or e["ip"], []).append(e)
     return by_ip, capped
 
 
@@ -318,16 +319,18 @@ DECISION_RE = re.compile(r"Request: \[(?P<ip>[0-9a-fA-F.:]+):\d+[^\]]*\] GET /vi
                          r"(?P<what>decision|start)\S*")
 
 
-def device_evidence(loki, ip, start, end):
-    """What the device fetched in [start, end): file types, direct play or not, starved and failed requests."""
+def device_evidence(loki, ips, start, end):
+    """What the device fetched in [start, end), from every address it used: file types, direct play or not, starved
+    and failed requests."""
     pad = 120
-    ipq = ip.replace(".", "\\\\.")
+    ips = set(ips)
+    ipq = "(" + "|".join(a.replace(".", "\\\\.") for a in sorted(ips)) + ")"
     q = ('{job="files",app="plex"} |~ "Completed[^\\\\[]*\\\\[%s:[0-9]+\\\\] [0-9]+ GET /library/parts/"' % ipq)
     parts, _ = _range(loki, q, start - pad, end + pad, 20000)
     exts, n, total, starved, failed = {}, 0, 0, 0, 0
     for _, line in parts:
         m = PART_RE.search(line)
-        if not m or _ip(m.group("ip")) != ip:
+        if not m or _ip(m.group("ip")) not in ips:
             continue
         n += 1
         b, ms = int(m.group("bytes")), int(m.group("ms"))
@@ -343,7 +346,7 @@ def device_evidence(loki, ip, start, end):
     mode = None
     for _, line in dec:
         m = DECISION_RE.search(line)
-        if not m or _ip(m.group("ip")) != ip:
+        if not m or _ip(m.group("ip")) not in ips:
             continue
         s = m.group(0)
         dp, ds = _param(s.split("?", 1)[-1], "directPlay"), _param(s.split("?", 1)[-1], "directStream")
@@ -418,7 +421,7 @@ def verdict(ev, others, busy, glacier_known=True):
         return "reading the file was slow: of its file requests, %s, %s" % (" and ".join(bad), why)
     if busy:
         return "server busy: %s %s running" % (_running(busy), "was" if len(busy) == 1 else "were")
-    if ev.get("mode") == "transcode":
+    if ev.get("mode") == "transcode" and not ev.get("requests"):   # the mode may come from another device behind the address
         return "not clear: a transcode (the server reads the file itself, so there are no file requests to check)"
     if ev.get("requests"):
         return "not clear: the file requests were answered normally and nothing else was busy (the device itself?)"
@@ -442,7 +445,7 @@ def day_summary(loki, day, evidence=True):
     sm = {"day": day, "capped": capped, "devices": {}, "spells": []}
     busy_iv, moving = None, None
     for label, d in sorted(devs.items()):
-        sm["devices"][label] = {k: v for k, v in d.items() if not k.startswith("_") and k not in ("ip", "spells")}
+        sm["devices"][label] = {k: v for k, v in d.items() if not k.startswith("_") and k not in ("ip", "ips", "spells")}
         for sp in d["spells"]:
             others = sorted(o for o, od in devs.items() if o != label and any(
                 w["kind"] == "stall" and sp["start"] - 60 <= w["t"] <= sp["end"] + 60 for w in od["_waits"]))
@@ -455,7 +458,7 @@ def day_summary(loki, day, evidence=True):
                             if _overlaps(busy_iv[k], sp["start"], sp["end"])]
                     if any(sp["start"] - 240 <= t <= sp["end"] + 240 for t in moving or ()):
                         busy.append("Glacier copy")
-                    ev = device_evidence(loki, d["ip"], sp["start"], sp["end"])
+                    ev = device_evidence(loki, d["ips"], sp["start"], sp["end"])
                     rec.update(evidence=ev, others=others, busy=busy, glacier_sampled=moving is not None,
                                verdict=verdict(ev, others, busy, moving is not None))
                 except Exception as e:  # noqa: BLE001 - the spell is reported without its evidence

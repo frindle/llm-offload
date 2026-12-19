@@ -367,6 +367,36 @@ def test_names_and_tunnel():
     chk("names: nothing found -> the address as before", LAN in sm["devices"], list(sm["devices"]))
 
 
+def test_one_client_two_addresses():
+    cid, a1, a2 = "CLIENT-X", "192.0.2.10", "198.51.100.20"
+    lines, clients, t, pos = [], [], T0, 0
+    for i in range(12):                              # reports alternate between the two addresses
+        ip = a1 if i % 2 == 0 else a2
+        skip = i == 6                                # a forward skip of 90 s, then buffering
+        if skip:
+            pos += 90
+        state = "buffering" if skip or i == 7 else "playing"
+        ns, ln = tl_line(t, ip, state, pos)
+        lines.append((ns, ln.replace("[1234]", "[90%d]" % i)))
+        clients += client_lines(t, "%03d" % i, cid, "90%d" % i)
+        t, pos = t + 10, pos + (10 if state == "playing" else 0)
+    parts = [part_line(T0 + 20, a1, 206, 400 << 20, 32000), part_line(T0 + 70, a2, 206, 16 << 20, 10200)]
+    lk = FakeLoki(timeline=lines, clients=clients, parts=parts)
+    by, _ = P.timeline_events(lk, T0 - 60, T0 + 600)
+    d = list(P.summarize(by).values())
+    chk("one client, two addresses: one device, skip counted as a seek not a stall",
+        len(d) == 1 and d[0]["seeks"] == 1 and d[0]["stalls"] == 0 and d[0]["ips"] == sorted([a1, a2]), d)
+    ev = P.device_evidence(lk, d[0]["ips"], T0, T0 + 120)
+    chk("one client, two addresses: file requests from both addresses are counted", ev["requests"] == 2, ev)
+
+
+def test_verdict_transcode_with_requests():
+    v = P.verdict({"mode": "transcode", "requests": 3}, [], [])
+    chk("verdict: transcode mode with file requests uses the requests line", "transcode" not in v and "file requests" in v, v)
+    v = P.verdict({"mode": "transcode", "requests": 0}, [], [])
+    chk("verdict: transcode mode with no file requests still says transcode", "a transcode" in v, v)
+
+
 def test_render():
     chk("render: nothing played -> no section", P.render_section(None) == [] and P.notify_lines(None) == [])
     tl = session_with_stalls(LAN2, T0 + 3600, 4, 20)
@@ -410,7 +440,7 @@ def test_wiring():
     chk("cli: unknown command -> rc 2", P.main(["plex_playback.py", "nope"]) == 2)
 
 
-for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_render, test_wiring):
+for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_one_client_two_addresses, test_verdict_transcode_with_requests, test_render, test_wiring):
     try:
         f()
     except Exception as e:  # noqa: BLE001
