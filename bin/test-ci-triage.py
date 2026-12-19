@@ -497,6 +497,20 @@ def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):
     assert state(c)["o/a#1:1"]["action"] == "escalated" and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
 
 
+def test_fix_lane_diagnosis_escalates_without_trying_the_next_model(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail", final=["DIAGNOSIS: the test's exact_micro is stale; the code is right"])
+    try_done(c, 1)
+    tri(f, c).run()
+    assert len(f.spawns) == 2 and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]     # no m2 try, only the drop
+    assert len(f.alerts) == 1 and "failed 1 fix-lane tries (models m1)" in f.alerts[0][1]
+    assert "; last model said: DIAGNOSIS: the test's exact_micro is stale" in f.alerts[0][1]
+
+
 def test_fix_lane_try_killed_by_a_restart_runs_again_once_then_escalates(tmp_path):
     f, procs = Fake(), []
     def spawn(argv, env, log):             # a live detached try, as in production, until restart() kills it

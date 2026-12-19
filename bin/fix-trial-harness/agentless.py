@@ -54,9 +54,10 @@ def pick_files(text, ro):
 
 
 def ask(prompt, temp):
+    # 32k: nemotron reasons past 16k tokens on c7 and stops with no answer (finish "length"); gemma and qwen stop far sooner
     req = urllib.request.Request(os.environ["LANE_URL"].rstrip("/") + "/chat/completions", method="POST",
                                  headers={"Authorization": "Bearer " + os.environ["LANE_TOKEN"], "Content-Type": "application/json"},
-                                 data=json.dumps({"model": os.environ["MODEL"], "temperature": temp, "top_p": 0.95, "max_tokens": 16384,
+                                 data=json.dumps({"model": os.environ["MODEL"], "temperature": temp, "top_p": 0.95, "max_tokens": 32768,
                                                   "messages": [{"role": "user", "content": prompt}]}).encode())
     for i in range(12):                      # Darkbloom 502/503 capacity spells: back off, about 10 minutes in all
         try:
