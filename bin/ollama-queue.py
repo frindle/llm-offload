@@ -6651,6 +6651,11 @@ def _darkbloom_model(model):
     import model_profile as _mp
     resolved, _was = _mp.resolve_alias(model, "darkbloom")
     if resolved != model:
+        served = {x.lower(): x for x in _darkbloom_served_exact()}
+        if served and resolved.lower() not in served:   # `to` is not served now: the first served `also:` model
+            for alt in _mp.alias_targets(model, "darkbloom")[1:]:
+                if alt.lower() in served:
+                    return served[alt.lower()]
         return resolved
     _known = _mp.resolve_model(model, "darkbloom", _darkbloom_served_exact())[0]
     if _known and (_known == model or _known.lower() != model.lower()):
@@ -11277,7 +11282,7 @@ def _size_extra_lanes(job):
     if not job.get("model") or not _extra_lanes_allowed():
         return out
     ql = _ql()
-    ok = ql.models_ok()
+    ok = _models_ok()
     peers = ql.load_peers() if ql.is_private_row(job) else {}
     mapped = _mapped_model_for(job)
     for i, n in enumerate(_xl_enabled()):
@@ -11286,6 +11291,17 @@ def _size_extra_lanes(job):
         if ql.model_accepted(job.get("model"), _xl_model(n), ok, mapped):
             out.append((ql.lane_for_peer(n), _xl_base(n, i)))
     return out
+
+
+def _models_ok():
+    """EXTRA_LANE_MODELS_OK plus every Darkbloom alias's models (model_profiles.yaml `to` + `also`), so the extra lanes
+    accept the same substitutes for a retired tag as the local lane."""
+    import model_profile as _mp
+    ok = _ql().models_ok()
+    for src in (_mp.load_profiles().get("aliases") or {}):
+        cur = ok.setdefault(src.lower(), [])
+        cur += [m.lower() for m in _mp.alias_targets(src, "darkbloom") if m.lower() not in cur]
+    return ok
 
 
 def _xl_approve_model(job, lane_url):
@@ -11307,7 +11323,7 @@ def _xl_approve_model(job, lane_url):
     if ql.is_private_row(job) and not ql.peer_takes_row(job, ql.load_peers().get(r["peer"])):
         return None
     if not _is_prompt_job(job):
-        if not ql.model_accepted(job.get("model"), r["model"], ql.models_ok(), _mapped_model_for(job)):
+        if not ql.model_accepted(job.get("model"), r["model"], _models_ok(), _mapped_model_for(job)):
             return None
     elif not _prompt_model_ok(r["model"]):
         return None
@@ -24469,6 +24485,21 @@ def _self_test():
                   _darkbloom_model("qwen3.8:27b-q4_K_M"), DARKBLOOM_DEFAULT_MODEL)
             check("darkbloom: a served bare id passes through",
                   _darkbloom_model("Qwen3.5-9B"), "Qwen3.5-9B")
+            _real_srv = globals()["_darkbloom_served_exact"]
+            try:
+                globals()["_darkbloom_served_exact"] = lambda: ["Qwen3.5-9B"]
+                check("darkbloom: alias target not served -> the first served also-model",
+                      _darkbloom_model("qwen3:14b"), "Qwen3.5-9B")
+                globals()["_darkbloom_served_exact"] = lambda: [DARKBLOOM_DEFAULT_MODEL, "Qwen3.5-9B"]
+                check("darkbloom: alias target served -> the target",
+                      _darkbloom_model("qwen3:14b"), DARKBLOOM_DEFAULT_MODEL)
+                globals()["_darkbloom_served_exact"] = lambda: ["gpt-oss-20b"]
+                check("darkbloom: no listed model served -> the target (the row waits for it)",
+                      _darkbloom_model("qwen3:14b"), DARKBLOOM_DEFAULT_MODEL)
+            finally:
+                globals()["_darkbloom_served_exact"] = _real_srv
+            check("darkbloom: extra lanes accept a retired tag's also-models",
+                  "gemma-4-26b-qat-4bit" in _models_ok().get("qwen3:14b", []), True)
             _dc = _build_cmd({**_dj}, "http://127.0.0.1:8000")
             check("darkbloom: dispatch forces --api openai",
                   _dc[_dc.index("--api") + 1] if "--api" in _dc else None, "openai")

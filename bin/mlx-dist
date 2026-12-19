@@ -83,7 +83,10 @@ def model_path(model, user):
 
 
 def build_launch(launcher, hostfile, backend, rpy, cwd, mp, host, mode):
-    srv = ["-m", "mlx_lm", "server", "--model", mp, "--host", host, "--port", str(PORT)]
+    # one request at a time: batched decode over jaccl hit a Metal GPU timeout (12-19, 4 parallel clients) and the
+    # server then 404'd everything. shortcut: serial only, try a higher concurrency once mlx fixes the timeout
+    srv = ["-m", "mlx_lm", "server", "--model", mp, "--host", host, "--port", str(PORT),
+           "--decode-concurrency", "1", "--prompt-concurrency", "1"]
     if mode == "pipeline":
         srv.append("--pipeline")
     # "--" so argparse abbreviations (--host -> --hosts) cannot eat the server flags
@@ -306,7 +309,7 @@ def cmd_up(a):
     if load():
         sys.exit("mlx-dist: a window is already open (state file present); run mlx-dist down first")
     mode = a.mode
-    ST = {"t0": t0, "model": a.model, "mode": mode, "stage": "handoff"}
+    ST = {"t0": t0, "model": a.model, "mode": mode, "stage": "handoff", "log_at": LOG.stat().st_size if LOG.exists() else 0}
     try:
         link, rdma_ok = discover_link()
         backend = a.backend or ("jaccl" if rdma_ok else "ring")
@@ -445,6 +448,15 @@ def cmd_down(a, quiet=False):
     return 0 if done else 1
 
 
+def gen_died(st, path=None):
+    """mlx_lm.server keeps answering /v1/models after its generation thread dies, then 404s every completion:
+    the server output (piped into LOG) since this window began is the only sign."""
+    try:
+        return b"generation thread died" in (path or LOG).read_bytes()[st.get("log_at", 0):]
+    except OSError:
+        return False
+
+
 def cmd_watch(a):
     deadline, t0 = float(a.deadline), float(a.t0)
     while time.time() < deadline:
@@ -452,6 +464,9 @@ def cmd_watch(a):
         st = load()
         if not st or st["t0"] != t0:
             return 0   # already down (or a newer window)
+        if gen_died(st):
+            log("server generation thread died, running down early")
+            return cmd_down(argparse.Namespace(json=False), quiet=True)
     log("deadline reached, running down")
     return cmd_down(argparse.Namespace(json=False), quiet=True)
 
@@ -469,7 +484,8 @@ def cmd_status(a):
     else:
         try:
             http(api["base_url"] + "/models", t=5)
-            out = {"state": "serving" if alive(st.get("pid")) and alive(st.get("tunnel_pid")) else "broken", **api}
+            ok = alive(st.get("pid")) and alive(st.get("tunnel_pid")) and not gen_died(st)
+            out = {"state": "serving" if ok else "broken", **api}
         except Exception:
             out = {"state": "broken", **api}
     print(json.dumps(out))
@@ -505,8 +521,14 @@ def self_test():
     except ValueError:
         pass
     cmd = build_launch("L", "hf", "jaccl", "py", "/w", "/m", "203.0.113.9", "pipeline")
-    assert cmd[cmd.index("--") + 1:] == ["-m", "mlx_lm", "server", "--model", "/m", "--host", "203.0.113.9", "--port", str(PORT), "--pipeline"]
+    assert cmd[cmd.index("--") + 1:] == ["-m", "mlx_lm", "server", "--model", "/m", "--host", "203.0.113.9", "--port", str(PORT),
+                                         "--decode-concurrency", "1", "--prompt-concurrency", "1", "--pipeline"]
     assert "--pipeline" not in build_launch("L", "hf", "ring", "py", "/w", "/m", "h", "tensor")
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(b"old: generation thread died\n"); f.flush(); at = os.path.getsize(f.name)
+        assert not gen_died({"log_at": at}, Path(f.name)) and gen_died({"log_at": 0}, Path(f.name))
+        f.write(b"ERROR - mlx_lm.server generation thread died: [METAL]\n"); f.flush()
+        assert gen_died({"log_at": at}, Path(f.name))
     assert supports("class M:\n    def shard(self, g): pass\n", "tensor") and not supports("class M:\n    def shard(self, g): pass\n", "pipeline")
     assert supports("class M(PipelineMixin): pass", "pipeline") and not supports("", "tensor")
     assert known_hosts_line("1.2.3.4", "ssh-ed25519 AAAA comment\n") == "1.2.3.4 ssh-ed25519 AAAA"

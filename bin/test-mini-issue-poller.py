@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import stat
+import time
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,9 @@ args = sys.argv[1:]
 open(d + "/gh.calls", "a").write(json.dumps(args) + "\n")
 if args[:2] == ["issue", "list"]:
     print(open(d + "/issues.json").read())
+if args[:2] == ["issue", "view"] and "state,stateReason" in args:
+    f = d + "/state." + args[2]
+    print(open(f).read() if os.path.exists(f) else json.dumps({"state": "OPEN", "stateReason": None}))
 if args[:2] == ["search", "issues"]:
     print(json.dumps([dict(i, repository={"nameWithOwner": "frindle/priv"}) for i in json.load(open(d + "/issues.json"))]))
 sys.exit(0)
@@ -56,6 +60,10 @@ if args[0] == "show":
     print("job %s  lbl  %s" % (args[1], open(f).read().strip()))
     sys.exit(0)
 '''
+QCTL_STUB = r'''#!/usr/bin/env python3
+import json, os, sys
+open(os.environ["T_DIR"] + "/qctl.calls", "a").write(json.dumps(sys.argv[1:]) + "\n")
+'''
 QUEUE_STUB = r'''#!/usr/bin/env python3
 import json, os, sys
 open(os.environ["T_DIR"] + "/queue.calls", "a").write(json.dumps(sys.argv[1:]) + "\n")
@@ -79,6 +87,7 @@ class Env:
         mk(self.t / "gh", GH_STUB)
         mk(self.t / "auto", AUTO_STUB)
         mk(self.t / "queue", QUEUE_STUB)
+        mk(self.t / "qctl", QCTL_STUB)
         mk(self.t / "probe", PROBE_STUB)
         (self.t / "darkbloom.up").write_text("")
         self.home.mkdir()
@@ -97,6 +106,7 @@ class Env:
     def run(self, *args, extra_env=None):
         env = {**os.environ, "T_DIR": str(self.t), "POLLER_HOME": str(self.home), "POLLER_GH": str(self.t / "gh"),
                "POLLER_MINI_AUTO": str(self.t / "auto"), "POLLER_QUEUE_CLI": str(self.t / "queue"),
+               "POLLER_QCTL": str(self.t / "qctl"),
                "POLLER_DB_PROBE": str(self.t / "probe"), "POLLER_NOTIFY": "true", **(extra_env or {})}
         return subprocess.run([sys.executable, str(POLLER), *args], capture_output=True, text=True, env=env, timeout=60)
 
@@ -108,7 +118,7 @@ class Env:
         return [c for c in self.calls("gh.calls") if c[:2] in (["issue", "edit"], ["issue", "comment"])]
 
     def clear(self):
-        for n in ("gh.calls", "auto.calls", "queue.calls"):
+        for n in ("gh.calls", "auto.calls", "queue.calls", "qctl.calls"):
             (self.t / n).unlink(missing_ok=True)
 
 
@@ -434,6 +444,30 @@ def main():
     e.run(extra_env={"T_DIE": "1"})   # this attempt fails, so the count shows: 1 when reset, 4 when carried over
     check("fresh record resets attempts", json.loads((e.home / "state.json").read_text()).get("attempts", {}).get("frindle/priv#9") == 1,
           (e.home / "state.json").read_text()[:400])
+
+    # 13. a failed issue's queue card is closed once the issue is closed on GitHub, once; an open issue keeps it
+    e = Env()
+    st = {"jobs": {"frindle/priv#7": {"status": "failed", "name": "issue-priv-7", "job": "abc123def456", "closed_check_at": 1},
+                   "frindle/priv#8": {"status": "failed", "name": "issue-priv-8", "job": "fed654cba321", "closed_check_at": 1},
+                   "frindle/priv#6": {"status": "failed", "name": "issue-priv-6", "job": "aaa111bbb222"}}}
+    (e.home / "state.json").write_text(json.dumps(st))
+    (e.t / "state.7").write_text(json.dumps({"state": "CLOSED", "stateReason": "NOT_PLANNED"}))
+    e.run()
+    qc = e.calls("qctl.calls")
+    check("closed issue: its failed card is closed through qctl",
+          len(qc) == 1 and qc[0][:2] == ["close", "abc123def456"] and qc[0][qc[0].index("--by") + 1] == "frindle/priv#7"
+          and "not planned" in qc[0][qc[0].index("--reason") + 1], qc)
+    s2 = json.loads((e.home / "state.json").read_text())["jobs"]
+    check("closed issue: marked so it is not closed again", s2["frindle/priv#7"].get("card_closed") is True, s2)
+    check("open issue: card kept, next check scheduled", not s2["frindle/priv#8"].get("card_closed")
+          and float(s2["frindle/priv#8"].get("closed_check_at") or 0) > time.time(), s2)
+    check("a just-failed issue is not looked up until one interval has passed",
+          not any(c[:3] == ["issue", "view", "6"] for c in e.calls("gh.calls"))
+          and float(s2["frindle/priv#6"].get("closed_check_at") or 0) > time.time(), s2)
+    e.clear()
+    (e.t / "state.8").write_text(json.dumps({"state": "CLOSED", "stateReason": "COMPLETED"}))
+    e.run()
+    check("re-check waits for its interval; a closed card is never closed twice", not e.calls("qctl.calls"), e.calls("qctl.calls"))
 
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     return 1 if FAILS else 0

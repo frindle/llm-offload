@@ -125,6 +125,8 @@ HOME = Path(os.environ.get("POLLER_HOME") or Path.home() / ".ollama-dispatch" / 
 GH = os.environ.get("POLLER_GH") or "gh"
 MINI_AUTO = (os.environ.get("POLLER_MINI_AUTO") or str(HERE / "mini-auto")).split()
 QUEUE_CLI = (os.environ.get("POLLER_QUEUE_CLI") or f"{sys.executable} {HERE / 'ollama-queue.py'}").split()
+QCTL = (os.environ.get("POLLER_QCTL") or f"{sys.executable} {HERE / 'qctl'}").split()
+CLOSED_CHECK_S = 1800                                  # how often a failed issue is re-checked for being closed
 DB_PROBE_CMD = os.environ.get("POLLER_DB_PROBE")
 
 DEFAULTS = {"owner": "frindle", "label": "local-fix", "daily_cap": 40, "auto_daily_cap": 10,
@@ -1418,6 +1420,34 @@ def guard_brake(st, out, key):
         st["guard_streak"] = 0
 
 
+def close_card_if_issue_closed(st, repo, n, key, rec):
+    """A failed job's card stays on the dashboard until someone closes it. Once the issue itself is closed (fixed
+    another way, or closed as not planned) nobody needs the card, so close it through qctl."""
+    rec["closed_check_at"] = time.time() + CLOSED_CHECK_S
+    p = gh("issue", "view", str(int(n)), "-R", repo, "--json", "state,stateReason", check=False)
+    try:
+        d = json.loads(p.stdout or "{}") if p.returncode == 0 else {}
+    except ValueError:
+        d = {}
+    if not isinstance(d, dict) or d.get("state") != "CLOSED":
+        save_state(st)
+        return
+    why = (d.get("stateReason") or "closed").lower().replace("_", " ")
+    try:
+        q = subprocess.run([*QCTL, "close", rec["job"], "--by", f"{repo}#{int(n)}",
+                            "--reason", f"issue closed on GitHub ({why}); the failed card is no longer needed"],
+                           capture_output=True, text=True, timeout=180)
+        ok, out = q.returncode == 0, (q.stderr or q.stdout or "")[-150:]
+    except Exception as e:
+        ok, out = False, f"{type(e).__name__}: {str(e)[:120]}"
+    if ok:
+        rec["card_closed"] = True
+        log(f"{key}: issue closed ({why}); closed its queue card {rec['job']}")
+    else:
+        log(f"{key}: issue closed but closing card {rec['job']} failed: {out}")
+    save_state(st)
+
+
 def report_finished(st, dry):
     cfg = load_config()
     for key, rec in sorted(st["jobs"].items()):
@@ -1428,6 +1458,14 @@ def report_finished(st, dry):
                     finalize_failed(st, repo, n, key, rec)
                 else:
                     finalize_handoff(st, repo, n, key, rec, refund=False)
+            continue
+        if rec.get("status") == "failed" and rec.get("job") and not rec.get("card_closed"):
+            if not dry:
+                if not rec.get("closed_check_at"):         # the first look waits one interval: a just-failed issue is still open
+                    rec["closed_check_at"] = time.time() + CLOSED_CHECK_S
+                    save_state(st)
+                elif time.time() >= float(rec["closed_check_at"]):
+                    close_card_if_issue_closed(st, repo, n, key, rec)
             continue
         if rec.get("status") not in ("queued", "pr-pending") or not rec.get("job"):
             continue
