@@ -499,7 +499,7 @@ def self_test():
     assert hf["hosts"][0] == {"ssh": "127.0.0.1", "ips": ["198.51.100.1"], "rdma": [None, "rdma_en6"]}
     assert hf["hosts"][1] == {"ssh": "u@198.51.100.2", "ips": ["198.51.100.2"], "rdma": ["rdma_en6", None]}
     assert "rdma" not in build_hostfile("ring", link, "u")["hosts"][0]
-    assert model_path("M", "u") == "/Users/u/mlx-dist/models/M" and model_path("~/x", "u") == "/Users/u/x" and model_path("/a/b", "u") == "/a/b"
+    assert model_path("M", "user") == "/Users/user/mlx-dist/models/M" and model_path("~/x", "user") == "/Users/user/x" and model_path("/a/b", "u") == "/a/b"
     try:
         model_path("../x", "u"); assert 0
     except ValueError:
