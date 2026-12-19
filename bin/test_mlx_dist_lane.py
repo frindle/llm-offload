@@ -91,10 +91,10 @@ def test_fix_trial_endpoint_skips_lane(tmp_path, monkeypatch):
         return 0, "harness_rc=0 post_rc=0"
     monkeypatch.setattr(ft, "sb", sb)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr=""))
-    ns = argparse.Namespace(case="c1", setup="E", cases=None, model="dflt", served_model="devstral-2-123b", endpoint="http://h:1/v1",
+    ns = argparse.Namespace(case="c1", setup="E", cases=None, model="devstral-2-123b", served_model="default_model", endpoint="http://h:1/v1",
                             turns=5, think=None, diagnose=False, harness_s=10, max_s=1, wait_s=1, cleanup=False)
     ft.cmd_run(ns)
     harness = [e for e in calls if "LANE_URL" in e][0]
-    assert harness["LANE_URL"] == "http://h:1/v1" and harness["MODEL"] == "devstral-2-123b"
+    assert harness["LANE_URL"] == "http://h:1/v1" and harness["MODEL"] == "default_model"   # the server is called by its own id
     res = json.loads(next((tmp_path / "runs").glob("*/result.json")).read_text())
-    assert res["model"] == "devstral-2-123b" and res["job"] == "endpoint"
+    assert res["model"] == "devstral-2-123b" and res["job"] == "endpoint"   # the board records --model

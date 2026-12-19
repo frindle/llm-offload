@@ -491,21 +491,21 @@ def self_test():
     assert restore_actions(pre, {"sb": True}, {**pre, "sandbox": "running"}) == [] and matches(pre, pre) and not matches(pre, off)
     assert restore_actions({**pre, "provider": False}, {}, off) == ["ap_resume"]   # provider was off: never started
     assert restore_actions({**pre, "ap_paused": True}, {}, off) == ["start"]       # autopilot was paused before: stays
-    c = {"sorna": [("en4", "203.0.113.137"), ("en6", "203.0.113.211")], "nublar": [("en3", "169.254.1.1"), ("en6", "198.51.100.153")]}
-    link = pick_link(c, {"sorna": "203.0.113.137", "nublar": "192.0.2.77"})
-    assert link == {"sorna": ("en6", "203.0.113.211"), "nublar": ("en6", "198.51.100.153")}
-    assert pick_link({"sorna": [("en4", "203.0.113.137")], "nublar": []}, {"sorna": "203.0.113.137"}) is None
+    c = {"sorna": [("en4", "192.0.2.2"), ("en6", "198.51.100.1")], "nublar": [("en3", "169.254.1.1"), ("en6", "198.51.100.2")]}
+    link = pick_link(c, {"sorna": "192.0.2.2", "nublar": "192.0.2.3"})
+    assert link == {"sorna": ("en6", "198.51.100.1"), "nublar": ("en6", "198.51.100.2")}
+    assert pick_link({"sorna": [("en4", "192.0.2.2")], "nublar": []}, {"sorna": "192.0.2.2"}) is None
     hf = build_hostfile("jaccl", link, "u")
-    assert hf["hosts"][0] == {"ssh": "127.0.0.1", "ips": ["203.0.113.211"], "rdma": [None, "rdma_en6"]}
-    assert hf["hosts"][1] == {"ssh": "u@198.51.100.153", "ips": ["198.51.100.153"], "rdma": ["rdma_en6", None]}
+    assert hf["hosts"][0] == {"ssh": "127.0.0.1", "ips": ["198.51.100.1"], "rdma": [None, "rdma_en6"]}
+    assert hf["hosts"][1] == {"ssh": "u@198.51.100.2", "ips": ["198.51.100.2"], "rdma": ["rdma_en6", None]}
     assert "rdma" not in build_hostfile("ring", link, "u")["hosts"][0]
     assert model_path("M", "u") == "/Users/u/mlx-dist/models/M" and model_path("~/x", "u") == "/Users/u/x" and model_path("/a/b", "u") == "/a/b"
     try:
         model_path("../x", "u"); assert 0
     except ValueError:
         pass
-    cmd = build_launch("L", "hf", "jaccl", "py", "/w", "/m", "192.0.2.134", "pipeline")
-    assert cmd[cmd.index("--") + 1:] == ["-m", "mlx_lm", "server", "--model", "/m", "--host", "192.0.2.134", "--port", str(PORT), "--pipeline"]
+    cmd = build_launch("L", "hf", "jaccl", "py", "/w", "/m", "203.0.113.9", "pipeline")
+    assert cmd[cmd.index("--") + 1:] == ["-m", "mlx_lm", "server", "--model", "/m", "--host", "203.0.113.9", "--port", str(PORT), "--pipeline"]
     assert "--pipeline" not in build_launch("L", "hf", "ring", "py", "/w", "/m", "h", "tensor")
     assert supports("class M:\n    def shard(self, g): pass\n", "tensor") and not supports("class M:\n    def shard(self, g): pass\n", "pipeline")
     assert supports("class M(PipelineMixin): pass", "pipeline") and not supports("", "tensor")

@@ -222,6 +222,7 @@ worktree_cleanup.py
 # Studio pair/cluster (dashboard Pair/Unpair, queue cluster lease): the lease, its pair helpers and the scripts they exec
 cluster_lease.py
 bloom_pair.py
+mlx-dist       # cluster_lease mlx-dist backend: serves one big model across the two Studios (off unless mlx_dist.enabled)
 exo_stage.py
 bloom-mode
 vault_conf.py
