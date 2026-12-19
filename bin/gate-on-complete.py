@@ -101,7 +101,7 @@ COMPLETED_MAX_FILE_BYTES = int(os.environ.get("GATE_COMPLETED_MAX_FILE_BYTES") o
 # 'gate-' loop guard. Everything is env-overridable; to roll back to the
 # single-tier 27B gate set GATE_PREGATE_MODEL=qwen3.8:27b-q4_K_M
 # GATE_PREGATE_HOST=studio GATE_PREGATE_NUM_CTX=32768 GATE_TWO_TIER=0.
-PREGATE_HOST    = os.environ.get("GATE_PREGATE_HOST", "unraid")
+PREGATE_HOST    = os.environ.get("GATE_PREGATE_HOST", "auto")  # the queue routes it (Unraid has no GPU now)
 PREGATE_MODEL   = os.environ.get("GATE_PREGATE_MODEL", "qwen3:14b")
 PREGATE_NUM_CTX = int(os.environ.get("GATE_PREGATE_NUM_CTX", "6144"))  # qwen3:14b's measured safe ceiling on the 12 GB Unraid card; oversize hunks are split
 REGATE_HOST     = os.environ.get("GATE_REGATE_HOST", "studio-db")
@@ -146,7 +146,7 @@ TWO_TIER        = os.environ.get("GATE_TWO_TIER", "1") != "0"
 # not measured yet) -- ollama-worker's live post-warmup spillover abort stays the
 # backstop, and a measurement request is filed for the operator.
 SECOND_OPINION        = os.environ.get("GATE_SECOND_OPINION", "1") != "0"
-SECOND_OPINION_HOST   = os.environ.get("GATE_SECOND_OPINION_HOST", "unraid")
+SECOND_OPINION_HOST   = os.environ.get("GATE_SECOND_OPINION_HOST", "auto")  # the queue routes it
 SECOND_OPINION_MODEL  = os.environ.get("GATE_SECOND_OPINION_MODEL",
                                        "gemma4:12b-it-q4_K_M")
 # 4096, not the pre-gate's 6144: a 12B's weights are smaller than qwen3:14b's but
@@ -8035,7 +8035,7 @@ def _self_test() -> bool:
                    _rec["second_opinion"]["host"], _rec["second_opinion"]["num_ctx"],
                    "never flip" in _rec["second_opinion"]["authority"],
                    _rec["second_opinion"]["review"]),
-                  ("secondop-p1", "unraid", SECOND_OPINION_NUM_CTX, True,
+                  ("secondop-p1", SECOND_OPINION_HOST, SECOND_OPINION_NUM_CTX, True,
                    "skipped (GATE_TEST_MODE)"))
             check("second opinion: requesting it does NOT touch the verdict",
                   (_rec.get("verdict"), _rec.get("issues"), _rec.get("counts")),

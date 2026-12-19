@@ -48,6 +48,11 @@ aliases:
     lanes: [darkbloom]
     reason: "same as qwen3.8:27b-q4_K_M"
     source: "models/INDEX.md L7"
+  "qwen3:14b":
+    to: qwen3.6-35b-a3b-vl-mtp-mxfp8
+    lanes: [darkbloom]
+    reason: "the Unraid GPU that ran qwen3:14b is gone (Unraid 2.0 has none); its jobs run on the Darkbloom default"
+    source: "owner 2026-12-19: everything goes through the queue, Darkbloom as backup with the local models"
 
 # Phase 3 model-output robustness knobs (worker_robust.py). Per-model `robust:` overrides these.
 #   tool_extractor     small-model tool-call extractor (last repair layer). OFF by default.

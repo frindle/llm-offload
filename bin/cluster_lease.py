@@ -27,6 +27,7 @@ if _HERE not in sys.path:
 import bloom_pair as bp  # noqa: E402
 
 GRACE_S = 300
+MLX = "mlx-dist"
 _CACHE = {"ids": set(), "at": 0.0}
 _CHILD = {"p": None}
 _LAST = {"key": None}
@@ -49,7 +50,7 @@ def refresh_ids(cfg, now, ttl=600, loader=None):
         ids = (loader or bp.pair_only_now)(cfg, gb) if loader is None else loader(cfg, gb)
     except Exception:
         ids = []
-    ids = list(ids) + bp.huge_models(cfg)        # models only the exo cluster serves are held and routed the same way
+    ids = (list(mlx_models(cfg)) if is_mlx(cfg) else list(ids) + bp.huge_models(cfg))   # exo-only models are held and routed the same way; mlx-dist: only its declared models
     if ids or not _CACHE["ids"]:
         _CACHE["ids"] = set(ids)
     _CACHE["at"] = now
@@ -62,6 +63,45 @@ def is_pair_only(model, ids=None):
         return False
     lows = {i.lower() for i in ids} | {_last_seg(i) for i in ids}
     return str(model).lower() in lows or _last_seg(model) in lows
+
+
+def is_mlx(cfg):
+    """True when cluster.json says "backend": "mlx-dist" (default: bloom-mode)."""
+    return str((cfg or {}).get("backend") or "").lower() == MLX
+
+
+def mlx_models(cfg):
+    """{pair-only model id: staged dir name} from cluster.json "mlx_dist": {"enabled": bool, "models": {...}}.
+    Empty unless backend is mlx-dist AND enabled is true (declared disabled until the owner flips it)."""
+    m = (cfg or {}).get("mlx_dist") or {}
+    if not is_mlx(cfg) or not m.get("enabled"):
+        return {}
+    return {str(k): str(v) for k, v in (m.get("models") or {}).items()}
+
+
+def mlx_phase(cfg, phase):
+    """mlx-dist never writes bloom-pair.json: a live cluster-api.json from mlx-dist means the pair is up."""
+    if is_mlx(cfg):
+        rec = bp.api_load()
+        return "big" if rec and rec.get("backend") == MLX else "solo"
+    return phase
+
+
+def go_argv(cfg, act, model=None, exe_dir=None):
+    """The command for 'go big' (act pair) / 'go solo'. mlx-dist: `mlx-dist up --model DIR --json` / `down`;
+    else the bloom-mode path, unchanged."""
+    d = Path(exe_dir or _HERE)
+    if is_mlx(cfg):
+        exe = str(d / "mlx-dist")
+        if act != "pair":
+            return [sys.executable, exe, "down"]
+        mm = mlx_models(cfg)
+        key = next((k for k in mm if _last_seg(k) == _last_seg(model)), None)
+        return [sys.executable, exe, "up", "--model", mm.get(key, model), "--json"]
+    exe = str(d / "bloom-mode")
+    if act != "pair":
+        return [sys.executable, exe, "solo", "--apply"]
+    return [sys.executable, exe, kind_for(cfg, model), "--apply", "--model", model]
 
 
 def kind_for(cfg, model):
@@ -127,7 +167,10 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
         ids = _CACHE["ids"] if locked else refresh_ids(cfg, now)
     pend = [j for j in jobs if j.get("status") == "pending" and is_pair_only(j.get("model"), ids)]
     run = [j for j in jobs if j.get("status") == "running" and is_pair_only(j.get("model"), ids)]
-    s = bp.state_load()
+    s = dict(bp.state_load())
+    s["phase"] = mlx_phase(cfg, s.get("phase"))
+    if is_mlx(cfg):
+        s["since"] = s.get("since") or (bp.lease_load() or {}).get("since")
     lease = bp.lease_load() or {}
     child = _CHILD["p"]
     alive = child is not None and child.poll() is None
@@ -135,7 +178,7 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
     act, why, idle = decide(cfg["lease"], s.get("phase"), s.get("since"), len(pend), oldest, len(run),
                             lease.get("idle_since"), s.get("last_solo_at"), now, alive)
     if act is None and s.get("phase") in bp.PAIRED_PHASES and not run and not alive and mode != "off":
-        if any(route(j.get("model"), "on") is None for j in pend):     # a waiting model the current pair cannot serve
+        if not is_mlx(cfg) and any(route(j.get("model"), "on") is None for j in pend):     # a waiting model the current pair cannot serve
             act, why = "solo", "kind switch: waiting job needs another pair"
     d = {"mode": mode, "action": act, "reason": why, "waiting": len(pend), "running": len(run), "phase": s.get("phase")}
     if s.get("phase") in bp.PAIRED_PHASES and mode == "on":
@@ -166,7 +209,7 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
         _LAST["key"] = key
         return d
     _LAST["key"] = key
-    if act == "pair" and mode == "on":
+    if act == "pair" and mode == "on" and not is_mlx(cfg):    # mlx-dist pauses Autopilot itself
         why_ap = autopilot_block(ap)
         if why_ap:
             # a pairing runs `darkbloom cluster` / stops Darkbloom: Autopilot owns the models on an enrolled Mac
@@ -177,14 +220,11 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
             _LAST["ap"] = akey
             return d
     if act and mode == "on":
-        exe = str(Path(_HERE) / "bloom-mode")
         if act == "pair":
             model = (sorted(pend, key=lambda j: j.get("enqueued_at") or "")[0]).get("model")
             full = next((i for i in ids if i.lower() == str(model).lower() or _last_seg(i) == _last_seg(model)), model)
             bp.lease_save({"since": now, "heartbeat": now, "daemon_pid": pid or os.getpid(), "model": full, "idle_since": None})
-            argv = [sys.executable, exe, kind_for(cfg, full), "--apply", "--model", full]
-        else:
-            argv = [sys.executable, exe, "solo", "--apply"]
+        argv = go_argv(cfg, act, full if act == "pair" else None)
         bp.log("cluster lease: %s" % act, reason=why)
         (spawn or _spawn)(argv)
     return d
@@ -196,16 +236,21 @@ def route(model, mode=None):
     mode = mode or bp.control_mode()
     if mode != "on" or not is_pair_only(model):
         return None
-    if bp.state_load().get("phase") not in bp.PAIRED_PHASES:
+    cfg = bp.load_config()
+    if mlx_phase(cfg, bp.state_load().get("phase")) not in bp.PAIRED_PHASES:
         return None
     rec = bp.api_load()
     served = [m for m in (rec.get("models") or [rec.get("model")]) if m] if rec else []
     # generic: any mode's record (darkbloom cluster, exo, ...) serves the models it lists
-    hit = next((m for m in served if _last_seg(m) == _last_seg(model)), None) if model else None
+    if rec and rec.get("backend") == MLX:     # mlx-dist: matched by the staged dir it serves, called by its request alias
+        names = {_last_seg(v) for k, v in mlx_models(cfg).items() if _last_seg(k) == _last_seg(model)}
+        hit = rec.get("model") if model and _last_seg(rec.get("serves")) in names else None
+    else:
+        hit = next((m for m in served if _last_seg(m) == _last_seg(model)), None) if model else None
     if not rec or not hit:
         return None
     base = rec["base_url"].rstrip("/")
-    return {"base": base[:-3] if base.endswith("/v1") else base, "api_key": rec.get("api_key"), "model": hit}
+    return {"base": base[:-3] if base.endswith("/v1") else base, "api_key": rec.get("api_key") or "", "model": hit}   # mlx server has no auth: key is ""
 
 
 def route_for_url(url, mode=None):
@@ -286,16 +331,15 @@ def apply_request(want, model=None, spawn=None, ids=None, cfg=None, mode=None):
     ch = _CHILD["p"]
     if ch is not None and ch.poll() is None:
         return {"ok": False, "error": "a pair change is already running"}
-    exe = str(Path(_HERE) / "bloom-mode")
+    cfg = cfg or bp.load_config()
     if want == "unpair":
-        argv = [sys.executable, exe, "solo", "--apply"]
+        argv = go_argv(cfg, "solo")
     else:
-        cfg = cfg or bp.load_config()
         ids = ids if ids is not None else refresh_ids(cfg, time.time())
         pick = model or next(iter(sorted(i for i in ids if is_pair_only(i, ids))), None)
         if not pick:
             return {"ok": False, "error": "no pair-only model known"}
-        argv = [sys.executable, exe, kind_for(cfg, pick), "--apply", "--model", pick]
+        argv = go_argv(cfg, "pair", pick)
         bp.lease_save({"since": time.time(), "heartbeat": time.time(), "daemon_pid": os.getpid(), "model": pick, "idle_since": None})
     bp.log("cluster %s request" % want, model=model)
     (spawn or _spawn)(argv)
