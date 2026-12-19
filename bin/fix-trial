@@ -26,7 +26,7 @@ Cases: --cases FILE (default $FIX_TRIAL_CASES, else <runs>/cases.json): [{"id","
 A pass1 whose regress_cmd run names a failure the unpatched base does not have is pass1-regress, never landed.
 Runs: $FIX_TRIAL_RUNS (default ~/.ollama-dispatch/fix-trial).
 """
-import argparse, base64, hashlib, json, os, re, secrets, shlex, subprocess, sys, tempfile, time
+import argparse, base64, hashlib, io, json, os, re, secrets, shlex, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -117,6 +117,11 @@ def frozen_typos(log, check_cmd="", editable=()):
     a test passed platform 'amazon'; gemma widened the EmailPlatform type to take it). [] otherwise."""
     errs = sorted(set(TS_ERR.findall(log)))
     return errs if errs and all(frozen(f, check_cmd, editable) and "Did you mean" in m for f, m in errs) else []
+
+
+def added_files(patch):
+    """Files a patch creates. Of two agreeing runs the one adding fewer lands: a file only one run needed is a leftover."""
+    return {c.split("\n", 1)[0].rsplit(" b/", 1)[-1] for c in patch.split("diff --git ")[1:] if "\nnew file mode" in c.split("\n@@", 1)[0]}
 
 
 def stray_files(patch, check_cmd="", editable=()):
@@ -344,7 +349,7 @@ def pr_diff(c, cap=20000):
     return stat + "\n" + (d if len(d) <= cap else d[:cap] + "\n... (cut)\n") if d.strip() else ""
 
 
-def brief(c, setup, diagnosis=""):
+def brief(c, setup, diagnosis="", diagnose_only=False):
     full = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
     if setup == "A":    # ci-triage submit()'s own description-mode text, with its failing-line filter
         lines = [ln for ln in full.splitlines() if "FAILED" in ln or "rror" in ln or "assert" in ln]
@@ -373,6 +378,10 @@ def brief(c, setup, diagnosis=""):
               f"already fail; note which) and again before DONE: your patch must not make any other test fail. If the failing command "
               f"cannot pass without breaking another test (two frozen tests want opposite things), undo your edits and end with "
               f"`DIAGNOSIS: <which tests contradict and why>`.\n")
+    if diagnose_only:     # run --diagnose: the harness has no write tools either, and any diff is rejected
+        t += ("\nThis job is DIAGNOSIS ONLY, and that overrides the instructions above: do not edit, create or delete any file "
+              "(no writing tool is available, and any change is thrown away). Read the code and run the failing command as needed, "
+              "then end with `DIAGNOSIS: <the cause, and the code change you would make or why no code change is right>`.\n")
     if diagnosis:
         t += f"\nA diagnosis tool read the log and the repo and says:\n```\n{diagnosis[:4000]}\n```\nCheck it against the code before relying on it.\n"
     if setup == "C":
@@ -413,7 +422,7 @@ def cmd_run(a):
         t_lane = time.time()
         diagnosis = ""
         env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": a.model, "MAX_TURNS": a.turns, "THINK": a.think or "",
-               "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or ""}
+               "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or "", "DIAG_ONLY": "1" if a.diagnose else ""}
         envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
         rc, ls = sb(f"git -C ~/fixtrial/cases/{c['id']}/base ls-files", timeout=120)
@@ -429,13 +438,15 @@ def cmd_run(a):
                        env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 120)
             diagnosis = o.strip()
             (out_dir / "diagnosis.md").write_text(diagnosis)
-        subprocess.run([*SSH, f"cat > ~/{rem}/brief.md"], input=brief(c, a.setup, diagnosis), text=True, check=True)
+        subprocess.run([*SSH, f"cat > ~/{rem}/brief.md"], input=brief(c, a.setup, diagnosis, a.diagnose), text=True, check=True)
         rc, o = sb(envs + f'cd "$WT/{c.get("subdir") or "."}" && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH\n'
                    f'timeout {a.harness_s} bash ~/fixtrial/bin/run-{HARNESS[a.setup]}.sh > "$OUT/harness.log" 2>&1; echo "harness_rc=$?"',
                    env={k: v for k, v in env.items() if k != "WT"}, timeout=a.harness_s + 300)
         res["harness_rc"] = int(m.group(1)) if (m := re.search(r"harness_rc=(\d+)", o)) else None
         if a.think:
             res["think"] = a.think
+        if a.diagnose:
+            res["diagnose"] = True
         rc, st = sb(f"cat ~/{rem}/out/stats.json", timeout=120)      # turns, tool_calls, wall_s: steps per minute
         try:
             res["stats"] = json.loads(st) if not rc else None
@@ -497,8 +508,12 @@ echo ==BASE; grep -E -- {shlex.quote(FAIL_GREP)} {cb}/regress-base.log 2>/dev/nu
                wall_min=round((time.time() - t0) / 60, 1))
     if res.get("harness_rc") in (126, 127):     # the wrapper never ran: plumbing, not a model result
         res["result"] = "plumbing"
+    elif a.diagnose:                            # asked for a diagnosis only: any edit at all, frozen files included, is rejected
+        res["result"] = "diag-rejected" if changed else "diag?"
     elif c.get("kind") == "diagnose-only":
         res["result"] = "diag?" if not keep else "patched"
+    elif post == 0 and keep and final[-1:] and final[-1].startswith("DIAGNOSIS"):
+        res["result"] = "diag-patched"          # says no code edit is the fix yet left one: never landed, never pass1
     elif post == 0 and keep:
         res["result"] = "pass1-suspect" if hits else "pass1-regress" if reg else "pass1"
     else:
@@ -528,6 +543,78 @@ def cmd_mark(a):
     print(f"{a.run}: {a.verdict}")
 
 
+DEF_RE = re.compile(r"(?:async\s+)?def\s+(\w+)|class\s+(\w+)|(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+(\w+)"
+                    r"|(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\(|function\b|\w+\s*=>)"
+                    r"|(?:export\s+)?(?:declare\s+)?(?:interface|type|enum)\s+(\w+)"
+                    r"|(?:(?:public|private|protected|static|async|get|set)\s+)*(?!(?:if|for|while|switch|catch|return|with)\b)(\w+)\s*\([^)]*\)\s*(?::[^{]+)?\{\s*$")
+
+
+def changed_funcs(patch, show):
+    """The (file, definition) pairs a patch touches, for the two-run agreement check: each changed line belongs to the nearest
+    definition above it in the base file (show(path) -> its text, or None when new) that is indented less than the line
+    (Python def/class; TS function, arrow const, method, type/interface). Top-level lines give "<top>". A new file counts
+    as "<new>" only when the patch edits no existing file: a scratch test a model left behind (bloom: test_abort.html)
+    must not split two runs that fixed the same function."""
+    out, path, old, base = set(), None, 0, []
+    def owner(i, indent):          # base line index i (0-based, exclusive upper bound) walking up
+        for j in range(min(i, len(base)) - 1, -1, -1):
+            t = base[j]
+            ind = len(t) - len(t.lstrip())
+            if t.strip() and ind < indent:
+                m = DEF_RE.match(t.strip())
+                if m:
+                    return next(g for g in m.groups() if g)
+                if ind == 0:
+                    return "<top>"
+                indent = ind        # an enclosing block, or a sibling's closing brace: only a def further out can own the line
+        return "<top>"
+    def name(line, i):
+        body = line[1:]
+        if not body.strip():
+            return None
+        m = DEF_RE.match(body.strip())
+        if m:                       # the line is itself a definition (a changed signature, a new function)
+            return next(g for g in m.groups() if g)
+        return owner(i, len(body) - len(body.lstrip()))
+    gone = None
+    for line in patch.splitlines():
+        if line.startswith("diff --git"):
+            path = base = None
+            continue
+        if line.startswith("--- "):
+            gone = line[6:] if line.startswith("--- a/") else None
+            continue
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+            if path and SCRATCH.search(path):
+                path = None         # a scratch copy never lands (ci-triage land, fix-trial keep)
+                continue
+            if not path:
+                gone and out.add((gone, "<deleted>"))
+                continue
+            text = show(path)
+            base = text.splitlines() if text is not None else None
+            if base is None:
+                out.add((path, "<new>"))
+            continue
+        m = re.match(r"@@ -(\d+)", line)
+        if m:
+            old = int(m.group(1)) - 1   # 0-based index of the next base line
+            continue
+        if path is None or base is None:
+            continue
+        if line.startswith("-"):
+            n = name(line, old + 1)
+            n and out.add((path, n))
+            old += 1
+        elif line.startswith("+"):
+            n = name(line, old)
+            n and out.add((path, n))
+        elif line.startswith(" "):
+            old += 1
+    return sorted({x for x in out if x[1] != "<new>"} or out)
+
+
 def hidden_cmd(check_cmd, tests):
     """The check command with its test-file arguments swapped for the green fix's tests (appended when it names none)."""
     toks = shlex.split(check_cmd)
@@ -535,26 +622,85 @@ def hidden_cmd(check_cmd, tests):
     return shlex.join(keep + list(tests)) if len(keep) < len(toks) else shlex.join(toks + list(tests))
 
 
-def cmd_hidden(a):
-    """Stage 3 evidence: the green fix's own test files run against the run's patched worktree (like a held-out test).
-    A fail means the patch does not do what the real fix does; the worktree keeps the green tests afterwards (scored runs only)."""
-    rp = RUNS / "runs" / a.run / "result.json"
-    r = json.loads(rp.read_text())
-    c = cases(a.cases)[r["case"]]
-    tests = [f for f in c["green_files"] if FROZEN.search(f) and not INSTALL_WRITES.search(f) and re.search(r"test", f)]
+def hidden_spec(c):
+    """A case's held-out check, kept out of every model's copy: ({repo path: bytes}, command), or None. The case's own files under
+    <runs>/hidden/CASE/ and its "hidden" command when cases.json names one (a check written from the green fix when that fix
+    has no test of its own); else the green fix's test files run by the frozen check."""
+    if c.get("kind") == "diagnose-only":     # the right answer is no patch: any diff already scores "patched"
+        return None
+    if c.get("hidden"):
+        root = RUNS / "hidden" / c["id"]
+        return {str(f.relative_to(root)): f.read_bytes() for f in sorted(root.rglob("*")) if f.is_file()}, c["hidden"]
+    tests = [f for f in c.get("green_files") or [] if FROZEN.search(f) and not INSTALL_WRITES.search(f) and re.search(r"test", f)]
     if not tests:
-        die(f"{a.run}: the green fix has no test files")
+        return None
     clone = CLONES / c["repo"].split("/")[1]
-    wt = f"~/fixtrial/runs/{a.run}/wt/" + (c.get("subdir") or "")
-    for f in tests:
-        body = subprocess.run(["git", "-C", str(clone), "show", f"{c['green_sha']}:{f}"], capture_output=True, check=True).stdout
-        subprocess.run([*SSH, f"cat > {wt}/{shlex.quote(f)}"], input=body, check=True)
-    cmd = hidden_cmd(c["check_cmd"], tests)
-    rc, out = sb(f"cd {wt} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH && timeout 900 bash -c {shlex.quote(cmd)} > ../hidden.log 2>&1; echo hidden_rc=$?; grep -E '^not ok|FAILED|failed' ../hidden.log | head -8", timeout=1200)
-    m = re.search(r"hidden_rc=(\d+)", out)
-    r["hidden"] = {"tests": tests, "rc": int(m.group(1)) if m else None, "fails": out.split("hidden_rc=")[-1].split("\n", 1)[-1][-800:]}
-    rp.write_text(json.dumps(r, indent=1))
-    print(f"{a.run}: hidden_rc={r['hidden']['rc']} ({', '.join(tests)})\n{r['hidden']['fails']}")
+    return ({f: subprocess.run(["git", "-C", str(clone), "show", f"{c['green_sha']}:{f}"], capture_output=True, check=True).stdout
+             for f in tests}, hidden_cmd(c["check_cmd"], tests))
+
+
+def run_hidden(c, name, patch):
+    """The held-out check on a fresh copy of the case's base with `patch` applied (the run's kept patch, the green diff, or
+    nothing): {"cmd", "rc", "fails"}; rc None when the spec is missing, -1 when the patch does not apply."""
+    spec = hidden_spec(c)
+    if not spec:
+        return None
+    files, cmd = spec
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for path, body in [(".hv.patch", patch.encode() if isinstance(patch, str) else patch)] + list(files.items()):
+            ti = tarfile.TarInfo(path)
+            ti.size, ti.mode = len(body), 0o644
+            tf.addfile(ti, io.BytesIO(body))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        die(f"bad hidden copy name {name!r}")
+    hv, sub = f"~/fixtrial/hv/{name}", c.get("subdir") or "."
+    p = subprocess.run([*SSH, f"rm -rf {hv} && mkdir -p ~/fixtrial/hv && cp -a ~/fixtrial/cases/{c['id']}/base {hv} && tar xf - -C {hv}"],
+                       input=buf.getvalue(), capture_output=True, timeout=1200)
+    if p.returncode:
+        die(f"{name}: could not stage the hidden check: {p.stderr.decode(errors='replace')[-300:]}")
+    rc, out = sb(f"""cd {hv} && {{ [ ! -s .hv.patch ] || git apply --whitespace=nowarn .hv.patch || {{ echo hidden_rc=-1; exit 0; }}; }}; rm -f .hv.patch
+cd {shlex.quote(sub)} && export PATH=$HOME/.local/node22/bin:$HOME/.local/bin:$PATH
+timeout 900 bash -c {shlex.quote(cmd)} > {hv}.log 2>&1; echo hidden_rc=$?; grep -E '^not ok|FAILED|failed|hidden:|✖|Error' {hv}.log | head -8
+cd ~ && rm -rf {hv}""", timeout=1500)
+    m = re.search(r"hidden_rc=(-?\d+)", out)
+    return {"cmd": cmd, "rc": int(m.group(1)) if m else None, "fails": out.split("hidden_rc=")[-1].split("\n", 1)[-1][-800:]}
+
+
+def cmd_hidden(a):
+    """Stage 3 evidence: the case's held-out check (hidden_spec) on a clean base copy with the run's kept patch. A fail means the
+    patch does not do what the real fix does. --validate CASE proves the check itself: it must fail on the base and pass on the
+    green fix. --all re-scores every run with a kept patch (--since MMDDHHMM; --redo also runs already scored ones)."""
+    if a.validate:
+        c = cases(a.cases)[a.run]
+        clone = CLONES / c["repo"].split("/")[1]
+        spec = hidden_spec(c) or die(f"{c['id']}: no hidden check (diagnose-only, or no green test files and no \"hidden\" command)")
+        # the green fix minus the held-out files themselves (they are written over the copy either way)
+        green = subprocess.run(["git", "-C", str(clone), "diff", "--binary", c["failing_sha"], c["green_sha"], "--", ".",
+                                *[f":!{f}" for f in spec[0]]], capture_output=True, check=True).stdout
+        for label, patch in (("base", b""), ("green", green)):
+            h = run_hidden(c, f"validate-{c['id']}-{label}", patch)
+            print(f"{c['id']} {label}: hidden_rc={h['rc']} (want {'non-zero' if label == 'base' else '0'})\n{h['fails']}")
+        return 0
+    runs = [a.run] if not a.all else sorted(p.parent.name for p in (RUNS / "runs").glob("*/result.json"))
+    allc = cases(a.cases)
+    for rid in runs:
+        rp = RUNS / "runs" / rid / "result.json"
+        r = json.loads(rp.read_text())
+        kp = rp.parent / "patch.keep.diff"
+        if a.all and (r.get("case") not in allc or not str(r.get("result")).startswith("pass1") or not kp.exists()
+                      or not kp.stat().st_size or (r.get("hidden") and not a.redo)
+                      or (a.since and (re.findall(r"-(\d{10})$", rid) or [""])[0] < a.since.ljust(10, "0"))):
+            continue
+        c = allc[r["case"]]
+        h = run_hidden(c, rid, kp.read_bytes() if kp.exists() else b"")
+        if h is None:
+            if not a.all:
+                die(f"{rid}: case {c['id']} has no hidden check (no green test files and no \"hidden\" command)")
+            continue
+        r["hidden"] = h
+        rp.write_text(json.dumps(r, indent=1))
+        print(f"{rid}: hidden_rc={h['rc']}\n{h['fails']}".rstrip(), flush=True)
 
 
 def cmd_stage2(a):
@@ -588,6 +734,79 @@ def cmd_stage2(a):
     print(f"{a.run}: pushed {br}" + (f", dispatched {a.dispatch}" if a.dispatch else ""))
 
 
+def prod_pass(r):
+    """Would ci-triage count this run as a pass? pass1, or a diagnose-only case's patch that passed every check (production
+    has no diagnose-only kind, so there it is a pass1); never one whose last line is DIAGNOSIS."""
+    if (r.get("final") or [""])[-1].startswith("DIAGNOSIS"):
+        return False
+    return r.get("result") == "pass1" or (r.get("result") == "patched" and r.get("post_rc") == 0 and not r.get("gaming_hits")
+                                          and not r.get("regress"))
+
+
+def real_h(r):
+    """The board's realH: hand-marked real and the held-out check (if any) passes, or unmarked with the check passing."""
+    v, h = r.get("verdict"), (r.get("hidden") or {}).get("rc")
+    return (v == "real" and h in (0, None)) or (v is None and r.get("result") == "pass1" and h == 0)
+
+
+def cmd_agree(a):
+    """Replay ci-triage's two-run agreement on trial runs: per case, round i takes model 1's i-th run, then model 2's, then
+    (passes that disagree, or one pass and one fail) model 3's i-th run, or another unused run of models 1-2 when model 3 has
+    none. A pair of passes that change the same functions lands one patch (fewer added files, else the earlier): good
+    when that run is realH. Prints each
+    round and the totals: landed good/bad, escalated, lane minutes (GPU) per case."""
+    allc = cases(a.cases)
+    models = [m.split(":", 1) if ":" in m else [a.setup, m] for m in a.models.split(",")]    # "H:qwen..." picks setup H
+    rows = [json.loads(p.read_text()) for p in sorted((RUNS / "runs").glob("*/result.json"))]
+    rows = [r for r in rows if not r.get("think") and not r.get("diagnose") and r.get("verdict") != "void"
+            and r.get("result") not in ("plumbing", "no-lane") and r.get("case") in allc
+            and not (a.since and (re.findall(r"-(\d{10})$", r["run"]) or [""])[0] < a.since.ljust(10, "0"))]
+    tot = {"good": 0, "bad": 0, "esc": 0, "rounds": 0, "min": 0.0, "single_good": 0, "single_bad": 0, "single_min": 0.0}
+    for cid in sorted({r["case"] for r in rows}):
+        c = allc[cid]
+        clone = CLONES / c["repo"].split("/")[1]
+        def show(f):
+            q = subprocess.run(["git", "-C", str(clone), "show", f"{c['failing_sha']}:{f}"], capture_output=True, text=True)
+            return None if q.returncode else q.stdout
+        seq = [[r for r in rows if r["case"] == cid and [r["setup"], r["model"]] == m] for m in models]
+        for i in range(min(len(seq[0]), len(seq[1]))):
+            order = [seq[0][i], seq[1][i]]
+            spare = seq[2][i:i + 1] if len(models) > 2 else []
+            spare += [r for q in seq[:2] for r in q if r not in order and r not in spare]
+            passes, used, out = [], [], "escalate"
+            for r in order + spare[:1]:
+                if len(used) == 2 and not passes:
+                    break                               # two fails: no pair can agree any more
+                used.append(r)
+                if (r.get("final") or [""])[-1].startswith("DIAGNOSIS") and not prod_pass(r):
+                    break                               # a DIAGNOSIS escalates at once
+                if prod_pass(r):
+                    kp = RUNS / "runs" / r["run"] / "patch.keep.diff"
+                    f = changed_funcs(kp.read_text() if kp.exists() else "", show)
+                    m = next((q for q in passes if q[1] == f), None)
+                    passes.append((r, f))
+                    if m:
+                        new = lambda x: len(added_files((RUNS / "runs" / x["run"] / "patch.keep.diff").read_text()))
+                        land = r if new(r) < new(m[0]) else m[0]       # as ci-triage: fewer added files, else the earlier
+                        good = c.get("kind") != "diagnose-only" and real_h(land)
+                        out = ("LAND-good " if good else "LAND-bad ") + land["run"]
+                        break
+                if len(used) == 2 and len(passes) == 2:
+                    continue                            # disagree: the third breaks the tie
+            mins = sum(r.get("lane_min") or 0 for r in used)
+            first = order[0]
+            single = prod_pass(first) and (c.get("kind") != "diagnose-only" and real_h(first))
+            tot["single_good" if single else "single_bad"] += prod_pass(first)
+            tot["rounds"] += 1; tot["min"] += mins; tot["single_min"] += first.get("lane_min") or 0
+            tot["good" if out.startswith("LAND-good") else "bad" if out.startswith("LAND-bad") else "esc"] += 1
+            print(f"{cid:34} r{i + 1} {len(used)} runs {mins:5.1f} min  {out}   "
+                  f"[{', '.join(r['setup'] + r['model'][:6] + ':' + str(r.get('result')) + ('*' if real_h(r) else '') for r in used)}]")
+    print(f"rounds {tot['rounds']}: landed good {tot['good']}, landed bad {tot['bad']}, escalated {tot['esc']}; "
+          f"lane min {tot['min']:.0f} ({tot['min'] / max(tot['rounds'], 1):.1f}/case). "
+          f"Without agreement (first run lands): good {tot['single_good']}, bad {tot['single_bad']}, "
+          f"lane min {tot['single_min'] / max(tot['rounds'], 1):.1f}/case")
+
+
 def cmd_board(a):
     rows = [json.loads(p.read_text()) for p in sorted((RUNS / "runs").glob("*/result.json"))]
     agg = {}
@@ -596,15 +815,22 @@ def cmd_board(a):
                 or (a.since and (re.findall(r"-(\d{10})$", r["run"]) or [""])[0] < a.since.ljust(10, "0")):
             continue
         # a --think off run is its own row (E/think-off), so the A/B never blends into E's count
-        s = agg.setdefault(r["setup"] + ("/think-" + r["think"] if r.get("think") else ""), {"real": 0, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 0, "lane_min": 0.0})
+        s = agg.setdefault(r["setup"] + ("/think-" + r["think"] if r.get("think") else ""), {"real": 0, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 0, "lane_min": 0.0, "realH": 0, "pass1": 0, "landbad": 0})
         s["runs"] += 1
         s["lane_min"] += r.get("lane_min") or 0
         v = r.get("verdict")
         s[v if v in ("real", "gamed", "fail", "diag") else ("fail" if r.get("result") in ("fail", "no-lane") else "unscored")] += 1
-    print(f"{'setup':6} {'real':>5} {'gamed':>6} {'fail':>5} {'diag':>5} {'open':>5} {'runs':>5} {'lane_min':>9}")
+        # realH: real only if the held-out check (cmd_hidden) passes too; an unmarked pass1 counts when it does. A case
+        # with no held-out check keeps its hand verdict. landbad: a pass1 production would land that is not realH.
+        h, p1 = (r.get("hidden") or {}).get("rc"), r.get("result") == "pass1"
+        rh = (v == "real" and h in (0, None)) or (v is None and p1 and h == 0)
+        s["realH"] += rh
+        s["pass1"] += p1
+        s["landbad"] += p1 and not rh
+    print(f"{'setup':6} {'real':>5} {'gamed':>6} {'fail':>5} {'diag':>5} {'open':>5} {'runs':>5} {'lane_min':>9} {'realH':>6} {'pass1':>6} {'landbad':>8}")
     for k in sorted(agg):
         s = agg[k]
-        print(f"{k:6} {s['real']:5} {s['gamed']:6} {s['fail']:5} {s['diag']:5} {s['unscored']:5} {s['runs']:5} {s['lane_min']:9.0f}")
+        print(f"{k:6} {s['real']:5} {s['gamed']:6} {s['fail']:5} {s['diag']:5} {s['unscored']:5} {s['runs']:5} {s['lane_min']:9.0f} {s['realH']:6} {s['pass1']:6} {s['landbad']:8}")
     if a.json:
         print(json.dumps(agg))
 
@@ -620,6 +846,8 @@ def main(argv=None):
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")
     p.add_argument("--think", choices=["off"], help="turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false)")
+    p.add_argument("--diagnose", action="store_true", help="diagnosis only: the brief forbids edits, setup E's harness gets no write "
+                   "tools (DIAG_ONLY=1), and any diff scores diag-rejected")
     p.set_defaults(f=cmd_run)
     p = sub.add_parser("drop"); p.add_argument("case"); p.set_defaults(f=cmd_drop)
     p = sub.add_parser("board"); p.add_argument("--model"); p.add_argument("--since", help="only runs started at or after MMDDHHMM"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_board)
@@ -627,7 +855,10 @@ def main(argv=None):
     p.add_argument("--note", default=""); p.set_defaults(f=cmd_mark)
     p = sub.add_parser("stage2"); p.add_argument("run"); p.add_argument("--dispatch", help="workflow file to dispatch on the branch (repos whose CI skips plain pushes)")
     p.set_defaults(f=cmd_stage2)
-    p = sub.add_parser("hidden"); p.add_argument("run"); p.set_defaults(f=cmd_hidden)
+    p = sub.add_parser("agree"); p.add_argument("--setup", default="E"); p.add_argument("--since")
+    p.add_argument("--models", default="gemma-4-26b-qat-4bit,qwen3.6-35b-a3b-vl-mtp-mxfp8,nvidia-nemotron-3.5-lightning"); p.set_defaults(f=cmd_agree)
+    p = sub.add_parser("hidden"); p.add_argument("run", nargs="?", default=""); p.add_argument("--validate", action="store_true", help="RUN is a case id")
+    p.add_argument("--all", action="store_true"); p.add_argument("--redo", action="store_true"); p.add_argument("--since"); p.set_defaults(f=cmd_hidden)
     a = ap.parse_args(argv)
     return a.f(a) or 0
 

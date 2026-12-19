@@ -18,9 +18,10 @@
   "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json",
   "local_models": [
     "gemma-4-26b-qat-4bit",
+    "qwen3.6-35b-a3b-vl-mtp-mxfp8",
     "nvidia-nemotron-3.5-lightning"
   ],
-  "local_attempts": 2,
+  "local_attempts": 3,
   "fix_lane": {
     "runs": "~/.ollama-dispatch/ci-fix",
     "clones": "~/.ollama-dispatch/ci-fix/repos",

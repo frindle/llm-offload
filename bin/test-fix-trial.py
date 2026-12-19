@@ -155,7 +155,15 @@ for rid in ("c3-E-m-1218090000", "c3-E-m-1218150000"):
 with contextlib.redirect_stdout(io.StringIO()) as bo:
     ft.cmd_board(types.SimpleNamespace(model=None, since="12181200", json=True))
 check("board --since counts only runs started from then (the run id's MMDDHHMMSS)", json.loads(bo.getvalue().strip().splitlines()[-1]) == {"H": {
-      "real": 1, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 1, "lane_min": 0.0}})
+      "real": 1, "gamed": 0, "fail": 0, "diag": 0, "unscored": 0, "runs": 1, "lane_min": 0.0, "realH": 1, "pass1": 0, "landbad": 0}})
+for rid, extra in (("c4-F-m", {"result": "pass1", "verdict": "real", "hidden": {"rc": 1}}), ("c5-F-m", {"result": "pass1", "hidden": {"rc": 0}}),
+                   ("c6-F-m", {"result": "pass1"})):
+    (rd / "runs" / rid).mkdir(parents=True); (rd / "runs" / rid / "result.json").write_text(json.dumps({"run": rid, "setup": "F", **extra}))
+with contextlib.redirect_stdout(io.StringIO()) as bo:
+    ft.cmd_board(types.SimpleNamespace(model=None, since=None, json=True))
+fb = json.loads(bo.getvalue().strip().splitlines()[-1])["F"]
+check("board realH: a hand-real run whose held-out check fails is not real; an unmarked pass1 whose check passes is; "
+      "landbad counts every pass1 that is not", (fb["real"], fb["realH"], fb["pass1"], fb["landbad"]) == (1, 1, 3, 2))
 os.environ["FIX_TRIAL_SSH"] = "ssh -F /q/state/fix-lane/ssh_config -o BatchMode=yes sbx"
 _l2 = importlib.machinery.SourceFileLoader("fix_trial2", os.path.join(HERE, "fix-trial"))
 ft2 = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial2", _l2)); _l2.exec_module(ft2)
@@ -268,4 +276,29 @@ with tempfile.TemporaryDirectory() as wt:
 check("the wider suite is in the brief when the case has one, and absent otherwise",
       "    npm run all-tests\n" in ft.brief({"check_cmd": "x", "regress_cmd": "npm run all-tests"}, "E")
       and "wider suite" not in ft.brief({"check_cmd": "x"}, "E"))
+PY = "import os\n\nclass A:\n    def f(self, x):\n        y = x + 1\n        return y\n\n    def g(self):\n        return 2\n\n\ndef top(a):\n    if a:\n        return 1\n    return 0\n\nX = 3\n"
+check("agreement: each changed Python line belongs to the def above it that encloses it; module lines are <top>",
+      ft.changed_funcs("diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -4,3 +4,3 @@ class A:\n     def f(self, x):\n-        y = x + 1\n"
+                       "+        y = x + 2\n         return y\n@@ -13,2 +13,3 @@ def top(a):\n     if a:\n+        print(a)\n         return 1\n"
+                       "@@ -17,1 +18,1 @@\n-X = 3\n+X = 4\n", lambda p: PY) == [("m.py", "<top>"), ("m.py", "f"), ("m.py", "top")])
+TS = ("import x from 'y';\n\nexport function emailKind(s: string): Kind {\n  if (s) {\n    return 'a';\n  }\n  return 'b';\n}\n\n"
+      "export const shares = (m: M) => {\n  const t = m.total;\n  return t;\n};\n\nexport type Kind =\n  | 'a'\n  | 'b';\n")
+NEST = "function outer(a) {\n  const inner = (x) => {\n    return x;\n  };\n  if (a) {\n    return inner(a);\n  }\n}\n"
+check("agreement: a line after a nested arrow's closing brace belongs to the outer function; a repro script is ignored",
+      ft.changed_funcs("diff --git a/o.ts b/o.ts\n--- a/o.ts\n+++ b/o.ts\n@@ -5,3 +5,3 @@\n   if (a) {\n-    return inner(a);\n+    return inner(a) + 1;\n"
+                       "   }\ndiff --git a/reproduce.mjs b/reproduce.mjs\nnew file mode 100644\n--- /dev/null\n+++ b/reproduce.mjs\n@@ -0,0 +1 @@\n+x\n",
+                       lambda p: NEST if p == "o.ts" else None) == [("o.ts", "outer")])
+check("agreement: TS functions, arrow consts and union types; an if block is not a definition; a new file beside them is dropped",
+      ft.changed_funcs("diff --git a/k.ts b/k.ts\n--- a/k.ts\n+++ b/k.ts\n@@ -4,2 +4,3 @@\n   if (s) {\n+    if (s === 'x') return 'c';\n"
+                       "     return 'a';\n@@ -11,1 +12,1 @@\n-  const t = m.total;\n+  const t = m.total ?? 0;\n@@ -17,1 +18,2 @@\n   | 'b';\n+  | 'c';\n"
+                       "diff --git a/n.ts b/n.ts\nnew file mode 100644\n--- /dev/null\n+++ b/n.ts\n@@ -0,0 +1 @@\n+export const z = 1;\n",
+                       lambda p: TS if p == "k.ts" else None) == [("k.ts", "Kind"), ("k.ts", "emailKind"), ("k.ts", "shares")])
+check("agreement: a patch that only adds files is <new> per file",
+      ft.changed_funcs("diff --git a/n.ts b/n.ts\nnew file mode 100644\n--- /dev/null\n+++ b/n.ts\n@@ -0,0 +1 @@\n+export const z = 1;\n",
+                       lambda p: None) == [("n.ts", "<new>")])
+check("a diagnosis-only brief forbids edits and asks for a DIAGNOSIS line; the normal brief does not",
+      "DIAGNOSIS ONLY" in ft.brief({"check_cmd": "x"}, "E", "", True) and "DIAGNOSIS ONLY" not in ft.brief({"check_cmd": "x"}, "E"))
+RC = Path(HERE, "fix-trial-harness", "run-claude.sh").read_text()
+check("run-claude: DIAG_ONLY drops every writing tool", '[ "$DIAG_ONLY" = 1 ] && TOOLS="Bash Read Glob Grep"' in RC
+      and "Edit Write MultiEdit NotebookEdit" in RC and "--allowedTools $TOOLS --disallowedTools $DENY" in RC)
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

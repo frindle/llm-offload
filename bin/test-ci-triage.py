@@ -393,7 +393,7 @@ def lane_cfg(tmp_path, **kw):
               "Unit tests": {"cmd": "node t.mjs {files}", "files": r"\btest at (\S+\.test\.ts):\d+"},
               "eslint": {"cmd": "npx eslint {files}", "files": r"/_?work/[^/\s]+/[^/\s]+/(\S+?\.tsx?)[:\s]", "editable": True},
               "Type check": {"cmd": "npx tsc --noEmit"}}}}}
-    return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2"], local_attempts=2, **kw)
+    return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2", "m3"], local_attempts=3, **kw)
 
 
 def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None):
@@ -467,6 +467,10 @@ def test_fix_lane_pass1_lands_the_kept_patch_and_drops_the_case(tmp_path, monkey
     assert state(c)["o/a#1:1"]["action"] == "fixing (E)" and len(f.spawns) == 1
     d = lane_result(c, "ci-a-1-E-m1-1", "pass1")
     try_done(c, 1)
+    tri(f, c).run()                        # one pass alone never lands: a second model must agree
+    assert not any("apply" in s for s in f.sh_calls) and len(f.spawns) == 2 and "E --model m2 --cleanup" in f.spawns[1][0][2]
+    lane_result(c, "ci-a-1-E-m2-2", "pass1")
+    try_done(c, 2)
     tri(f, c).run()
     assert ["git", "-C", [s for s in f.sh_calls if "apply" in s][0][2], "apply", "--whitespace=nowarn", d + "/patch.keep.diff"] in f.sh_calls
     pushes = [s for s in f.sh_calls if "push" in s]
@@ -474,7 +478,61 @@ def test_fix_lane_pass1_lands_the_kept_patch_and_drops_the_case(tmp_path, monkey
     assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and not f.alerts
     assert f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
     rows = [json.loads(l) for l in open(c["attempts_path"])]
-    assert rows[-1]["verdict"] == "PASS" and rows[-1]["model"] == "m1" and rows[-1]["result"] == "pass1"
+    assert [r["verdict"] for r in rows] == ["PASS-unconfirmed", "PASS"] and rows[-1]["model"] == "m2" and rows[-1]["result"] == "pass1"
+    assert rows[-1]["agreed_with"] == {"try": 1, "model": "m1"}
+
+
+def test_fix_lane_agreeing_passes_land_the_one_adding_fewer_files(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    sh = f.sh                              # the clone has lib/a.ts but not the new test file
+    f.sh = lambda argv, cwd=None, env=None: (128, "") if argv[-1].endswith(":test_abort.js") else sh(argv, cwd, env)
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    fix = "diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-job_id: j1\n+x\n"
+    lane_result(c, "ci-a-1-E-m1-1", "pass1", patch=fix + "diff --git a/test_abort.js b/test_abort.js\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/test_abort.js\n@@ -0,0 +1 @@\n+x\n")
+    try_done(c, 1)
+    tri(f, c).run()
+    d = lane_result(c, "ci-a-1-E-m2-2", "pass1", patch=fix)
+    try_done(c, 2)
+    tri(f, c).run()                        # same function, the first also left a test file: the second's patch lands
+    assert [s for s in f.sh_calls if "apply" in s][0][-1] == d + "/patch.keep.diff"
+    assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed"
+
+
+def test_fix_lane_passes_that_change_different_functions_never_land(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1", patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-job_id: j1\n+x\n")
+    try_done(c, 1)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m2-2", "pass1", patch="--- a/lib/b.ts\n+++ b/lib/b.ts\n@@ -1 +1 @@\n-job_id: j1\n+y\n")
+    try_done(c, 2)
+    tri(f, c).run()                        # they disagree: a third model breaks the tie
+    assert len(f.spawns) == 3 and "E --model m3 --cleanup" in f.spawns[2][0][2] and not f.alerts
+    lane_result(c, "ci-a-1-E-m3-3", "fail")
+    try_done(c, 3)
+    tri(f, c).run()
+    assert not any("apply" in s for s in f.sh_calls) and len(f.alerts) == 1
+    assert "2 passing tries never agreed on what to change (m1: lib/a.ts:<top>; m2: lib/b.ts:<top>)" in f.alerts[0][1]
+
+
+def test_fix_lane_diagnosis_with_a_diff_never_lands(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    c["fix_lane"]["agree"] = 1             # even where one pass would land
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1", final=["DIAGNOSIS: the test expects the old total; the code is right"])
+    try_done(c, 1)
+    tri(f, c).run()
+    assert not any("apply" in s for s in f.sh_calls) and len(f.alerts) == 1 and len(f.spawns) == 2   # the drop only
 
 
 def test_fix_lane_fail_retries_next_model_then_escalates(tmp_path):

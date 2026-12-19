@@ -26,8 +26,10 @@ Fix lane (config "fix_lane", the fix-lane trial's winner, setup E): for a repo i
 jobs API) map to frozen check commands through the repo's recipe; a step with no recipe escalates. The check, the failing
 log and the head sha become a fix-trial case, and a detached `fix-trial prep` + `fix-trial run CASE E --model M --cleanup`
 runs Claude Code on a queue-held lane against the case on claude-sandbox (confined; frozen files read-only; no GitHub token
-leaves this process). A pass1 result (the check passes on a clean copy with tests/configs restored and no gaming pattern) is
-landed from its patch.keep.diff like a PASS above; anything else retries with the next model, then escalates. A recipe's
+leaves this process). A pass1 result (the check passes on a clean copy with tests/configs restored and no gaming pattern) lands
+only once a second pass1 from another model changes the same functions (fix_lane "agree", default 2; fix-trial changed_funcs):
+its patch.keep.diff lands like a PASS above. Passes that disagree get a third model; when no two can agree any more, or a
+try ends in DIAGNOSIS (a DIAGNOSIS that left a diff is never landed), the run escalates with what each pass changed. A recipe's
 "regress" command (the repo's wider suite) runs on that copy too: a failure it names that the base lacks is pass1-regress.
 A log whose TypeScript errors are all misspellings ("Did you mean") in frozen files escalates before any lane runs: only
 the frozen file can be wrong. CI failing on a sha ci-triage pushed is escalated, never fixed again.
@@ -83,7 +85,7 @@ DEFAULTS = {
     "fix_lane": None,                # {"repos": {"owner/repo": {"install", "subdir", "regress", "steps": {step: {"cmd", "files", "editable"}}}}, ...}
 }
 FIX_LANE = {"runs": "~/.ollama-dispatch/ci-fix", "clones": "~/.ollama-dispatch/ci-fix/repos", "ssh_config": "",
-            "sandbox": "claude-sandbox", "timeout_min": 240}
+            "sandbox": "claude-sandbox", "timeout_min": 240, "agree": 2}
 STATE_CAP = 500
 MINI_AUTO = os.path.join(HERE, "mini-auto")   # the container's PATH has no ~/bin
 CONCLUSIONS = ("failure", "timed_out", "cancelled")
@@ -470,24 +472,48 @@ class Triage(object):
             r = json.load(fh)
         patch = os.path.join(os.path.dirname(res[-1]), "patch.keep.diff")
         extra = {"lane_min": r.get("lane_min"), "result": r.get("result"), "fix_run": r.get("run")}
-        if r.get("result") == "pass1" and os.path.exists(patch) and os.path.getsize(patch):
-            ok, why = self.land(repo, rec, patch=patch)
-            if ok:
-                extra.update({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha")})
-            self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"), "", **extra)
-            if ok:
-                rec["action"] = "fixed (local), pushed"
-                return self.e_end(repo, run, rec, "")
-            return self.e_end(repo, run, rec, why)
-        self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL", "", **extra)
         said = (r.get("final") or [""])[-1]     # the model's DIAGNOSIS:/DONE: line, a head start for whoever takes it
+        need, passes = self.fx("agree"), rec.setdefault("passes", [])
+        # a DIAGNOSIS with a diff contradicts itself (the model says no code edit is the fix): never landed, never counted
+        if r.get("result") == "pass1" and os.path.exists(patch) and os.path.getsize(patch) and not said.startswith("DIAGNOSIS"):
+            # two runs (different models) must pass every check AND change the same functions before anything lands: one
+            # run passing a check can still be the wrong fix (fix-trial c7, c1: a pass1 patch at the wrong layer)
+            funcs = [list(f) for f in ft.changed_funcs(open(patch).read(), lambda f: self.base_file(rec, f))]
+            match = next((q for q in passes if q["funcs"] == funcs), None)
+            passes.append({"try": rec["tries"], "model": model, "patch": patch, "funcs": funcs})
+            extra["funcs"] = funcs
+            if need <= 1 or match:
+                if match:
+                    extra["agreed_with"] = {"try": match["try"], "model": match["model"]}
+                if match:   # both passed every check alone: land the one adding fewer files (a leftover scratch test stays out)
+                    new = [len(ft.added_files(open(q).read())) for q in (match["patch"], patch)]
+                    pick = patch if new[1] < new[0] else match["patch"]
+                ok, why = self.land(repo, rec, patch=pick if match else patch)
+                if ok:
+                    extra.update({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha")})
+                self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"), "", **extra)
+                if ok:
+                    rec["action"] = "fixed (local), pushed"
+                    return self.e_end(repo, run, rec, "")
+                return self.e_end(repo, run, rec, why)
+            self.attempt_row(repo, run, rec, rec["tries"], model, "PASS-unconfirmed", "", **extra)
+        else:
+            self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL", "", **extra)
+        left = self.cfg["local_attempts"] - rec["tries"]
         # a DIAGNOSIS says no code edit is the fix (a stale test, a conflict): the next model's "fix" would bend correct code
         # to it (fix-trial c5: gemma named the stale test, nemotron then rewrote the code to match it and passed)
-        if rec["tries"] < self.cfg["local_attempts"] and not said.startswith("DIAGNOSIS"):
+        if left > 0 and not said.startswith("DIAGNOSIS") and (need <= 1 or len(passes) + left >= need):
             return self.e_spawn(rec)
-        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)%s" % (
-            rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"],
+        unagreed = "; %d passing tries never agreed on what to change (%s)" % (len(passes), "; ".join(
+            "%s: %s" % (q["model"], ", ".join("%s:%s" % tuple(f) for f in q["funcs"])) for q in passes)) if passes else ""
+        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)%s%s" % (
+            rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"], unagreed,
             "; last model said: " + said[:400] if said else ""))
+
+    def base_file(self, rec, path):
+        """A file at the failing sha in the lane's clone, or None when the patch creates it."""
+        rc, out = self.sh(["git", "-C", rec["co"], "show", "%s:%s" % (rec["sha"], path)])
+        return None if rc else out
 
     def attempt_row(self, repo, run, rec, n, model, verdict, out, **extra):
         row = {"type": "attempt", "repo": repo, "run": str(run["id"]), "pr": rec.get("pr"), "sha": rec.get("sha"),

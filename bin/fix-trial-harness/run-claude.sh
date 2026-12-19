@@ -30,10 +30,13 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_ER
 export CLAUDE_CODE_MAX_RETRIES=20
 mkdir -p "$CLAUDE_CONFIG_DIR"
 cd "$WT"
+# DIAG_ONLY=1 (fix-trial run --diagnose): read and run only; fix-trial still rejects any diff (a shell can write too)
+TOOLS="Bash Edit Write Read Glob Grep"; DENY="WebFetch WebSearch"
+[ "$DIAG_ONLY" = 1 ] && TOOLS="Bash Read Glob Grep" && DENY="WebFetch WebSearch Edit Write MultiEdit NotebookEdit"
 # --bare: no CLAUDE.md/AGENTS.md discovery, hooks, keychain/OAuth. Writes confined by confine.sh (bwrap unusable here).
 "$FT/bin/confine.sh" "$FT/npm/node_modules/.bin/claude" --bare -p "$(cat "$BRIEF")" --max-turns "$MAX_TURNS" \
   --output-format stream-json --verbose --no-session-persistence --permission-mode acceptEdits \
-  --allowedTools Bash Edit Write Read Glob Grep --disallowedTools WebFetch WebSearch \
+  --allowedTools $TOOLS --disallowedTools $DENY \
   > "$OUT/transcript.jsonl" 2> "$OUT/transcript.err"
 python3 - "$OUT/transcript.jsonl" > "$OUT/.n" <<'PY'
 import json,sys
