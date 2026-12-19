@@ -1296,6 +1296,28 @@ def test_model_step(tmp, r2, obase):
         rc == 1 and rec["model"]["status"] == "failed" and "No model notes today" in
         (tmp / "digests" / (day + ".md")).read_text() and rec["containers"]["app"]["sigs"], (rc, rec.get("model")))
     chk("a 500 is retried once after a (fake) pause, never a real 10 s sleep", naps and set(naps) == {10}, naps)
+
+    # a Darkbloom endpoint: the call goes through darkbloom_chat; its RuntimeError is a failed call, not a crash
+    import darkbloom_chat as dbk
+    old, sent = (dbk.is_darkbloom, dbk.chat), []
+    try:
+        dbk.is_darkbloom = lambda h: h == "http://db.test"
+
+        def dchat(host, model, system, user, schema=None, temperature=None, timeout=None, **k):
+            sent.append((host, schema is RUN.SCHEMA, temperature))
+            return json.dumps({"lines": []}), "stop"
+        dbk.chat = dchat
+        rc, out, err = quiet(RUN.main, ["--model", "m", "--host", "http://db.test", "--task-file", str(task)])
+        chk("Darkbloom host: calls go through darkbloom_chat with the schema",
+            rc == 0 and sent and sent[0] == ("http://db.test", True, 0.1), (rc, sent, out))
+
+        def down(*a, **k):
+            raise RuntimeError("endpoint down")
+        dbk.chat = down
+        rc, out, err = quiet(RUN.main, ["--model", "m", "--host", "http://db.test", "--task-file", str(task)])
+        chk("Darkbloom down: every call failed, rc 1, no crash", rc == 1, (rc, out, err))
+    finally:
+        dbk.is_darkbloom, dbk.chat = old
     chk("runner parse: prose around JSON still parses; overlong lines are cut",
         RUN.parse('sure: {"lines":[{"id":"a","meaning":"' + "w " * 40 + '"}]}', {"a"})["a"].endswith("…"))
 
@@ -1312,9 +1334,9 @@ def test_model_step(tmp, r2, obase):
     finally:
         ED.subprocess.run = real
     cmd = calls[0] if calls else []
-    chk("run with a model queues ONE job: allowlisted runner, unraid lane, research kind, label per day",
+    chk("run with a model queues ONE job: allowlisted runner, Darkbloom lane, research kind, label per day",
         rc == 0 and len(calls) == 1 and cmd[cmd.index("--runner") + 1].endswith("error-digest-runner.py")
-        and cmd[cmd.index("--host") + 1] == "unraid" and cmd[cmd.index("--task-kind") + 1] == "research"
+        and cmd[cmd.index("--host") + 1] == "darkbloom" and cmd[cmd.index("--task-kind") + 1] == "research"
         and cmd[cmd.index("--label") + 1] == "error-digest-20261102" and "model job 0123456789ab queued" in out, (cmd, out))
     rec = json.loads((tmp / "digests" / (day + ".json")).read_text())
     chk("the digest is written (model pending) BEFORE the job is queued and left alone after",

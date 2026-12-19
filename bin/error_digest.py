@@ -25,7 +25,7 @@ or "for Claude" (logged for the operator's Claude sessions), or hold them back; 
 message (see "the daily mail" below: what needs you first, then what is still open and what changed, then one
 count line) is <day>.notify.txt; when $ERROR_DIGEST_NOTIFY_URL and its token are set, `run` (yesterday only, once per
 day, never backfill) also POSTs it there; `tick` sends it again when a stop or an outage cut that off. Unset: shadow, the file only. The local model only adds one
-"what it probably means" line per new kind: `run` enqueues one queue job (error-digest-runner.py, Unraid lane) that
+"what it probably means" line per new kind: `run` enqueues one queue job (error-digest-runner.py, Darkbloom lane) that
 fills them in later; when that job fails the digest stays as plain counts.
 A "Plex and Glacier" section is added from plex_glacier_watch.py's samples for that day, when there are any, and a
 "Playback" section from plex_playback.py (real stalls per Plex client, skips and starts left out, with evidence and a
@@ -59,7 +59,7 @@ LOOKBACK_DAYS = 14          # a kind is NEW when none of the 14 days before had 
 PAGE = 5000                 # Loki's default max entries per query
 LINE_CAP = 60000            # per container per day; past it the counts are a floor ("capped")
 SIG_LEN = 200
-MODEL_DEFAULT = "qwen3:14b"      # the one Unraid model (window 6144); same as prompt_jobs and the pre-gate
+MODEL_DEFAULT = "qwen3:14b"      # legacy tag: the queue maps it to the Darkbloom default model
 MODEL_SIGS_PER_CONTAINER = 8
 
 # LogQL line filter (RE2): the words that make a line "error-ish". Python re below classifies them.
@@ -1612,11 +1612,11 @@ def model_items(rec, per_container=MODEL_SIGS_PER_CONTAINER):
 
 
 def enqueue_model_job(ddir, day, model, say=print):
-    """One queue job (Unraid lane) that adds the 'probably means' lines. Returns the job id or None."""
+    """One queue job (Darkbloom lane on the Macs) that adds the 'probably means' lines. Returns the job id or None."""
     task = Path(ddir) / "jobs" / (day + ".task.json")
     task.parent.mkdir(parents=True, exist_ok=True)
     task.write_text(json.dumps({"day_json": str(Path(ddir) / "digests" / (day + ".json"))}))
-    cmd = [sys.executable, os.path.join(HERE, "ollama-queue.py"), "enqueue", "--model", model, "--host", "unraid",
+    cmd = [sys.executable, os.path.join(HERE, "ollama-queue.py"), "enqueue", "--model", model, "--host", "darkbloom",
            "--runner", os.path.join(HERE, "error-digest-runner.py"), "--task-file", str(task),
            "--label", "error-digest-" + day.replace("-", ""), "--cwd", str(ddir), "--task-kind", "research",
            "--num-ctx", "6144"]

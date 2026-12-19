@@ -79,6 +79,12 @@ def resolve_host(host):
 
 
 def chat(base, model, num_ctx, user, timeout=300):
+    import darkbloom_chat as dbk
+    if dbk.is_darkbloom(base):   # Unraid's Ollama is off until the new GPU; the Macs serve through Darkbloom
+        try:
+            return dbk.chat(base, model, SYSTEM, user, schema=SCHEMA, temperature=0.1, timeout=timeout)[0] or ""
+        except RuntimeError as e:
+            raise OSError(str(e)[:200]) from None
     body = {"model": model, "stream": False, "keep_alive": "5m", "format": SCHEMA, "think": False,
             "options": {"temperature": 0.1, "num_ctx": num_ctx},
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
