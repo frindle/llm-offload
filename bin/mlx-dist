@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""mlx-dist: serve one big model across Nublar + Sorna with MLX distributed (jaccl over the direct Thunderbolt
+cable, else ring). Pauses Darkbloom on both Studios while it runs and restores the recorded pre-state.
+  mlx-dist setup | stage --model NAME | up --model NAME [...] | down | status --json | --self-test
+"""
+import argparse, json, os, re, shlex, signal, subprocess, sys, tempfile, time, urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOME = Path.home()
+D = Path(os.environ.get("OLLAMA_DISPATCH_DIR") or HOME / ".ollama-dispatch")
+STATE, API, LOG, KILL = D / "mlx-dist-state.json", D / "cluster-api.json", D / "mlx-dist.log", D / "cluster-control.off"
+SRC = Path(os.environ.get("MLX_DIST_SRC", "/Volumes/NVMe-Models/mlx"))
+PINS = ["mlx==0.33.0", "mlx-lm==0.32.2"]   # same on Ingen and both Studios
+PORT = 8800                                  # mlx_lm.server port on Sorna (127.0.0.1 only)
+LPORT = int(os.environ.get("MLX_DIST_LOCAL_PORT", "8800"))   # controller-side tunnel port
+PEERS = Path(os.environ.get("MODEL_POOL_PEERS") or HOME / ".config/model-pool/peers.json")
+STUDIOS = ["sorna", "nublar"]               # rank 0 (HTTP leader) first
+PATHFIX = 'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.darkbloom/bin:$PATH"\n'
+DB = "darkbloom"
+# `darkbloom stop` disables the provider+watchdog launchd jobs. `darkbloom start` cannot run unattended (model picker,
+# and it refuses on an Autopilot inventory entry this Mac cannot run), so undo the stop the way the boot script does.
+LAUNCHD_START = ("U=$(id -u); for l in provider watchdog; do launchctl enable gui/$U/io.darkbloom.$l; "
+                 "launchctl bootstrap gui/$U ~/Library/LaunchAgents/io.darkbloom.$l.plist 2>&1; done; "
+                 "launchctl kickstart gui/$U/io.darkbloom.provider 2>&1")
+SB = "$HOME/DarkbloomSandbox/darkbloom-sandbox"
+
+
+# ------------------------------------------------------------------ pure logic (self-tested)
+def parse_probe(txt):
+    """Sections ##D (darkbloom status Daemon line), ##A (autopilot status head), ##S (sandbox State line)."""
+    sec = {k: v for k, v in re.findall(r"##(\w)\n(.*?)(?=\n##\w\n|\Z)", txt, re.S)}
+    m = re.search(r"State:\s*(\w+)", sec.get("S", ""))
+    return {"provider": bool(re.search(r"Daemon:\s*running", sec.get("D", ""))),
+            "ap_paused": bool(re.search(r"(?im)^Autopilot\b[^\n]*:\s*paused|Live state:\s*paused", sec.get("A", ""))),
+            "sandbox": m.group(1) if m else None}
+
+
+def restore_actions(pre, ours, live):
+    """What to run to bring a Studio from `live` back to `pre`. Never starts what was off, never resumes a
+    sandbox we did not pause, never touches the BloomGauge Manager."""
+    a = []
+    if pre["provider"] and not live["provider"]:
+        a.append("start")
+    if live["ap_paused"] and not pre["ap_paused"]:
+        a.append("ap_resume")
+    if ours.get("sb") and live["sandbox"] == "paused":
+        a.append("sb_resume")
+    return a
+
+
+def matches(pre, live):
+    return pre["provider"] == live["provider"] and pre["ap_paused"] == live["ap_paused"]
+
+
+def pick_link(cands, skip):
+    """cands {studio: [(iface, ip)]}, skip {studio: ip of its Ingen link}. -> {studio: (iface, ip)} on the first
+    shared /16 (the direct Studio<->Studio cable), or None."""
+    ok = {s: [(i, ip) for i, ip in c if ip != skip.get(s) and not ip.startswith("169.254.")] for s, c in cands.items()}
+    a, b = STUDIOS
+    for ia, ipa in ok.get(a, []):
+        for ib, ipb in ok.get(b, []):
+            if ipa.split(".")[:2] == ipb.split(".")[:2]:
+                return {a: (ia, ipa), b: (ib, ipb)}
+    return None
+
+
+def build_hostfile(backend, link, user):
+    """Runs ON Sorna: rank 0 is 127.0.0.1 (mlx.launch runs it locally), rank 1 is reached over the direct link."""
+    (ia, ipa), (ib, ipb) = link[STUDIOS[0]], link[STUDIOS[1]]
+    h = [{"ssh": "127.0.0.1", "ips": [ipa]}, {"ssh": "%s@%s" % (user, ipb), "ips": [ipb]}]
+    if backend == "jaccl":
+        h[0]["rdma"], h[1]["rdma"] = [None, "rdma_" + ib], ["rdma_" + ia, None]
+    return {"backend": backend, "hosts": h}
+
+
+def model_path(model, user):
+    if re.search(r"\.\.|\s", model):
+        raise ValueError("bad model name")
+    if model.startswith("~"):
+        return "/Users/%s%s" % (user, model[1:])
+    return model if model.startswith("/") else "/Users/%s/mlx-dist/models/%s" % (user, model)
+
+
+def build_launch(launcher, hostfile, backend, rpy, cwd, mp, host, mode):
+    srv = ["-m", "mlx_lm", "server", "--model", mp, "--host", host, "--port", str(PORT)]
+    if mode == "pipeline":
+        srv.append("--pipeline")
+    # "--" so argparse abbreviations (--host -> --hosts) cannot eat the server flags
+    return [launcher, "--hostfile", hostfile, "--backend", backend, "--python", rpy, "--cwd", cwd,
+            "--env", "HF_HUB_OFFLINE=1", "--"] + srv
+
+
+def supports(src, mode):
+    """src = source text of mlx_lm/models/<model_type>.py ('' if the class does not exist)."""
+    return bool(re.search(r"def shard\b", src)) if mode == "tensor" else bool(re.search(r"PipelineMixin|def pipeline\b", src))
+
+
+def known_hosts_line(ip, pub):
+    return "%s %s" % (ip, " ".join(pub.split()[:2]))
+
+
+def parse_manifest(txt):
+    """'size ./rel' lines (find ... stat -f '%z %N') -> sorted [(rel, size)]"""
+    out = []
+    for ln in txt.splitlines():
+        sz, _, rel = ln.partition(" ")
+        if sz.isdigit() and rel:
+            out.append((rel[2:] if rel.startswith("./") else rel, int(sz)))
+    return sorted(out)
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ------------------------------------------------------------------ transport
+def log(msg):
+    D.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write("%s %s\n" % (iso(time.time()), msg))
+
+
+def peers():
+    return json.load(open(PEERS))
+
+
+def peer(n):
+    return next(p for p in peers() if p["name"] == n)
+
+
+def ssh_argv(n, tb=False):
+    """LAN address (hosts[1]) by default: the Unraid container cannot reach the Thunderbolt one (hosts[0])."""
+    p = peer(n)
+    return ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10", "-i",
+            os.path.expanduser(p["key"]), "-o", "HostKeyAlias=" + p["host_key_alias"], "%s@%s" % (p["user"], p["hosts"][0 if tb else -1])]
+
+
+def run(n, script, t=120):
+    """(rc, out, err) of `bash -s` on Studio n (None = this Mac). 255 = unreachable, 124 = timeout."""
+    argv = (ssh_argv(n) + ["bash -s"]) if n else ["bash", "-s"]
+    try:
+        r = subprocess.run(argv, input=PATHFIX + script, capture_output=True, text=True, timeout=t)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %ss" % t
+
+
+def probe(n):
+    rc, out, err = run(n, "echo '##D'; %s status 2>&1 | grep -E '^Daemon:'\necho '##A'; %s autopilot status 2>&1 | head -4\n"
+                          "echo '##S'; %s status 2>&1 | grep -E '^ *State:'\n" % (DB, DB, SB), 90)
+    if rc != 0:
+        raise RuntimeError("%s unreachable: %s" % (n, err.strip()[-100:]))
+    return parse_probe(out)
+
+
+def manager(n, want):
+    try:
+        import bloom_pair as bp   # lazy: reuse its BloomGauge Manager helper (never used with want="on")
+    except ImportError:
+        return {"ok": False, "refused": "no_helper"}
+    assert want in ("read", "off")
+    rc, out, err = run(n, "python3 - <<'PYEOF'\n" + (bp.BLOOM_PY % {"want": json.dumps(want)}) + "\nPYEOF\n", 90)
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"ok": False, "refused": "bad_answer"}
+
+
+# ------------------------------------------------------------------ setup / stage
+def cmd_setup(a):
+    script = ("set -e\ncommand -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh; }\n"
+              "V=$HOME/mlx-dist/.venv; mkdir -p $HOME/mlx-dist\n[ -x $V/bin/python ] || uv venv --python 3.12 $V\n"
+              "uv pip install --python $V/bin/python %s\n"
+              "$V/bin/python -c \"import importlib.metadata as m; print('VER', m.version('mlx'), m.version('mlx-lm'))\"\n" % " ".join(PINS))
+    bad = 0
+    for n in STUDIOS:
+        rc, out, err = run(n, script, 1200)
+        v = re.findall(r"VER (\S+) (\S+)", out)
+        ok = rc == 0 and v and v[-1] == tuple(p.split("==")[1] for p in PINS)
+        print("%-7s %s" % (n, "ok mlx %s mlx-lm %s" % v[-1] if ok else "FAILED: " + (err or out)[-200:]))
+        bad += not ok
+    # Sorna launches rank 1 on Nublar over ssh: pin Nublar's host key in Sorna's known_hosts (public key only)
+    link, _ = discover_link()
+    ip = link[STUDIOS[1]][1]
+    _, pub, _ = run(STUDIOS[1], "cat /etc/ssh/ssh_host_ed25519_key.pub\n")
+    line = known_hosts_line(ip, pub)
+    rc, out, err = run(STUDIOS[0], "mkdir -p ~/.ssh; touch ~/.ssh/known_hosts; ssh-keygen -F %s >/dev/null || echo '%s' >> ~/.ssh/known_hosts; echo PINNED\n" % (ip, line))
+    print("sorna known_hosts for nublar link: %s" % ("ok" if "PINNED" in out else "FAILED " + err[-100:]))
+    return 1 if bad or "PINNED" not in out else 0
+
+
+def cmd_stage(a):
+    name = a.model
+    if "/" in name or ".." in name or not (SRC / name).is_dir():
+        sys.exit("mlx-dist: model %r not found under %s" % (name, SRC))
+    local = sorted((str(p.relative_to(SRC / name)), p.stat().st_size) for p in (SRC / name).rglob("*")
+                   if p.is_file() and not p.name.startswith("."))
+    procs = []
+    for n in STUDIOS:
+        rc, out, _ = run(n, "cd ~/mlx-dist/models/%s 2>/dev/null && find . -type f ! -name '.*' -exec stat -f '%%z %%N' {} +\n" % name)
+        if rc == 0 and parse_manifest(out) == local:
+            print("%s: %s already staged" % (n, name))
+            continue
+        tar = subprocess.Popen(["tar", "-C", str(SRC), "-cf", "-", name], stdout=subprocess.PIPE,
+                               env={**os.environ, "COPYFILE_DISABLE": "1"})
+        rx = subprocess.Popen(ssh_argv(n, tb=True) + ["mkdir -p ~/mlx-dist/models && tar -C ~/mlx-dist/models -xf -"], stdin=tar.stdout)
+        tar.stdout.close()
+        procs.append((n, tar, rx))
+    bad = 0
+    for n, tar, rx in procs:
+        ok = rx.wait() == 0 and tar.wait() == 0
+        print("%s: %s" % (n, "staged" if ok else "FAILED"))
+        bad += not ok
+    return 1 if bad else 0
+
+
+# ------------------------------------------------------------------ state
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save(st):
+    D.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=1))
+    os.replace(tmp, STATE)
+
+
+def http(url, body=None, t=15):
+    r = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=t) as f:
+        return json.loads(f.read())
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+# ------------------------------------------------------------------ up
+def handoff(n, rec):
+    pre = probe(n)
+    m = manager(n, "read")
+    pre["manager"] = m.get("manager_on")
+    rec[n] = {"pre": pre, "ours": {}}
+    save(ST)
+    if m.get("manager_on"):
+        if not manager(n, "off").get("ok"):
+            raise RuntimeError("%s: could not turn the BloomGauge Manager off" % n)
+    if not pre["ap_paused"]:
+        rc, out, _ = run(n, "%s autopilot pause 2>&1\n" % DB)
+        if rc != 0:
+            raise RuntimeError("%s: autopilot pause failed: %s" % (n, out[-80:]))
+        rec[n]["ours"]["ap"] = True
+        save(ST)
+    if pre["sandbox"] not in (None, "paused"):
+        rc, out, _ = run(n, "%s pause 2>&1\n" % SB)
+        rec[n]["ours"]["sb"] = True
+        save(ST)
+        if rc != 0:
+            raise RuntimeError("%s: sandbox pause failed: %s" % (n, out[-80:]))
+    if pre["provider"]:
+        rec[n]["ours"]["stopped"] = True   # set first: a half-done stop must still be restored
+        save(ST)
+        rc, out, _ = run(n, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % DB, 420)
+        if rc != 0:
+            raise RuntimeError("%s: darkbloom stop failed: %s" % (n, out[-100:]))
+        rec[n]["t_off"] = time.time()
+        save(ST)
+
+
+def discover_link():
+    cands = {}
+    for n in STUDIOS:
+        rc, out, err = run(n, "networksetup -listallhardwareports | awk '/Thunderbolt [0-9]/{getline d; sub(/.*: /,\"\",d); print d}' | "
+                              "while read i; do ip=$(ipconfig getifaddr $i 2>/dev/null) && echo \"$i $ip\"; done\n")
+        if rc != 0:
+            raise RuntimeError("%s unreachable: %s" % (n, err.strip()[-100:]))
+        cands[n] = [tuple(x.split()) for x in out.splitlines() if len(x.split()) == 2]
+    link = pick_link(cands, {n: peer(n)["hosts"][0] for n in STUDIOS})
+    if not link:
+        raise RuntimeError("no direct Nublar<->Sorna Thunderbolt link found")
+    rc, out, _ = run(STUDIOS[0], "ping -c2 -t3 %s >/dev/null && echo PING_OK\n" % link[STUDIOS[1]][1])
+    if "PING_OK" not in out:
+        raise RuntimeError("direct link does not answer ping")
+    rdma = {}
+    for n in STUDIOS:
+        rc, out, _ = run(n, "rdma_ctl status; ibv_devices 2>&1\n")
+        rdma[n] = "enabled" in out and ("rdma_" + link[n][0]) in out
+    return link, all(rdma.values())
+
+
+def cmd_up(a):
+    global ST
+    t0 = time.time()
+    if KILL.exists():
+        sys.exit("mlx-dist: refused, %s exists" % KILL)
+    if load():
+        sys.exit("mlx-dist: a window is already open (state file present); run mlx-dist down first")
+    mode = a.mode
+    ST = {"t0": t0, "model": a.model, "mode": mode, "stage": "handoff"}
+    try:
+        link, rdma_ok = discover_link()
+        backend = a.backend or ("jaccl" if rdma_ok else "ring")
+        if backend == "jaccl" and not rdma_ok:
+            raise RuntimeError("jaccl requested but RDMA is not enabled on the direct link")
+        mps = {n: model_path(a.model, peer(n)["user"]) for n in STUDIOS}
+        for n in STUDIOS:
+            rc, out, _ = run(n, "cat %s/config.json\n" % mps[n])
+            if rc != 0:
+                raise RuntimeError("model not on %s (%s); run mlx-dist stage" % (n, mps[n]))
+        mt = re.sub(r"\W", "", json.loads(out).get("model_type", ""))
+        _, src, _ = run(STUDIOS[0], "cat ~/mlx-dist/.venv/lib/python3.12/site-packages/mlx_lm/models/%s.py 2>/dev/null\n" % mt)
+        if not supports(src, mode):
+            raise RuntimeError("mlx-lm class %r has no %s support" % (mt, "shard" if mode == "tensor" else "pipeline"))
+        ST["backend"] = backend
+        save(ST)
+        for n in STUDIOS:   # the Darkbloom-off window starts here
+            handoff(n, ST.setdefault("studios", {}))
+        user = peer(STUDIOS[0])["user"]
+        home = "/Users/" + user
+        hfp = home + "/mlx-dist/hostfile.json"
+        hostfile = json.dumps(build_hostfile(backend, link, peer(STUDIOS[1])["user"]))
+        rc, _, err = run(STUDIOS[0], "cat > %s <<'HF_EOF'\n%s\nHF_EOF\n" % (hfp, hostfile))
+        if rc != 0:
+            raise RuntimeError("could not write hostfile on sorna")
+        # Sorna reaches Nublar with the controller's key through a private, temporary ssh-agent (no key is copied)
+        adir = tempfile.mkdtemp(prefix="mlxd")
+        sock = adir + "/a"
+        ag = subprocess.Popen(["ssh-agent", "-D", "-a", sock], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        ST.update(agent_pid=ag.pid, agent_dir=adir)
+        save(ST)
+        env = {**os.environ, "SSH_AUTH_SOCK": sock}
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.1)
+        subprocess.run(["ssh-add", os.path.expanduser(peer(STUDIOS[0])["key"])], env=env, check=True, capture_output=True)
+        argv = build_launch(home + "/mlx-dist/.venv/bin/mlx.launch", hfp, backend, home + "/mlx-dist/.venv/bin/python",
+                            home + "/mlx-dist", model_path(a.model, user), "127.0.0.1", mode)
+        lg = open(LOG, "a")
+        pr = subprocess.Popen(ssh_argv(STUDIOS[0]) + ["-A", "cd %s/mlx-dist && exec %s" % (home, shlex.join(argv))],
+                              env=env, stdin=subprocess.DEVNULL, stdout=lg, stderr=lg, start_new_session=True)
+        tn = subprocess.Popen(ssh_argv(STUDIOS[0]) + ["-N", "-o", "ExitOnForwardFailure=yes", "-L", "127.0.0.1:%d:127.0.0.1:%d" % (LPORT, PORT)],
+                              stdin=subprocess.DEVNULL, stdout=lg, stderr=lg, start_new_session=True)
+        deadline = t0 + a.max_hours * 3600
+        w = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_watch", str(deadline), str(t0)],
+                             stdin=subprocess.DEVNULL, stdout=lg, stderr=lg, start_new_session=True)
+        ST.update(stage="launching", pid=pr.pid, tunnel_pid=tn.pid, watch_pid=w.pid, deadline=deadline, argv=argv)
+        save(ST)
+        base = "http://127.0.0.1:%d/v1" % LPORT
+        end = time.time() + 1200
+        mid = None
+        while time.time() < end and not mid:
+            if tn.poll() is not None:
+                raise RuntimeError("ssh tunnel exited (local port %d busy?), see %s" % (LPORT, LOG))
+            if pr.poll() is not None:
+                raise RuntimeError("launcher exited (rc %s), see %s" % (pr.returncode, LOG))
+            try:
+                http(base + "/models", t=5)
+                mid = "default_model"   # /v1/models lists the HF cache, not the loaded model; the server maps this name to --model
+            except Exception:
+                time.sleep(5)
+        if not mid:
+            raise RuntimeError("server not up after 20 minutes")
+        log("model ready after %.0fs (%s, %s)" % (time.time() - t0, backend, mode))
+        http(base + "/chat/completions", {"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}, 120)
+        api = {"backend": "mlx-dist", "base_url": base, "model": mid, "serves": a.model, "leader": STUDIOS[0], "started": iso(t0), "deadline": iso(deadline)}
+        API.write_text(json.dumps(api))
+        ST["stage"] = "serving"
+        save(ST)
+        print(json.dumps(api))
+        print("mlx-dist: up in %.0fs via %s/%s" % (time.time() - t0, backend, mode), file=sys.stderr)
+        return 0
+    except Exception as e:
+        reason = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+        log("up failed: %s" % reason)
+        rc = cmd_down(argparse.Namespace(json=False), quiet=True)
+        print("mlx-dist: up failed: %s%s" % (reason, "" if rc == 0 else " (and restore incomplete, run mlx-dist down)"), file=sys.stderr)
+        return 1
+
+
+# ------------------------------------------------------------------ down
+def cmd_down(a, quiet=False):
+    st = load()
+    API.unlink(missing_ok=True)
+    if not st:
+        print(json.dumps({"ok": True, "state": "off"}) if a.json else "mlx-dist: already off")
+        return 0
+    for pid in (st.get("watch_pid"), st.get("tunnel_pid"), st.get("pid"), st.get("agent_pid")):
+        if pid and pid != os.getpid() and alive(pid):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    time.sleep(2)
+    for n in STUDIOS:   # the launcher's remote ranks; matches only the venv's mlx_lm processes
+        run(n, "pkill -f 'mlx-dist/.venv/bin/python.*mlx_lm'; sleep 3; pkill -9 -f 'mlx-dist/.venv/bin/python.*mlx_lm'; true\n", 60)
+    if st.get("agent_dir"):   # our private agent's socket dir
+        for f in (st["agent_dir"] + "/a",):
+            Path(f).unlink(missing_ok=True)
+        try:
+            os.rmdir(st["agent_dir"])
+        except OSError:
+            pass
+    res, mins = {}, {}
+    for n, rec in (st.get("studios") or {}).items():
+        pre, ours, ok, tried = rec["pre"], rec["ours"], False, {}
+        for i in range(14):
+            try:
+                live = probe(n)
+            except RuntimeError:
+                time.sleep(15)
+                continue
+            acts = restore_actions(pre, ours, live)
+            if not acts:
+                ok = True
+                break
+            for act in acts:   # each action at most twice, six polls apart, so slow-settling state is not re-poked
+                if tried.get(act, -99) <= i - 6 and tried.get(act + "#", 0) < 2:
+                    tried[act], tried[act + "#"] = i, tried.get(act + "#", 0) + 1
+                    cmd = {"start": LAUNCHD_START, "ap_resume": "%s autopilot resume 2>&1" % DB,
+                           "sb_resume": "%s resume 2>&1" % SB}[act]
+                    rc, out, _ = run(n, cmd + "\n", 240)
+                    log("%s %s rc=%s %s" % (n, act, rc, out.strip()[-120:]))
+            time.sleep(15)
+        res[n] = ok
+        if rec.get("t_off"):
+            mins[n] = round((time.time() - rec["t_off"]) / 60, 1)
+    done = all(res.values())
+    if done:
+        STATE.unlink(missing_ok=True)
+    log("down: restored=%s off_minutes=%s" % (res, mins))
+    if not quiet:
+        print(json.dumps({"ok": done, "restored": res, "off_minutes": mins}) if a.json else
+              "mlx-dist: down, restored=%s off_minutes=%s" % (res, mins))
+    return 0 if done else 1
+
+
+def cmd_watch(a):
+    deadline, t0 = float(a.deadline), float(a.t0)
+    while time.time() < deadline:
+        time.sleep(30)
+        st = load()
+        if not st or st["t0"] != t0:
+            return 0   # already down (or a newer window)
+    log("deadline reached, running down")
+    return cmd_down(argparse.Namespace(json=False), quiet=True)
+
+
+def cmd_status(a):
+    st, api = load(), None
+    try:
+        api = json.loads(API.read_text())
+    except (OSError, ValueError):
+        pass
+    if not st:
+        out = {"state": "off"}
+    elif st.get("stage") != "serving" or not api:
+        out = {"state": "starting" if st.get("stage") in ("handoff", "launching") and alive(st.get("pid", 0) or os.getpid()) else "broken"}
+    else:
+        try:
+            http(api["base_url"] + "/models", t=5)
+            out = {"state": "serving" if alive(st.get("pid")) and alive(st.get("tunnel_pid")) else "broken", **api}
+        except Exception:
+            out = {"state": "broken", **api}
+    print(json.dumps(out))
+    return 0
+
+
+# ------------------------------------------------------------------ self-test (run in claude-sandbox)
+def self_test():
+    live = {"provider": True, "ap_paused": False, "sandbox": "paused"}
+    assert parse_probe("##D\nDaemon: running (pid 1)\n##A\nAutopilot - Experimental: enrolled\n  Live state: waiting\n##S\n  State:      paused: x\n") == live
+    p = parse_probe("##D\nDaemon: not running\n##A\nAutopilot - Experimental: paused\n##S\n")
+    assert p == {"provider": False, "ap_paused": True, "sandbox": None}, p
+    assert parse_probe("##D\n\n##A\nAutopilot - Experimental: enrolled\n  Live state: paused\n##S\n  State: running\n") == \
+        {"provider": False, "ap_paused": True, "sandbox": "running"}
+    pre = {"provider": True, "ap_paused": False, "sandbox": "paused"}
+    off = {"provider": False, "ap_paused": True, "sandbox": "paused"}
+    assert restore_actions(pre, {}, off) == ["start", "ap_resume"]          # sandbox was owner-paused: left alone
+    assert restore_actions(pre, {"sb": True}, off) == ["start", "ap_resume", "sb_resume"]
+    assert restore_actions(pre, {"sb": True}, {**pre, "sandbox": "running"}) == [] and matches(pre, pre) and not matches(pre, off)
+    assert restore_actions({**pre, "provider": False}, {}, off) == ["ap_resume"]   # provider was off: never started
+    assert restore_actions({**pre, "ap_paused": True}, {}, off) == ["start"]       # autopilot was paused before: stays
+    c = {"sorna": [("en4", "203.0.113.137"), ("en6", "203.0.113.211")], "nublar": [("en3", "169.254.1.1"), ("en6", "198.51.100.153")]}
+    link = pick_link(c, {"sorna": "203.0.113.137", "nublar": "192.0.2.77"})
+    assert link == {"sorna": ("en6", "203.0.113.211"), "nublar": ("en6", "198.51.100.153")}
+    assert pick_link({"sorna": [("en4", "203.0.113.137")], "nublar": []}, {"sorna": "203.0.113.137"}) is None
+    hf = build_hostfile("jaccl", link, "u")
+    assert hf["hosts"][0] == {"ssh": "127.0.0.1", "ips": ["203.0.113.211"], "rdma": [None, "rdma_en6"]}
+    assert hf["hosts"][1] == {"ssh": "u@198.51.100.153", "ips": ["198.51.100.153"], "rdma": ["rdma_en6", None]}
+    assert "rdma" not in build_hostfile("ring", link, "u")["hosts"][0]
+    assert model_path("M", "u") == "/Users/u/mlx-dist/models/M" and model_path("~/x", "u") == "/Users/u/x" and model_path("/a/b", "u") == "/a/b"
+    try:
+        model_path("../x", "u"); assert 0
+    except ValueError:
+        pass
+    cmd = build_launch("L", "hf", "jaccl", "py", "/w", "/m", "192.0.2.134", "pipeline")
+    assert cmd[cmd.index("--") + 1:] == ["-m", "mlx_lm", "server", "--model", "/m", "--host", "192.0.2.134", "--port", str(PORT), "--pipeline"]
+    assert "--pipeline" not in build_launch("L", "hf", "ring", "py", "/w", "/m", "h", "tensor")
+    assert supports("class M:\n    def shard(self, g): pass\n", "tensor") and not supports("class M:\n    def shard(self, g): pass\n", "pipeline")
+    assert supports("class M(PipelineMixin): pass", "pipeline") and not supports("", "tensor")
+    assert known_hosts_line("1.2.3.4", "ssh-ed25519 AAAA comment\n") == "1.2.3.4 ssh-ed25519 AAAA"
+    assert parse_manifest("10 ./a/b.bin\n7 ./c\nnoise\n") == [("a/b.bin", 10), ("c", 7)]
+    print("self-test ok")
+
+
+def main():
+    if "--self-test" in sys.argv:
+        return self_test()
+    ap = argparse.ArgumentParser(prog="mlx-dist")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("setup")
+    s = sub.add_parser("stage"); s.add_argument("--model", required=True)
+    u = sub.add_parser("up"); u.add_argument("--model", required=True)
+    u.add_argument("--mode", choices=["tensor", "pipeline"], default="tensor")
+    u.add_argument("--backend", choices=["jaccl", "ring"])
+    u.add_argument("--max-hours", type=float, default=3)
+    u.add_argument("--json", action="store_true")
+    for c in ("down", "status"):
+        sub.add_parser(c).add_argument("--json", action="store_true")
+    w = sub.add_parser("_watch"); w.add_argument("deadline"); w.add_argument("t0")
+    a = ap.parse_args()
+    return {"setup": cmd_setup, "stage": cmd_stage, "up": cmd_up, "down": cmd_down, "status": cmd_status, "_watch": cmd_watch}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -99,3 +99,4 @@ cashback-unwrap/
 !ci-failover-workflows/*.yml
 !queue-image/github-workflow-tests.yml
 !queue-image/ci-test-baseline.json
+!mlx-dist

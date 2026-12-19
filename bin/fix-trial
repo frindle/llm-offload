@@ -238,6 +238,19 @@ def lane_up(model, label, max_s):
     return str(res.get("id")), f"http://{host}:{port}/v1", tok
 
 
+def endpoint_open(url, port=None):
+    """--endpoint: the harness runs on the sandbox. A cluster API bound to a Thunderbolt address (Ingen's view) is not
+    reachable from there, so when the sandbox cannot GET <url>/models, forward it: `ssh -R` from THIS host (which can
+    reach the endpoint) to a sandbox-loopback port. -> (url the harness should use, tunnel Popen or None)."""
+    if sb('curl -s -o /dev/null -m 8 "$U/models"', env={"U": url}, timeout=60)[0] == 0:
+        return url, None
+    u, port = urlparse(url), port or 7890 + secrets.randbelow(100)
+    spec = f"127.0.0.1:{port}:{u.hostname}:{u.port or 80}"
+    tun = subprocess.Popen([*SSH[:-1], "-N", "-o", "ExitOnForwardFailure=yes", "-R", spec, SSH[-1]], stdin=subprocess.DEVNULL)
+    time.sleep(3)
+    return f"http://127.0.0.1:{port}{u.path}", tun
+
+
 def job_status(job):
     """The queue's status for one job id ('pending', 'running', 'failed', ...), or None when unknown/unreachable."""
     import queue_config as qc, urllib.request
@@ -399,6 +412,9 @@ def cmd_run(a):
     c = cases(a.cases)[a.case]
     if a.setup not in HARNESS:
         die(f"setup {a.setup}: one of {sorted(HARNESS)}")
+    ep = a.endpoint or os.environ.get("FIX_TRIAL_ENDPOINT")
+    if ep:                      # a standing server (mlx-dist cluster): no lane-hold job; the board sees the served model id
+        a.model = a.served_model or a.model
     rid = f"{c['id']}-{a.setup}-{re.sub(r'[^a-z0-9]+', '-', a.model.lower())[-24:].strip('-')}-{time.strftime('%m%d%H%M%S')}"
     out_dir = RUNS / "runs" / rid
     out_dir.mkdir(parents=True)
@@ -407,7 +423,11 @@ def cmd_run(a):
     rc, o = sb(f"test -d ~/fixtrial/cases/{c['id']}/base || exit 4; mkdir -p ~/{rem}/out && cp -a ~/fixtrial/cases/{c['id']}/base ~/{rem}/wt")
     if rc:
         die(f"case {c['id']} has no base on the sandbox: run `fix-trial prep {c['id']}` first ({o[-200:]})")
-    for attempt in (1, 2, 3):          # a lane job that ends before answering (its random port was taken) gets a new port
+    tun = None
+    if ep:
+        url, tun = endpoint_open(ep.rstrip("/"))
+        job, tok, up = "endpoint", "none", sb('curl -s -o /dev/null -m 8 --fail "$U/models"', env={"U": url}, timeout=60)[0] == 0
+    for attempt in (1, 2, 3) if not ep else ():          # a lane job that ends before answering (its random port was taken) gets a new port
         job, url, tok = lane_up(a.model, f"fixtrial-{rid}"[:60], a.max_s)
         print(f"{rid}: lane job {job}, waiting for it to start", flush=True)
         up = lane_wait(url, tok, a.wait_s, job)
@@ -417,6 +437,8 @@ def cmd_run(a):
     res = {"run": rid, "case": c["id"], "setup": a.setup, "model": a.model, "job": job, "kind": c.get("kind", "fix")}
     try:
         if not up:
+            if tun:
+                tun.terminate()
             res.update(result="no-lane")
             return finish(out_dir, res)
         t_lane = time.time()
@@ -454,7 +476,11 @@ def cmd_run(a):
             res["stats"] = None
         res["lane_min"] = round((time.time() - t_lane) / 60, 1)
     finally:
-        lane_release(url, tok, job)
+        if ep:
+            if tun:
+                tun.terminate()
+        else:
+            lane_release(url, tok, job)
     excl = " ".join(f"':!{j}*'" for j in JUNK)
     # diff against the case's base commit, not HEAD: a harness that commits (git via its shell tool) must not hide its edits
     base_rev = f"$(git -C ~/fixtrial/cases/{c['id']}/base rev-parse HEAD)"
@@ -842,6 +868,8 @@ def main(argv=None):
     p = sub.add_parser("prep"); p.add_argument("case"); p.set_defaults(f=cmd_prep)
     p = sub.add_parser("run"); p.add_argument("case"); p.add_argument("setup")
     p.add_argument("--model", default=os.environ.get("FIX_TRIAL_MODEL", "gemma-4-26b-qat-4bit"))
+    p.add_argument("--endpoint", help="OpenAI-style base URL of a standing server (env FIX_TRIAL_ENDPOINT): skips the lane-hold job")
+    p.add_argument("--served-model", help="model id the --endpoint server reports; used as MODEL and as the board's model")
     p.add_argument("--turns", type=int, default=40); p.add_argument("--harness-s", type=int, default=2400)
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")
