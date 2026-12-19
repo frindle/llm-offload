@@ -786,7 +786,7 @@ def cmd_agree(a):
                     m = next((q for q in passes if q[1] == f), None)
                     passes.append((r, f))
                     if m:
-                        new = lambda x: len(added_files((RUNS / "runs" / x["run"] / "patch.keep.diff").read_text()))
+                        new = lambda x: len(added_files(p.read_text() if (p := RUNS / "runs" / x["run"] / "patch.keep.diff").exists() else ""))
                         land = r if new(r) < new(m[0]) else m[0]       # as ci-triage: fewer added files, else the earlier
                         good = c.get("kind") != "diagnose-only" and real_h(land)
                         out = ("LAND-good " if good else "LAND-bad ") + land["run"]
