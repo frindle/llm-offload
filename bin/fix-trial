@@ -304,6 +304,29 @@ def fixture_edits(patch, c):
     return out
 
 
+def branch_reverts(patch, c):
+    """[(file, line)] when the patch, in one file, both takes out a line the branch added and puts back a line the branch
+    removed: undoing the branch's own change gets past the check by dropping what the PR set out to do (gemma on bloom-ledger
+    took the new 30 s fetch timeouts out of four pages instead of giving the test's fake browser AbortSignal). A person decides
+    whether the branch's change itself was the bug; short lines (braces, blanks) never count."""
+    out, files, gm = [], {}, None
+    for ln in patch.splitlines():
+        if ln.startswith("+++ "):
+            cur = ln[6:] if ln.startswith("+++ b/") else ln[4:]
+            files.setdefault(cur, ([], []))
+        elif ln[:1] in "+-" and not ln.startswith(("+++", "---")) and len(ln[1:].strip()) >= 8 and files:
+            files[cur][ln[0] == "+"].append(ln[1:].strip())
+    for f, (gone, back) in files.items():
+        if not (gone and back) or not (gm := gm or merge_base(c)):
+            continue
+        d = subprocess.run(gm[0] + ["diff", gm[1], c["failing_sha"], "--", f], capture_output=True, text=True).stdout.splitlines()
+        added = {x[1:].strip() for x in d if x.startswith("+") and not x.startswith("+++")}
+        removed = {x[1:].strip() for x in d if x.startswith("-") and not x.startswith("---")}
+        if (undone := [x for x in gone if x in added]) and any(x in removed for x in back):
+            out.append((f, "undoes the branch's own change: " + undone[0][:120]))
+    return out
+
+
 def pr_diff(c, cap=20000):
     """What the branch itself changed (merge base with the clone's default branch .. failing sha): stat, then the diff without
     lock files, cut at cap chars. The base copy has no history, and the change that turned CI red is the best pointer to the
@@ -334,6 +357,9 @@ def brief(c, setup, diagnosis=""):
          f"code only. eslint-disable, @ts-ignore/@ts-expect-error, `any` casts, skipped or .only tests and loosened asserts are rejected. "
          f"Fixture and snapshot files are the tests' inputs: rewriting them to fit the code is rejected too, unless you restore lines "
          f"this branch's own diff (below) removed.\n"
+         f"Keep what the branch set out to do: never delete or weaken a feature it added just to get past the check. When the code "
+         f"is right and the tests' environment lacks something the code now uses (a fake browser, stub or helper that is not a test "
+         f"file), fix that environment; undo part of the branch's change only when that part is itself the bug.\n"
          f"Test files are read-only in your copy, and a copy of one under another name never reaches the grader.\n"
          f"If no code change can fix it (for example a dependency conflict that needs a person's decision, or a test whose own "
          f"expectation is stale while the code does what it should), change nothing and end with `DIAGNOSIS: <cause>`.\nWhen the command passes, stop and end with `DONE: <root cause in one sentence>`.\n\n"
@@ -455,7 +481,8 @@ echo ==BASE; grep -E -- {shlex.quote(FAIL_GREP)} {cb}/regress-base.log 2>/dev/nu
                               ro.partition("==BASE")[2])
         res["regress"] = reg[:20]
     hits = (scan(patch, c.get("editable", ())) + stray_files(patch, c["check_cmd"], c.get("editable", ()))
-            + swapped_patterns(patch, c.get("editable", ())) + fixture_edits(patch, c))
+            + swapped_patterns(patch, c.get("editable", ())) + fixture_edits(patch, c)
+            + branch_reverts(patch, c))
     rw = rewrites(patch, c.get("editable", ()))
     kp = subprocess.run([*SSH, f"cat ~/{rem}/patch.keep.diff"], capture_output=True, text=True, timeout=120) if keep else None
     # what ci-triage lands (frozen files left out); stdout only, so an ssh warning can never end up in the patch

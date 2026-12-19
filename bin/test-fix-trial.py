@@ -222,6 +222,14 @@ with tempfile.TemporaryDirectory() as cl:
           [h[0] for h in ft.fixture_edits(pat("thank you to this group"), c2)] == [fx]
           and ft.fixture_edits(pat("thank you to our members"), c2) == []
           and ft.fixture_edits("diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1,2 @@\n x\n+z\n", c2) == [])
+    old, new = 'const r = await fetch(u, { cache: "no-store" });', 'const r = await fetch(u, { cache: "no-store", signal: AbortSignal.timeout(30000) });'
+    Path(cl, "r", "lib", "f.ts").write_text(old + "\n"); g("add", "-A"); g("commit", "-qm", "f"); g("update-ref", "refs/remotes/origin/main", "HEAD")
+    Path(cl, "r", "lib", "f.ts").write_text(new + "\n"); g("add", "-A"); g("commit", "-qm", "timeout")
+    c3 = {"repo": "o/r", "failing_sha": g("rev-parse", "HEAD"), "check_cmd": "x"}
+    fp = lambda a, b: f"diff --git a/lib/f.ts b/lib/f.ts\n--- a/lib/f.ts\n+++ b/lib/f.ts\n@@ -1 +1 @@\n-{a}\n+{b}\n"
+    check("branch reverts: putting back what the branch replaced is suspect, changing the branch's line another way is not",
+          [h[0] for h in ft.branch_reverts(fp(new, old), c3)] == ["lib/f.ts"]
+          and ft.branch_reverts(fp(new, new.replace("30000", "60000")), c3) == [])
 with tempfile.TemporaryDirectory() as wt:
     os.environ.update(WT=wt, OUT=wt, CHECK="true", BRIEF=os.devnull, LANE_URL="http://l", LANE_TOKEN="t", MODEL="m")
     _l3 = importlib.machinery.SourceFileLoader("agentless", os.path.join(HERE, "fix-trial-harness", "agentless.py"))
