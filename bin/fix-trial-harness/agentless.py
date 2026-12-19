@@ -42,7 +42,11 @@ def pick_files(text, ro):
     files = subprocess.run(["git", "-C", str(WT), "ls-files"], capture_output=True, text=True).stdout.split("\n")
     named = [f for f in files if f and SRC.search(f) and f in text]
     named = [f for f in named if not any(f != g and g.endswith("/" + f) for g in named)]
-    order = sorted(named, key=lambda f: (f in ro, -text.count(f)))
+    # the source a named test covers (lib/x.test.ts -> lib/x.ts, test_x.py -> x.py): the brief often names only the test (oos-4959)
+    subject = {re.sub(r"\.test(\.\w+)$", r"\1", f): f for f in named if ".test." in f}
+    subject.update({re.sub(r"(^|/)test_", r"\1", f): f for f in named if "test_" in f})
+    named += [f for f in files if f in subject and f not in named]
+    order = sorted(named, key=lambda f: (f in ro, -text.count(subject.get(f, f))))
     out, used = [], 0
     for f in order:
         body = (WT / f).read_text(errors="replace")

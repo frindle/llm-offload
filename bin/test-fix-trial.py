@@ -256,6 +256,9 @@ with tempfile.TemporaryDirectory() as wt:
                     "lib/a.ts\n<<<<<<< SEARCH\n  if (x) return 1;\n=======\n  if (z) return 1;\n>>>>>>> REPLACE\n"
                     "lib/a.ts\n<<<<<<< SEARCH\n  other();\n}\n=======\n  more();\n}\n>>>>>>> REPLACE\n")
           == [("lib/a.ts", "  if (x) return 1;\n", "  if (z) return 1;\n"), ("lib/a.ts", "  other();\n}\n", "  more();\n}\n")])
+    subprocess.run(["git", "-C", wt, "init", "-q"]); subprocess.run(["git", "-C", wt, "add", "lib/a.ts", "lib/a.test.ts"])
+    check("agentless: a named test brings in the source it covers, editable first",
+          [f for f, _ in al.pick_files("node run.mjs lib/a.test.ts", {"lib/a.test.ts"})] == ["lib/a.ts", "lib/a.test.ts"])
     check("agentless: regress keys drop the copy path", al.keys("FAILED /h/fixtrial/runs/r/wt/ingest/test_a.py::t\n") == {"ingest/test_a.py::t"})
     Path(wt, "base").write_text("ingest/test_a.py::old\n")
     al.REGRESS = "x"; al.run = lambda cmd: (1, "FAILED ingest/test_a.py::old\nFAILED ingest/test_a.py::new\n")

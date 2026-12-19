@@ -583,6 +583,8 @@ def main():
                "Minimal fix file lib.js does not exist")
         assert D.fix_paths(repo, "DIAGNOSIS.md") == [("lib.js", "sidecar/lib.js")] and rep.read_text() == GOOD
         expect("fix_paths rewrites the File: value and the report passes", *D.check(repo, "DIAGNOSIS.md", SPEC), True)
+        rep.write_text(GOOD.split("## Not verified\n")[0] + "## Not verified\n\nNone.\n")
+        expect("an honest 'None.' under Not verified passes (issue 601 spent 3 tries on it)", *D.check(repo, "DIAGNOSIS.md", SPEC), True)
         keep = GOOD.replace("## Not verified\n", "## Not verified\n\nFile: `poll.js`\n\n```text\nsee lib.js:9\n```\n")
         rep.write_text(keep)
         assert D.fix_paths(repo, "DIAGNOSIS.md") == [] and rep.read_text() == keep
