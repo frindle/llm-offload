@@ -12,6 +12,8 @@ Thresholds live in ~/.config/model-pool/cluster.json under "lease" (bloom_pair.D
         job to finish)  -> `bloom-mode solo --apply`
   hold  a pair-only job has no lane while the pair is not big; normal jobs are never touched
   route a pair-only job goes to the leader's cluster API (saved by bloom-mode in cluster-api.json)
+A queue away from the Mac (container) cannot ssh to the Studios: queue-agent.py runs hook() on the Mac from the queue's
+job list (lease tick) and serves endpoint() to the container, which then holds and routes through that answer.
 The lease file (cluster-lease.json: since, heartbeat, daemon_pid) is what bloom_pair_guard.py watches."""
 import json
 import os
@@ -268,6 +270,38 @@ def route_for_url(url, mode=None):
     return {"base": base, "api_key": rec.get("api_key"), "model": rec.get("model")}
 
 
+def endpoint(mode=None, now=None):
+    """What a queue away from the Mac needs, for queue-agent's GET /v1/cluster-endpoint: the mode, whether the pair
+    serves now, the pair-only model ids and, per id the pair serves, the request alias. Never the key, never a URL
+    (the agent adds its relay base). Mode not on: no ids, nothing serving."""
+    mode = mode or bp.control_mode()
+    out = {"mode": mode, "serving": False, "models": [], "routes": {}, "serves": None}
+    if mode != "on":
+        return out
+    ids = sorted(refresh_ids(bp.load_config(), time.time() if now is None else now))
+    routes = {i: {"model": r["model"]} for i in ids for r in [route(i, mode)] if r}
+    rec = bp.api_load() or {}
+    out.update(serving=bool(routes), models=ids, routes=routes, serves=rec.get("serves") if routes else None)
+    return out
+
+
+def api_target(mode=None):
+    """(host, port) of the live cluster API record while mode is on and the pair serves, else None. The agent's
+    cluster relay connects here per connection, so it refuses when nothing serves."""
+    mode = mode or bp.control_mode()
+    if mode != "on" or mlx_phase(bp.load_config(), bp.state_load().get("phase")) not in bp.PAIRED_PHASES:
+        return None
+    rec = bp.api_load()
+    if not rec:
+        return None
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(str(rec["base_url"]))
+        return (u.hostname, u.port or (443 if u.scheme == "https" else 80)) if u.hostname else None
+    except (ValueError, KeyError):
+        return None
+
+
 def held(model, mode=None):
     """True when a pair-only job must wait (mode on, pair not serving it)."""
     mode = mode or bp.control_mode()
@@ -305,6 +339,61 @@ def request_take(max_age_s=300, now=None):
     return d
 
 
+EXO_STATE = Path.home() / ".ollama-dispatch" / "mlx-dist-state.json"  # same file mlx-dist's STATE names
+_EXO_CACHE = {"at": 0.0, "val": None}
+
+
+def _exo_label(name):
+    n = str(name or "").replace("\u2019", "'")
+    n = n.split("'s ", 1)[1] if "'s " in n else n
+    n = n.removeprefix("Mac Studio").strip()
+    return n or "controller"
+
+
+def exo_window(now=None):
+    """The open exo cluster window for the dashboard, or None. Needs the state file (absent in the queue container,
+    so free there); the exo /state fetch is cached ~10 s. No IPs, node ids or raw names ever leave here."""
+    now = time.time() if now is None else now
+    try:
+        st = json.loads(EXO_STATE.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict) or st.get("mode") != "exo":
+        return None
+    c = _EXO_CACHE
+    if c["val"] is not None and now - c["at"] < 10 and c["key"] == (st.get("t0"), st.get("deadline")):
+        return c["val"]
+    out = {"model": str(st.get("model") or "").split("/")[-1].split("-MLX")[0], "t0": st.get("t0"), "deadline": st.get("deadline"),
+           "nodes": [], "busy": {}, "error": None}
+    try:
+        import urllib.request
+        base = os.environ.get("EXO_API_URL", "http://127.0.0.1:52415").rstrip("/")
+        with urllib.request.urlopen(base + "/state", timeout=2) as r:
+            d = json.loads(r.read())
+        if not d.get("instances"):  # exo up but between placements (e.g. reloading after a runner crash)
+            c.update(at=now, val=dict(out, error="model not placed"), key=(st.get("t0"), st.get("deadline")))
+            return c["val"]
+        inst = next(iter(next(iter(d["instances"].values())).values()))  # {"MlxRingInstance": {...}}
+        sa = inst["shardAssignments"]
+        for nid, rid in sa["nodeToRunner"].items():
+            sh = next(iter(sa["runnerToShard"][rid].values()))
+            rs = next(iter(d["runners"].get(rid) or {"Unknown": 0}))
+            ram = ((d.get("nodeMemory") or {}).get(nid) or {}).get("ramAvailable", {}).get("inBytes")
+            out["nodes"].append({"label": _exo_label((d["nodeIdentities"].get(nid) or {}).get("friendlyName")),
+                                 "layers": [sh["startLayer"], sh["endLayer"]], "n_layers": sh["nLayers"],
+                                 "status": rs.removeprefix("Runner"),
+                                 "ram_free_gb": round(ram / 2**30, 1) if ram else None})
+        out["nodes"].sort(key=lambda n: n["layers"][0])
+        for t in (d.get("tasks") or {}).values():
+            typ, body = next(iter(t.items()))
+            if "Warmup" not in typ and isinstance(body, dict) and body.get("taskStatus") in ("Pending", "Running"):
+                out["busy"][typ] = out["busy"].get(typ, 0) + 1
+    except Exception:
+        out.update(nodes=[], busy={}, error="exo api unreachable")
+    c.update(at=now, val=out, key=(st.get("t0"), st.get("deadline")))
+    return out
+
+
 def status(now=None):
     """What the dashboard shows. Never includes the API key."""
     now = time.time() if now is None else now
@@ -316,7 +405,7 @@ def status(now=None):
         pass
     return {"mode": mode, "phase": s.get("phase") or "solo", "since": s.get("since"), "model": s.get("model"),
             "api_url": rec.get("base_url") if s.get("phase") in bp.PAIRED_PHASES else None,
-            "error": s.get("error"), "request": req, "now": now}
+            "error": s.get("error"), "request": req, "now": now, "exo": exo_window(now)}
 
 
 def apply_request(want, model=None, spawn=None, ids=None, cfg=None, mode=None):

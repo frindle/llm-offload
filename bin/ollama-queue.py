@@ -7830,15 +7830,53 @@ def _cluster_lease_mod():
         return None
 
 
+CLUSTER_EP_TTL_S = 10.0
+_CL_EP = {"at": 0.0, "ans": None, "ok": False}      # container: last /v1/cluster-endpoint answer, and whether the agent answered
+
+
+def _cluster_ep():
+    """Queue in the container (QUEUE_AGENT_URL set): the Mac agent's /v1/cluster-endpoint answer, cached ~10 s, as
+    (answer, reachable); None when this queue is on the Mac (the lease files are read directly) or env
+    QUEUE_CLUSTER_CONTROL=off. The lease mode comes from the answer: the container has no cluster-control.mode. An
+    unreachable agent keeps the last answer (reachable False): pair-only jobs wait, nothing else changes. Fetched only
+    outside the state lock (inside it, the cache is used as is). Never raises."""
+    if not queue_config.agent_url() or os.environ.get("QUEUE_CLUSTER_CONTROL", "").strip().lower() == "off":
+        return None
+    c = _CL_EP
+    now = time.monotonic()
+    if _STATE_LOCK_DEPTH <= 0 and (not c["at"] or now - c["at"] >= CLUSTER_EP_TTL_S):
+        ans = queue_config.agent_get("/v1/cluster-endpoint")
+        c["at"] = now
+        c["ok"] = isinstance(ans, dict) and ans.get("mode") in ("off", "shadow", "on")
+        if c["ok"]:
+            c["ans"] = ans
+    a = c["ans"]
+    return (a, c["ok"]) if a and a.get("mode") == "on" else None
+
+
+def _cluster_ep_route(ep, model):
+    """-> {'base','api_key','model'} when the agent says the pair serves `model` and gave a base URL, else None."""
+    a, ok = ep
+    cl = _cluster_lease_mod()
+    if not ok or cl is None or not a.get("base") or not cl.is_pair_only(model, set(a.get("models") or [])):
+        return None
+    low = {k.lower(): v for k, v in (a.get("routes") or {}).items()}
+    hit = low.get(str(model).lower()) or next((v for k, v in low.items() if cl._last_seg(k) == cl._last_seg(model)), None)
+    return {"base": str(a["base"]).rstrip("/"), "api_key": "", "model": hit.get("model")} if hit else None
+
+
 def cluster_lease_hook(state, now=None):
     """Queue cluster lease (cluster_lease.py), once per tick. Mode off (the default): returns at once, nothing read
-    or written. Shadow: decides and logs. On: pairs/unpairs the Studios in the background. Never raises."""
+    or written. Shadow: decides and logs. On: pairs/unpairs the Studios in the background. Never raises.
+    A queue away from the Mac (QUEUE_AGENT_URL) cannot ssh to the Studios: queue-agent runs the lease on the Mac
+    (its tick) and this only refreshes the cached /v1/cluster-endpoint answer."""
     try:
+        if queue_config.agent_url():
+            _cluster_ep()
+            return None
         cl = _cluster_lease_mod()
         if cl is None or cl.bp.control_mode() == "off":
             return None
-        if queue_config.agent_url():
-            return None        # a queue away from the Mac cannot ssh to the Studios with its keys
         return cl.hook(state.get("jobs", []), now, locked=_STATE_LOCK_DEPTH > 0)
     except Exception as e:
         print(f"[queue] cluster-lease: {type(e).__name__}: {e}", file=sys.stderr)
@@ -7849,22 +7887,43 @@ def _cluster_route(model):
     """The cluster API route for a pair-only model while the pair serves it (mode on), else None."""
     cl = _cluster_lease_mod()
     try:
+        if queue_config.agent_url():
+            ep = _cluster_ep()
+            return _cluster_ep_route(ep, model) if ep else None
         return cl.route(model) if cl is not None else None
     except Exception:
         return None
 
 
 def _cluster_held(model):
+    """True when a pair-only job must wait: the pair does not serve it, or (container) the agent does not answer."""
     cl = _cluster_lease_mod()
     try:
+        if queue_config.agent_url():
+            ep = _cluster_ep()
+            return bool(ep and cl is not None and cl.is_pair_only(model, set(ep[0].get("models") or []))
+                        and _cluster_ep_route(ep, model) is None)
         return bool(cl is not None and cl.held(model))
     except Exception:
         return False
 
 
+def _cluster_wait_why():
+    """The wait note for a held pair-only job."""
+    ep = _cluster_ep() if queue_config.agent_url() else None
+    if ep and not ep[1]:
+        return wait_note("cluster-agent", "cluster agent not answering", "the Mac agent that runs the Studio pair does not answer; nothing failed")
+    return wait_note("cluster-hold", "waiting for the Studio pair", "waiting for the Studio pair to come up for this model; nothing failed")
+
+
 def _cluster_lane(url):
     cl = _cluster_lease_mod()
     try:
+        if queue_config.agent_url():
+            ep = _cluster_ep()
+            base = str(ep[0].get("base") or "").rstrip("/") if ep and ep[1] else ""
+            alias = next((v.get("model") for v in (ep[0].get("routes") or {}).values()), None) if base else None
+            return {"base": base, "api_key": "", "model": alias} if base and alias and str(url or "").rstrip("/") == base else None
         return cl.route_for_url(url) if cl is not None else None
     except Exception:
         return None
@@ -20910,6 +20969,9 @@ def cmd_run(args):
                 _lane_why = []
                 changed = _mr_bench_unpin_local(job) or changed
                 _lanes_try = list(_candidate_lanes(job, w))
+                if not _lanes_try and job.get("model") and _cluster_held(job.get("model")):
+                    _job_wait[job["id"]] = _cluster_wait_why()      # a pair-only job with no pair (or no agent): wait, never fail
+                    continue
                 _lanes_try, _rt_changed = _route_launch_lanes(job, state, _lanes_try)
                 changed = changed or _rt_changed
                 # a router row is narrowed by the router itself (avoid_lanes below), which may move it to another Mac

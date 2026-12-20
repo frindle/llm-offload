@@ -54,6 +54,7 @@ class Base(unittest.TestCase):
         d = Path(self.d.name)
         W.STATE_FILE, W.LOG_FILE = d / "state.json", d / "log" / "w.log"
         W.DOWN_ALERT_S = 900
+        W.MLX_STATE = d / "no-mlx-state.json"
         os.environ.pop("PW_SSH", None)
         os.environ["PW_NO_LOCAL"] = ""
         os.environ.pop("PW_NO_LOCAL")
@@ -377,6 +378,18 @@ class TestHeal(Base):
             else:
                 os.environ["TZ"] = old
             time.tzset()
+
+    def test_mlx_window_holds_heal_and_alert(self):
+        W.MLX_STATE.write_text(json.dumps({"t0": T0}))
+        self.assertEqual(self.walk(T0, T0 + 1800, **self.down()), [], "no restart while an mlx-dist window is open")
+        self.assertEqual(self.sent, [], "no down alert while the window is open")
+        W.MLX_STATE.unlink()
+        self.assertEqual(self.walk(T0 + 1920, T0 + 2400, **self.down()), [], "outage clock restarts after the window")
+        self.assertTrue(self.walk(T0 + 2520, T0 + 3600, **self.down()), "heals once the window is over")
+
+    def test_stale_mlx_window_does_not_hold(self):
+        W.MLX_STATE.write_text(json.dumps({"t0": T0 - 3 * 3600}))
+        self.assertTrue(self.walk(T0, T0 + 1800, **self.down()), "a crashed run's old state must not block healing")
 
     def test_slow_cadence_still_heals(self):
         self.assertEqual(self.go(T0, alive=False, disk=False), 0)
