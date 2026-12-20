@@ -1976,7 +1976,7 @@ FRONTEND_HTML = r"""<!doctype html>
   <div class="tile" id="sumQueue"><div class="k">Queue</div><div class="v">&ndash;</div></div>
 </div>
 
-<div id="clusterBar" class="lanechips" hidden><span class="lane"><b>Studio pair</b> <span id="clusterTxt"></span>
+<div id="clusterBar" class="lanechips" hidden><span class="lane"><b id="clusterLbl">Studio pair</b> <span id="clusterTxt"></span>
   <button id="clusterBtn" type="button"></button></span></div>
 <section class="panel" id="activePanel">
   <div class="panel-head"><h2>Queue</h2><span class="count" id="activeCount"></span></div>
@@ -2734,8 +2734,21 @@ async function refreshCluster() {
   if (!bar) return;
   try {
     const c = await (await fetch('/api/cluster')).json();
-    if (!c || c.mode === 'off') { bar.hidden = true; return; }
+    const x = c && c.exo;
+    if (!c || (c.mode === 'off' && !x)) { bar.hidden = true; return; }
     bar.hidden = false;
+    document.getElementById('clusterLbl').textContent = x ? 'Cluster' : 'Studio pair';
+    if (x) {
+      const ns = x.nodes || [], sts = ns.map(n => n.status);
+      const st = sts.some(v => /fail/i.test(v)) ? 'failed' : sts.length && sts.every(v => v === 'Ready' || v === 'Running') ? 'ready' : 'loading';
+      const nreq = Object.values(x.busy || {}).reduce((a, b) => a + b, 0);
+      const cl = x.deadline ? new Date(x.deadline * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}) : '';
+      document.getElementById('clusterTxt').textContent = [x.model || 'exo']
+        .concat(ns.map((n, i) => n.label + ' ' + (n.layers[1] - n.layers[0]) + (i === ns.length - 1 ? ' layers' : '')))
+        .concat([x.error || st, nreq + ' request' + (nreq === 1 ? '' : 's') + ' running']).concat(cl ? ['closes ' + cl] : []).join(' \u00b7 ');
+      const xb = document.getElementById('clusterBtn'); xb.hidden = true; return;
+    }
+    document.getElementById('clusterBtn').hidden = false;
     const paired = c.phase === 'big' || c.phase === 'huge';
     const busy = c.phase === 'switching' || !!c.request;
     document.getElementById('clusterTxt').textContent = c.phase + (c.model ? ' ' + c.model : '') + (c.api_url ? ' @ ' + c.api_url : '')
