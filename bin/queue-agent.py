@@ -16,12 +16,13 @@ routes the mirror needs: queue-agent.md.
   POST /v1/notify        notify-operator.py with validated, rate-limited input
   GET  /v1/cluster       Studio pair status (cluster_lease.status(), never the key)
   POST /v1/cluster       {"action": "pair"|"unpair", "model"?}: start bloom-mode big/solo here (only when cluster-control is on)
+  GET  /v1/cluster-endpoint  for the container: lease mode, whether the Studio pair serves, pair-only model ids, routes, relay base
   POST /v1/bloomgauge-tick  run the queue's BloomGauge control step here (the app is on this Mac's loopback)
   GET  /v1/bloomgauge-tick  that step's mode, last run and alerts not yet taken
 
 Everything but /health needs `Authorization: Bearer <token>`. Config: TOML at $QUEUE_CONFIG or
 ~/.config/ollama-queue/config.toml, table [queue_agent]: bind, port, mirror_url, mirror_interval_s,
-mirror_token_file, notify_per_hour. Token: ~/.config/ollama-queue/agent-token (0600).
+mirror_token_file, notify_per_hour, cluster_tick_s, cluster_relay, cluster_relay_port, cluster_relay_allow. Token: ~/.config/ollama-queue/agent-token (0600).
 
 Darkbloom relay (off unless darkbloom_relay = true): BloomGauge turns its Manager on (and pre-warms) only while
 Darkbloom's [local] bind is loopback, so Darkbloom stays on 127.0.0.1 and this service relays plain TCP from
@@ -35,6 +36,12 @@ context_length_exceeded, before Darkbloom sees it. 2026-12-01: an agent run's co
 Darkbloom died three times in one night with "Failed to create Metal shared event" (MLX); after each relaunch the
 run resumed at the same size and crashed it again. Requests it lets through go with Connection: close, so each
 request is checked. A request without Content-Length, or bytes that are not HTTP, are relayed as before.
+
+Cluster lease (docs: queue-agent.md): with mirror_url set, a tick thread reads the queue's jobs (GET <mirror_url>/api/state)
+every cluster_tick_s (default 20, 0 = off) and runs cluster_lease.hook here, where the ssh keys are; inert while
+cluster-control is off, log-only in shadow. A queue in the container holds and routes pair-only jobs from
+/v1/cluster-endpoint; cluster_relay = true relays <bind>:cluster_relay_port (default 8801) to the live cluster API
+record (refused while nothing serves), peers in cluster_relay_allow only. No key is ever served or logged.
 
 Never run as a test server on the Mac. Tests: test_queue_agent.py (claude-sandbox).
 """
@@ -79,6 +86,9 @@ RELAY_BYTES_PER_TOKEN = 3.5      # chat JSON: ~3-4 bytes/token for English and c
 RELAY_HEAD_MAX = 65536           # an HTTP request head longer than this is not guarded (relayed as plain TCP)
 RELAY_DRAIN_MAX = 64 * 1024 * 1024
 RELAY_HEAD_TIMEOUT_S = 30.0
+CLUSTER_TICK_DEFAULT_S = 20.0
+CLUSTER_RELAY_DEFAULT_PORT = 8801
+STATE_MAX_BYTES = 32_000_000
 
 
 def _now():
@@ -789,12 +799,12 @@ def apply_failed_snapshot(d, snap):
     return False
 
 
-def _http_json(url, token, timeout=10):
+def _http_json(url, token, timeout=10, limit=4_000_000):
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read(4_000_000))
+        return json.loads(r.read(limit))
 
 
 def _host_port(s, default_port):
@@ -845,7 +855,7 @@ class DarkbloomRelay:
 
     def __init__(self, settings, retry_s=RELAY_RETRY_S, log=None):
         self.listen = settings["listen"]
-        self.target = settings["target"]
+        self._target = settings["target"]
         self.allow = settings["allow"]
         self.slots = threading.BoundedSemaphore(settings["max_conns"])
         self.max_prompt_tokens = int(settings.get("max_prompt_tokens") or 0)
@@ -859,6 +869,11 @@ class DarkbloomRelay:
                        "refused_too_long": 0}
         self.last_error = None
         self.last_refused = None
+
+    @property
+    def target(self):
+        """(host, port) to relay to, or None (ClusterRelay: nothing serves now)."""
+        return self._target
 
     @property
     def status(self):
@@ -900,7 +915,8 @@ class DarkbloomRelay:
             with self.lock:
                 self.last_error = None
             self.ready.set()
-            self.log(f"listening on {self.listen[0]}:{self.listen[1]} -> {self.target[0]}:{self.target[1]}")
+            self.log(f"listening on {self.listen[0]}:{self.listen[1]}" + (" -> the live cluster API" if self._target is None
+                     else f" -> {self._target[0]}:{self._target[1]}"))
             self._accept_loop()
             return
 
@@ -936,7 +952,10 @@ class DarkbloomRelay:
                         self._refuse_too_long(client, first, head, clen, est)
                         return
             try:
-                upstream = socket.create_connection(self.target, timeout=RELAY_CONNECT_TIMEOUT_S)
+                tgt = self.target
+                if tgt is None:
+                    raise OSError("no target")
+                upstream = socket.create_connection(tgt, timeout=RELAY_CONNECT_TIMEOUT_S)
             except OSError:
                 self._count("target_down")
                 return
@@ -992,6 +1011,76 @@ class DarkbloomRelay:
         self.stopping.set()
         if self.sock is not None:
             _close(self.sock)
+
+
+def cluster_relay_config(cfg):
+    """-> (settings, None) when the cluster relay should run, (None, None) when off, (None, error) when on but
+    misconfigured. Off unless cluster_relay = true; needs the LAN bind and cluster_relay_allow (exact peer IPs)."""
+    if cfg.get("cluster_relay") is not True:
+        return None, None
+    bind = str(cfg.get("bind") or DEFAULT_BIND)
+    if is_loopback(bind) or bind in ("0.0.0.0", "::", ""):
+        return None, f"cluster_relay needs bind set to this Mac's LAN address, not {bind!r}"
+    try:
+        port = int(cfg.get("cluster_relay_port") or CLUSTER_RELAY_DEFAULT_PORT)
+    except (TypeError, ValueError):
+        return None, "cluster_relay_port is not valid"
+    allow = cfg.get("cluster_relay_allow")
+    if isinstance(allow, str):
+        allow = [allow]
+    allow = [str(a).strip() for a in (allow or []) if str(a).strip()]
+    if not allow:
+        return None, "cluster_relay_allow is empty: list the IPs that may reach the cluster API"
+    return {"listen": (bind, port), "target": None, "allow": frozenset(allow), "max_conns": RELAY_MAX_CONNS}, None
+
+
+class ClusterRelay(DarkbloomRelay):
+    """Same relay, but the target is the live cluster API record (from cluster_lease.api_target), read per
+    connection: with nothing serving the connection is closed (counted target_down). It holds no key."""
+
+    @property
+    def target(self):
+        try:
+            return _cluster().api_target()
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def cluster_endpoint_payload(relay=None, now=None):
+    """GET /v1/cluster-endpoint: cluster_lease.endpoint() plus `base`, the URL the container reaches the pair on
+    (the relay's listen address; null when the relay is off). Never a key."""
+    d = dict(_cluster().endpoint(now=now))
+    d["base"] = f"http://{relay.listen[0]}:{relay.listen[1]}" if relay is not None else None
+    d["generated_at"] = _now()
+    return d
+
+
+class ClusterTick:
+    """Lease tick: the queue daemon in the container cannot ssh to the Studios, so this Mac-side loop reads the
+    queue's jobs from the queue API (like the mirror) and runs cluster_lease.hook here. Inert while the lease mode
+    is off; log-only in shadow (the hook does that). Never raises."""
+
+    def __init__(self, base_url, token=None, interval_s=CLUSTER_TICK_DEFAULT_S, fetch=None, cl=None, clock=time.time):
+        self.base = str(base_url).rstrip("/")
+        self.token, self.interval_s, self.clock = token, interval_s, clock
+        self.fetch = fetch or (lambda url, tok: _http_json(url, tok, limit=STATE_MAX_BYTES))
+        self.cl = cl
+        self.stop = threading.Event()
+
+    def once(self):
+        cl = self.cl or _cluster()
+        if cl.bp.control_mode() == "off":
+            return None
+        jobs = (self.fetch(f"{self.base}/api/state", self.token) or {}).get("jobs") or []
+        return cl.hook(jobs, self.clock())
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.once()
+            except Exception as e:  # noqa: BLE001
+                print(f"[queue-agent] cluster tick failed: {type(e).__name__}", file=sys.stderr, flush=True)
+            self.stop.wait(self.interval_s)
 
 
 _HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"PATCH ", b"DELETE ", b"HEAD ", b"OPTIONS ")
@@ -1121,9 +1210,12 @@ class Ctx:
     """What the handler needs. Tests build their own."""
 
     def __init__(self, token=None, notify_limiter=None, notify=None, mirror=None, hold=None, mac=None, lane=None,
-                 dbstatus=None, ledger=None, bgtick=None, dbconfigs=None, relay=None, dbendpoint=None):
+                 dbstatus=None, ledger=None, bgtick=None, dbconfigs=None, relay=None, dbendpoint=None,
+                 cluster_relay=None, clusterep=None):
         self.token = token
         self.relay = relay
+        self.cluster_relay = cluster_relay
+        self.clusterep = clusterep or (lambda: cluster_endpoint_payload(self.cluster_relay))
         self.limiter = notify_limiter or RateLimiter()
         self.notify = notify
         self.mirror = mirror
@@ -1178,7 +1270,8 @@ def make_handler(ctx):
                 if u.path == "/health":
                     return self._send(200, {"ok": True, "service": "queue-agent", "generated_at": _now(),
                                             "mirror": (ctx.mirror.status if ctx.mirror else None),
-                                            "darkbloom_relay": (ctx.relay.status if ctx.relay else None)})
+                                            "darkbloom_relay": (ctx.relay.status if ctx.relay else None),
+                                            "cluster_relay": (ctx.cluster_relay.status if ctx.cluster_relay else None)})
                 if not self._authed():
                     return
                 if u.path == "/v1/hold":
@@ -1203,6 +1296,10 @@ def make_handler(ctx):
                     return self._send(200, ctx.bgtick.status())
                 if u.path == "/v1/cluster":
                     return self._send(200, _cluster().status())
+                if u.path == "/v1/cluster-endpoint":
+                    if ctx.cluster_relay is not None and self.client_address[0] not in ctx.cluster_relay.allow:
+                        return self._err(403, "peer not allowed")
+                    return self._send(200, ctx.clusterep())
                 return self._err(404, "not found")
             except Exception as e:  # noqa: BLE001
                 print(f"[queue-agent] GET {u.path} failed: {e!r}", file=sys.stderr)
@@ -1281,9 +1378,20 @@ def main():
     elif rset:
         relay = DarkbloomRelay(rset)
         threading.Thread(target=relay.run, name="darkbloom-relay", daemon=True).start()
-    srv, _ = build_server(cfg, token, mirror=mirror, relay=relay)
+    if cfg.get("mirror_url") and float(cfg.get("cluster_tick_s", CLUSTER_TICK_DEFAULT_S)) > 0:
+        tick = ClusterTick(cfg["mirror_url"], mt, float(cfg.get("cluster_tick_s", CLUSTER_TICK_DEFAULT_S)))
+        threading.Thread(target=tick.run, name="cluster-tick", daemon=True).start()
+    crelay = None
+    cset, cbad = cluster_relay_config(cfg)
+    if cbad:
+        print(f"[queue-agent] cluster relay off: {cbad}", file=sys.stderr, flush=True)
+    elif cset:
+        crelay = ClusterRelay(cset)
+        threading.Thread(target=crelay.run, name="cluster-relay", daemon=True).start()
+    srv, _ = build_server(cfg, token, mirror=mirror, relay=relay, cluster_relay=crelay)
     print(f"[queue-agent] listening on {srv.server_address[0]}:{srv.server_address[1]}"
-          f" (mirror {'on' if mirror else 'off'}, darkbloom relay {'on' if relay else 'off'})",
+          f" (mirror {'on' if mirror else 'off'}, darkbloom relay {'on' if relay else 'off'},"
+          f" cluster relay {'on' if crelay else 'off'})",
           file=sys.stderr, flush=True)
     try:
         srv.serve_forever()

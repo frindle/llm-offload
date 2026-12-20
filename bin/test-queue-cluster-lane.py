@@ -56,5 +56,51 @@ chk("worker gets --host leader, --api openai, the pair's model",
 chk("_cluster_lane gives the key for the env", q._cluster_lane(lanes[0])["api_key"] == "pair-k")
 chk("normal lane is not a cluster lane", q._cluster_lane("http://127.0.0.1:8000") is None)
 chk("hook is a no-op when off", (os.environ.update(QUEUE_CLUSTER_CONTROL="off") or True) and q.cluster_lease_hook({"jobs": [job]}, 1.0) is None)
+
+# ---- container: QUEUE_AGENT_URL set, the lease is decided on the Mac and read from the agent's /v1/cluster-endpoint
+os.environ.pop("QUEUE_CLUSTER_CONTROL", None)          # the container has no mode file or env: the answer carries it
+os.environ["QUEUE_AGENT_URL"] = "http://agent.invalid:7691"
+ANS = {"v": None}
+calls = []
+def fake_get(path, timeout=3.0, text=False):
+    calls.append(path)
+    return ANS["v"]
+q.queue_config.agent_get = fake_get
+def fresh(ans):
+    ANS["v"] = ans; q._CL_EP.update(at=0.0); calls.clear()
+EP = lambda **k: {"mode": "on", "serving": False, "models": [M], "routes": {}, "serves": None, "base": "http://192.0.2.20:8801", **k}
+fresh(EP())
+chk("container, mode on, pair down: pair-only holds", q._cluster_held(M) and q._candidate_lanes(job, w) == [])
+chk("container: normal job untouched", not q._cluster_held("qwen3.5-9b") and q._candidate_lanes(other, w) == ["http://127.0.0.1:8000"])
+chk("container: asked the agent once (cached)", calls.count("/v1/cluster-endpoint") == 1, calls)
+fresh(EP(serving=True, routes={M: {"model": "alias"}}, serves="dir"))
+lanes = q._candidate_lanes(job, w)
+chk("container, pair serving: routed to the relay base", lanes == ["http://192.0.2.20:8801"], lanes)
+cl_route = q._cluster_lane(lanes[0])
+chk("container: lane route has alias, empty key", cl_route == {"base": "http://192.0.2.20:8801", "api_key": "", "model": "alias"}, cl_route)
+chk("container: other url is not the cluster lane", q._cluster_lane("http://127.0.0.1:8000") is None)
+fresh(EP(serving=True, routes={M: {"model": "alias"}}, base=None))
+chk("container: serving but no relay base -> held, not routed", q._cluster_held(M) and q._cluster_route(M) is None)
+fresh(EP(mode="shadow"))
+chk("container: shadow -> nothing held or routed", not q._cluster_held(M) and q._candidate_lanes(job, w) == ["http://127.0.0.1:8000"])
+fresh(EP(mode="off"))
+chk("container: off -> unchanged", not q._cluster_held(M))
+# agent goes away after an on answer: pair-only jobs wait (with the agent note), normal jobs unchanged, nothing fails
+fresh(EP(serving=True, routes={M: {"model": "alias"}}))
+q._cluster_held(M)
+ANS["v"] = None; q._CL_EP["at"] = 0.0
+chk("agent down: pair-only job holds, no route", q._cluster_held(M) and q._cluster_route(M) is None and q._candidate_lanes(job, w) == [])
+chk("agent down: wait note, not a failure", q._cluster_wait_why()["code"] == "cluster-agent" and job["status"] == "pending")
+chk("agent down: normal job untouched", not q._cluster_held("qwen3.5-9b") and q._candidate_lanes(other, w) == ["http://127.0.0.1:8000"])
+# never answered at all: nothing known, nothing held
+q._CL_EP.update(at=0.0, ans=None, ok=False)
+chk("agent never answered: nothing held", not q._cluster_held(M))
+os.environ["QUEUE_CLUSTER_CONTROL"] = "off"
+fresh(EP(serving=True))
+chk("env kill switch off in the container: agent not asked", not q._cluster_held(M) and "/v1/cluster-endpoint" not in calls)
+# the hook only refreshes the cache and never runs the lease here
+os.environ.pop("QUEUE_CLUSTER_CONTROL")
+fresh(EP())
+chk("container hook returns None and refreshes the answer", q.cluster_lease_hook({"jobs": [job]}, 1.0) is None and calls.count("/v1/cluster-endpoint") == 1)
 print("CLUSTER_LANE_OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

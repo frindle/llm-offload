@@ -15,6 +15,9 @@ claude-sandbox only). Launchd template: `LaunchAgents-staged/com.example.queue-a
   - `darkbloom_relay` (default false), `darkbloom_relay_allow` (list of exact peer IPs, required),
     `darkbloom_relay_port` (default 8000), `darkbloom_relay_target` (loopback only, default `127.0.0.1:8000`),
     `darkbloom_relay_max_conns` (default 32). See "Darkbloom relay" below.
+  - `cluster_tick_s` (default 20; 0 = tick off; runs only when `mirror_url` is set), `cluster_relay` (default false),
+    `cluster_relay_port` (default 8801), `cluster_relay_allow` (list of exact peer IPs, required when the relay is on).
+    See "Studio cluster lease" below.
 - Token: `~/.config/ollama-queue/agent-token`. Without it the service refuses to start unless bind is loopback.
   Bearer compare is constant time (`hmac.compare_digest`). `/health` is open. Everything else needs
   `Authorization: Bearer <token>`.
@@ -34,6 +37,7 @@ claude-sandbox only). Launchd template: `LaunchAgents-staged/com.example.queue-a
 | `GET /v1/darkbloom-status` | raw `darkbloom status` text (`{"text": ...}`), run with a timeout, cached 10 s | the queue container, when `QUEUE_AGENT_URL` is set |
 | `GET /v1/darkbloom-model-configs` | `config.json` of each model in Darkbloom's HF cache, keyed by cache folder name (`{"configs": {...}}`); model metadata only | the queue container (Darkbloom window size and second-slot memory check), fetched outside the state lock, kept an hour |
 | `GET /v1/bloomgauge-ledger` | BloomGauge control mode plus the last 256 KB of `bloomgauge-control.jsonl` (`rows` are raw JSON lines; `ledger` = ok / missing / unreadable) | `escalation_index_janitor` (closes `bloomgauge-control-*` alerts), same bearer auth |
+| `GET /v1/cluster-endpoint` | lease `mode`, `serving`, pair-only `models`, `routes` ({id: {model: request alias}}), `serves` (staged dir), `base` (the relay URL, null when the relay is off). Never a key | the queue container's `_cluster_ep`; with the relay on, only `cluster_relay_allow` peers (else 403) |
 | `POST /v1/notify` | notification | below |
 | `POST /v1/bloomgauge-tick` | runs the queue's BloomGauge control step here (body `{busy, why, target, ack, epoch}`; answer `{epoch, mode, wanted, started, running, last_step_at, alerts}`) | the queue container's `bloomgauge_hook`, when `QUEUE_AGENT_URL` is set |
 | `GET /v1/bloomgauge-tick` | the same answer without running a step | the container's `_bloomgauge_control_mode` on a cold cache |
@@ -170,6 +174,29 @@ used, so the container's `DARKBLOOM_BASE_URL` does not change.
 - At most `darkbloom_relay_max_conns` connections at once; more are closed (`busy`). Target down: `target_down`.
 - `/health` gives `darkbloom_relay`: `listening`, `port`, `active`, `relayed`, `refused_peer`, `busy`,
   `target_down`, `last_error` (no addresses).
+
+## Studio cluster lease (2026-12-19)
+
+The queue in the container cannot ssh to the Studios, so the lease is decided here on the Mac (which has the keys,
+`~/.config/model-pool/cluster.json` and the backends); the container only holds and routes.
+
+- Tick: with `mirror_url` set, a thread reads `GET <mirror_url>/api/state` (same token file as the mirror) every
+  `cluster_tick_s` and calls `cluster_lease.hook(jobs, now)`. It reads nothing while `cluster-control.mode` is off, and only
+  logs in shadow (the hook's own rule). Errors never stop it: one stderr line per error, no detail. The Mac mode file
+  and kill file stay the one switch.
+- `GET /v1/cluster-endpoint` is `cluster_lease.endpoint()` plus `base` = `http://<bind>:<cluster_relay_port>`. With the
+  relay on, a peer not in `cluster_relay_allow` gets 403. The record's API key is never returned or logged (the mlx-dist
+  server has none; the container sends an empty key).
+- Relay (`ClusterRelay`, the Darkbloom relay's code): off unless `cluster_relay = true`; needs the LAN `bind` and
+  `cluster_relay_allow`. Its target is read per connection from the live cluster API record (`cluster_lease.api_target()`:
+  mode on, pair serving); with nothing serving the connection is closed and counted `target_down`. For mlx-dist that
+  is the ssh -L tunnel on the Mac's loopback; another backend that writes the same record works unchanged.
+  `/health` shows `cluster_relay` (same counts as the Darkbloom relay).
+- Container (`QUEUE_AGENT_URL` set, mode not off by env `QUEUE_CLUSTER_CONTROL=off`): `_cluster_held`, `_cluster_route`
+  and `_cluster_lane` use the answer (cached 10 s, fetched outside the state lock; mode comes from the answer). A pair-only
+  model with no route is held with a wait note (`cluster-hold`); agent unreachable keeps the last answer and holds
+  pair-only jobs with note `cluster-agent`. Normal jobs are never touched, and if the agent never answered nothing is held.
+  Without `QUEUE_AGENT_URL` the old file-based behaviour is unchanged.
 
 ## What this service does not do
 

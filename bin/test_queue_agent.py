@@ -1170,5 +1170,151 @@ class EndpointRouteTests(unittest.TestCase):
         self.assertEqual(self.get(port)[0], 200)
 
 
+class ClusterLeaseAgentTests(unittest.TestCase):
+    """Lease tick, /v1/cluster-endpoint and the cluster relay. A fake cluster_lease stands in for the Mac side."""
+    KEY = "pair-key-not-real-0002"
+
+    class FakeBp:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def control_mode(self):
+            return self.mode
+
+    class FakeCl:
+        def __init__(self, mode, target=None):
+            self.bp = ClusterLeaseAgentTests.FakeBp(mode)
+            self.calls, self.target = [], target
+
+        def hook(self, jobs, now):
+            self.calls.append((jobs, now))
+
+        def endpoint(self, now=None):
+            return {"mode": self.bp.mode, "serving": True, "models": ["org/big-model"],
+                    "routes": {"org/big-model": {"model": "alias"}}, "serves": "big-dir"}
+
+        def api_target(self):
+            return self.target
+
+    def tick(self, mode, state=None):
+        cl = self.FakeCl(mode)
+        urls = []
+
+        def fetch(url, token):
+            urls.append((url, token))
+            if isinstance(state, Exception):
+                raise state
+            return state if state is not None else {"jobs": [{"id": "a", "status": "pending"}]}
+
+        return qa.ClusterTick("http://queue.invalid:7684/", "qtok", fetch=fetch, cl=cl, clock=lambda: 5.0), cl, urls
+
+    def test_tick_off_reads_nothing(self):
+        t, cl, urls = self.tick("off")
+        self.assertIsNone(t.once())
+        self.assertEqual((urls, cl.calls), ([], []))
+
+    def test_tick_shadow_and_on_run_the_hook_with_the_queue_jobs(self):
+        for mode in ("shadow", "on"):
+            t, cl, urls = self.tick(mode)
+            t.once()
+            self.assertEqual(urls, [("http://queue.invalid:7684/api/state", "qtok")])
+            self.assertEqual(cl.calls, [([{"id": "a", "status": "pending"}], 5.0)])
+
+    def test_tick_run_never_raises_one_line_per_error(self):
+        import contextlib
+        import io
+        t, cl, _ = self.tick("on", state=OSError("down"))
+        t.interval_s = 0.01
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            th = threading.Thread(target=t.run, daemon=True)
+            th.start()
+            time.sleep(0.15)
+            t.stop.set()
+            th.join(2)
+        lines = [x for x in err.getvalue().splitlines() if "cluster tick failed" in x]
+        self.assertTrue(lines and all("OSError" in x and "down" not in x for x in lines))
+        self.assertFalse(th.is_alive())
+
+    def serve(self, **kw):
+        srv, _ = qa.build_server({"bind": "127.0.0.1", "port": 0}, TOKEN, **kw)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        return srv.server_address[1]
+
+    def get(self, port, token=TOKEN):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/v1/cluster-endpoint", headers={"Authorization": f"Bearer {token}"} if token else {})
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        return r.status, json.loads(raw), raw
+
+    def test_endpoint_auth_allowlist_and_no_key(self):
+        class R:
+            listen = ("192.0.2.20", 8801)
+            allow = frozenset({"198.51.100.9"})
+        port = self.serve(cluster_relay=R(), clusterep=lambda: {"mode": "on", "base": "http://192.0.2.20:8801", "api_key": self.KEY})
+        self.assertEqual(self.get(port, token=None)[0], 401)
+        self.assertEqual(self.get(port, token="wrong")[0], 401)
+        st, body, raw = self.get(port)                   # peer 127.0.0.1 is not on the list
+        self.assertEqual(st, 403)
+        self.assertNotIn(self.KEY.encode(), raw)
+        R.allow = frozenset({"127.0.0.1"})
+        self.assertEqual(self.get(port)[0], 200)
+
+    def test_endpoint_payload_has_base_never_a_key(self):
+        class R:
+            listen = ("192.0.2.20", 8801)
+        self.addCleanup(setattr, qa, "_cluster", qa._cluster)
+        qa._cluster = lambda: self.FakeCl("on")
+        out = qa.cluster_endpoint_payload(R())
+        self.assertEqual((out["base"], out["routes"]["org/big-model"]["model"]), ("http://192.0.2.20:8801", "alias"))
+        self.assertNotIn("api_key", json.dumps(out))
+        self.assertIsNone(qa.cluster_endpoint_payload(None)["base"])
+
+    def test_cluster_relay_config(self):
+        ok = {"cluster_relay": True, "bind": "192.0.2.20", "cluster_relay_allow": ["198.51.100.9"]}
+        self.assertEqual(qa.cluster_relay_config({}), (None, None))
+        self.assertEqual(qa.cluster_relay_config({**ok, "cluster_relay": False}), (None, None))
+        s, bad = qa.cluster_relay_config(ok)
+        self.assertEqual((s["listen"], s["target"], bad), (("192.0.2.20", 8801), None, None))
+        self.assertEqual(qa.cluster_relay_config({**ok, "cluster_relay_port": 9001})[0]["listen"][1], 9001)
+        for broken in ({**ok, "bind": "127.0.0.1"}, {**ok, "cluster_relay_allow": []}, {**ok, "bind": "0.0.0.0"}):
+            self.assertIsNone(qa.cluster_relay_config(broken)[0])
+            self.assertTrue(qa.cluster_relay_config(broken)[1])
+
+    def test_relay_refuses_while_nothing_serves_then_relays(self):
+        echo = EchoServer()
+        self.addCleanup(echo.close)
+        fake = self.FakeCl("on", target=None)
+        self.addCleanup(setattr, qa, "_cluster", qa._cluster)
+        qa._cluster = lambda: fake
+        port = _free_port("127.0.0.1")
+        r = qa.ClusterRelay({"listen": ("127.0.0.1", port), "target": None, "allow": frozenset({"127.0.0.1"}),
+                             "max_conns": 4}, retry_s=0.05, log=lambda m: None)
+        threading.Thread(target=r.run, daemon=True).start()
+        self.addCleanup(r.stop)
+        self.assertTrue(r.ready.wait(5))
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            c.sendall(b"hi")
+            c.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass                                        # the relay may close first: that is the refusal
+        self.assertEqual(_read_all(c), b"")             # closed with nothing relayed
+        c.close()
+        deadline = time.time() + 5
+        while not r.status["target_down"] and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual((r.status["target_down"], r.status["relayed"]), (1, 0))
+        fake.target = ("127.0.0.1", echo.port)           # the pair is up: same relay now reaches it
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        c.sendall(b"hi")
+        c.shutdown(socket.SHUT_WR)
+        self.assertEqual(_read_all(c), b"HI")
+        c.close()
+
+
 if __name__ == "__main__":
     unittest.main()

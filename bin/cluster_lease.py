@@ -12,6 +12,8 @@ Thresholds live in ~/.config/model-pool/cluster.json under "lease" (bloom_pair.D
         job to finish)  -> `bloom-mode solo --apply`
   hold  a pair-only job has no lane while the pair is not big; normal jobs are never touched
   route a pair-only job goes to the leader's cluster API (saved by bloom-mode in cluster-api.json)
+A queue away from the Mac (container) cannot ssh to the Studios: queue-agent.py runs hook() on the Mac from the queue's
+job list (lease tick) and serves endpoint() to the container, which then holds and routes through that answer.
 The lease file (cluster-lease.json: since, heartbeat, daemon_pid) is what bloom_pair_guard.py watches."""
 import json
 import os
@@ -266,6 +268,38 @@ def route_for_url(url, mode=None):
     if str(url or "").rstrip("/").removesuffix("/v1") != base:
         return None
     return {"base": base, "api_key": rec.get("api_key"), "model": rec.get("model")}
+
+
+def endpoint(mode=None, now=None):
+    """What a queue away from the Mac needs, for queue-agent's GET /v1/cluster-endpoint: the mode, whether the pair
+    serves now, the pair-only model ids and, per id the pair serves, the request alias. Never the key, never a URL
+    (the agent adds its relay base). Mode not on: no ids, nothing serving."""
+    mode = mode or bp.control_mode()
+    out = {"mode": mode, "serving": False, "models": [], "routes": {}, "serves": None}
+    if mode != "on":
+        return out
+    ids = sorted(refresh_ids(bp.load_config(), time.time() if now is None else now))
+    routes = {i: {"model": r["model"]} for i in ids for r in [route(i, mode)] if r}
+    rec = bp.api_load() or {}
+    out.update(serving=bool(routes), models=ids, routes=routes, serves=rec.get("serves") if routes else None)
+    return out
+
+
+def api_target(mode=None):
+    """(host, port) of the live cluster API record while mode is on and the pair serves, else None. The agent's
+    cluster relay connects here per connection, so it refuses when nothing serves."""
+    mode = mode or bp.control_mode()
+    if mode != "on" or mlx_phase(bp.load_config(), bp.state_load().get("phase")) not in bp.PAIRED_PHASES:
+        return None
+    rec = bp.api_load()
+    if not rec:
+        return None
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(str(rec["base_url"]))
+        return (u.hostname, u.port or (443 if u.scheme == "https" else 80)) if u.hostname else None
+    except (ValueError, KeyError):
+        return None
 
 
 def held(model, mode=None):
