@@ -123,6 +123,25 @@ runs the one job as a non-root user in the docker group, and powers off. If no j
 passes `ci_job_timeout_min`, the VM is killed and the runner registration deleted. The overlay, seed and serial log are
 removed in every case (and swept at startup).
 
+### Windows jobs (one-off Windows Server VM)
+A job that asks for `runs-on: [self-hosted, windows, x64, unraid]` (the label set `self-hosted, windows, x64, <ci_label>`,
+plus at most one per-job label) gets a fresh Windows Server 2025 Evaluation VM instead of a Linux one; a job that asks for
+both `linux` and `windows` is ignored. Linux jobs are unchanged. The guest autologs on as a local `runner` user; a logon
+task in that desktop session (so GUI steps work) reads `jit` from the seed CD, runs the Actions runner once and shuts the VM
+down. Installed in the image: PowerShell 7, .NET 8 SDK, Git, ffmpeg and the Actions runner, all pinned with checked hashes
+(`agent/winimage.py`). Progress and job start/end lines go to COM1, i.e. the serial log; the jit never does.
+
+Build the image once (about 45 to 90 minutes; downloads the 6 GB eval ISO into the images folder, needs about 24 GB free on
+`/run/ci`): `docker exec <runner> python3 /opt/runner/agent.py ci-image-windows`. When a CI agent is running it does the
+build itself once no VM runs. The eval ISO has no published hash: the size is pinned and the first download's sha256 is
+recorded in the state dir (set `WIN_ISO_SHA256` in `winimage.py` to pin it). The image is rebuilt on its own once it is 150
+days old (the eval ends at 180); a Windows image that was never built is not built unasked.
+
+Size and admission: 6 GB RAM and 4 vCPU per Windows VM (`ci_win_vm_mem_gb`, `ci_win_vm_cpus` via the environment
+`CPU_RUNNER_CI_WIN_VM_MEM_GB` / `CPU_RUNNER_CI_WIN_VM_CPUS`), plus up to 6 GB of overlay on the RAM disk, so admission counts
+12 GB per Windows VM before starting one, on top of the usual host memory, `ci_max_vms` and RAM-disk guards. Windows VMs do
+not feed the measured Linux averages. A Windows job waits (without holding up Linux jobs) while there is no image or no room.
+
 The App private key (a host file, root 0600) is mounted read-only; only the root agent reads it (through `openssl`, so
 python never holds it). The job user and the VM user cannot open it (`agent.py ci-check` tests that). Tokens, the key and
 JIT configs are never logged or reported; anything token-shaped is cut from the rows the queue stores.
