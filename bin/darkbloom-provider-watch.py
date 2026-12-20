@@ -45,6 +45,8 @@ STATE_FILE = Path(E("PW_STATE", str(HOME / ".ollama-dispatch/provider-watch.json
 LOG_FILE = Path(E("PW_LOG", str(HOME / "Library/Logs/darkbloom-provider-watch.log")))
 NOTIFY = E("PW_NOTIFY", str(HERE / "notify-operator.py"))
 DOWN_ALERT_S = float(E("PW_DOWN_ALERT_S", "900"))
+MLX_STATE = Path(E("PW_MLX_STATE", str(HOME / ".ollama-dispatch/mlx-dist-state.json")))
+MLX_WINDOW_MAX_S = 7200                            # an mlx-dist window older than this (a crashed run) holds nothing
 LOCAL_NAME = E("PW_LOCAL_NAME", "this-mac")
 CMD_TIMEOUT_S = 60
 
@@ -67,6 +69,15 @@ GUARD_RX = re.compile(r"quarantin|crash-loop", re.I)
 CLEAR_RX = re.compile(r"cleared|clearing|released|releasing|\bends?\b|\bended\b|lifted|expired", re.I)
 GUARD_FRESH_S = 3600
 TS_RX = re.compile(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(Z|[+-]\d\d:?\d\d)?")
+
+
+def mlx_window_open(t):
+    """True while an mlx-dist window (Darkbloom off on purpose so exo has the Macs) is open: no restart, no down alert."""
+    try:
+        t0 = float(json.loads(MLX_STATE.read_text())["t0"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return -CLOCK_SLACK_S <= t - t0 < MLX_WINDOW_MAX_S
 
 
 def heal_enabled():
@@ -309,6 +320,8 @@ def step(state, name, status, reason, t, notify_fn=notify):
     if status != last and not (m.get("alerted") and last in ("down", "unreachable")):
         m["bad_since"] = t                        # a new outage kind restarts the timer unless already alerted
     m.setdefault("bad_since", t)
+    if mlx_window_open(t):
+        m["bad_since"] = t                        # down on purpose: the outage clock starts when the window closes
     if status != last or reason != m.get("reason"):
         log("%s: %s (%s)" % (name, status, reason))
     m["status"], m["reason"] = status, reason
@@ -373,6 +386,9 @@ def heal_step(state, name, probe, cfg, runner, t):
     if probe is None or (last_probe is not None and not 0 <= t - last_probe <= HEAL_GAP_S):
         h.pop("disk_since", None)                      # e.g. a reboot in the gap: the old times prove nothing
         h.pop("bad_since", None)
+    if mlx_window_open(t):
+        h.pop("bad_since", None)                       # down on purpose: the outage clock starts when the window closes
+        return False
     if probe is None:                                  # unreachable: nothing known, nothing to do
         return False
     if serving(probe):

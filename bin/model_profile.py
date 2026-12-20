@@ -103,6 +103,15 @@ def resolve_alias(model, lane=None, data=None):
     return a["to"], model
 
 
+def alias_targets(model, lane=None, data=None):
+    """[to, *also] for an alias that applies on `lane`, else []. `also` is the ordered list of acceptable substitutes."""
+    data = data or load_profiles()
+    a = (data.get("aliases") or {}).get(str(model or ""))
+    if not a or (a.get("lanes") and lane not in a["lanes"]):
+        return []
+    return list(dict.fromkeys([a["to"], *(a.get("also") or [])]))
+
+
 def served_exact_ids(toml_path, loaded_path):
     """The Darkbloom model ids in their EXACT served casing: provider.toml enabled_models /
     preload_models plus loaded-models.json. [] when unreadable (never raises). The queue and
@@ -569,6 +578,9 @@ def check_profiles(path=None):
     for src, a in (data.get("aliases") or {}).items():
         if _find_entry(data, a.get("to"))[1] is None:
             problems.append(f"alias {src}: target {a.get('to')} has no profile")
+        for alt in a.get("also") or []:
+            if _find_entry(data, alt)[1] is None:
+                problems.append(f"alias {src}: also-model {alt} has no profile")
         if not str(a.get("source") or "").strip():
             problems.append(f"alias {src}: missing source:")
     if not str((data.get("fallback") or {}).get("source") or "").strip():

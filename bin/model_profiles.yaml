@@ -38,19 +38,24 @@ roles:
 # Explicit, logged aliases (replaces the old silent rewrite in ollama-queue.py
 # _darkbloom_model / darkbloom_chat.alias_model). `lanes` limits where it applies.
 aliases:
+# `also:` (optional) lists more models a job for that tag may run on, in order: the queue uses the first one a lane
+# serves when `to` is not served there, and extra lanes accept any of them (owner 2026-12-19: route by acceptable models).
   "qwen3.8:27b-q4_K_M":
     to: qwen3.6-35b-a3b-vl-mtp-mxfp8
     lanes: [darkbloom]
+    also: ["EigenLabs/Qwen3.8-27B-4bit-mtp"]    # the real Qwen3.8 27B, served on Isla Sorna and Isla Nublar
     reason: "Qwen3.8-27B is not eligible on this machine (needs M5/NAX); Darkbloom serves qwen3.6-35b-a3b instead"
     source: "models/INDEX.md L7 (Qwen3.8 not eligible on this machine)"
   "qwen3.8:27b-q8_0":
     to: qwen3.6-35b-a3b-vl-mtp-mxfp8
     lanes: [darkbloom]
+    also: ["EigenLabs/Qwen3.8-27B-4bit-mtp"]    # the real Qwen3.8 27B, served on Isla Sorna and Isla Nublar
     reason: "same as qwen3.8:27b-q4_K_M"
     source: "models/INDEX.md L7"
   "qwen3:14b":
     to: qwen3.6-35b-a3b-vl-mtp-mxfp8
     lanes: [darkbloom]
+    also: [Qwen3.5-9B, gemma-4-26b-qat-4bit]   # used in this order when `to` is not served right now
     reason: "the Unraid GPU that ran qwen3:14b is gone (Unraid 2.0 has none); its jobs run on the Darkbloom default"
     source: "owner 2026-12-19: everything goes through the queue, Darkbloom as backup with the local models"
 
