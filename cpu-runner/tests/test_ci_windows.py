@@ -184,9 +184,10 @@ class TestWindowsImages(WinBase):
 class WinBuildHost(test_ci.BuildHost):
     """The Windows build VM: /run/ci and the share have separate free space; it notes where its disk fd lives."""
 
-    def __init__(self, cfg, tmp_free=2 << 30, share_free=100 << 30, marker=True):
+    def __init__(self, cfg, tmp_free=2 << 30, share_free=100 << 30, marker=True, hang=False, screen=b""):
         super().__init__(cfg, marker)
         self.tmp_free, self.share_free, self.disk_names = tmp_free, share_free, []
+        self.mode, self.screen = "hang" if hang else self.mode, screen
 
     def free_bytes(self, path):
         return self.tmp_free if path == self.cfg.tmp else self.share_free
@@ -204,17 +205,29 @@ class WinBuildHost(test_ci.BuildHost):
         self.disk_names = [n for n in os.listdir(self.cfg.img_dir)
                            if (os.stat(os.path.join(self.cfg.img_dir, n)).st_ino, os.stat(os.path.join(self.cfg.img_dir, n)).st_dev)
                            == (st.st_ino, st.st_dev)]
+        os.write(test_ci.add_fds(argv)["screen"], self.screen)          # stands in for qemu's screendump
         return super().popen(argv, stderr_path, env, pass_fds)
 
 
 class TestWindowsBuild(WinBase):
-    def build(self, host):
+    def build(self, host, svc=None):
         iso = os.path.join(self.d, "win.iso")
         open(iso, "wb").write(b"iso")
         old = ci.fetch_windows_iso
         ci.fetch_windows_iso = lambda svc, dfd: os.open(iso, os.O_RDONLY)
         self.addCleanup(setattr, ci, "fetch_windows_iso", old)
-        return ci.build_windows_image(self.svc(host), "2.338.2")
+        return ci.build_windows_image(svc or self.svc(host), "2.338.2")
+
+    def stalled(self, host):
+        """Build with a qemu that never exits and never writes: a clock that runs 30 s per reading finds the stall."""
+        s, t = self.svc(host), [0.0]
+        s.clock = lambda: t.__setitem__(0, t[0] + 30) or t[0]
+        s.sleep = lambda x: time.sleep(0.001)
+        with self.assertRaisesRegex(RuntimeError, "stall"):
+            self.build(host, s)
+        self.assertEqual([e["event"] for e in self.logs if e["event"].startswith("ci_image_build_s")][-2:],
+                         ["ci_image_build_stalled", "ci_image_build_screen"])
+        return [n for n in os.listdir(self.cfg.img_dir) if n.startswith("diag-")]
 
     def leftovers(self):
         return [n for n in os.listdir(self.cfg.img_dir) if n.startswith(".")] + os.listdir(self.cfg.tmp)
@@ -239,6 +252,20 @@ class TestWindowsBuild(WinBase):
         with self.assertRaisesRegex(RuntimeError, "images share"):
             self.build(WinBuildHost(self.cfg, share_free=20 << 30))
         self.assertEqual(self.leftovers(), [])
+
+    def test_stalled_build_is_stopped_and_keeps_its_screenshot(self):
+        shots = self.stalled(WinBuildHost(self.cfg, marker=False, hang=True, screen=b"P6 640 480 255\n"))
+        self.assertEqual(len(shots), 1)
+        self.assertEqual(ci.sweep_img_dir(self.cfg), [])                   # the sweep leaves the screenshot
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(len(self.stalled(WinBuildHost(self.cfg, marker=False, hang=True, screen=b"P6 1 1 255\n"))), 1)
+
+    def test_empty_screenshot_is_removed(self):
+        self.assertEqual(self.stalled(WinBuildHost(self.cfg, marker=False, hang=True)), [])
+
+    def test_successful_build_removes_its_screenshot(self):
+        self.build(WinBuildHost(self.cfg, screen=b"P6 1 1 255\n"))
+        self.assertEqual([n for n in os.listdir(self.cfg.img_dir) if n.startswith("diag-")], [])
 
     def test_crash_leftover_is_swept(self):
         open(os.path.join(self.cfg.img_dir, ".tmp-win-build-20260101T000000Z-0000.qcow2"), "w").write("x")

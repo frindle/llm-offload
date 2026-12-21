@@ -35,6 +35,7 @@ WIN_IMAGE_KEEP = 1                # a Windows image is big; the newest one only 
 WIN_BUILD_TMP_GB = 1              # free /run/ci a Windows build needs: CD, serial log, empty qcow2 (the disk is on the share)
 WIN_BUILD_SHARE_GB = 48           # free images share it needs: the install disk (~20 GB) while it runs plus its published copy
 WIN_BUILD_TIMEOUT_S = 7200        # Windows Setup plus provisioning
+WIN_BUILD_STALL_S = 1500          # neither the install disk nor the serial log grew this long: the build is stuck
 WIN_ISO_FILE = "win-install.iso"  # the eval ISO, cached in the agent's own images folder (6 GB: never on the tmpfs)
 FORK_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_run")
 REFUSED_EVENTS = ("pull_request_target", "workflow_run")     # workflow_run: its head_repository is the base repo even
@@ -79,7 +80,7 @@ BUMP_GAP_S = 60                   # at most one VM stopped for memory per this
 RERUNS_MAX = 2                    # automatic re-runs per workflow run
 RERUN_RETRY_S = 3600              # after a 403
 TMPFS_FLOOR = 16 << 20            # /run/ci this close to full: stop the VM as failed instead of letting it pause
-FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4, "install": 5}      # qemu -add-fd sets: qemu never opens an image by path
+FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4, "install": 5, "screen": 6}      # qemu -add-fd sets: qemu never opens an image by path
 IMAGE_KEEP = 2
 IMAGE_MAX_AGE_S = 7 * 86400
 RUNNER_STALE_S = 21 * 86400
@@ -747,7 +748,7 @@ def qemu_cmd_windows(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, m
         cmd += ["-monitor", "none"]
     if not build:
         cmd += ["-no-reboot"]
-    for name in ("base", "disk", "seed", "serial", "install"):
+    for name in ("base", "disk", "seed", "serial", "install", "screen"):
         if fds.get(name) is not None:
             cmd += ["-add-fd", "fd=%d,set=%d,opaque=%s" % (fds[name], FDSET[name], name)]
     backing = None
@@ -3599,10 +3600,11 @@ class CiService:
 
 
 # -------------------------------------------------------------------------------------------------- image build
-def _boot_build(svc, cmd, pass_fds, work, serial, timeout_s, tick=None, extra_close=()):
+def _boot_build(svc, cmd, pass_fds, work, serial, timeout_s, tick=None, extra_close=(), on_stop=None):
     """Run the build VM until it powers off (or the timeout, the agent stopping, a full /run/ci, a runaway serial log) and
     check that the guest printed BUILD_MARKER. pass_fds are closed here once qemu has them. tick(elapsed_s): called each
-    second while it runs (the Windows build presses a key for the installer's boot prompt)."""
+    second while it runs (the Windows build presses a key for the installer's boot prompt); a true result stops the build.
+    on_stop(): called while a stopped build's qemu still runs, just before it is killed."""
     cfg, host = svc.cfg, svc.host
     proc = host.popen(cmd, os.path.join(work, "qemu.err"), pass_fds=list(pass_fds) + list(extra_close))
     _close_all(pass_fds)
@@ -3611,16 +3613,18 @@ def _boot_build(svc, cmd, pass_fds, work, serial, timeout_s, tick=None, extra_cl
     while proc.poll() is None and svc.clock() < t_end and not svc.draining:
         if host.free_bytes(cfg.tmp) < TMPFS_FLOOR or host.used_bytes(serial) > SERIAL_CAP:
             break
-        if tick:
-            tick(svc.clock() - t0)
+        if tick and tick(svc.clock() - t0):
+            break
         svc.sleep(cfg.tick_s)
     if proc.poll() is None:
+        if on_stop:
+            on_stop()
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             pass
         proc.wait()
-        raise RuntimeError("image build stopped (timeout, agent stopping or %s full)" % cfg.tmp)
+        raise RuntimeError("image build stopped (timeout, stall, agent stopping or %s full)" % cfg.tmp)
     tail = tail_lines(serial, 400)
     if proc.returncode != 0 or winimage.BUILD_MARKER not in tail and BUILD_MARKER not in tail:
         raise RuntimeError("image build did not finish (qemu %s); serial tail: %s" % (proc.returncode, scrub(tail[-1500:])))
@@ -3714,7 +3718,7 @@ def build_windows_image(svc, rver):
     work, wfd = make_private_dir(cfg.tmp, "build-%s" % stamp, svc.log)
     ids = host.ids() if host.root else None
     svc.log("ci_image_build_start", stamp=stamp, runner=rver, guest="windows")
-    fds, mon, stage = [], None, None
+    fds, mon, stage, shot, built = [], None, None, None, False
     try:
         iso_fd = fetch_windows_iso(svc, dfd)
         fds = [iso_fd]
@@ -3739,24 +3743,59 @@ def build_windows_image(svc, rver):
         mon, mon_child = socket.socketpair()
         mon.setblocking(False)
         fds += [_open_for_qemu(cd), _open_serial(serial)]
-        cmd = qemu_cmd(cfg, {"install": fds[0], "disk": fds[1], "seed": fds[2], "serial": fds[3],
+        # A failed build keeps a screenshot of the VM here (qemu writes it through this fd); an empty one is removed.
+        for n in os.listdir(dfd):                             # only the newest failed build's screenshot is kept
+            if n.startswith("diag-win-build-"):
+                os.unlink(n, dir_fd=dfd)
+        shot = "diag-win-build-%s.ppm" % stamp
+        fds.append(os.open(shot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd))
+        cmd = qemu_cmd(cfg, {"install": fds[0], "disk": fds[1], "seed": fds[2], "serial": fds[3], "screen": fds[4],
                              "monitor": mon_child.fileno()}, ids, kvm_gid=host.kvm_gid(), cpus=cfg.win_vm_cpus,
                        mem_gb=cfg.win_vm_mem_gb, guest="windows", build=True)
+        watch = {"at": 0.0, "sig": None, "since": 0.0}
 
-        def press_key(elapsed):                               # the ISO's "press any key to boot" prompt lasts a few seconds
+        def tick(elapsed):
             try:
                 mon.recv(65536)
             except OSError:
                 pass
-            if elapsed < 90:
+            if elapsed < 90:                                  # the ISO's "press any key to boot" prompt lasts a few seconds
                 try:
                     mon.send(b"sendkey ret\n")
                 except OSError:
                     pass
+            if elapsed - watch["at"] < 60:
+                return False
+            watch["at"] = elapsed
+            sig = (os.stat(stage, dir_fd=dfd).st_size, host.used_bytes(serial))
+            if sig != watch["sig"]:
+                watch["sig"], watch["since"] = sig, elapsed
+                return False
+            if elapsed - watch["since"] < WIN_BUILD_STALL_S:
+                return False
+            svc.log("ci_image_build_stalled", stamp=stamp, minutes=int(elapsed // 60), disk_bytes=sig[0])
+            return True
+
+        def grab_screen():                                    # what Setup shows when it is stuck: VM state and a screenshot
+            for c in (b"info status\n", b"screendump /dev/fdset/%d\n" % FDSET["screen"]):
+                try:
+                    mon.send(c)
+                except OSError:
+                    pass
+            out = b""
+            for _ in range(10):
+                svc.sleep(0.5)
+                try:
+                    out += mon.recv(65536)
+                except OSError:
+                    pass
+            text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[^\x20-\x7e\n]", "", out.decode("utf-8", "replace"))
+            svc.log("ci_image_build_screen", stamp=stamp, file=shot, monitor=scrub(text[-600:]))
 
         mon_child_fd = mon_child.fileno()
         try:
-            _boot_build(svc, cmd, fds, work, serial, WIN_BUILD_TIMEOUT_S, tick=press_key, extra_close=[mon_child_fd])
+            _boot_build(svc, cmd, fds, work, serial, WIN_BUILD_TIMEOUT_S, tick=tick, extra_close=[mon_child_fd],
+                        on_stop=grab_screen)
         finally:
             mon_child.close()
         fds = []
@@ -3764,11 +3803,18 @@ def build_windows_image(svc, rver):
                                          "runner_sha256": winimage.RUNNER_SHA256_WIN}, dir_fd=dfd)
         prune_images(cfg, WIN_IMAGE_KEEP, "windows")
         svc.log("ci_image_built", stamp=stamp, runner=rver, guest="windows")
+        built = True
         return name
     finally:
         _close_all(fds)
         if mon is not None:
             mon.close()
+        if shot:
+            try:
+                if built or os.stat(shot, dir_fd=dfd).st_size == 0:
+                    os.unlink(shot, dir_fd=dfd)
+            except OSError:
+                pass
         if stage:
             try:
                 os.unlink(stage, dir_fd=dfd)
