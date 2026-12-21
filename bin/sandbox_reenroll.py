@@ -34,6 +34,7 @@ echo "@@RUNNING"; pgrep -f 'darkbloom sandbox setup' >/dev/null 2>&1 && echo yes
 printf "\\n@@AGENTJSON\\n"; cat ~/DarkbloomSandbox/agent/agent.json 2>/dev/null
 printf "\\n@@LOG\\n"; tail -c %d ~/DarkbloomSandbox/agent/agent.log 2>/dev/null
 printf "\\n@@REENROLL\\n"; cat ~/.darkbloom/sandbox-reenroll.log 2>/dev/null
+printf "\\n@@ENROLLJSON\\n"; cat ~/DarkbloomSandbox/agent/enroll.json 2>/dev/null
 printf "\\n@@STATUS\\n"; cat ~/DarkbloomSandbox/agent/status.json 2>/dev/null
 printf "\\n@@CLAIM\\n"
 if [ -e ~/.darkbloom/sandbox-healer.json ] || [ -L ~/.darkbloom/sandbox-healer.json ]; then
@@ -217,6 +218,17 @@ def parse_jobs(status_text):
         return int(json.loads(status_text)["jobs_running"])
     except (ValueError, KeyError, TypeError):
         return None
+
+
+def enroll_link(text):
+    """The live approval link from the agent's enroll.json while it waits for approval, else ''."""
+    try:
+        d = json.loads(text or "")
+    except ValueError:
+        return ""
+    if not isinstance(d, dict) or d.get("state") != "waiting_for_approval":
+        return ""
+    return str(d.get("verification_uri_complete") or "")
 
 
 def parse_reenroll_log(text):
@@ -463,7 +475,9 @@ class Reenroller:
                     "%s: slots %s; %s. Check ~/DarkbloomSandbox/agent/agent.json there." % (t.label, tag, why), False)
 
     def _active_run(self, t, st, run, f, ls, cur, now, dry_run):
-        rl = parse_reenroll_log(f.get("REENROLL", ""))
+        # setup block-buffers stdout into the log, so its link lands there only when setup exits (12-20: six
+        # Sorna runs expired unseen); the agent writes the same link to enroll.json live
+        rl = parse_reenroll_log(f.get("REENROLL", "") + "\n" + enroll_link(f.get("ENROLLJSON")))
         if t.local:
             self.set_run_marker()
         for code, url in rl["links"]:
