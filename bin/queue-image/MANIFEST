@@ -184,6 +184,7 @@ prompt_jobs.py
 prompt_paid.py
 digest_lines.py
 digest_local_fix.py
+digest_owner_actions.py
 digest_stats.py
 docker_update_watch.py
 escalation_intake.py
