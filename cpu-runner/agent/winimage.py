@@ -59,7 +59,8 @@ function Run($file, $argv) {
     if ($p.ExitCode -notin 0, 3010) { throw "$file exited $($p.ExitCode)" }
 }
 function Policy($path, $name, $value) {
-    New-Item -Path $path -Force | Out-Null
+    # New-Item -Force on an existing key deletes and recreates it (wiping its values; failed the 12-21 build)
+    if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
     Set-ItemProperty -Path $path -Name $name -Value $value -Type DWord
 }
 try {

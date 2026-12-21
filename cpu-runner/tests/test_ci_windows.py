@@ -245,6 +245,14 @@ class TestWindowsBuild(WinBase):
         self.assertEqual(ci.sweep_img_dir(self.cfg), [".tmp-win-build-20260101T000000Z-0000.qcow2"])
 
 
+class TestProvisionScript(unittest.TestCase):
+    def test_policy_never_recreates_an_existing_key(self):
+        # Windows PowerShell's New-Item -Force deletes an existing registry key first (lost values, and the 12-21 build failed)
+        for line in winimage.PROVISION_PS1.splitlines():
+            if "New-Item" in line and "-ItemType Directory" not in line and not line.strip().startswith("#"):
+                self.assertIn("if (-not (Test-Path $path))", line)
+
+
 class TestWindowsAdmission(unittest.TestCase):
     def test_extra_counts_before_a_vm_starts(self):
         probe, _ = ta.make(ta.FakeSource())
