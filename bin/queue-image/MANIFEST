@@ -225,6 +225,7 @@ cluster_lease.py
 bloom_pair.py
 mlx-dist       # cluster_lease mlx-dist backend: serves one big model across the two Studios (off unless mlx_dist.enabled)
 exo_stage.py
+exo-window     # cluster_lease exo-window backend: opens the exo window across all three Macs for a model that needs them
 bloom-mode
 vault_conf.py
 

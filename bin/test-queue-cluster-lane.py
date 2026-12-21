@@ -2,6 +2,7 @@
 """Queue integration of the cluster lease: mode off changes nothing; mode on holds a pair-only job until the pair
 serves, then routes it to the leader API with --api openai, the pair's model and the pair's key in the worker env.
 Prints CLUSTER_LANE_OK. Needs PyYAML and python >= 3.12 (like the other queue tests)."""
+import inspect
 import os, sys, tempfile
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -92,6 +93,15 @@ ANS["v"] = None; q._CL_EP["at"] = 0.0
 chk("agent down: pair-only job holds, no route", q._cluster_held(M) and q._cluster_route(M) is None and q._candidate_lanes(job, w) == [])
 chk("agent down: wait note, not a failure", q._cluster_wait_why()["code"] == "cluster-agent" and job["status"] == "pending")
 chk("agent down: normal job untouched", not q._cluster_held("qwen3.5-9b") and q._candidate_lanes(other, w) == ["http://127.0.0.1:8000"])
+# under the state lock the cache is only read: the daemon loop must fetch it before taking the lock
+q._CL_EP.update(at=0.0, ans=None, ok=False); ANS["v"] = EP(serving=True, routes={M: {"model": "alias"}}); calls.clear()
+q._STATE_LOCK_DEPTH += 1          # as _Locked() marks it, without touching the real lock file
+q.cluster_lease_hook({"jobs": [job]}, 1.0)
+q._STATE_LOCK_DEPTH -= 1
+chk("under the lock: agent not asked", "/v1/cluster-endpoint" not in calls, calls)
+_src = inspect.getsource(q.cmd_run)
+_loop_lock = _src.find("with _Locked() as lock:", _src.find("_plan_tick()"))   # the per-tick lock, not the startup one
+chk("daemon loop fetches the cluster answer before the lock", 0 <= _src.find("_cluster_ep()") < _loop_lock, (_src.find("_cluster_ep()"), _loop_lock))
 # never answered at all: nothing known, nothing held
 q._CL_EP.update(at=0.0, ans=None, ok=False)
 chk("agent never answered: nothing held", not q._cluster_held(M))

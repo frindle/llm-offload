@@ -19872,7 +19872,9 @@ def cmd_run(args):
                 darkbloom_status()
         except Exception:
             pass
-        # Container: the model configs come from the Mac status service; fetch them here, not under the lock.
+        # Container: the model configs and the cluster lease answer come from the Mac status service; fetch them
+        # here, not under the lock (under it _cluster_ep() only reads its cache, so without this it stays empty).
+        _cluster_ep()
         try:
             if queue_config.agent_url():
                 _darkbloom_model_configs_remote()
