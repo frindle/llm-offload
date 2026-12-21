@@ -492,7 +492,8 @@ def card_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-_KEY_RX = {"temperature": r"temperature", "top_p": r"top_?p", "top_k": r"top_?k",
+# temp(?:erature)?: mlx-lm cards state it as --temp
+_KEY_RX = {"temperature": r"temp(?:erature)?", "top_p": r"top_?p", "top_k": r"top_?k",
            "min_p": r"min_?p", "presence_penalty": r"presence_?penalty",
            "repetition_penalty": r"repetition_?penalty"}
 
