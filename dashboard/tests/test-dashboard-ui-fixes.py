@@ -53,6 +53,17 @@ check("exo window: Mac cards show their cluster share", r, [
     {"cls": "run", "bits": ["exo cluster: GLM-5.3-Flash", "18 of 45 layers", "running", "70.1 GB free", "Darkbloom off", "jobs 0"]},
     {"cls": "warn", "bits": ["exo cluster: GLM-5.3-Flash", "9 of 45 layers", "warming up", "Darkbloom off", "jobs 0"]},
     {"cls": "warn", "bits": ["exo cluster: not in the placement", "Darkbloom off", "jobs 0"]}])
+# exo window as a Queue row: runner status is the busy signal (exo's task list is empty while it generates)
+def exo_row(statuses, error=None):
+    x = {"model": "GLM-5.3-Flash", "nodes": [{"label": f"m{i}", "layers": [0, 5], "status": s} for i, s in enumerate(statuses)]}
+    if error:
+        x["error"] = error
+    return node(fn("exoQueueRow") + "const r=exoQueueRow(%s);console.log(JSON.stringify(r&&[r.status,r.where]));" % json.dumps(x))
+check("exo row: generating reads running", exo_row(["Running", "Running"]), ["running", "m0 5 · m1 5 layers"])
+check("exo row: idle runners read idle", exo_row(["Ready", "Ready"])[0], "idle")
+check("exo row: a warming runner reads loading", exo_row(["Ready", "WarmingUp"])[0], "loading")
+check("exo row: an error reads failed", exo_row([], "model not placed")[0], "failed")
+check("exo row: no window, no row", node(fn("exoQueueRow") + "console.log(JSON.stringify(exoQueueRow(null)));"), None)
 
 # 2. stamp: a held refresh (open menu) is not 'refresh failing'
 r = node("const el={classList:{toggle(a,b){this.s=b}},textContent:''};global.document={getElementById:()=>el};global.window={_refreshOkAt:1};"

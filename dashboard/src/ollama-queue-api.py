@@ -2736,17 +2736,13 @@ async function refreshCluster() {
     const c = await (await fetch('/api/cluster')).json();
     const x = c && c.exo;
     window.clusterExo = x || null;   // the host cards show each Mac's share of the window on their next render
+    renderCpuQueue();                 // and the Queue panel its row, now
     if (!c || (c.mode === 'off' && !x)) { bar.hidden = true; return; }
     bar.hidden = false;
     document.getElementById('clusterLbl').textContent = x ? 'Cluster' : 'Studio pair';
     if (x) {
-      const ns = x.nodes || [], sts = ns.map(n => n.status);
-      const st = sts.some(v => /fail/i.test(v)) ? 'failed' : sts.length && sts.every(v => v === 'Ready' || v === 'Running') ? 'ready' : 'loading';
-      const nreq = Object.values(x.busy || {}).reduce((a, b) => a + b, 0);
-      const cl = x.deadline ? new Date(x.deadline * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}) : '';
-      document.getElementById('clusterTxt').textContent = [x.model || 'exo']
-        .concat(ns.map((n, i) => n.label + ' ' + (n.layers[1] - n.layers[0]) + (i === ns.length - 1 ? ' layers' : '')))
-        .concat([x.error || st, nreq + ' request' + (nreq === 1 ? '' : 's') + ' running']).concat(cl ? ['closes ' + cl] : []).join(' \u00b7 ');
+      const r = exoQueueRow(x);
+      document.getElementById('clusterTxt').textContent = [r.model, r.where, r.status].concat(r.closes ? ['closes ' + r.closes] : []).join(' \u00b7 ');
       const xb = document.getElementById('clusterBtn'); xb.hidden = true; return;
     }
     document.getElementById('clusterBtn').hidden = false;
@@ -3161,6 +3157,25 @@ function cpuRunnerText(r) {
   if (num(r.seen_s_ago) && r.seen_s_ago >= 120) out.push('last poll ' + Math.round(r.seen_s_ago) + 's ago');
   return out.join(' - ');
 }
+// The exo window as one Queue row (display only, like the CPU rows): it holds every Mac while it is open. exo's runners
+// read Running while they generate and Ready when idle (its task list stays empty during generation), so the runner
+// status IS the busy signal. null when no window is open.
+function exoQueueRow(x) {
+  const ns = (x && x.nodes) || [];
+  if (!x || (!ns.length && !x.error)) return null;
+  const sts = ns.map(n => n.status);
+  const status = x.error ? 'failed' : sts.some(v => /fail/i.test(v)) ? 'failed' : sts.includes('Running') ? 'running'
+    : sts.every(v => v === 'Ready') ? 'idle' : 'loading';
+  return {status, model: x.model || 'exo', error: x.error || '',
+    where: ns.map(n => n.label + ' ' + (n.layers[1] - n.layers[0])).join(' \u00b7 ') + (ns.length ? ' layers' : ''),
+    closes: x.deadline ? new Date(x.deadline * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}) : ''};
+}
+function exoQueueRowHtml(r) {
+  const chip = r.status === 'running' ? 'running' : r.status === 'failed' ? 'failed' : 'pending';
+  return `<td>GPU</td><td><b>exo cluster</b> ${escapeHtml(r.model)} <span class="cpu-where">on ${escapeHtml(r.where || r.error)}</span></td>`
+    + `<td class="st"><span class="chip status-${chip} ${chip}">${escapeHtml(r.status)}</span></td>`
+    + `<td class="when">${r.closes ? 'closes ' + escapeHtml(r.closes) : ''}</td><td class="acts"></td>`;
+}
 function cpuQueueRowHtml(r, nested) {
   const secs = r.secs == null ? '?' : Math.round(r.secs) + 's';
   // A bare 12-hex "bundle" is a snapshot/worktree hash of a harness that is NOT a queue bundle (standalone
@@ -3395,6 +3410,7 @@ function renderCpuQueue(q) {
     }
   }
   // 2. the standalone table keeps only rows with no bundle group to live in.
+  const xr = exoQueueRow(window.clusterExo);
   const tbl = document.getElementById('cpuQueue');
   if (tbl) {
     const tb = tbl.querySelector('tbody');
@@ -3412,15 +3428,21 @@ function renderCpuQueue(q) {
       const hit = [...document.querySelectorAll('#jobs tbody tr')].find(t => t.textContent.includes(k));
       if (hit) { hit.scrollIntoView({block: 'center'}); hit.classList.add('flash'); setTimeout(() => hit.classList.remove('flash'), 1500); }
     }));
-    tbl.hidden = !plan.standalone.length;
+    if (xr) {
+      const tr = document.createElement('tr');
+      tr.className = 'cpu-queue-row exo-queue-row';
+      tr.innerHTML = exoQueueRowHtml(xr);
+      tb.prepend(tr);
+    }
+    tbl.hidden = !plan.standalone.length && !xr;
   }
   const n = cpuQueueCounts(d);
   const ac = document.getElementById('activeCount');
   if (ac) ac.textContent = `${q.bundles} bundle${q.bundles === 1 ? '' : 's'} · ${q.jobs} job${q.jobs === 1 ? '' : 's'}`
     + (n.total ? ` · ${n.total} CPU stage${n.total === 1 ? '' : 's'} (${n.running} running${n.pending ? ', ' + n.pending + ' pending' : ''})` : '')
-    + (ciQueuedCount(d) ? ` · ${ciQueuedCount(d)} CI waiting` : '');
+    + (ciQueuedCount(d) ? ` · ${ciQueuedCount(d)} CI waiting` : '') + (xr ? ` · exo cluster ${xr.status}` : '');
   const ae = document.getElementById('activeEmpty');
-  if (ae) ae.hidden = !!(q.bundles || q.jobs || n.total);
+  if (ae) ae.hidden = !!(q.bundles || q.jobs || n.total || xr);
   return n;
 }
 
