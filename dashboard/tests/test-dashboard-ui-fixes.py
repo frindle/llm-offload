@@ -43,6 +43,16 @@ check("Unraid card names the Unraid host's model", r, ["model right - 2 GB used"
 r = node("global.window={hostsData:{macs:{'studio-db-sorna':{fresh:false,loaded:[],down:'job j1 has made no progress'}}}};" + fn("hostFacts")
          + "console.log(JSON.stringify(hostFacts({lane:'studio-db-sorna',idle:true,jobs:[]}).bits));")
 check("a stalled Studio lane says paused and why, not 'not reporting'", r, ["Lane paused: job j1 has made no progress", "jobs 0"])
+# exo window open: each Mac card shows its share of the cluster, never "Darkbloom down" (it is off on purpose)
+exo = {"model": "GLM-5.3-Flash", "nodes": [{"label": "Nublar", "layers": [0, 18], "n_layers": 45, "status": "Running", "ram_free_gb": 70.1},
+                                         {"label": "controller", "layers": [36, 45], "n_layers": 45, "status": "WarmingUp"}]}
+pre = ("const LANE_LABELS={'studio-db':'Ingen','studio-db-nublar':'Nublar','studio-db-sorna':'Sorna'};global.window={clusterExo:%s,"
+       "hostsData:{darkbloom:{cause:'the provider is restarting'}}};" % json.dumps(exo)) + fn("laneLabel") + fn("exoNodeFor") + fn("hostFacts")
+r = node(pre + "console.log(JSON.stringify(['studio-db-nublar','studio-db','studio-db-sorna'].map(l => hostFacts({lane:l,idle:true,jobs:[]}))));")
+check("exo window: Mac cards show their cluster share", r, [
+    {"cls": "run", "bits": ["exo cluster: GLM-5.3-Flash", "18 of 45 layers", "running", "70.1 GB free", "Darkbloom off", "jobs 0"]},
+    {"cls": "warn", "bits": ["exo cluster: GLM-5.3-Flash", "9 of 45 layers", "warming up", "Darkbloom off", "jobs 0"]},
+    {"cls": "warn", "bits": ["exo cluster: not in the placement", "Darkbloom off", "jobs 0"]}])
 
 # 2. stamp: a held refresh (open menu) is not 'refresh failing'
 r = node("const el={classList:{toggle(a,b){this.s=b}},textContent:''};global.document={getElementById:()=>el};global.window={_refreshOkAt:1};"

@@ -30,14 +30,15 @@ def agent_json(lin, mac):
 
 class FakeTarget(R.Target):
     def __init__(self, name="sorna", label="Isla Sorna", local=False, log=GOOD, slots=(3, 2), reenroll="",
-                 running=False, launch_result="LAUNCHED"):
+                 running=False, launch_result="LAUNCHED", enroll=""):
         super().__init__(name, label, None, local)
+        self.enroll = enroll
         self.log, self.slots, self.reenroll, self.running = log, slots, reenroll, running
         self.launch_result, self.launches = launch_result, []
 
     def fetch(self):
         return {"RUNNING": self.running, "AGENTJSON": agent_json(*self.slots), "LOG": self.log,
-                "REENROLL": self.reenroll}
+                "REENROLL": self.reenroll, "ENROLLJSON": self.enroll}
 
     def launch(self, linux, macos):
         self.launches.append((linux, macos))
@@ -206,6 +207,31 @@ class Notify(Base):
         t.reenroll = LINK_LOG
         return at
 
+    def test_link_from_enroll_json_while_log_is_buffered(self):
+        t = FakeTarget(log=BAD)
+        self.make(t)
+        at = self.go_launch(t)
+        t.running = True
+        t.enroll = json.dumps({"state": "enrolled", "verification_uri_complete":
+                               "https://api-sandbox.darkbloom.dev/device?code=OLDD-CODE"})
+        self.tick(at + 60)
+        self.assertEqual([s for s in self.sent if s[2]], [])     # a finished enrollment's old code is not sent
+        t.enroll = json.dumps({"state": "waiting_for_approval", "verification_uri":
+                               "https://api-sandbox.darkbloom.dev/device", "verification_uri_complete":
+                               "https://api-sandbox.darkbloom.dev/device?code=ABCD-EFGH"})
+        self.tick(at + 120)
+        self.tick(at + 180)
+        links = [s for s in self.sent if s[2]]
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0][2], "https://api-sandbox.darkbloom.dev/device?code=ABCD-EFGH")
+        t.reenroll = LINK_LOG                                     # the same code later flushed to the log: still one
+        self.tick(at + 240)
+        self.assertEqual(len([s for s in self.sent if s[2]]), 1)
+
+    def test_enroll_link_rejects_junk(self):
+        for junk in ("", "not json", "[1]", '{"state":"waiting_for_approval"}', None):
+            self.assertEqual(R.enroll_link(junk), "")
+
     def test_link_notified_once_per_code(self):
         t = FakeTarget(log=BAD)
         self.make(t)
@@ -310,6 +336,126 @@ class Retry(Base):
         self.tick(NOW)
         self.tick(NOW + R.HOLD_S)
         self.assertEqual((len(a.launches), len(b.launches)), (1, 0))
+
+
+class DriftTarget(FakeTarget):
+    def __init__(self, *a, jobs=0, fix_result="APPLIED", **k):
+        super().__init__(*a, **k)
+        self.jobs, self.fix_result, self.fixes = jobs, fix_result, []
+
+    def fetch(self):
+        f = super().fetch()
+        f["STATUS"] = json.dumps({"jobs_running": self.jobs})
+        return f
+
+    def fix_slots(self, linux, macos):
+        self.fixes.append((linux, macos))
+        if self.fix_result == "APPLIED":
+            self.slots = (linux, macos)
+        return self.fix_result
+
+
+class Drift(Base):
+    DES = {"sorna": (3, 2)}
+
+    def make(self, *targets, marker=False):
+        super().make(*targets, marker=marker)
+        self.rn.desired = dict(self.DES)
+
+    def test_pure_drift(self):
+        self.assertIsNone(R.drift((3, 2), (3, 2)))
+        self.assertEqual(R.drift((3, 2), (2, 1)), (3, 2))
+        self.assertIsNone(R.drift(None, (2, 1)))
+        self.assertIsNone(R.drift((3, 2), None))
+
+    def test_load_desired_skips_dynamic_and_bad(self):
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "d.json")
+        open(p, "w").write(json.dumps({"macs": {"a": {"linux": 3, "macos": 2}, "ingen": {"dynamic": True},
+                                                "b": {"linux": "x", "macos": 1}, "c": {"linux": -1, "macos": 1}}}))
+        self.assertEqual(R.load_desired(p), {"a": (3, 2)})
+        self.assertEqual(R.load_desired(os.path.join(d, "missing.json")), {})
+
+    def test_matching_slots_do_nothing(self):
+        t = DriftTarget(slots=(3, 2))
+        self.make(t)
+        self.tick(NOW)
+        self.assertEqual(t.fixes, [])
+
+    def test_drift_is_fixed_without_enroll(self):
+        t = DriftTarget(slots=(2, 1))
+        self.make(t)
+        self.tick(NOW)
+        self.assertEqual(t.fixes, [(3, 2)])
+        self.assertEqual(t.launches, [])
+        self.assertEqual(self.sent, [])
+        self.tick(NOW + 60)                      # now matches: no second fix
+        self.assertEqual(t.fixes, [(3, 2)])
+
+    def test_never_fixes_under_a_running_job_or_unknown_jobs(self):
+        t = DriftTarget(slots=(2, 1), jobs=1)
+        self.make(t)
+        self.tick(NOW)
+        self.assertEqual(t.fixes, [])
+        t2 = FakeTarget(slots=(2, 1))            # no STATUS at all
+        self.make(t2)
+        self.tick(NOW)
+        self.assertFalse(hasattr(t2, "fixes"))
+
+    def test_marker_and_running_setup_block_fix(self):
+        t = DriftTarget(slots=(2, 1))
+        self.make(t, marker=True)
+        self.tick(NOW)
+        self.assertEqual(t.fixes, [])
+        t = DriftTarget(slots=(2, 1), running=True)
+        self.make(t)
+        self.tick(NOW)
+        self.assertEqual(t.fixes, [])
+
+    def test_failed_fix_alerts_once_cooldown_and_cap(self):
+        t = DriftTarget(slots=(2, 1), fix_result="ERROR")
+        self.make(t)
+        self.tick(NOW)
+        self.assertEqual(len(t.fixes), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("drifted", self.sent[0][0])
+        self.tick(NOW + 60)                      # cooldown
+        self.assertEqual(len(t.fixes), 1)
+        for i in range(1, 8):
+            self.tick(NOW + i * R.DRIFT_COOLDOWN_S + i)
+        self.assertEqual(len(t.fixes), R.MAX_TRIES)
+        self.assertEqual(len(self.sent), 1)      # one alert for the whole drift
+
+    def test_deferred_fix_is_not_a_try(self):
+        t = DriftTarget(slots=(2, 1), fix_result="JOBS")
+        self.make(t)
+        for i in range(10):
+            self.tick(NOW + i * 60)
+        self.assertEqual(self.state["reenroll"]["sorna"]["drift_tries"], [])
+
+    def test_setup_always_gets_desired_slots(self):
+        t = DriftTarget(slots=(2, 1))
+        self.make(t)
+        self.tick(NOW)                           # healthy and drifted: fixed (slots now 3,2)
+        t.slots = (1, 1)                         # installer-style reset while key is bad
+        t.log = BAD
+        self.tick(NOW + 60)
+        self.tick(NOW + 60 + R.HOLD_S)
+        self.assertEqual(t.launches, [(3, 2)])
+
+    def test_no_entry_means_not_enforced(self):
+        t = DriftTarget("ingen", "Ingen", local=True, slots=(2, 1))
+        self.make(t)
+        self.tick(NOW)
+        self.assertEqual(t.fixes, [])
+
+    def test_fix_script_shape(self):
+        script = R.FIXSLOTS % (3, 2)
+        self.assertIn('agent.json', script)
+        self.assertNotIn("sudo", script)
+        self.assertNotIn("darkbloom start", script)
+        self.assertNotIn("rm ", script)
 
 
 class Ssh(unittest.TestCase):

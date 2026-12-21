@@ -4,6 +4,8 @@ PORT=$((30000 + RANDOM % 9000))
 # THINK=off: the chat template's thinking switch (Darkbloom honours it for Qwen-family models); MAX_THINKING_TOKENS=0 so
 # Claude Code asks for no thinking budget either
 X=""; [ "$THINK" = off ] && X=", chat_template_kwargs: {enable_thinking: false}" && export MAX_THINKING_TOKENS=0
+# GLM-5.3 and MiMo-V2 model cards (generation_config.json) sample at 1.0 / 0.95; exo's defaults are 0.7 / 1.0 when unsent
+case "$MODEL" in *GLM-5.3*|*MiMo-V2*) X="$X, temperature: 1.0, top_p: 0.95" ;; esac
 cat > "$OUT/litellm.yaml" <<YAML
 model_list:
   - model_name: "*"

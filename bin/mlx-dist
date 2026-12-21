@@ -74,12 +74,17 @@ def build_hostfile(backend, link, user):
     return {"backend": backend, "hosts": h}
 
 
+NVME_SHARE = "/System/Volumes/Data/nvme-mlx"
+
+
 def model_path(model, user):
     if re.search(r"\.\.|\s", model):
         raise ValueError("bad model name")
     if model.startswith("~"):
         return "/Users/%s%s" % (user, model[1:])
-    return model if model.startswith("/") else "/Users/%s/mlx-dist/models/%s" % (user, model)
+    # bare names read from the NVMe share on Ingen (automounted at the same path on both Studios, ~4 GB/s over
+    # Thunderbolt); a staged local copy is still reachable as ~/mlx-dist/models/NAME
+    return model if model.startswith("/") else NVME_SHARE + "/" + model
 
 
 def build_launch(launcher, hostfile, backend, rpy, cwd, mp, host, mode):
@@ -319,7 +324,7 @@ def cmd_up(a):
         for n in STUDIOS:
             rc, out, _ = run(n, "cat %s/config.json\n" % mps[n])
             if rc != 0:
-                raise RuntimeError("model not on %s (%s); run mlx-dist stage" % (n, mps[n]))
+                raise RuntimeError("model not on %s (%s): copy it to Ingen's NVMe share, or mlx-dist stage and pass ~/mlx-dist/models/NAME" % (n, mps[n]))
         mt = re.sub(r"\W", "", json.loads(out).get("model_type", ""))
         _, src, _ = run(STUDIOS[0], "cat ~/mlx-dist/.venv/lib/python3.12/site-packages/mlx_lm/models/%s.py 2>/dev/null\n" % mt)
         if not supports(src, mode):
@@ -515,7 +520,7 @@ def self_test():
     assert hf["hosts"][0] == {"ssh": "127.0.0.1", "ips": ["198.51.100.1"], "rdma": [None, "rdma_en6"]}
     assert hf["hosts"][1] == {"ssh": "u@198.51.100.2", "ips": ["198.51.100.2"], "rdma": ["rdma_en6", None]}
     assert "rdma" not in build_hostfile("ring", link, "u")["hosts"][0]
-    assert model_path("M", "user") == "/Users/user/mlx-dist/models/M" and model_path("~/x", "user") == "/Users/user/x" and model_path("/a/b", "u") == "/a/b"
+    assert model_path("M", "user") == NVME_SHARE + "/M" and model_path("~/x", "user") == "/Users/user/x" and model_path("/a/b", "u") == "/a/b"
     try:
         model_path("../x", "u"); assert 0
     except ValueError:

@@ -2735,6 +2735,7 @@ async function refreshCluster() {
   try {
     const c = await (await fetch('/api/cluster')).json();
     const x = c && c.exo;
+    window.clusterExo = x || null;   // the host cards show each Mac's share of the window on their next render
     if (!c || (c.mode === 'off' && !x)) { bar.hidden = true; return; }
     bar.hidden = false;
     document.getElementById('clusterLbl').textContent = x ? 'Cluster' : 'Studio pair';
@@ -3010,12 +3011,28 @@ function autoRunHtml(a) {
 }
 // Facts for one host card (display only): {cls, bits[]}. The Mac's Darkbloom state comes from /api/hosts `macs` and
 // `darkbloom`; with no data the card says "unknown", never "idle", so a missing report cannot read as a healthy Mac.
+// The exo window's node for a Mac lane: matched by label; Ingen (studio-db) takes the node no other Mac lane claims.
+function exoNodeFor(lane, x) {
+  const ns = (x && x.nodes) || [], low = v => String(v || '').toLowerCase();
+  const others = Object.keys(LANE_LABELS).filter(k => k.startsWith('studio-db-')).map(k => low(laneLabel(k)));
+  return ns.find(n => low(n.label) === low(laneLabel(lane)))
+    || (lane === 'studio-db' ? ns.find(n => !others.includes(low(n.label))) : null) || null;
+}
 function hostFacts(r) {
   const w = typeof window !== 'undefined' ? window : {};
   const hd = w.hostsData || {}, bits = [];
   let cls = r.idle ? 'idle' : 'run';
   const warn = () => { if (cls !== 'down') cls = 'warn'; };
-  if (r.lane.startsWith('studio-db')) {
+  if (r.lane.startsWith('studio-db') && w.clusterExo) {   // exo window open: Darkbloom is off on purpose
+    const x = w.clusterExo, n = exoNodeFor(r.lane, x);
+    if (n) {
+      const st = String(n.status || 'unknown').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+      bits.push('exo cluster: ' + (x.model || 'model'), (n.layers[1] - n.layers[0]) + ' of ' + n.n_layers + ' layers', st);
+      if (n.ram_free_gb != null) bits.push(n.ram_free_gb + ' GB free');
+      cls = /fail/.test(st) ? 'down' : (st === 'running' || st === 'ready') ? 'run' : 'warn';
+    } else { bits.push('exo cluster: ' + (x.error || 'not in the placement')); warn(); }
+    bits.push('Darkbloom off', 'jobs ' + r.jobs.length);
+  } else if (r.lane.startsWith('studio-db')) {
     const m = (hd.macs || {})[r.lane], dk = r.lane === 'studio-db' ? hd.darkbloom : null;
     if (dk && dk.hold) { bits.push('Darkbloom: sandbox hold'); warn(); }
     else if (dk && dk.cause) { bits.push('Darkbloom down: ' + dk.cause); cls = 'down'; }
@@ -3472,7 +3489,7 @@ function attentionChips() {
   }
   const dk = hd.darkbloom || {}, mh = cpu.model_hold || {};
   if (dk.hold || mh.held) out.push({t: 'Darkbloom sandbox hold: model jobs wait' + ((dk.cause || mh.cause) ? ' (' + (dk.cause || mh.cause) + ')' : ''), href: '#sumNow'});
-  else if (dk.cause) out.push({t: laneLabel('studio-db') + ' Darkbloom down: ' + dk.cause, href: '#sumNow', bad: true});
+  else if (dk.cause && !window.clusterExo) out.push({t: laneLabel('studio-db') + ' Darkbloom down: ' + dk.cause, href: '#sumNow', bad: true});
   const eyes = Object.values((bundleVerdicts && bundleVerdicts.rows) || {}).filter(i => i.group === 'needs_eyes').length;
   if (eyes) out.push({t: eyes + ' review' + (eyes === 1 ? '' : 's') + ' need eyes', href: '#finishedPanel'});
   if (triageOpen && triageOpen.open) out.push({t: triageOpen.open + ' open triage packet' + (triageOpen.open === 1 ? '' : 's'), title: 'python3 ~/bin/triage-emit.py --json'});
