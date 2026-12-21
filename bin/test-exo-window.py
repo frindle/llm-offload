@@ -42,7 +42,7 @@ chk("no state file -> None", cl.exo_window() is None and cl.status()["exo"] is N
 fresh(mode="darkbloom"); chk("mode not exo -> None", cl.exo_window() is None)
 fresh(); w = cl.exo_window()
 chk("model/t0/deadline", w["model"] == "Fake-Model" and w["t0"] == 1.0 and w["deadline"] == 99.0 and w["error"] is None, w)
-chk("labels", [n["label"] for n in w["nodes"]] == ["controller", "Alpha", "Beta"], w["nodes"])
+chk("labels", [n["label"] for n in w["nodes"]] == ["Ingen", "Alpha", "Beta"], w["nodes"])
 chk("layers/status/ram", [(n["layers"], n["status"], n["ram_free_gb"]) for n in w["nodes"]] ==
     [([0, 17], "Ready", 32.0), ([17, 34], "Ready", 32.0), ([34, 45], "WarmingUp", 32.0)] and w["nodes"][0]["n_layers"] == 45, w["nodes"])
 chk("busy counts non-warmup pending/running", w["busy"] == {"TextGeneration": 2}, w["busy"])
