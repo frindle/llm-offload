@@ -32,7 +32,8 @@ WIN_OVERLAY_GB = 6                # most a Windows job may write to its overlay 
 WIN_DISK_GB = 64                  # virtual size of the Windows image and of every overlay of it
 WIN_IMAGE_MAX_AGE_S = 150 * 86400 # the eval expires after 180 days: rebuilt well before
 WIN_IMAGE_KEEP = 1                # a Windows image is big; the newest one only (a new one is published before the old is pruned)
-WIN_BUILD_TMP_GB = 24             # free /run/ci a Windows build needs (the installed system is written there)
+WIN_BUILD_TMP_GB = 1              # free /run/ci a Windows build needs: CD, serial log, empty qcow2 (the disk is on the share)
+WIN_BUILD_SHARE_GB = 48           # free images share it needs: the install disk (~20 GB) while it runs plus its published copy
 WIN_BUILD_TIMEOUT_S = 7200        # Windows Setup plus provisioning
 WIN_ISO_FILE = "win-install.iso"  # the eval ISO, cached in the agent's own images folder (6 GB: never on the tmpfs)
 FORK_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_run")
@@ -3625,11 +3626,11 @@ def _boot_build(svc, cmd, pass_fds, work, serial, timeout_s, tick=None, extra_cl
         raise RuntimeError("image build did not finish (qemu %s); serial tail: %s" % (proc.returncode, scrub(tail[-1500:])))
 
 
-def _publish_build(svc, disk, name, meta):
+def _publish_build(svc, disk, name, meta, dir_fd=None):
     """qemu is gone and only root can reach the staging folder: copy the image to the share through one fd, record the
-    hash of exactly the bytes copied (meta gains sha256, size, vsize)."""
+    hash of exactly the bytes copied (meta gains sha256, size, vsize). dir_fd: `disk` is a name in that folder."""
     cfg = svc.cfg
-    fd = os.open(disk, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(disk, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
         vsize = qcow2_vsize(fd)
         digest, size, dirname = publish_image(cfg, fd, name, svc.log)
@@ -3690,7 +3691,8 @@ def fetch_windows_iso(svc, dfd):
 def build_windows_image(svc, rver):
     """Build the Windows base image: Windows Server 2025 Evaluation installed unattended from the ISO (autounattend.xml on
     the CIBUILD CD), provisioned by FirstLogonCommands, then powered off; the marker must appear on COM1. Reboots are
-    allowed here (job VMs use -no-reboot). The staging folder and the publish are the same as build_image. -> file name."""
+    allowed here (job VMs use -no-reboot). CD and serial log stage on /run/ci like build_image, but the ~20 GB install
+    disk is written in the agent's own images folder (disk, not RAM), then published like build_image. -> file name."""
     cfg, host = svc.cfg, svc.host
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(svc.clock()))
     name = "win-%s.qcow2" % stamp
@@ -3698,8 +3700,10 @@ def build_windows_image(svc, rver):
     if not os.path.isdir(cfg.tmp):
         os.close(dfd)
         raise RuntimeError("%s is missing (the compose tmpfs mount of docker-compose.ci.yml)" % cfg.tmp)
-    need = WIN_BUILD_TMP_GB << 30
-    why = host.free_bytes(cfg.tmp) < need and "less than %d GB free on %s for the Windows build" % (need >> 30, cfg.tmp)
+    why = (host.free_bytes(cfg.tmp) < WIN_BUILD_TMP_GB << 30
+           and "less than %d GB free on %s for the Windows build" % (WIN_BUILD_TMP_GB, cfg.tmp)
+           or host.free_bytes(cfg.img_root) < WIN_BUILD_SHARE_GB << 30
+           and "less than %d GB free on the images share for the Windows build" % WIN_BUILD_SHARE_GB)
     if why:
         os.close(dfd)
         raise RuntimeError(why)
@@ -3710,7 +3714,7 @@ def build_windows_image(svc, rver):
     work, wfd = make_private_dir(cfg.tmp, "build-%s" % stamp, svc.log)
     ids = host.ids() if host.root else None
     svc.log("ci_image_build_start", stamp=stamp, runner=rver, guest="windows")
-    fds, mon = [], None
+    fds, mon, stage = [], None, None
     try:
         iso_fd = fetch_windows_iso(svc, dfd)
         fds = [iso_fd]
@@ -3719,15 +3723,22 @@ def build_windows_image(svc, rver):
         write_seed_dir(wfd, "cd", winimage.build_files(rver, password))
         cd = os.path.join(work, "build.iso")
         host.build_iso(src, cd, winimage.BUILD_LABEL)
-        disk = os.path.join(work, "base.qcow2")
-        r = host.run(["qemu-img", "create", "-f", "qcow2", disk, "%dG" % WIN_DISK_GB], timeout=300)
+        empty = os.path.join(work, "empty.qcow2")
+        r = host.run(["qemu-img", "create", "-f", "qcow2", empty, "%dG" % WIN_DISK_GB], timeout=300)
         if r.returncode != 0:
             raise RuntimeError("qemu-img failed: " + scrub(r.stderr[-200:]))
+        # The ~20 GB install goes to the agent's own folder on the share (disk, not RAM); qemu still gets only an fd.
+        # A crash leaves .tmp-win-*, which sweep_img_dir removes.
+        stage = ".tmp-win-build-%s-%s.qcow2" % (stamp, secrets.token_hex(4))
+        disk_fd = os.open(stage, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        fds.append(disk_fd)
+        with open(empty, "rb") as f:
+            os.write(disk_fd, f.read())                       # an empty qcow2 is a few hundred KB
         host.install_rules(ids[0] if ids else os.geteuid())
         serial = os.path.join(work, "serial.log")
         mon, mon_child = socket.socketpair()
         mon.setblocking(False)
-        fds += [_open_for_qemu(disk, write=True), _open_for_qemu(cd), _open_serial(serial)]
+        fds += [_open_for_qemu(cd), _open_serial(serial)]
         cmd = qemu_cmd(cfg, {"install": fds[0], "disk": fds[1], "seed": fds[2], "serial": fds[3],
                              "monitor": mon_child.fileno()}, ids, kvm_gid=host.kvm_gid(), cpus=cfg.win_vm_cpus,
                        mem_gb=cfg.win_vm_mem_gb, guest="windows", build=True)
@@ -3749,8 +3760,8 @@ def build_windows_image(svc, rver):
         finally:
             mon_child.close()
         fds = []
-        _publish_build(svc, disk, name, {"stamp": stamp, "built": svc.clock(), "guest": "windows", "runner_version": rver,
-                                         "runner_sha256": winimage.RUNNER_SHA256_WIN})
+        _publish_build(svc, stage, name, {"stamp": stamp, "built": svc.clock(), "guest": "windows", "runner_version": rver,
+                                         "runner_sha256": winimage.RUNNER_SHA256_WIN}, dir_fd=dfd)
         prune_images(cfg, WIN_IMAGE_KEEP, "windows")
         svc.log("ci_image_built", stamp=stamp, runner=rver, guest="windows")
         return name
@@ -3758,6 +3769,11 @@ def build_windows_image(svc, rver):
         _close_all(fds)
         if mon is not None:
             mon.close()
+        if stage:
+            try:
+                os.unlink(stage, dir_fd=dfd)
+            except OSError:
+                pass
         os.close(dfd)
         remove_made_dir(work, wfd, svc.log)
 

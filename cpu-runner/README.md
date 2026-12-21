@@ -131,8 +131,8 @@ task in that desktop session (so GUI steps work) reads `jit` from the seed CD, r
 down. Installed in the image: PowerShell 7, .NET 8 SDK, Git, ffmpeg and the Actions runner, all pinned with checked hashes
 (`agent/winimage.py`). Progress and job start/end lines go to COM1, i.e. the serial log; the jit never does.
 
-Build the image once (about 45 to 90 minutes; downloads the 6 GB eval ISO into the images folder, needs about 24 GB free on
-`/run/ci`): `docker exec <runner> python3 /opt/runner/agent.py ci-image-windows`. When a CI agent is running it does the
+Build the image once (about 45 to 90 minutes; downloads the 6 GB eval ISO into the images folder, needs about 48 GB free on
+the images share, where the install disk is written, and 6 GB of RAM for the build VM): `docker exec <runner> python3 /opt/runner/agent.py ci-image-windows`. When a CI agent is running it does the
 build itself once no VM runs. The eval ISO has no published hash: the size is pinned and the first download's sha256 is
 recorded in the state dir (set `WIN_ISO_SHA256` in `winimage.py` to pin it). The image is rebuilt on its own once it is 150
 days old (the eval ends at 180); a Windows image that was never built is not built unasked.

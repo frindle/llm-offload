@@ -1,6 +1,6 @@
 """Windows one-off VMs in the CI runner (agent/ci.py, agent/winimage.py): label routing, qemu argv, seed, image lifecycle
 and admission math. Fakes only: no KVM, no network."""
-import json, os, sys, time, unittest
+import json, os, sys, time, types, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "agent"))
@@ -179,6 +179,70 @@ class TestWindowsImages(WinBase):
         self.assertEqual(ci.take_build_request(self.cfg, with_guest=True), (rid, "windows"))
         rid = ci.request_build(self.cfg)
         self.assertEqual(ci.take_build_request(self.cfg), rid)
+
+
+class WinBuildHost(test_ci.BuildHost):
+    """The Windows build VM: /run/ci and the share have separate free space; it notes where its disk fd lives."""
+
+    def __init__(self, cfg, tmp_free=2 << 30, share_free=100 << 30, marker=True):
+        super().__init__(cfg, marker)
+        self.tmp_free, self.share_free, self.disk_names = tmp_free, share_free, []
+
+    def free_bytes(self, path):
+        return self.tmp_free if path == self.cfg.tmp else self.share_free
+
+    def run(self, argv, **kw):
+        if argv[:2] == ["qemu-img", "create"]:
+            open(argv[-2], "wb").write(test_ci.qcow2_bytes(ci.WIN_DISK_GB << 30, b"empty"))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def build_iso(self, src, out, label="cidata"):
+        open(out, "w").write("cd")
+
+    def popen(self, argv, stderr_path, env=None, pass_fds=()):
+        st = os.fstat(test_ci.add_fds(argv)["disk"])
+        self.disk_names = [n for n in os.listdir(self.cfg.img_dir)
+                           if (os.stat(os.path.join(self.cfg.img_dir, n)).st_ino, os.stat(os.path.join(self.cfg.img_dir, n)).st_dev)
+                           == (st.st_ino, st.st_dev)]
+        return super().popen(argv, stderr_path, env, pass_fds)
+
+
+class TestWindowsBuild(WinBase):
+    def build(self, host):
+        iso = os.path.join(self.d, "win.iso")
+        open(iso, "wb").write(b"iso")
+        old = ci.fetch_windows_iso
+        ci.fetch_windows_iso = lambda svc, dfd: os.open(iso, os.O_RDONLY)
+        self.addCleanup(setattr, ci, "fetch_windows_iso", old)
+        return ci.build_windows_image(self.svc(host), "2.338.2")
+
+    def leftovers(self):
+        return [n for n in os.listdir(self.cfg.img_dir) if n.startswith(".")] + os.listdir(self.cfg.tmp)
+
+    def test_install_disk_is_on_the_share_not_the_ram_disk(self):
+        host = WinBuildHost(self.cfg, tmp_free=2 << 30)                    # far below the 24 GB the RAM-disk build needed
+        name = self.build(host)
+        self.assertEqual(len(host.disk_names), 1)
+        self.assertTrue(host.disk_names[0].startswith(".tmp-win-build-"))  # the fd qemu wrote was a file in the images folder
+        man = ci.read_manifest(self.cfg)
+        self.assertEqual(man[name]["sha256"], host.staged_sha)             # exactly the bytes the build VM left behind
+        self.assertEqual(man[name]["vsize"], ci.WIN_DISK_GB << 30)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_failed_build_leaves_nothing_on_the_share(self):
+        with self.assertRaises(RuntimeError):
+            self.build(WinBuildHost(self.cfg, marker=False))
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(ci.list_images(self.cfg, "windows"), [])
+
+    def test_refused_without_room_on_the_share(self):
+        with self.assertRaisesRegex(RuntimeError, "images share"):
+            self.build(WinBuildHost(self.cfg, share_free=20 << 30))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_crash_leftover_is_swept(self):
+        open(os.path.join(self.cfg.img_dir, ".tmp-win-build-20260101T000000Z-0000.qcow2"), "w").write("x")
+        self.assertEqual(ci.sweep_img_dir(self.cfg), [".tmp-win-build-20260101T000000Z-0000.qcow2"])
 
 
 class TestWindowsAdmission(unittest.TestCase):
