@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""A model too big for one Mac, served by exo across Ingen + Nublar + Sorna: the queue's cluster lease runs this
+when cluster.json says "backend": "exo-window" (cluster_lease.go_argv), like mlx-dist for the two Studios.
+
+  up --model HF_ID [--max-min N] [--json]   Darkbloom off on all three, exo on, model placed (pipeline), and the
+                     cluster API record (cluster-api.json) written for the queue to route to
+  bench              one timed chat completion through Ingen's exo API
+  down               exo off on all three, record removed, Darkbloom restored (Studios via mlx-dist's restore, Ingen here)
+  status
+
+The Studios' Darkbloom handoff reuses mlx-dist (its state file also makes `mlx-dist down` a valid fallback
+restore). A detached watcher runs `down` at the deadline so a dead session never leaves Darkbloom off.
+"""
+import argparse, importlib.machinery, importlib.util, json, os, subprocess, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+_l = importlib.machinery.SourceFileLoader("mlxdist", os.path.join(os.path.dirname(os.path.realpath(__file__)), "mlx-dist"))
+md = importlib.util.module_from_spec(importlib.util.spec_from_loader("mlxdist", _l)); _l.exec_module(md)
+
+MODEL = os.environ.get("EXO_WINDOW_MODEL", "pipenetwork/GLM-5.3-Flash-MLX-4bit")   # any HF id linked into ~/exo-models as org--name on every Mac
+API = "http://127.0.0.1:52415"
+BACKEND = "exo-window"   # cluster_lease routes by this record's backend
+# exo splits layers by count, as if every layer weighed the same, and its rank order follows node ids it re-rolls on each
+# start (12-20). GLM-5.3's layers 0-2 are 0.15 GiB dense, the rest 3.89 GiB MoE: 18/18/9 left one Studio 70 GiB of weights,
+# and it ran out of GPU memory on Claude Code prompts. So the driver posts its own split (balance()): MoE layers per Mac by
+# MOE_LAYERS, plus the dense ones on whichever Mac exo made rank 0. Studios ~66 GiB each, Ingen ~31: about 20 GiB of room each.
+# Per model: (dense layers that go to rank 0, MoE layers per Mac). A model not listed runs exo's own split.
+SPLITS = {"pipenetwork/GLM-5.3-Flash-MLX-4bit": (3, {"Nublar": 17, "Sorna": 17, "Ingen": 8})}
+# MiB offered to exo; only its own per-node check (layers x uniform size) reads them now. Rank 0 holds up to 20 layers on a
+# Studio (73.5 GB by that measure) or 11 on Ingen (40.4 GB).
+MEM_MB = {"nublar": 80000, "sorna": 80000, None: 42000}
+INGEN = md.D / "exo-window-ingen.json"
+LOG = md.D / "exo-window.log"
+EXO = "$HOME/exo/exo-run.sh"
+
+
+def log(msg):
+    line = time.strftime("%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def http(path, body=None, t=30, method=None):
+    r = urllib.request.Request(API + path, data=None if body is None else json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"}, method=method)
+    with urllib.request.urlopen(r, timeout=t) as f:
+        raw = f.read().decode()
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def model_complete(n):
+    py = ("cd ~/exo && ./.venv/bin/python -c 'from pathlib import Path; from exo.download.store import is_complete; "
+          "print(is_complete(Path.home()/\"exo-models\"/\"%s\"))'\n" % MODEL.replace("/", "--"))
+    rc, out, _ = md.run(n, py, 120)
+    return rc == 0 and out.strip().endswith("True")
+
+
+def ingen_handoff(rec):
+    pre = md.probe(None)
+    if md.manager(None, "read").get("manager_on"):
+        raise RuntimeError("BloomGauge Manager is on for Ingen: refusing (never toggled here)")
+    rec.update(pre=pre, ours={})
+    INGEN.write_text(json.dumps(rec))
+    if not pre["ap_paused"]:
+        rc, out, _ = md.run(None, "%s autopilot pause 2>&1\n" % md.DB)
+        if rc != 0:
+            raise RuntimeError("ingen: autopilot pause failed: " + out[-80:])
+        rec["ours"]["ap"] = True; INGEN.write_text(json.dumps(rec))
+    if pre["sandbox"] not in (None, "paused"):
+        rec["ours"]["sb"] = True; INGEN.write_text(json.dumps(rec))
+        rc, out, _ = md.run(None, "%s pause 2>&1\n" % md.SB)
+        if rc != 0:
+            raise RuntimeError("ingen: sandbox pause failed: " + out[-80:])
+    if pre["provider"]:
+        rec["ours"]["stopped"] = True; INGEN.write_text(json.dumps(rec))
+        for _ in range(3):  # a timed-out stop leaves the provider draining: run it again
+            rc, out, _ = md.run(None, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % md.DB, 420)
+            if rc == 0 or "accepted request" not in out:
+                break
+        if rc != 0:
+            raise RuntimeError("ingen: darkbloom stop failed: " + out[-100:])
+        rec["t_off"] = time.time(); INGEN.write_text(json.dumps(rec))
+
+
+def ingen_restore():
+    try:
+        rec = json.loads(INGEN.read_text())
+    except (OSError, ValueError):
+        return True
+    pre, ours, tried = rec["pre"], rec["ours"], {}
+    for i in range(14):
+        try:
+            live = md.probe(None)
+        except RuntimeError:
+            time.sleep(15); continue
+        acts = md.restore_actions(pre, ours, live)
+        if not acts:
+            INGEN.unlink(missing_ok=True)
+            log("ingen restored")
+            return True
+        for act in acts:
+            if tried.get(act, -99) <= i - 6 and tried.get(act + "#", 0) < 2:
+                tried[act], tried[act + "#"] = i, tried.get(act + "#", 0) + 1
+                cmd = {"start": md.LAUNCHD_START, "ap_resume": "%s autopilot resume 2>&1" % md.DB,
+                       "sb_resume": "%s resume 2>&1" % md.SB}[act]
+                rc, out, _ = md.run(None, cmd + "\n", 240)
+                log("ingen %s rc=%s %s" % (act, rc, out.strip()[-120:]))
+        time.sleep(15)
+    log("ingen restore INCOMPLETE, state kept in %s" % INGEN)
+    return False
+
+
+def exo(n, action):
+    arg = "start %s %d" % ("master" if n is None else "worker", MEM_MB[n]) if action == "start" else "stop"
+    rc, out, _ = md.run(n, "%s %s 2>&1\n" % (EXO, arg), 60)
+    log("exo %s on %s: %s" % (action, n or "ingen", out.strip()[-80:]))
+    return rc == 0
+
+
+def balance(prev, idents, split):
+    """exo's placement preview with its layer ranges rewritten per split = (dense, {label: MoE layers}) (rank order
+    kept), and label -> [start, end]."""
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import cluster_lease
+    DENSE, MOE_LAYERS = split
+    sa = next(iter(prev.values()))["shardAssignments"]
+    ranks = sorted([(next(iter(sa["runnerToShard"][rid].values())), cluster_lease._exo_label((idents.get(nid) or {}).get("friendlyName")))
+                    for nid, rid in sa["nodeToRunner"].items()], key=lambda r: r[0]["deviceRank"])
+    if sorted(l for _, l in ranks) != sorted(MOE_LAYERS) or ranks[0][0]["nLayers"] != DENSE + sum(MOE_LAYERS.values()):
+        raise RuntimeError("placement is not the 3 Macs / %d layers balance() expects: %s" % (DENSE + sum(MOE_LAYERS.values()), [l for _, l in ranks]))
+    got, start = {}, 0
+    for i, (sh, label) in enumerate(ranks):
+        sh["startLayer"], sh["endLayer"] = start, start + MOE_LAYERS[label] + (DENSE if i == 0 else 0)
+        got[label], start = [sh["startLayer"], sh["endLayer"]], sh["endLayer"]
+    return prev, got
+
+
+def check_split(expect):
+    """Refuse the instance unless exo runs the split balance() posted."""
+    import cluster_lease
+    for _ in range(15):
+        cluster_lease._EXO_CACHE["val"] = None   # skip its 10 s cache
+        got = {n["label"]: n["layers"] for n in (cluster_lease.exo_window() or {}).get("nodes") or []}
+        if got:
+            break
+        time.sleep(2)
+    log("layer split: %s" % json.dumps(got))
+    if got != expect:
+        raise RuntimeError("layer split %s is not %s" % (json.dumps(got), json.dumps(expect)))
+
+
+def cmd_up(a):
+    global MODEL
+    MODEL = a.model or MODEL
+    if md.load():
+        sys.exit("refused: an mlx-dist window is open (%s)" % md.STATE)
+    if md.KILL.exists():
+        sys.exit("refused: %s exists" % md.KILL)
+    for n in ("sorna", "nublar", None):
+        if not model_complete(n):
+            sys.exit("refused: model not complete on %s" % (n or "ingen"))
+    t0 = time.time()
+    deadline = t0 + a.max_min * 60
+    md.ST = {"t0": t0, "deadline": deadline, "model": MODEL.split("/")[-1], "mode": "exo", "stage": "handoff", "log_at": 0, "studios": {}}
+    md.save(md.ST)
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "_watch", str(deadline)], stdin=subprocess.DEVNULL,
+                     stdout=open(LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        for n in md.STUDIOS:
+            md.handoff(n, md.ST["studios"])
+        log("studios: Darkbloom off")
+        ingen_handoff({})
+        log("ingen: Darkbloom off")
+        for n in ("sorna", "nublar"):
+            if not exo(n, "start"):
+                raise RuntimeError("exo start failed on %s" % n)
+        # exo runs under launchd now (local.exo.cluster), so discovery works without re-rolling Ingen's node ID:
+        # start it once and wait. Restarting it mid-join (the old workaround) broke links that had formed.
+        if not exo(None, "start"):
+            raise RuntimeError("exo start failed on ingen")
+        for t in range(18):
+            time.sleep(10)
+            try:
+                if http("/membership", t=5).get("reachable") == 3:
+                    break
+            except Exception:
+                pass
+        else:
+            raise RuntimeError("the three Macs did not join within 3 min (check run.log for 'could not send')")
+        log("exo: 3 nodes joined")
+        q = "/instance/placement?model_id=%s&sharding=Pipeline&instance_meta=%s&min_nodes=3" % (MODEL, a.meta)
+        for t in range(12):   # links between nodes show up some seconds after joining
+            try:
+                prev = http(q)
+                break
+            except urllib.error.HTTPError as e:
+                msg = e.read().decode()[:200]
+                if "connectivity" not in msg or t == 11:
+                    raise RuntimeError("placement refused: " + msg)
+                time.sleep(10)
+        log("placement preview: " + json.dumps(prev)[:600])
+        n_nodes = len(next(iter(prev.values()))["shardAssignments"]["nodeToRunner"])
+        if MODEL in SPLITS:
+            inst, expect = balance(prev, http("/state").get("nodeIdentities") or {}, SPLITS[MODEL])
+        else:
+            inst, expect = prev, None   # shortcut: exo's count-based split; add the model to SPLITS if a Mac runs out of memory
+        r = http("/instance", {"instance": inst})
+        log("instance posted, split %s: %s" % (json.dumps(expect), json.dumps(r)[:200]))
+        if expect:
+            check_split(expect)
+        placed = time.time(); end = placed + 1500
+        while time.time() < end:
+            try:
+                st = http("/state")
+                runners = json.dumps(st.get("runners") or {})
+                if not st.get("instances") and time.time() - placed > 90:
+                    raise RuntimeError("instance removed (start failed); see ~/exo/run.log")   # fail fast, don't poll 25 min
+            except RuntimeError:
+                raise
+            except Exception as e:
+                runners = ""
+                log("state error: %s" % str(e)[:120])
+            if "RunnerFailed" in runners:
+                raise RuntimeError("a runner failed: " + runners[-300:])
+            ready = runners.count("RunnerReady") + runners.count("RunnerRunning")
+            if ready >= n_nodes:
+                break
+            log("loading: %d/%d runners ready" % (ready, n_nodes))
+            time.sleep(20)
+        else:
+            raise RuntimeError("model not ready after 25 min")
+        log("model ready after %.0fs" % (time.time() - t0))
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        api = {"backend": BACKEND, "base_url": API + "/v1", "model": MODEL, "serves": MODEL, "leader": "Ingen",
+               "started": iso(t0), "deadline": iso(deadline)}
+        md.API.write_text(json.dumps(api))
+        md.ST["stage"] = "serving"
+        md.save(md.ST)
+        if a.json:
+            print(json.dumps(api))
+        return 0
+    except Exception as e:
+        log("up failed: %s" % str(e)[:200])
+        cmd_down(None)
+        return 1
+
+
+def cmd_bench(a):
+    body = {"model": MODEL, "messages": [{"role": "user", "content": a.prompt}], "max_tokens": a.max_tokens, "stream": False}
+    t = time.time()
+    r = http("/v1/chat/completions", body, t=1800)
+    dt = time.time() - t
+    u = r.get("usage", {}) if isinstance(r, dict) else {}
+    ct = u.get("completion_tokens") or 0
+    log("bench: %.1fs, prompt %s tok, completion %s tok, %.2f tok/s end-to-end" % (dt, u.get("prompt_tokens"), ct, ct / dt if dt else 0))
+    txt = ((r.get("choices") or [{}])[0].get("message") or {}).get("content", "") if isinstance(r, dict) else str(r)
+    print(txt[:400])
+    return 0
+
+
+def cmd_down(a):
+    for n in ("sorna", "nublar", None):
+        exo(n, "stop")
+    rc = md.cmd_down(argparse.Namespace(json=False), quiet=True)
+    ok = ingen_restore()
+    log("down: studios %s, ingen %s" % ("restored" if rc == 0 else "INCOMPLETE (run mlx-dist down)", "restored" if ok else "INCOMPLETE"))
+    return 0 if rc == 0 and ok else 1
+
+
+def cmd_watch(a):
+    while time.time() < float(a.deadline):
+        if not md.load() and not INGEN.exists():
+            return 0   # window already closed
+        time.sleep(30)
+    log("watch: deadline reached, closing the window")
+    return cmd_down(None)
+
+
+def cmd_status(a):
+    print(json.dumps({"mlx_dist_state": md.load() is not None, "ingen_state": INGEN.exists()}))
+    try:
+        st = http("/state", t=5)
+        print("exo nodes:", len(st.get("nodeMemory") or {}), "instances:", len(st.get("instances") or {}), "runners:", json.dumps(st.get("runners") or {})[:300])
+    except Exception as e:
+        print("exo api: down (%s)" % str(e)[:80])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    # --max-min: the watcher's backstop past the lease's own 2 h window + 5 min grace (bloom_pair DEFAULTS lease)
+    u = sub.add_parser("up"); u.add_argument("--max-min", type=int, default=130); u.add_argument("--meta", default="MlxRing", choices=["MlxRing", "MlxJaccl"])
+    u.add_argument("--model"); u.add_argument("--json", action="store_true")
+    b = sub.add_parser("bench"); b.add_argument("--prompt", default="Write a Python function that merges two sorted lists, with a short docstring.")
+    b.add_argument("--max-tokens", type=int, default=400)
+    sub.add_parser("down"); sub.add_parser("status")
+    w = sub.add_parser("_watch"); w.add_argument("deadline")
+    a = ap.parse_args()
+    return {"up": cmd_up, "bench": cmd_bench, "down": cmd_down, "status": cmd_status, "_watch": cmd_watch}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

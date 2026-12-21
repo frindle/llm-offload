@@ -5,7 +5,10 @@ PORT=$((30000 + RANDOM % 9000))
 # Claude Code asks for no thinking budget either
 X=""; [ "$THINK" = off ] && X=", chat_template_kwargs: {enable_thinking: false}" && export MAX_THINKING_TOKENS=0
 # GLM-5.3 and MiMo-V2 model cards (generation_config.json) sample at 1.0 / 0.95; exo's defaults are 0.7 / 1.0 when unsent
-case "$MODEL" in *GLM-5.3*|*MiMo-V2*) X="$X, temperature: 1.0, top_p: 0.95" ;; esac
+case "${MODEL,,}" in *glm-5.3*|*mimo-v2*) X="$X, temperature: 1.0, top_p: 0.95" ;; esac   # queue ids are lower case
+# GLM-5.3's template thinks at "max" (~2,750 tokens on a trivial prompt, ~80 s a turn) unless the body has a top-level
+# reasoning_effort (low|high) or enable_thinking; exo ignores chat_template_kwargs
+case "${MODEL,,}" in *glm-5.3*) case "$THINK" in off) X="$X, extra_body: {enable_thinking: false}" ;; low) X="$X, extra_body: {reasoning_effort: low}" ;; *) X="$X, extra_body: {reasoning_effort: high}" ;; esac ;; esac
 cat > "$OUT/litellm.yaml" <<YAML
 model_list:
   - model_name: "*"

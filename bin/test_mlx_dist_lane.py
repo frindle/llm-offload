@@ -98,3 +98,28 @@ def test_fix_trial_endpoint_skips_lane(tmp_path, monkeypatch):
     assert harness["LANE_URL"] == "http://h:1/v1" and harness["MODEL"] == "default_model"   # the server is called by its own id
     res = json.loads(next((tmp_path / "runs").glob("*/result.json")).read_text())
     assert res["model"] == "devstral-2-123b" and res["job"] == "endpoint"   # the board records --model
+
+
+EXO = {"backend": "exo-window", "lease": {}, "huge": {"models": []},
+       "exo_window": {"enabled": True, "models": {"big-model": "org/Big-Model-MLX-4bit"}}}
+
+
+def test_exo_window_backend_up_down_and_ids():
+    assert cl.go_argv(EXO, "pair", "big-model", exe_dir="/x")[1:] == ["/x/exo-window", "up", "--model", "org/Big-Model-MLX-4bit", "--json"]
+    assert cl.go_argv(EXO, "solo", exe_dir="/x")[1:] == ["/x/exo-window", "down"]
+    assert cl.refresh_ids(EXO, 1.0, loader=lambda c, g: ["x"]) == {"big-model"}
+    cl._CACHE.update(ids=set(), at=0.0)
+    assert cl.refresh_ids({**EXO, "exo_window": {**EXO["exo_window"], "enabled": False}}, 1.0, loader=lambda c, g: ["x"]) == set()
+
+
+def test_exo_window_route_and_phase(monkeypatch):
+    monkeypatch.setattr(bp, "load_config", lambda: EXO)
+    cl._CACHE.update(ids={"big-model"}, at=1.0)
+    rec = {"backend": "exo-window", "base_url": "http://127.0.0.1:52415/v1", "model": "org/Big-Model-MLX-4bit"}
+    assert cl.mlx_phase(EXO, "solo") == "solo"
+    bp.api_save({**rec, "serves": "org/Big-Model-MLX-4bit"})
+    assert cl.mlx_phase(EXO, "solo") == "big"
+    assert cl.route("big-model", "on") == {"base": "http://127.0.0.1:52415", "api_key": "", "model": "org/Big-Model-MLX-4bit"}
+    assert cl.mlx_phase(CFG, "solo") == "solo"     # an exo record does not open an mlx-dist window
+    bp.api_save({**rec, "serves": "org/Other"})
+    assert cl.route("big-model", "on") is None

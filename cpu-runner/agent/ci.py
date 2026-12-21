@@ -18,23 +18,11 @@ import itertools, calendar, errno, fcntl, hashlib, ipaddress, json, math, os, pw
 import subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 import npmcache
 import admission
-import winimage
 
 POLL_S = 20
 IDLE_GRACE_S = 90                 # a VM whose own job another runner took, and that has not started a job, is stopped after this
 START_DEADLINE_S = 600            # no job started on the guest runner within this: kill the VM
 SAFE_BASE_LABELS = ("self-hosted", "linux", "x64")
-WIN_BASE_LABELS = ("self-hosted", "windows", "x64")          # a Windows job asks for these plus the runner's label
-# Windows guest (agent/winimage.py). RAM and vCPUs are their own settings; the overlay is tmpfs, so what the guest writes
-# (a .NET build plus the NuGet cache is a few GB) is RAM too: admission counts VM RAM + WIN_OVERLAY_GB before it starts one.
-WIN_VM_MEM_GB, WIN_VM_CPUS = 6, 4
-WIN_OVERLAY_GB = 6                # most a Windows job may write to its overlay on /run/ci (the VM is stopped past it)
-WIN_DISK_GB = 64                  # virtual size of the Windows image and of every overlay of it
-WIN_IMAGE_MAX_AGE_S = 150 * 86400 # the eval expires after 180 days: rebuilt well before
-WIN_IMAGE_KEEP = 1                # a Windows image is big; the newest one only (a new one is published before the old is pruned)
-WIN_BUILD_TMP_GB = 24             # free /run/ci a Windows build needs (the installed system is written there)
-WIN_BUILD_TIMEOUT_S = 7200        # Windows Setup plus provisioning
-WIN_ISO_FILE = "win-install.iso"  # the eval ISO, cached in the agent's own images folder (6 GB: never on the tmpfs)
 FORK_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_run")
 REFUSED_EVENTS = ("pull_request_target", "workflow_run")     # workflow_run: its head_repository is the base repo even
                                                               # when a fork triggered it, so the poller cannot tell: never run
@@ -58,7 +46,7 @@ DELETE_BACKOFF_S = (2, 4, 8, 16, 30, 30, 30)    # runner DELETE answers 422 whil
 RUNNER_SWEEP_S = 3600
 IMG_SUBDIR = "dispatch-cpu-runner-ci"           # the agent's own folder on the images share (a fresh -<hex> name if taken)
 IMG_DIR_RE = re.compile(r"dispatch-cpu-runner-ci(-[0-9a-f]{8})?")
-IMG_NAME_RE = re.compile(r"(base|win)-\d{8}T\d{6}Z\.qcow2")
+IMG_NAME_RE = re.compile(r"base-\d{8}T\d{6}Z\.qcow2")
 SWEEP_NAME_RE = re.compile(r"(job|build)-[0-9A-Za-z]+(-[0-9a-f]{8})?")
 HANDLED_MAX = 2000
 RUNNER_NAME_PREFIX = "unraid-ci-"
@@ -78,7 +66,7 @@ BUMP_GAP_S = 60                   # at most one VM stopped for memory per this
 RERUNS_MAX = 2                    # automatic re-runs per workflow run
 RERUN_RETRY_S = 3600              # after a 403
 TMPFS_FLOOR = 16 << 20            # /run/ci this close to full: stop the VM as failed instead of letting it pause
-FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4, "install": 5}      # qemu -add-fd sets: qemu never opens an image by path
+FDSET = {"base": 1, "disk": 2, "seed": 3, "serial": 4}      # qemu -add-fd sets: qemu never opens an image by path
 IMAGE_KEEP = 2
 IMAGE_MAX_AGE_S = 7 * 86400
 RUNNER_STALE_S = 21 * 86400
@@ -137,8 +125,6 @@ PRIORITY_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,10
 PRIORITY_MAX = 20
 REMOTE_KEYS = {"ci_max_vms": ("CPU_RUNNER_CI_MAX_VMS", int, 0, 1024), "ci_vm_cpus": ("CPU_RUNNER_CI_VM_CPUS", int, 0, 64),
                "ci_vm_mem_gb": ("CPU_RUNNER_CI_VM_MEM_GB", int, 0, 256),
-               "ci_win_vm_cpus": ("CPU_RUNNER_CI_WIN_VM_CPUS", int, 1, 64),
-               "ci_win_vm_mem_gb": ("CPU_RUNNER_CI_WIN_VM_MEM_GB", int, 2, 256),
                "ci_mem_share": ("CPU_RUNNER_CI_MEM_SHARE", float, 0.1, 0.9),
                "ci_min_idle_cores": ("CPU_RUNNER_CI_MIN_IDLE_CORES", float, 0, 1024),
                "ci_cpu_psi_max": ("CPU_RUNNER_CI_CPU_PSI_MAX", float, 0.1, 100),
@@ -157,7 +143,6 @@ class CiCfg:
         self.max_vms, self.timeout_min, self.label = 1, 180, "unraid"
         # 0 = auto: vCPUs = online CPUs - 1 (a cap when set), guest RAM from what finished VMs really used (agent/admission.py)
         self.vm_cpus, self.vm_mem_gb = 0, 0
-        self.win_vm_cpus, self.win_vm_mem_gb = WIN_VM_CPUS, WIN_VM_MEM_GB      # Windows guests: fixed sizes, not measured
         self.scale = "auto"                # "fixed" = start a VM whenever fewer than max_vms run (the old behaviour)
         self.mem_share, self.min_idle_cores = 0.5, admission.MIN_IDLE_CORES
         self.cpu_psi_max, self.mem_psi_max = 20.0, 5.0
@@ -219,7 +204,6 @@ class CiCfg:
             self.label = label.strip().lower()
             applied["ci_label"] = self.label
         attr = {"ci_max_vms": "max_vms", "ci_vm_cpus": "vm_cpus", "ci_vm_mem_gb": "vm_mem_gb",
-                "ci_win_vm_cpus": "win_vm_cpus", "ci_win_vm_mem_gb": "win_vm_mem_gb",
                 "ci_job_timeout_min": "timeout_min", "ci_vm_disk_gb": "vm_disk_gb",
                 "ci_vm_disk_reserve_gb": "vm_disk_reserve_gb", "ci_mem_share": "mem_share",
                 "ci_min_idle_cores": "min_idle_cores", "ci_cpu_psi_max": "cpu_psi_max", "ci_mem_psi_max": "mem_psi_max"}
@@ -261,10 +245,6 @@ class CiCfg:
     def labels(self):
         return list(SAFE_BASE_LABELS) + [self.label]
 
-    def labels_for(self, guest):
-        """Labels of the JIT runner minted for a job of this guest OS ("linux" or "windows")."""
-        return list(WIN_BASE_LABELS if guest == "windows" else SAFE_BASE_LABELS) + [self.label]
-
 
 # ------------------------------------------------------------------------------------------ job classification
 # the per-job label a workflow may add: job-<run_id>-<run_attempt>-<job key>-<matrix index>. GitHub gives a job only to a
@@ -273,28 +253,17 @@ class CiCfg:
 JOB_LABEL_RE = re.compile(r"job-[0-9]{1,20}-[0-9]{1,6}-[a-z0-9_-]{1,80}")
 
 
-def job_guest(labels):
-    """"windows" when the job asks for the windows label, "linux" otherwise, None when it asks for both (ambiguous)."""
-    ls = {str(x).lower() for x in (labels or [])}
-    return None if {"windows", "linux"} <= ls else ("windows" if "windows" in ls else "linux")
-
-
 def job_label(labels, label):
     """The one per-job label of a job that is ours (as GitHub spelled it), or None. Call after labels_ours."""
-    base = set(WIN_BASE_LABELS if job_guest(labels) == "windows" else SAFE_BASE_LABELS)
-    extra = [str(x) for x in (labels or []) if str(x).lower() not in base | {label}]
+    extra = [str(x) for x in (labels or []) if str(x).lower() not in set(SAFE_BASE_LABELS) | {label}]
     return extra[0] if len(extra) == 1 and JOB_LABEL_RE.fullmatch(extra[0].lower()) else None
 
 
 def labels_ours(labels, label):
-    """A job is ours only if it asks for `label` and every label is one of self-hosted/linux/x64/<label> (a Windows job:
-    self-hosted/windows/x64/<label>), plus at most one well-formed per-job label (JOB_LABEL_RE). One that asks for both
-    linux and windows is nobody's."""
-    guest = job_guest(labels)
-    if guest is None:
-        return False
+    """A job is ours only if it asks for `label` and every label is one of self-hosted/linux/x64/<label>, plus at most
+    one well-formed per-job label (JOB_LABEL_RE)."""
     ls = {str(x).lower() for x in (labels or [])}
-    extra = ls - (set(WIN_BASE_LABELS if guest == "windows" else SAFE_BASE_LABELS) | {label})
+    extra = ls - (set(SAFE_BASE_LABELS) | {label})
     return label in ls and (not extra or (len(extra) == 1 and JOB_LABEL_RE.fullmatch(next(iter(extra))) is not None))
 
 
@@ -730,58 +699,14 @@ def _blockdev(node):
     return ["-blockdev", json.dumps(node, separators=(",", ":"))]
 
 
-def qemu_cmd_windows(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MAC, build=False):
-    """qemu argv of a Windows VM; the same fd rules as qemu_cmd. Devices Windows has inbox drivers for, so no driver CD:
-    AHCI disk and CD, e1000e NIC, a std VGA adapter (the desktop steps need a display adapter; `-display none` keeps it
-    headless), COM1 on the serial log. fds as qemu_cmd; "seed" is the cidata CD of a job (the CIBUILD CD of a build) and a
-    build adds "install", the Windows ISO. A job VM keeps -no-reboot; a build allows the reboots Windows Setup needs
-    (the disk boots first, the installer CD only while the disk is still empty)."""
-    cmd = drop_prefix(ids, kvm_gid) if ids is not None else []
-    cmd += [cfg.qemu, "-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
-            "-smp", str(cpus or cfg.win_vm_cpus), "-m", "%dG" % (mem_gb or cfg.win_vm_mem_gb),
-            "-nodefaults", "-no-user-config", "-display", "none", "-device", "VGA,vgamem_mb=64"]
-    if build and fds.get("monitor") is not None:      # the agent presses a key for the installer's "press any key" prompt
-        cmd += ["-chardev", "socket,id=mon0,fd=%d" % fds["monitor"], "-mon", "chardev=mon0,mode=readline"]
-    else:
-        cmd += ["-monitor", "none"]
-    if not build:
-        cmd += ["-no-reboot"]
-    for name in ("base", "disk", "seed", "serial", "install"):
-        if fds.get(name) is not None:
-            cmd += ["-add-fd", "fd=%d,set=%d,opaque=%s" % (fds[name], FDSET[name], name)]
-    backing = None
-    if fds.get("base") is not None:
-        cmd += _blockdev({"driver": "file", "node-name": "basefile", "filename": "/dev/fdset/%d" % FDSET["base"],
-                          "read-only": True})
-        cmd += _blockdev({"driver": "qcow2", "node-name": "base", "file": "basefile", "read-only": True, "backing": None})
-        backing = "base"
-    cmd += _blockdev({"driver": "file", "node-name": "rootfile", "filename": "/dev/fdset/%d" % FDSET["disk"],
-                      "discard": "unmap"})
-    cmd += _blockdev({"driver": "qcow2", "node-name": "root", "file": "rootfile", "backing": backing, "discard": "unmap"})
-    cmd += ["-device", "ich9-ahci,id=ahci", "-device", "ide-hd,drive=root,bus=ahci.0,bootindex=0,werror=report,rerror=report"]
-    cds = [("seed", 1, None)] + ([("install", 2, 1)] if fds.get("install") is not None else [])
-    for name, unit, boot in cds:
-        cmd += _blockdev({"driver": "file", "node-name": name + "file", "filename": "/dev/fdset/%d" % FDSET[name],
-                          "read-only": True})
-        cmd += _blockdev({"driver": "raw", "node-name": name, "file": name + "file", "read-only": True})
-        cmd += ["-device", "ide-cd,drive=%s,bus=ahci.%d%s" % (name, unit, ",bootindex=%d" % boot if boot is not None else "")]
-    cmd += ["-chardev", "file,id=ser0,path=/dev/fdset/%d" % FDSET["serial"], "-serial", "chardev:ser0",
-            "-netdev", "user,id=n0,ipv6=off", "-device", "e1000e,netdev=n0,mac=%s" % mac]
-    if cfg.sandbox_flag and cfg.sandbox_flag != "off":
-        cmd += ["-sandbox", cfg.sandbox_flag]
-    return cmd
-
-
-def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MAC, balloon=False, guest="linux", build=False):
+def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MAC, balloon=False):
     """qemu argv for one VM, wrapped by setpriv when root: the VM user with the /dev/kvm group, no capabilities.
 
     Every file reaches qemu as an fd the root agent opened (`-add-fd`, /dev/fdset/N), never as a path: fds = {"base": the
     verified base image (read-only; None for an image build), "disk": the overlay (or the image being built), "seed": the
     seed ISO, "serial": the serial log}. The overlay's backing is the explicit "base" node, so the backing name written in
     the overlay is never opened either. Disk errors (a full tmpfs) are reported to the guest instead of pausing the VM.
-    No host shares (no virtfs/9p), no USB, no display; user-mode networking only. guest="windows": qemu_cmd_windows."""
-    if guest == "windows":
-        return qemu_cmd_windows(cfg, fds, ids, cpus, mem_gb, kvm_gid, mac, build)
+    No host shares (no virtfs/9p), no USB, no display; user-mode networking only."""
     cmd = drop_prefix(ids, kvm_gid) if ids is not None else []
     cmd += [cfg.qemu, "-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host",
             "-smp", str(cpus or cfg.vm_cpus or max(2, (os.cpu_count() or 2) - 1)), "-m", "%dG" % (mem_gb or cfg.vm_mem_gb or 4),
@@ -813,12 +738,10 @@ def qemu_cmd(cfg, fds, ids=None, cpus=None, mem_gb=None, kvm_gid=None, mac=VM_MA
     return cmd
 
 
-def seed_files(jit, instance, repo="", npm_registry=None, guest="linux"):
+def seed_files(jit, instance, repo="", npm_registry=None):
     """Files of the NoCloud seed ISO. The JIT config is in `jit` only; `expect` names the repo the VM was booted for (not
     secret; the guest's job-started hook refuses any other repo, a fork's code and pull_request_target). user-data is empty
     (the base image's own unit reads `jit`, cloud-init is disabled in the base image)."""
-    if guest == "windows":              # the logon task reads jit and expect; no cloud-init, no npm cache
-        return {"jit": jit, "expect": json.dumps({"repo": repo})}
     files = {"meta-data": "instance-id: %s\nlocal-hostname: ci\n" % instance, "user-data": "#cloud-config\n{}\n",
              "jit": jit, "expect": json.dumps({"repo": repo})}
     if npm_registry:                    # only when the host's npm cache answered at launch; absent = the public registry
@@ -1064,13 +987,9 @@ def build_user_data(rver, rsha):
 
 def image_stale(meta, now, runner_age_s=None):
     """meta: the sidecar of the newest image. Stale when built over a week ago, or its runner version trails the
-    latest release by more than 21 days (runner_age_s: how much older it is, or None when unknown). A Windows image
-    (meta guest = windows) is stale only at WIN_IMAGE_MAX_AGE_S: its eval licence expires after 180 days, and a rebuild
-    takes most of an hour; its runner updates itself in the guest."""
+    latest release by more than 21 days (runner_age_s: how much older it is, or None when unknown)."""
     if not meta:
         return True
-    if meta.get("guest") == "windows":
-        return now - float(meta.get("built") or 0) > WIN_IMAGE_MAX_AGE_S
     if now - float(meta.get("built") or 0) > IMAGE_MAX_AGE_S:
         return True
     return runner_age_s is not None and runner_age_s > RUNNER_STALE_S
@@ -1180,16 +1099,16 @@ class Host:
             out += [ipaddress.ip_network(a) for a in sorted(addrs, key=lambda a: (a.version, int(a)))]
         return out
 
-    def iso_tool(self, label="cidata"):
+    def iso_tool(self):
         for t in ("genisoimage", "mkisofs"):
             if shutil.which(t):
-                return [t, "-quiet", "-output", "{out}", "-volid", label, "-joliet", "-rock", "{src}"]
+                return [t, "-quiet", "-output", "{out}", "-volid", "cidata", "-joliet", "-rock", "{src}"]
         if shutil.which("xorriso"):
-            return ["xorriso", "-as", "mkisofs", "-quiet", "-o", "{out}", "-V", label, "-J", "-r", "{src}"]
+            return ["xorriso", "-as", "mkisofs", "-quiet", "-o", "{out}", "-V", "cidata", "-J", "-r", "{src}"]
         return None
 
-    def build_iso(self, src_dir, out, label="cidata"):
-        tool = self.iso_tool(label)
+    def build_iso(self, src_dir, out):
+        tool = self.iso_tool()
         if not tool:
             raise RuntimeError("no ISO tool (genisoimage, mkisofs or xorriso) in the image")
         argv = [a.replace("{out}", out).replace("{src}", src_dir) for a in tool]
@@ -1472,29 +1391,21 @@ def open_img_dir(cfg, log=None, create=True):
         os.close(rfd)
 
 
-def image_guest(name):
-    """"windows" for win-<stamp>.qcow2, else "linux" (base-<stamp>.qcow2)."""
-    return "windows" if str(name).startswith("win-") else "linux"
-
-
-def _images_at(cfg, dfd, all_entries=False, guest="linux"):
-    """[(stamp, name, meta)] newest first: the images of that guest OS the manifest names that exist in the folder (nothing
-    is believed yet). all_entries: every manifest entry, present or not (the caller's open tells a missing file from a
-    broken one)."""
+def _images_at(cfg, dfd, all_entries=False):
+    """[(stamp, name, meta)] newest first: the images the manifest names that exist in the folder (nothing is believed yet).
+    all_entries: every manifest entry, present or not (the caller's open tells a missing file from a broken one)."""
     out = []
     for name, meta in read_manifest(cfg).items():
-        if image_guest(name) != guest:
-            continue
         if not all_entries:
             try:
                 os.stat(name, dir_fd=dfd, follow_symlinks=False)
             except OSError:
                 continue
-        out.append((str(meta.get("stamp") or name.split("-", 1)[1][:16]), name, meta))
+        out.append((str(meta.get("stamp") or name[5:21]), name, meta))
     return sorted(out, key=lambda x: x[0], reverse=True)
 
 
-def list_images(cfg, guest="linux"):
+def list_images(cfg):
     """[(stamp, path, meta)] newest first (the path is for messages only; nothing is opened by it)."""
     try:
         dfd = open_img_dir(cfg, create=False)
@@ -1502,7 +1413,7 @@ def list_images(cfg, guest="linux"):
         return []
     try:
         base = os.path.join(cfg.img_root, manifest_dir(cfg))
-        return [(st, os.path.join(base, n), m) for st, n, m in _images_at(cfg, dfd, guest=guest)]
+        return [(st, os.path.join(base, n), m) for st, n, m in _images_at(cfg, dfd)]
     finally:
         os.close(dfd)
 
@@ -1519,18 +1430,17 @@ def drop_image(cfg, dfd, name):
         pass
 
 
-def prune_images(cfg, keep=IMAGE_KEEP, guest="linux"):
-    """Keep the newest `keep` manifest entries of that guest OS (the other OS's images are not touched); delete the rest by
-    fd and forget them. An entry among the newest whose file
+def prune_images(cfg, keep=IMAGE_KEEP):
+    """Keep the newest `keep` manifest entries; delete the rest by fd and forget them. An entry among the newest whose file
     is missing just now (the Unraid mover) is kept: only the GONE_TICKS rule of the service forgets a missing file."""
     with _MANIFEST_LOCK:
         dfd = open_img_dir(cfg, create=False)
         try:
             man = read_manifest(cfg)
-            entries = _images_at(cfg, dfd, all_entries=True, guest=guest)
+            entries = _images_at(cfg, dfd, all_entries=True)
             keep_names = {n for _, n, _ in entries[:keep]}
             for name in list(man):
-                if image_guest(name) == guest and name not in keep_names:
+                if name not in keep_names:
                     man.pop(name)
                     try:
                         os.unlink(name, dir_fd=dfd)
@@ -1686,7 +1596,7 @@ def sweep_img_dir(cfg):
     gone = []
     try:
         for n in os.listdir(dfd):
-            if n.startswith((".tmp-base-", ".tmp-win-")):
+            if n.startswith(".tmp-base-"):
                 try:
                     os.unlink(n, dir_fd=dfd)
                     gone.append(n)
@@ -1711,25 +1621,23 @@ def take_lock(cfg):
         return None
 
 
-def request_build(cfg, guest="linux"):
+def request_build(cfg):
     """Ask the running agent (the lock holder) to build an image now. -> request id (watch build_status)."""
     rid = secrets.token_hex(8)
-    _write_state_json(cfg, "build-request.json", {"id": rid, "guest": guest})
+    _write_state_json(cfg, "build-request.json", {"id": rid})
     return rid
 
 
-def take_build_request(cfg, with_guest=False):
-    """The id of a pending `agent.py ci-image` request (and consume it), or None. with_guest: (id, guest) instead."""
+def take_build_request(cfg):
     d = _state_json(cfg, "build-request.json")
     if not d:
-        return (None, "linux") if with_guest else None
+        return None
     try:
         os.unlink(os.path.join(cfg.state_dir, "build-request.json"))
     except OSError:
         pass
     rid = d.get("id")
-    rid = rid if isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{16}", rid) else None
-    return (rid, "windows" if d.get("guest") == "windows" else "linux") if with_guest else rid
+    return rid if isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{16}", rid) else None
 
 
 def build_status(cfg):
@@ -1928,10 +1836,8 @@ class VmRun:
 
     FILES = ("disk.qcow2", "seed.iso", "serial.log", "qemu.err")
 
-    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None, job_label=None,
-                 guest="linux"):
+    def __init__(self, svc, repo, run_id, job_id, image=None, allow=0, reserve=None, meta=None, job_label=None):
         self.svc, self.repo, self.run_id, self.job_id = svc, repo, run_id, job_id
-        self.guest = guest                             # "linux" or "windows": picks the image, runner labels, devices and sizes
         self.job_label = job_label                     # set: the runner is minted with it, so it can only take this job
         self.meta = dict(meta or {})                   # branch / workflow / job name for the feed
         # the feed row this VM reports on: the job it was booted for until its runner is seen running another one
@@ -2032,7 +1938,7 @@ class VmRun:
         """Why the running VM must be stopped now (None = fine): its disk allowance, the serial cap, a full /run/ci."""
         host, cfg = self.svc.host, self.svc.cfg
         if self.used() > self.allow:
-            return "the VM outgrew its disk allowance (%d GB) on %s" % (self.allow >> 30, cfg.tmp)
+            return "the VM outgrew its disk allowance (%d GB) on %s" % (cfg.vm_disk_gb, cfg.tmp)
         if host.used_bytes(os.path.join(self.dir, "serial.log")) > SERIAL_CAP:
             return "the guest wrote more than %d MB of serial output" % (SERIAL_CAP >> 20)
         # the mode this VM launched in, not today's setting: turning the reserve off must not stop every VM that was
@@ -2059,34 +1965,32 @@ class VmRun:
             if self.image is None or self.image.fd is None:
                 raise RuntimeError("no verified base image handed over")
             ids = host.ids() if host.root else None
-            win = self.guest == "windows"
             self.runner_id, jit = svc.gh.jit(self.repo, "%s%d" % (RUNNER_NAME_PREFIX, self.job_id),
-                                       cfg.labels_for(self.guest) + ([self.job_label] if self.job_label else []))
+                                       cfg.labels + ([self.job_label] if self.job_label else []))
             svc.log("ci_jit", job=self.job_id, repo=self.repo, runner=self.runner_id)
             # root-only: qemu reaches its files through fds, never by path. A name already taken is never adopted.
             self.dir, self.dir_fd = make_private_dir(cfg.tmp, "job-%d" % self.job_id, svc.log)
             disk, seed = os.path.join(self.dir, "disk.qcow2"), os.path.join(self.dir, "seed.iso")
             # -u: the backing (the verified fd, set 1) is not opened here; the overlay is the guest disk, ci_vm_disk_gb.
             r = host.run(["qemu-img", "create", "-q", "-f", "qcow2", "-u", "-F", "qcow2", "-b",
-                          "/dev/fdset/%d" % FDSET["base"], disk, str((WIN_DISK_GB if win else cfg.vm_disk_gb) << 30)], timeout=60)
+                          "/dev/fdset/%d" % FDSET["base"], disk, str(cfg.vm_disk_gb << 30)], timeout=60)
             if r.returncode != 0:
                 raise RuntimeError("qemu-img failed: " + scrub(r.stderr[-200:]))
             src = os.path.join(self.dir, "seed")
-            write_seed_dir(self.dir_fd, "seed", seed_files(jit, "ci-%d" % self.job_id, self.repo, svc.npm_registry(), self.guest))
+            write_seed_dir(self.dir_fd, "seed", seed_files(jit, "ci-%d" % self.job_id, self.repo, svc.npm_registry()))
             host.build_iso(src, seed)
             jit = None
             _rm_at(self.dir_fd, "seed")            # through the job folder's fd, never by path
             fds = [_open_for_qemu(disk, write=True), _open_for_qemu(seed), _open_serial(os.path.join(self.dir, "serial.log"))]
             vmfds = {"base": self.image.fd, "disk": fds[0], "seed": fds[1], "serial": fds[2]}
-            cpus, mem_gb = (cfg.win_vm_cpus, cfg.win_vm_mem_gb) if win else (svc.vm_cpus(), svc.vm_mem_gb())
-            cmd = qemu_cmd(cfg, vmfds, ids, kvm_gid=host.kvm_gid(), cpus=cpus, mem_gb=mem_gb,
-                           balloon=False if win else svc.balloon(), guest=self.guest)
+            cmd = qemu_cmd(cfg, vmfds, ids, kvm_gid=host.kvm_gid(), cpus=svc.vm_cpus(), mem_gb=svc.vm_mem_gb(),
+                           balloon=svc.balloon())
             self.proc = host.popen(cmd, os.path.join(self.dir, "qemu.err"), pass_fds=list(vmfds.values()))
             _close_all(fds)
             fds = []
             vm_t0 = svc.clock()
-            svc.log("ci_vm_started", job=self.job_id, repo=self.repo, cpus=cpus, mem_gb=mem_gb,
-                    disk_gb=WIN_DISK_GB if win else cfg.vm_disk_gb, guest=self.guest)
+            svc.log("ci_vm_started", job=self.job_id, repo=self.repo, cpus=svc.vm_cpus(), mem_gb=svc.vm_mem_gb(),
+                    disk_gb=cfg.vm_disk_gb)
             next_poll, deadline = vm_t0 + cfg.runner_poll_s, vm_t0 + cfg.timeout_min * 60
             stopped = False
             while self.proc.poll() is None:
@@ -2247,7 +2151,6 @@ class CiService:
         self.building = None
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
         self.build_request = None         # id of an `agent.py ci-image` request being served
-        self.build_guest = "linux"        # the guest OS that request (or the deferred build) is for
         self.build_after = 0.0
         self.latest_check = 0.0
         self.threads = []
@@ -2798,12 +2701,12 @@ class CiService:
                            "never /cache" % self.cfg.img_root)
             return False
 
-    def current_image(self, guest="linux"):
+    def current_image(self):
         """The newest base image that passes the integrity check, as an ImageHandle holding the verified fd (the caller
         closes it), else None. See _check_images for what an unusable image means."""
-        return self._check_images(guest)[0]
+        return self._check_images()[0]
 
-    def _check_images(self, guest="linux"):
+    def _check_images(self):
         """-> (ImageHandle or None, transient). Newest first. An image that FAILS the integrity check (wrong owner, mode or
         size, hash mismatch, not a plain file, a link at its name) is dropped (manifest entry and file); one larger than
         the guest disk (ci_vm_disk_gb) is skipped. Any other trouble opening or reading it (EMFILE, EIO, EACCES, ENOENT
@@ -2813,9 +2716,9 @@ class CiService:
         (None, False), so ensure_image builds one under its usual rate limit); a file MISSING on GONE_TICKS ticks in a row
         is forgotten. The streaks are kept by _trouble_seen and re-checked every tick by recheck_images."""
         with self.img_lock:                     # the loop thread and a build thread both look
-            return self._check_images_locked(guest)
+            return self._check_images_locked()
 
-    def _check_images_locked(self, guest="linux"):
+    def _check_images_locked(self):
         try:
             dfd = open_img_dir(self.cfg, self.log)
         except ImageError as e:
@@ -2824,8 +2727,7 @@ class CiService:
                            "never /cache" % self.cfg.img_root)
             return None, False
         try:
-            disk_gb = WIN_DISK_GB if guest == "windows" else self.cfg.vm_disk_gb
-            for _, name, meta in _images_at(self.cfg, dfd, all_entries=True, guest=guest):
+            for _, name, meta in _images_at(self.cfg, dfd, all_entries=True):
                 rec = self.trouble.get(name)
                 if rec is not None and rec["tick"] == self.tick_n:     # found in trouble this tick already: not read again
                     if rec["stuck"] >= GONE_TICKS:
@@ -2841,10 +2743,10 @@ class CiService:
                     self._drop_bad(dfd, name, e)
                     continue
                 self._trouble_seen(name)                # it checks out: any streak ends here
-                if h.vsize > disk_gb << 30:
+                if h.vsize > self.cfg.vm_disk_gb << 30:
                     h.close()
                     self.once(("big", name), "ci_image_too_large", image=name, size_gb=h.vsize >> 30,
-                              disk_gb=disk_gb)
+                              disk_gb=self.cfg.vm_disk_gb)
                     continue
                 return h, False
             return None, False
@@ -2992,8 +2894,8 @@ class CiService:
         except OSError as e:
             self.once("trouble-save", "ci_state_write_error", every=600, file=TROUBLE_FILE, error=scrub(str(e), 200))
 
-    def _gate(self, extra=0):
-        """Why no VM may start now (None = may start). Call with self.lock held. extra: see admit."""
+    def _gate(self):
+        """Why no VM may start now (None = may start). Call with self.lock held."""
         if self.draining:
             return "draining"
         if self.building is not None or self.build_wanted:
@@ -3002,16 +2904,10 @@ class CiService:
             if len(self.active) >= self.cfg.max_vms:
                 return "max VMs"
             return None
-        why = self.admit(extra=extra)["reason"]
+        why = self.admit()["reason"]
         if why:
             self.once(("held", why), "ci_launch_held", every=300, reason=why, running=len(self.active))
         return why or None
-
-    def win_extra(self):
-        """Bytes by which one Windows VM (its RAM plus the overlay it may write to the RAM disk) exceeds the expected size
-        of a Linux one: what admission must find room for on top of the usual guards."""
-        e = self.adm.expect()
-        return max(0, ((self.cfg.win_vm_mem_gb + WIN_OVERLAY_GB) << 30) - int(e["mem"] + e["disk"]))
 
     def vm_cpus(self):
         return self.adm.guest_cpus()
@@ -3029,16 +2925,13 @@ class CiService:
         return ok
 
     def _vm_list(self):
-        win = (self.cfg.win_vm_mem_gb + WIN_OVERLAY_GB) << 30
-        return [dict({"job": j, "pid": getattr(v.proc, "pid", None)}, **({"need": win} if getattr(v, "guest", "linux") == "windows" else {}))
-                for j, v in self.active.items()]
+        return [{"job": j, "pid": getattr(v.proc, "pid", None)} for j, v in self.active.items()]
 
-    def admit(self, now=None, extra=0):
-        """The admission decision for one more VM, from fresh readings. Call with self.lock held or not (it only reads).
-        extra: bytes the new VM needs beyond the expected size (win_extra for a Windows guest)."""
+    def admit(self, now=None):
+        """The admission decision for one more VM, from fresh readings. Call with self.lock held or not (it only reads)."""
         vms = self._vm_list()
         held = sum(v.unused() for v in list(self.active.values()))
-        return self.adm.evaluate(vms, self.clock() if now is None else now, disk_held=held, extra=extra)
+        return self.adm.evaluate(vms, self.clock() if now is None else now, disk_held=held)
 
     def limit_report(self):
         """ci_limit of the status body: how many VMs may run now and why not more. No paths, no host names."""
@@ -3056,15 +2949,9 @@ class CiService:
         already taken), False to stop this tick. Image, rules, disk room and slots are checked BEFORE the job is counted:
         a local shortage never uses up one of its attempts, it is simply tried again next tick."""
         cfg, jid = self.cfg, job["id"]
-        guest = job_guest(job.get("labels")) or "linux"
-        win = guest == "windows"
-        # A Windows job that cannot start now (no image, no room) is passed over, not a reason to hold the Linux jobs behind
-        # it: True = go on to the next pick, this job is looked at again next tick. It is never marked handled.
-        held = True if win else False
-        extra = self.win_extra() if win and cfg.scale != "fixed" else 0
         with self.lock:
-            if self._gate(extra):
-                return held
+            if self._gate():
+                return False
         try:                                     # the runner of an earlier VM may already have taken this job
             if self.gh.job(repo, jid).get("status") != "queued":
                 self.handled.add(jid, persist=False)
@@ -3072,12 +2959,11 @@ class CiService:
                 return True
         except GhError:
             pass
-        image, transient = self._check_images(guest)
+        image, transient = self._check_images()
         if image is None:
             if not transient:                            # (a transient trouble has logged its own line)
-                self.once("noimg-" + guest, "ci_waiting_for_image", every=300, guest=guest,
-                          hint="build it: agent.py ci-image-windows" if win else "")
-            return held
+                self.once("noimg", "ci_waiting_for_image", every=300)
+            return False
         try:
             try:
                 uid = self.host.ids()[0] if self.host.root else os.geteuid()
@@ -3086,36 +2972,32 @@ class CiService:
                 self.once("netrules", "ci_no_netrules", every=300, error=getattr(e, "what", str(e)),
                           detail=getattr(e, "detail", ""),
                           hint="no VM is booted: the LAN-block rules could not be installed (needs NET_ADMIN and nft)")
-                return held
+                return False
             allow = (cfg.vm_disk_gb << 30) + DISK_SLACK
-            if win:                                      # the overlay may grow this far: that is its reserve and its limit
-                allow = (WIN_OVERLAY_GB << 30) + DISK_SLACK
-                rgb, need = WIN_OVERLAY_GB, allow
-            elif cfg.scale == "fixed":
+            if cfg.scale == "fixed":
                 rgb = disk_reserve_gb(cfg)
                 need = (rgb << 30) + DISK_SLACK
             else:                                        # the measured disk use (the tmpfs floor stop stays the safety net)
                 rgb = None
                 need = min(int(self.adm.expect()["disk"]), cfg.vm_disk_gb << 30) + DISK_SLACK
             with self.lock:
-                if self._gate(extra):
-                    return held
+                if self._gate():
+                    return False
                 room = self.host.free_bytes(cfg.tmp) - sum(vm.unused() for vm in self.active.values())
                 if room < need:
                     self.once("disk", "ci_waiting_for_disk", every=300, path=cfg.tmp, room_gb=round(room / (1 << 30), 1),
                               need_gb=round(need / (1 << 30), 1), running=len(self.active))
-                    return held
+                    return False
                 # fixed: the VM's share of the container; auto: admission decides, a VM takes no job slot
-                vcpus, vmem = (cfg.win_vm_cpus, cfg.win_vm_mem_gb) if win else (self.vm_cpus(), self.vm_mem_gb())
-                slots = self.cap.slots(vcpus, vmem + rgb) if cfg.scale == "fixed" else 0   # the overlay is tmpfs: RAM
+                slots = self.cap.slots(self.vm_cpus(), self.vm_mem_gb() + rgb) if rgb is not None else 0    # the overlay is tmpfs: RAM
                 if not self.cap.reserve(slots):
                     self.once(("cap", jid), "ci_waiting_for_slots", every=300, job=jid, slots=slots)
-                    return held
+                    return False
                 free = Once(lambda: self.cap.release(slots))     # the slots go back exactly once, whoever gets there first
                 vm = None
                 try:                                             # from here a failure must give everything back
                     vm = VmRun(self, repo, run["id"], jid, image, allow, need, meta=job_meta(run, job),
-                               job_label=job_label(job.get("labels"), self.cfg.label), guest=guest)
+                               job_label=job_label(job.get("labels"), self.cfg.label))
                     image = None                                 # the VM owns it now
                     self.active[jid] = vm
                     self.adm.vm_started(jid, self.clock())
@@ -3146,7 +3028,7 @@ class CiService:
                     with self.lock:
                         if self.active.get(jid) is vm:
                             del self.active[jid]
-                    self.adm.vm_finished(jid, record=not win)
+                    self.adm.vm_finished(jid)
                     free()
                     vm.image.close()
                 try:
@@ -3207,9 +3089,9 @@ class CiService:
             self.recheck_images()                    # every tick, whether or not a launch is due
         except Exception as e:
             self.once("recheck", "ci_error", every=60, error=scrub(str(e), 300))
-        rid, guest = take_build_request(cfg, with_guest=True)
+        rid = take_build_request(cfg)
         if rid:
-            self.build_request, self.build_guest = rid, guest
+            self.build_request = rid
             set_build_status(cfg, rid, "waiting")
             self.log("ci_image_build_requested", request=rid)
         if self.build_request:
@@ -3400,7 +3282,6 @@ class CiService:
         if not force and now < self.build_after:
             return
         need = force or self.build_wanted
-        guest = self.build_guest if need else "linux"
         if not need:
             cur, transient = self._check_images()
             if cur is None and transient:
@@ -3415,34 +3296,18 @@ class CiService:
                 if not need and now - self.latest_check >= 86400:
                     self.latest_check = now
                     need = image_stale(meta, now, self.runner_age(meta))
-        if not need and self.windows_stale(now):             # only a Windows image that exists is rebuilt unasked
-            need, guest = True, "windows"
         if not need:
             return
         with self.lock:
             if self.active:
-                self.build_wanted, self.build_guest = True, guest
+                self.build_wanted = True
                 self.once("build-deferred", "ci_image_build_deferred", every=600, active=len(self.active))
                 return
             self.build_wanted = False
-            args = (self.build_request,) if guest == "linux" else (self.build_request, guest)
-            t = threading.Thread(target=self._build_thread, args=args, name="ci-image", daemon=True)
+            t = threading.Thread(target=self._build_thread, args=(self.build_request,), name="ci-image", daemon=True)
             self.building = t
             self.threads = [x for x in self.threads if x.is_alive()] + [t]
         t.start()
-
-    def windows_stale(self, now):
-        """True when a Windows image exists and its eval licence is close to its end (image_stale). One that was never built
-        is not built on its own: it is 6 GB of download and most of an hour, so `agent.py ci-image-windows` asks for it."""
-        try:
-            dfd = open_img_dir(self.cfg, create=False)
-        except ImageError:
-            return False
-        try:
-            imgs = _images_at(self.cfg, dfd, guest="windows")
-        finally:
-            os.close(dfd)
-        return bool(imgs) and image_stale(imgs[0][2], now)
 
     def runner_age(self, meta):
         """Seconds the image's runner version trails the latest release (None when unknown)."""
@@ -3474,11 +3339,9 @@ class CiService:
             pass
         return RUNNER_VERSION, RUNNER_SHA256
 
-    def _build_thread(self, rid=None, guest="linux"):
+    def _build_thread(self, rid=None):
         cfg = self.cfg
-        win = guest == "windows"
-        slots = (self.cap.slots(cfg.win_vm_cpus, cfg.win_vm_mem_gb + WIN_BUILD_TMP_GB) if win
-                 else self.cap.slots(self.vm_cpus(), self.vm_mem_gb() + BASE_DISK_GB))
+        slots = self.cap.slots(self.vm_cpus(), self.vm_mem_gb() + BASE_DISK_GB)
         reserved = False
         try:
             if not self.cap.reserve(slots):
@@ -3487,14 +3350,11 @@ class CiService:
             reserved = True
             if rid:
                 set_build_status(cfg, rid, "building")
-            if win:
-                name = build_windows_image(self, RUNNER_VERSION)
-            else:
-                cur = self.current_image()
-                if cur is not None:
-                    cur.close()
-                ver, sha = self.latest_runner() if cur is not None else (RUNNER_VERSION, RUNNER_SHA256)
-                name = build_image(self, ver, sha)
+            cur = self.current_image()
+            if cur is not None:
+                cur.close()
+            ver, sha = self.latest_runner() if cur is not None else (RUNNER_VERSION, RUNNER_SHA256)
+            name = build_image(self, ver, sha)
             self.build_after = self.clock() + 3600
             if rid:
                 set_build_status(cfg, rid, "done", image=name)
@@ -3598,170 +3458,6 @@ class CiService:
 
 
 # -------------------------------------------------------------------------------------------------- image build
-def _boot_build(svc, cmd, pass_fds, work, serial, timeout_s, tick=None, extra_close=()):
-    """Run the build VM until it powers off (or the timeout, the agent stopping, a full /run/ci, a runaway serial log) and
-    check that the guest printed BUILD_MARKER. pass_fds are closed here once qemu has them. tick(elapsed_s): called each
-    second while it runs (the Windows build presses a key for the installer's boot prompt)."""
-    cfg, host = svc.cfg, svc.host
-    proc = host.popen(cmd, os.path.join(work, "qemu.err"), pass_fds=list(pass_fds) + list(extra_close))
-    _close_all(pass_fds)
-    t0 = svc.clock()
-    t_end = t0 + timeout_s
-    while proc.poll() is None and svc.clock() < t_end and not svc.draining:
-        if host.free_bytes(cfg.tmp) < TMPFS_FLOOR or host.used_bytes(serial) > SERIAL_CAP:
-            break
-        if tick:
-            tick(svc.clock() - t0)
-        svc.sleep(cfg.tick_s)
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.wait()
-        raise RuntimeError("image build stopped (timeout, agent stopping or %s full)" % cfg.tmp)
-    tail = tail_lines(serial, 400)
-    if proc.returncode != 0 or winimage.BUILD_MARKER not in tail and BUILD_MARKER not in tail:
-        raise RuntimeError("image build did not finish (qemu %s); serial tail: %s" % (proc.returncode, scrub(tail[-1500:])))
-
-
-def _publish_build(svc, disk, name, meta):
-    """qemu is gone and only root can reach the staging folder: copy the image to the share through one fd, record the
-    hash of exactly the bytes copied (meta gains sha256, size, vsize)."""
-    cfg = svc.cfg
-    fd = os.open(disk, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        vsize = qcow2_vsize(fd)
-        digest, size, dirname = publish_image(cfg, fd, name, svc.log)
-    finally:
-        os.close(fd)
-    meta = dict(meta, sha256=digest, size=size, vsize=vsize)
-    with _MANIFEST_LOCK:
-        if manifest_dir(cfg) != dirname:
-            raise RuntimeError("the images folder was replaced during the copy")
-        man = read_manifest(cfg)
-        man[name] = meta
-        write_manifest(cfg, man, dirname)
-
-
-def fetch_windows_iso(svc, dfd):
-    """Download Microsoft's Windows Server eval ISO once into the agent's images folder (dfd; win-install.iso, reused by
-    later builds) and return an fd of it opened read-only. Microsoft publishes no hash: the size must match the pin and the
-    sha256 recorded on the first download must match on every reuse (trust on first use), unless winimage.WIN_ISO_SHA256
-    pins it."""
-    cfg = svc.cfg
-    rec = os.path.join(cfg.state_dir, "win-iso.sha256")
-    want = winimage.WIN_ISO_SHA256 or (open(rec).read().strip() if os.path.exists(rec) else "")
-
-    def opened():
-        try:
-            return os.open(WIN_ISO_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
-        except OSError:
-            return None
-
-    fd = opened()
-    if fd is not None:
-        if os.fstat(fd).st_size == winimage.WIN_ISO_SIZE and (not want or hash_fd(fd) == want):
-            return fd
-        os.close(fd)
-        os.unlink(WIN_ISO_FILE, dir_fd=dfd)               # wrong size or hash: fetch it again
-    svc.log("ci_windows_iso_download", size=winimage.WIN_ISO_SIZE)
-    part = WIN_ISO_FILE + ".part"
-    h = hashlib.sha256()
-    out = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
-    with urllib.request.urlopen(winimage.WIN_ISO_URL, timeout=120) as r, os.fdopen(out, "wb") as f:
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-            f.write(chunk)
-        size = f.tell()
-    if size != winimage.WIN_ISO_SIZE or (winimage.WIN_ISO_SHA256 and h.hexdigest() != winimage.WIN_ISO_SHA256):
-        os.unlink(part, dir_fd=dfd)
-        raise RuntimeError("the downloaded Windows ISO does not match the pinned size or checksum")
-    os.rename(part, WIN_ISO_FILE, src_dir_fd=dfd, dst_dir_fd=dfd)
-    if not want:
-        with open(rec, "w") as f:
-            f.write(h.hexdigest() + "\n")
-    return opened()
-
-
-def build_windows_image(svc, rver):
-    """Build the Windows base image: Windows Server 2025 Evaluation installed unattended from the ISO (autounattend.xml on
-    the CIBUILD CD), provisioned by FirstLogonCommands, then powered off; the marker must appear on COM1. Reboots are
-    allowed here (job VMs use -no-reboot). The staging folder and the publish are the same as build_image. -> file name."""
-    cfg, host = svc.cfg, svc.host
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(svc.clock()))
-    name = "win-%s.qcow2" % stamp
-    dfd = open_img_dir(cfg, svc.log)                     # ImageError: the share is unusable, nothing is built
-    if not os.path.isdir(cfg.tmp):
-        os.close(dfd)
-        raise RuntimeError("%s is missing (the compose tmpfs mount of docker-compose.ci.yml)" % cfg.tmp)
-    need = WIN_BUILD_TMP_GB << 30
-    why = host.free_bytes(cfg.tmp) < need and "less than %d GB free on %s for the Windows build" % (need >> 30, cfg.tmp)
-    if why:
-        os.close(dfd)
-        raise RuntimeError(why)
-    why = tmp_problem(cfg)
-    if why:
-        os.close(dfd)
-        raise RuntimeError("%s: the tmpfs needs mode=0700 and root as owner (docker-compose.ci.yml), nothing is built" % why)
-    work, wfd = make_private_dir(cfg.tmp, "build-%s" % stamp, svc.log)
-    ids = host.ids() if host.root else None
-    svc.log("ci_image_build_start", stamp=stamp, runner=rver, guest="windows")
-    fds, mon = [], None
-    try:
-        iso_fd = fetch_windows_iso(svc, dfd)
-        fds = [iso_fd]
-        password = secrets.token_urlsafe(18) + "Aa1!"        # the throwaway guest's local account; lives in this image only
-        src = os.path.join(work, "cd")
-        write_seed_dir(wfd, "cd", winimage.build_files(rver, password))
-        cd = os.path.join(work, "build.iso")
-        host.build_iso(src, cd, winimage.BUILD_LABEL)
-        disk = os.path.join(work, "base.qcow2")
-        r = host.run(["qemu-img", "create", "-f", "qcow2", disk, "%dG" % WIN_DISK_GB], timeout=300)
-        if r.returncode != 0:
-            raise RuntimeError("qemu-img failed: " + scrub(r.stderr[-200:]))
-        host.install_rules(ids[0] if ids else os.geteuid())
-        serial = os.path.join(work, "serial.log")
-        mon, mon_child = socket.socketpair()
-        mon.setblocking(False)
-        fds += [_open_for_qemu(disk, write=True), _open_for_qemu(cd), _open_serial(serial)]
-        cmd = qemu_cmd(cfg, {"install": fds[0], "disk": fds[1], "seed": fds[2], "serial": fds[3],
-                             "monitor": mon_child.fileno()}, ids, kvm_gid=host.kvm_gid(), cpus=cfg.win_vm_cpus,
-                       mem_gb=cfg.win_vm_mem_gb, guest="windows", build=True)
-
-        def press_key(elapsed):                               # the ISO's "press any key to boot" prompt lasts a few seconds
-            try:
-                mon.recv(65536)
-            except OSError:
-                pass
-            if elapsed < 90:
-                try:
-                    mon.send(b"sendkey ret\n")
-                except OSError:
-                    pass
-
-        mon_child_fd = mon_child.fileno()
-        try:
-            _boot_build(svc, cmd, fds, work, serial, WIN_BUILD_TIMEOUT_S, tick=press_key, extra_close=[mon_child_fd])
-        finally:
-            mon_child.close()
-        fds = []
-        _publish_build(svc, disk, name, {"stamp": stamp, "built": svc.clock(), "guest": "windows", "runner_version": rver,
-                                         "runner_sha256": winimage.RUNNER_SHA256_WIN})
-        prune_images(cfg, WIN_IMAGE_KEEP, "windows")
-        svc.log("ci_image_built", stamp=stamp, runner=rver, guest="windows")
-        return name
-    finally:
-        _close_all(fds)
-        if mon is not None:
-            mon.close()
-        os.close(dfd)
-        remove_made_dir(work, wfd, svc.log)
-
-
 def build_image(svc, rver, rsha):
     """Build a base image: Ubuntu cloud image -> boot once with a cloud-config that installs Docker CE, the pinned Actions
     runner and the job unit -> power off; the marker must appear on the serial log. All of it happens in a root-only
@@ -3822,10 +3518,37 @@ def build_image(svc, rver, rsha):
         fds = [_open_for_qemu(disk, write=True), _open_for_qemu(seed), _open_serial(serial)]
         cmd = qemu_cmd(cfg, {"disk": fds[0], "seed": fds[1], "serial": fds[2]}, ids, kvm_gid=host.kvm_gid(),
                        cpus=min(svc.vm_cpus(), 8), mem_gb=svc.vm_mem_gb())
-        _boot_build(svc, cmd, fds, work, serial, cfg.build_timeout_s)
+        proc = host.popen(cmd, os.path.join(work, "qemu.err"), pass_fds=fds)
+        _close_all(fds)
         fds = []
-        _publish_build(svc, disk, name, {"stamp": stamp, "built": svc.clock(), "runner_version": rver, "runner_sha256": rsha,
-                                         "image_release": cfg.release, "image_sha256": want})
+        t_end = svc.clock() + cfg.build_timeout_s
+        while proc.poll() is None and svc.clock() < t_end and not svc.draining:
+            if host.free_bytes(cfg.tmp) < TMPFS_FLOOR or host.used_bytes(serial) > SERIAL_CAP:
+                break
+            svc.sleep(cfg.tick_s)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            raise RuntimeError("image build stopped (timeout, agent stopping or %s full)" % cfg.tmp)
+        tail = tail_lines(serial, 400)
+        if proc.returncode != 0 or BUILD_MARKER not in tail:
+            raise RuntimeError("image build did not finish (qemu %s); serial tail: %s" % (proc.returncode, scrub(tail[-1500:])))
+        # qemu is gone and only root can reach the staging folder: copy the image to the share through this one fd and
+        # record the hash of exactly the bytes copied.
+        fds = [os.open(disk, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)]
+        vsize = qcow2_vsize(fds[0])
+        digest, size, dirname = publish_image(cfg, fds[0], name, svc.log)
+        meta = {"stamp": stamp, "built": svc.clock(), "runner_version": rver, "runner_sha256": rsha,
+                "image_release": cfg.release, "image_sha256": want, "sha256": digest, "size": size, "vsize": vsize}
+        with _MANIFEST_LOCK:
+            if manifest_dir(cfg) != dirname:
+                raise RuntimeError("the images folder was replaced during the copy")
+            man = read_manifest(cfg)
+            man[name] = meta
+            write_manifest(cfg, man, dirname)
         prune_images(cfg)
         svc.log("ci_image_built", stamp=stamp, runner=rver)
         return name

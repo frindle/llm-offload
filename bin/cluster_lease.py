@@ -30,6 +30,7 @@ import bloom_pair as bp  # noqa: E402
 
 GRACE_S = 300
 MLX = "mlx-dist"
+WINDOWS = {MLX: "mlx_dist", "exo-window": "exo_window"}   # backend (its executable here) -> its cluster.json section
 _CACHE = {"ids": set(), "at": 0.0}
 _CHILD = {"p": None}
 _LAST = {"key": None}
@@ -67,15 +68,20 @@ def is_pair_only(model, ids=None):
     return str(model).lower() in lows or _last_seg(model) in lows
 
 
+def _backend(cfg):
+    return str((cfg or {}).get("backend") or "").lower()
+
+
 def is_mlx(cfg):
-    """True when cluster.json says "backend": "mlx-dist" (default: bloom-mode)."""
-    return str((cfg or {}).get("backend") or "").lower() == MLX
+    """True when cluster.json names a window backend (mlx-dist, exo-window) that opens and closes a serving window
+    itself; default: bloom-mode."""
+    return _backend(cfg) in WINDOWS
 
 
 def mlx_models(cfg):
-    """{pair-only model id: staged dir name} from cluster.json "mlx_dist": {"enabled": bool, "models": {...}}.
-    Empty unless backend is mlx-dist AND enabled is true (declared disabled until the owner flips it)."""
-    m = (cfg or {}).get("mlx_dist") or {}
+    """{pair-only model id: what the backend serves (mlx-dist: staged dir; exo-window: HF id)} from the backend's
+    section, e.g. "mlx_dist": {"enabled": bool, "models": {...}}. Empty unless that section is enabled."""
+    m = (cfg or {}).get(WINDOWS.get(_backend(cfg), "")) or {}
     if not is_mlx(cfg) or not m.get("enabled"):
         return {}
     return {str(k): str(v) for k, v in (m.get("models") or {}).items()}
@@ -85,7 +91,7 @@ def mlx_phase(cfg, phase):
     """mlx-dist never writes bloom-pair.json: a live cluster-api.json from mlx-dist means the pair is up."""
     if is_mlx(cfg):
         rec = bp.api_load()
-        return "big" if rec and rec.get("backend") == MLX else "solo"
+        return "big" if rec and rec.get("backend") == _backend(cfg) else "solo"
     return phase
 
 
@@ -94,7 +100,7 @@ def go_argv(cfg, act, model=None, exe_dir=None):
     else the bloom-mode path, unchanged."""
     d = Path(exe_dir or _HERE)
     if is_mlx(cfg):
-        exe = str(d / "mlx-dist")
+        exe = str(d / _backend(cfg))
         if act != "pair":
             return [sys.executable, exe, "down"]
         mm = mlx_models(cfg)
@@ -180,7 +186,7 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
     act, why, idle = decide(cfg["lease"], s.get("phase"), s.get("since"), len(pend), oldest, len(run),
                             lease.get("idle_since"), s.get("last_solo_at"), now, alive)
     if act is None and s.get("phase") in bp.PAIRED_PHASES and not run and not alive and mode != "off":
-        if not is_mlx(cfg) and any(route(j.get("model"), "on") is None for j in pend):     # a waiting model the current pair cannot serve
+        if any(route(j.get("model"), "on") is None for j in pend):     # a waiting model the loaded pair/window cannot serve (exo-window: GLM up, MiMo waiting)
             act, why = "solo", "kind switch: waiting job needs another pair"
     d = {"mode": mode, "action": act, "reason": why, "waiting": len(pend), "running": len(run), "phase": s.get("phase")}
     if s.get("phase") in bp.PAIRED_PHASES and mode == "on":
@@ -244,7 +250,7 @@ def route(model, mode=None):
     rec = bp.api_load()
     served = [m for m in (rec.get("models") or [rec.get("model")]) if m] if rec else []
     # generic: any mode's record (darkbloom cluster, exo, ...) serves the models it lists
-    if rec and rec.get("backend") == MLX:     # mlx-dist: matched by the staged dir it serves, called by its request alias
+    if rec and rec.get("backend") in WINDOWS:     # a window backend: matched by what it serves, called by its request alias
         names = {_last_seg(v) for k, v in mlx_models(cfg).items() if _last_seg(k) == _last_seg(model)}
         hit = rec.get("model") if model and _last_seg(rec.get("serves")) in names else None
     else:
@@ -347,7 +353,7 @@ def _exo_label(name):
     n = str(name or "").replace("\u2019", "'")
     n = n.split("'s ", 1)[1] if "'s " in n else n
     n = n.removeprefix("Mac Studio").strip()
-    return n or "controller"
+    return n or "Ingen"   # the one Mac exo names plain "Mac Studio"
 
 
 def exo_window(now=None):

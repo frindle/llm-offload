@@ -38,7 +38,8 @@ OUTCOMES = ("FIXED", "ESCALATED", "WONTFIX")
 # operator stops, plus the failure ledger's transient infra causes (Darkbloom held / unreachable, provider
 # capacity, dropped connections): nothing in the job or its code to fix, the queue's wait/requeue is the remedy.
 SKIP = ("operator-stop", "cancelled",
-        "darkbloom-unreachable", "provider-capacity", "provider-error", "transport-error")
+        "darkbloom-unreachable", "provider-capacity", "provider-error", "transport-error",
+        "mini-model-verdict")   # a local model failed a mini task: escalated by mini-submit, not a pipeline defect
 
 FIX_STANDARD = """\
 REQUIRED FIX STANDARD (non-negotiable)

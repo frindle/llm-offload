@@ -2233,9 +2233,7 @@ def healthcheck(cfg):
 
 def ci_main(cfg, cmd):
     """`ci-image` builds the VM base image into the images share (as root): directly when no agent holds the CI lock, else
-    by asking the running agent; `ci-image-windows` does the same for the Windows base image; `ci-check` reports what the CI
-    side needs."""
-    guest = "windows" if cmd == "ci-image-windows" else "linux"
+    by asking the running agent; `ci-check` reports what the CI side needs."""
     ccfg = ci.CiCfg(cfg.cache_dir, cfg.state_dir)
     try:
         ccfg.apply_remote(Agent(cfg).ci_fetch_conf() or {})
@@ -2247,7 +2245,7 @@ def ci_main(cfg, cmd):
     lock = ci.take_lock(ccfg)
     if lock is None:
         # The running agent holds the CI lock (it alone boots VMs, builds images and writes the manifest): ask it to build.
-        rid = ci.request_build(ccfg, guest)
+        rid = ci.request_build(ccfg)
         print("ci-image: the running agent will build the image (it waits until no CI VM runs); request %s" % rid)
         deadline, last = time.time() + ccfg.build_timeout_s + 3 * 3600, None
         while time.time() < deadline:
@@ -2269,8 +2267,7 @@ def ci_main(cfg, cmd):
                                "slots": staticmethod(lambda c, m: 1)})
         svc = ci.CiService(ccfg, None, host, lambda row: None, cap, log)
         svc.sweep()                       # nothing else holds the lock: leftovers of a crashed run are the agent's own
-        name = (ci.build_windows_image(svc, ci.RUNNER_VERSION) if guest == "windows"
-                else ci.build_image(svc, ci.RUNNER_VERSION, ci.RUNNER_SHA256))
+        name = ci.build_image(svc, ci.RUNNER_VERSION, ci.RUNNER_SHA256)
     except ci.ImageError as e:
         print("ci-image refused: %s" % ci.scrub(str(e), 400))
         return 1
@@ -2316,13 +2313,13 @@ def main(argv):
             except Exception:
                 pass
         return ag.run()
-    if cmd in ("ci-image", "ci-image-windows", "ci-check") and ci is not None:
+    if cmd in ("ci-image", "ci-check") and ci is not None:
         return ci_main(cfg, cmd)
     if cmd == "selftest":
         return selftest(cfg)
     if cmd == "healthcheck":
         return healthcheck(cfg)
-    print("usage: agent.py [run|selftest|healthcheck|ci-image|ci-image-windows|ci-check]   (relay HOST:PORT SOCKET [READY] is internal)")
+    print("usage: agent.py [run|selftest|healthcheck|ci-image|ci-check]   (relay HOST:PORT SOCKET [READY] is internal)")
     return 2
 
 

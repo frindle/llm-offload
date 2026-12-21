@@ -278,7 +278,10 @@ def handoff(n, rec):
     if pre["provider"]:
         rec[n]["ours"]["stopped"] = True   # set first: a half-done stop must still be restored
         save(ST)
-        rc, out, _ = run(n, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % DB, 420)
+        for _ in range(3):  # a timed-out stop leaves the provider draining: run it again until the long requests finish
+            rc, out, _ = run(n, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % DB, 420)
+            if rc == 0 or "accepted request" not in out:
+                break
         if rc != 0:
             raise RuntimeError("%s: darkbloom stop failed: %s" % (n, out[-100:]))
         rec[n]["t_off"] = time.time()

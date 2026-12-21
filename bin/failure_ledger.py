@@ -376,6 +376,10 @@ def classify(rec, fp, scrape):
         gm = re.search(r"\b([a-z_]+)=FAIL\b", detail)
         if gm and "mini-swe-runner" in detail:
             tags.append("runner-gate:" + gm.group(1))
+    # The mini lane's own model verdict (its runner records reason "unknown"): mini-submit's budget and escalation own it.
+    mini = "mini-swe-runner" in detail or str((rec or {}).get("runner") or "").startswith("mini-swe")
+    if mini and not tags and (cls == "model" or "class=MODEL" in detail):
+        tags.append("mini-model-verdict")
     if reason in ("nonconvergence", "") and not tags:
         tags.append("model-nonconvergence-other")
     if not tags:
