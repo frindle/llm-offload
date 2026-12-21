@@ -54,6 +54,7 @@ def suite(bindir):
            row("c1", "operator-stop", "2026-10-06T12:30:00Z"), row("d1", "gone", "2026-10-06T09:00:00Z"),
            row("e1", "darkbloom-unreachable", "2026-10-06T12:40:00Z"),
            row("f1", "bench-cap", "2026-10-06T12:45:00Z", label="bakeoff-arm-x"),
+           row("g1", "mini-model-verdict", "2026-10-06T12:50:00Z"),
            {"event": "superseded", "job_id": "d1", "ts": "2026-10-06T09:30:00Z"}])
     o = json.loads(py(R + "print(json.dumps(t.refresh()))"))
     check("one packet per distinct signature (2), not per job", sorted(o["opened"]) == ["literal-cap", "read-loop-x"])
@@ -63,6 +64,7 @@ def suite(bindir):
     check("a transient infra signature (darkbloom-unreachable) gets no packet",
           not (d / "darkbloom-unreachable.md").exists())
     check("a bake-off arm's failure (eval label) gets no packet", not (d / "bench-cap.md").exists())
+    check("a mini-lane model verdict gets no packet", not (d / "mini-model-verdict.md").exists())
     pk = (d / "read-loop-x.md").read_text()
     check("packet has repeat chain, FAILED CASE, verify tail, commands and the fix standard",
           "a2 -> a1" in pk and "FAILED CASE: case A" in pk and "tail line" in pk
@@ -133,6 +135,7 @@ MUTANTS = {
     "mixed-plan-sort": ('key=lambda kv: (str(kv[0][0] or \"\"), str(kv[0][1] or \"\"))', "key=None", "triage_packets.py"),
     "fix-standard": ("REQUIRED FIX STANDARD (non-negotiable)", "", "triage_packets.py"),
     "skip-eval": (' or _is_eval(r.get("label")):', ":", "triage_packets.py"),
+    "skip-mini-verdict": ('"mini-model-verdict")', ")", "triage_packets.py"),
 }
 
 

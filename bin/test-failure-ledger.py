@@ -130,5 +130,10 @@ try:
 except Exception as e:
     ok = False
 chk("unwritable ledger never raises (fail-open)", ok)
+mv = lambda detail, reason="unknown", cls="model", runner=None: fl.classify({"terminal_reason": reason, "failure_class": cls, "failure_detail": detail, "runner": runner}, {}, {})[0]
+chk("a mini-lane model verdict is named, not 'unknown'", mv("mini-swe-runner RESULT: validate-spec V1-V8 mini-validate class=MODEL") == "mini-model-verdict"
+    and mv("FAIL (mode=auto phase=test test-gate: x)", runner="mini-swe-runner.py") == "mini-model-verdict")
+chk("a mini-lane infra refusal stays runner-infra", mv("mini-swe-runner RESULT: x class=INFRA") == "runner-infra")
+chk("a non-mini job with reason 'unknown' keeps it", mv("worker died", runner="ollama-worker.py") == "unknown")
 print("ALL PASS" if not FAILS else "FAILED: " + "; ".join(FAILS))
 sys.exit(1 if FAILS else 0)
