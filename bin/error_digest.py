@@ -1747,6 +1747,13 @@ def cmd_run(argv, days=None):
                 rec["extra"] = (rec.get("extra") or []) + [lf]
         except Exception as e:  # noqa: BLE001 - the digest goes out without it
             rec["local_fix_error"] = type(e).__name__
+        try:    # checked at send time, so a step the operator already did is never listed
+            import digest_owner_actions
+            pa = digest_owner_actions.section(loki, ddir) if days is None else []   # backfill must not mark items done
+            if pa:
+                rec["extra"] = (rec.get("extra") or []) + pa
+        except Exception as e:  # noqa: BLE001 - the digest goes out without it
+            rec["owner_actions_error"] = type(e).__name__
         # the day before, as the mail compares with it (what is new or changed, what is still open since when)
         rec["before"] = day_keys(_read_day(ddir, (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()))
         want_model = bool(model and model_items(rec))
