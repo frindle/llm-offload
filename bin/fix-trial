@@ -280,8 +280,16 @@ done; exit 1""", env={"T": tok, "U": url}, timeout=step_s + 120)
 
 def lane_release(url, tok, job):
     sb('curl -s -m 10 -X POST -H "Authorization: Bearer $T" -H "Content-Length: 0" "${U%/v1}/release" >/dev/null', env={"T": tok, "U": url}, timeout=60)
-    time.sleep(5)
-    subprocess.run([sys.executable, str(HERE / "ollama-queue.py"), "cancel", job], capture_output=True, timeout=120)
+    q = [sys.executable, str(HERE / "ollama-queue.py")]
+    for _ in range(12):   # the runner exits within seconds of /release; cancel refuses a job still running
+        time.sleep(5)
+        r = subprocess.run(q + ["cancel", job], capture_output=True, text=True, timeout=120)
+        if "running" not in (r.stdout or "") + (r.stderr or ""):
+            return
+    # still running a minute on: left alone, its lane hold would block the next job for that model
+    for verb in ("stop", "resolve", "clear-card"):
+        subprocess.run(q + [verb, job], capture_output=True, text=True, timeout=120)
+    print(f"lane job {job}: still running a minute after /release; stopped it", file=sys.stderr)
 
 
 def merge_base(c):

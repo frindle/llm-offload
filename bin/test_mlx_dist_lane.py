@@ -100,6 +100,20 @@ def test_fix_trial_endpoint_skips_lane(tmp_path, monkeypatch):
     assert res["model"] == "devstral-2-123b" and res["job"] == "endpoint"   # the board records --model
 
 
+@pytest.mark.parametrize("still_running, verbs", [(False, ["cancel"]), (True, ["cancel"] * 12 + ["stop", "resolve", "clear-card"])])
+def test_lane_release_stops_a_job_that_outlives_release(monkeypatch, still_running, verbs):
+    ft, seen = _ft(), []
+    monkeypatch.setattr(ft, "sb", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(ft.time, "sleep", lambda s: None)
+
+    def run(argv, **k):
+        seen.append(argv[2])
+        busy = still_running and argv[2] == "cancel"
+        return types.SimpleNamespace(returncode=busy, stdout="", stderr="a running job must be killed by pid" if busy else "")
+    monkeypatch.setattr(subprocess, "run", run)
+    ft.lane_release("http://h:1/v1", "t", "job1")
+    assert seen == verbs
+
 EXO = {"backend": "exo-window", "lease": {}, "huge": {"models": []},
        "exo_window": {"enabled": True, "models": {"big-model": "org/Big-Model-MLX-4bit"}}}
 

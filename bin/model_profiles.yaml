@@ -456,7 +456,7 @@ models:
       review:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
 
-  "mimo-v2.6-flash-mopd":   # Darkbloom hf id XiaomiMiMo/MiMo-V2.6-Flash-RL
+  "mimo-v2.6-flash-mopd": &mimo_v26   # Darkbloom hf id XiaomiMiMo/MiMo-V2.6-Flash-RL
     card: models/XiaomiMiMo_MiMo-V2.6-Flash-RL.md
     card_sha256: "6c97b52ac00e81b4b7c82c884a90675222037fbd145d5ccc0bfa50533ceca425"
     backend: darkbloom
@@ -470,3 +470,5 @@ models:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
       review:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "mimo-v2.6-flash": *mimo_v26   # exo cluster queue id (REAP25 quant of the same RL model): same card, same sampling
