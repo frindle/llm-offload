@@ -106,9 +106,8 @@ def ingen_restore():
         for act in acts:
             if tried.get(act, -99) <= i - 6 and tried.get(act + "#", 0) < 2:
                 tried[act], tried[act + "#"] = i, tried.get(act + "#", 0) + 1
-                cmd = {"start": md.LAUNCHD_START, "ap_resume": "%s autopilot resume 2>&1" % md.DB,
-                       "sb_resume": "%s resume 2>&1" % md.SB}[act]
-                rc, out, _ = md.run(None, cmd + "\n", 240)
+                cmd, tmo = md.restore_cmd(act)
+                rc, out, _ = md.run(None, cmd + "\n", tmo)
                 log("ingen %s rc=%s %s" % (act, rc, out.strip()[-120:]))
         time.sleep(15)
     log("ingen restore INCOMPLETE, state kept in %s" % INGEN)

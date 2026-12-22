@@ -28,10 +28,12 @@ SB = "$HOME/DarkbloomSandbox/darkbloom-sandbox"
 
 # ------------------------------------------------------------------ pure logic (self-tested)
 def parse_probe(txt):
-    """Sections ##D (darkbloom status Daemon line), ##A (autopilot status head), ##S (sandbox State line)."""
+    """Sections ##D (darkbloom status Daemon and Not serving lines), ##A (autopilot status head), ##S (sandbox State line)."""
     sec = {k: v for k, v in re.findall(r"##(\w)\n(.*?)(?=\n##\w\n|\Z)", txt, re.S)}
     m = re.search(r"State:\s*(\w+)", sec.get("S", ""))
     return {"provider": bool(re.search(r"Daemon:\s*running", sec.get("D", ""))),
+            # a drain that timed out (or drained without a relaunch) leaves the daemon running but refusing all work
+            "stuck": bool(re.search(r"(?m)^Not serving: (the last drain did not finish|drained;)", sec.get("D", ""))),
             "ap_paused": bool(re.search(r"(?im)^Autopilot\b[^\n]*:\s*paused|Live state:\s*paused", sec.get("A", ""))),
             "sandbox": m.group(1) if m else None}
 
@@ -42,11 +44,21 @@ def restore_actions(pre, ours, live):
     a = []
     if pre["provider"] and not live["provider"]:
         a.append("start")
+    elif pre["provider"] and live.get("stuck") and not pre.get("stuck"):
+        a.append("restart")
     if live["ap_paused"] and not pre["ap_paused"]:
         a.append("ap_resume")
     if ours.get("sb") and live["sandbox"] == "paused":
         a.append("sb_resume")
     return a
+
+
+def restore_cmd(act):
+    """-> (shell command, ssh timeout s) for one restore action. restart drains again without --force (paid
+    requests finish), then relaunches: Darkbloom's own way out of a drain that did not finish."""
+    return {"start": (LAUNCHD_START, 240), "ap_resume": ("%s autopilot resume 2>&1" % DB, 240),
+            "sb_resume": ("%s resume 2>&1" % SB, 240),
+            "restart": ("%s restart --solo --timeout 300 </dev/null 2>&1" % DB, 420)}[act]
 
 
 def matches(pre, live):
@@ -155,7 +167,7 @@ def run(n, script, t=120):
 
 
 def probe(n):
-    rc, out, err = run(n, "echo '##D'; %s status 2>&1 | grep -E '^Daemon:'\necho '##A'; %s autopilot status 2>&1 | head -4\n"
+    rc, out, err = run(n, "echo '##D'; %s status 2>&1 | grep -E '^(Daemon|Not serving):'\necho '##A'; %s autopilot status 2>&1 | head -4\n"
                           "echo '##S'; %s status 2>&1 | grep -E '^ *State:'\n" % (DB, DB, SB), 90)
     if rc != 0:
         raise RuntimeError("%s unreachable: %s" % (n, err.strip()[-100:]))
@@ -438,9 +450,8 @@ def cmd_down(a, quiet=False):
             for act in acts:   # each action at most twice, six polls apart, so slow-settling state is not re-poked
                 if tried.get(act, -99) <= i - 6 and tried.get(act + "#", 0) < 2:
                     tried[act], tried[act + "#"] = i, tried.get(act + "#", 0) + 1
-                    cmd = {"start": LAUNCHD_START, "ap_resume": "%s autopilot resume 2>&1" % DB,
-                           "sb_resume": "%s resume 2>&1" % SB}[act]
-                    rc, out, _ = run(n, cmd + "\n", 240)
+                    cmd, tmo = restore_cmd(act)
+                    rc, out, _ = run(n, cmd + "\n", tmo)
                     log("%s %s rc=%s %s" % (n, act, rc, out.strip()[-120:]))
             time.sleep(15)
         res[n] = ok
@@ -502,12 +513,26 @@ def cmd_status(a):
 
 # ------------------------------------------------------------------ self-test (run in claude-sandbox)
 def self_test():
-    live = {"provider": True, "ap_paused": False, "sandbox": "paused"}
+    live = {"provider": True, "stuck": False, "ap_paused": False, "sandbox": "paused"}
     assert parse_probe("##D\nDaemon: running (pid 1)\n##A\nAutopilot - Experimental: enrolled\n  Live state: waiting\n##S\n  State:      paused: x\n") == live
     p = parse_probe("##D\nDaemon: not running\n##A\nAutopilot - Experimental: paused\n##S\n")
-    assert p == {"provider": False, "ap_paused": True, "sandbox": None}, p
+    assert p == {"provider": False, "stuck": False, "ap_paused": True, "sandbox": None}, p
     assert parse_probe("##D\n\n##A\nAutopilot - Experimental: enrolled\n  Live state: paused\n##S\n  State: running\n") == \
-        {"provider": False, "ap_paused": True, "sandbox": "running"}
+        {"provider": False, "stuck": False, "ap_paused": True, "sandbox": "running"}
+    # real 12-22 status lines after a timed-out stop: daemon up, refusing work
+    wedged = parse_probe("##D\nDaemon: running (pid 53916, up 4h58m)\nNot serving: the last drain did not finish (1 unfinished "
+                         "request(s)); new requests are refused. Run `darkbloom stop` or `darkbloom restart` to drain again\n##A\n##S\n")
+    assert wedged["provider"] and wedged["stuck"], wedged
+    assert parse_probe("##D\nDaemon: running\nNot serving: drained; new requests are refused until the provider is replaced.\n##A\n##S\n")["stuck"]
+    for transient in ("Not serving: draining, 2 unfinished request(s) — finishing accepted work only",   # a drain still running
+                      "Not serving: held by add-on x"):                                                # not a drain: restart won't fix it
+        assert not parse_probe("##D\nDaemon: running\n%s\n##A\n##S\n" % transient)["stuck"], transient
+    up = {"provider": True, "ap_paused": False, "sandbox": "paused"}
+    assert restore_actions(up, {}, {**up, "stuck": True}) == ["restart"]
+    assert restore_actions({**up, "stuck": True}, {}, {**up, "stuck": True}) == []        # wedged before the window: not ours to fix
+    assert restore_actions({**up, "provider": False}, {}, {**up, "stuck": True}) == []    # provider was off before: never restarted
+    assert restore_cmd("restart")[0].startswith(DB + " restart --solo") and "--force" not in restore_cmd("restart")[0]
+    assert restore_cmd("restart")[1] > 300 and all(restore_cmd(a)[1] == 240 for a in ("start", "ap_resume", "sb_resume"))
     pre = {"provider": True, "ap_paused": False, "sandbox": "paused"}
     off = {"provider": False, "ap_paused": True, "sandbox": "paused"}
     assert restore_actions(pre, {}, off) == ["start", "ap_resume"]          # sandbox was owner-paused: left alone
