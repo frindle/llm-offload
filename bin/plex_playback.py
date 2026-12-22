@@ -310,6 +310,8 @@ def timeline_events(loki, start, end, tunnel=()):
             continue
         hit = next((c for c in by_thread.get(e["thread"], ()) if 0 <= c[0] - e["t"] <= JOIN_S), None)
         e["client"], e["dev"] = (hit[2], dev_of.get(hit[1])) if hit else (None, None)
+        if (e["client"] or "").startswith("e2e"):  # the Plex e2e harness's players (tests/e2e/plex_e2e.py), not viewers
+            continue
         by_ip.setdefault(e["client"] or e["ip"], []).append(e)
     return by_ip, capped
 
