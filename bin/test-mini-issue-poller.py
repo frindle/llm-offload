@@ -14,12 +14,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 POLLER = HERE / "mini-issue-poller"
 FAILS = []
+EXTRA = []
 
 
 def check(name, cond, extra=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  {extra}"))
     if not cond:
         FAILS.append(name)
+        EXTRA.append(str(extra)[:2500])
 
 
 GH_STUB = r'''#!/usr/bin/env python3
@@ -63,6 +65,9 @@ if args[0] == "show":
 QCTL_STUB = r'''#!/usr/bin/env python3
 import json, os, sys
 open(os.environ["T_DIR"] + "/qctl.calls", "a").write(json.dumps(sys.argv[1:]) + "\n")
+if len(sys.argv) > 2 and sys.argv[2] in os.environ.get("T_QCTL_REFUSE", "").split(","):
+    sys.stderr.write("REFUSED: no %s.done.json -- job not finished or unknown\n" % sys.argv[2])
+    sys.exit(1)
 '''
 QUEUE_STUB = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -262,6 +267,25 @@ def main():
     words = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]
     check("must-not-offload refusal is handed on: 'needs a person' only", words == ["needs a person"], words)
     check("refusal reason stays local (not on GitHub)", "C3" not in json.dumps(e.gh_writes()))
+
+    # 7a. a pair-only model is the last rung: tried after the normal one failed, then the final failure escalates as before
+    e = Env(); e.config({"models": ["m1", "glm"], "retry_gap_s": 0}); e.issues([issue(90)])
+    mk(e.t / "served", "#!/bin/sh\necho m1\n")
+    x = {"POLLER_SERVED_CMD": str(e.t / "served"), "POLLER_PAIR_ONLY": "glm"}
+    def fail_job(n):
+        (e.t / f"outcome.{json.loads((e.home / 'state.json').read_text())['jobs'][f'frindle/priv#{n}']['job']}").write_text("FAIL step-1 x")
+    e.run(extra_env=x)
+    check("pair-only model ranked after the normal one: first try is m1", e.calls("auto.calls")[-1]["args"][e.calls("auto.calls")[-1]["args"].index("--model") + 1] == "m1")
+    fail_job(90); r = e.run(extra_env=x)
+    a = e.calls("auto.calls")[-1]["args"]
+    check("normal model failed: the pair-only model is submitted next (held by the queue)", a[a.index("--model") + 1] == "glm" and len(e.calls("auto.calls")) == 2, (a, r.stdout[-600:]))
+    e.run(extra_env=x)          # the stub's job id is per label, so the glm job reads as finished and failed
+    words = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]
+    check("final pair-only failure escalates with both models named", "failed\n\ntried: m1 (failed), glm (failed)" in words, words)
+    e = Env(); e.config({"models": ["glm"]}); e.issues([issue(91)])
+    mk(e.t / "probe", "#!/bin/sh\nexit 1\n")      # nothing is served
+    e.run(extra_env={"POLLER_SERVED_CMD": str(e.t / "served"), "POLLER_PAIR_ONLY": ""})
+    check("not pair-only (lease off): an unserved glm is not submitted", not e.calls("auto.calls"))
 
     # 7b. one tick = one search call; nothing new = no repo list, no per-repo issue list, no write
     e = Env()
@@ -469,7 +493,31 @@ def main():
     e.run()
     check("re-check waits for its interval; a closed card is never closed twice", not e.calls("qctl.calls"), e.calls("qctl.calls"))
 
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
+    # 13b. a final failure reached through escalate_waiting has no job of its own: the last attempt's card is closed; a job
+    #      qctl has no finished record for is marked once and never retried
+    e = Env()
+    st = {"jobs": {"frindle/priv#5": {"status": "failed", "name": "issue-priv-5", "job": None, "closed_check_at": 1},
+                   "frindle/priv#4": {"status": "failed", "name": "issue-priv-4", "job": "nodone000000", "closed_check_at": 1}},
+          "tries": {"frindle/priv#5": {"models": [{"model": "A", "outcome": "failed", "job": "first0000000"},
+                                                  {"model": "B", "outcome": "failed", "job": "last00000000"}], "infra": 0}}}
+    (e.home / "state.json").write_text(json.dumps(st))
+    for n in (5, 4):
+        (e.t / f"state.{n}").write_text(json.dumps({"state": "CLOSED", "stateReason": "COMPLETED"}))
+    e.run(extra_env={"T_QCTL_REFUSE": "nodone000000"})
+    qc = sorted(c[1] for c in e.calls("qctl.calls") if c[:1] == ["close"])
+    full = json.loads((e.home / "state.json").read_text())
+    s2 = full["jobs"]
+    check("no job of its own: the last attempt's card is closed; the refused one is tried once", qc == ["last00000000", "nodone000000"], qc)
+    check("both marked, so neither is looked at again", s2["frindle/priv#5"].get("card_closed") is True
+          and s2["frindle/priv#4"].get("card_closed") is True, s2)
+    for k in ("frindle/priv#5", "frindle/priv#4"):
+        s2[k]["closed_check_at"] = 1
+    (e.home / "state.json").write_text(json.dumps(full))
+    e.clear()
+    e.run(extra_env={"T_QCTL_REFUSE": "nodone000000"})
+    check("a refused card is not retried every interval", not e.calls("qctl.calls"), e.calls("qctl.calls"))
+
+    print("\n%d failed: %s %s" % (len(FAILS), FAILS, EXTRA) if FAILS else "\nall passed")
     return 1 if FAILS else 0
 
 

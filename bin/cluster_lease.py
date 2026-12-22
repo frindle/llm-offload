@@ -17,6 +17,7 @@ job list (lease tick) and serves endpoint() to the container, which then holds a
 The lease file (cluster-lease.json: since, heartbeat, daemon_pid) is what bloom_pair_guard.py watches."""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -66,6 +67,13 @@ def is_pair_only(model, ids=None):
         return False
     lows = {i.lower() for i in ids} | {_last_seg(i) for i in ids}
     return str(model).lower() in lows or _last_seg(model) in lows
+
+
+def pair_only_model(model, cfg=None, mode=None):
+    """True when the lease is on and cluster.json's window backend declares `model` (no catalog or ssh read: cheap enough
+    for a lane deciding which model to try)."""
+    cfg = cfg or bp.load_config()
+    return (mode or bp.control_mode()) == "on" and is_mlx(cfg) and is_pair_only(model, set(mlx_models(cfg)))
 
 
 def _backend(cfg):
@@ -124,15 +132,37 @@ def _age(iso, now):
         return 0.0
 
 
+def pair_window(spec, now):
+    """spec "HH:MM-HH:MM" (local time, may cross midnight) -> (inside, secs): seconds left when inside, seconds since
+    the window ended when outside. No spec: (True, inf), the clock gate is off. Unreadable spec: (False, inf), fail closed."""
+    if not spec:
+        return True, float("inf")
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", str(spec))
+    if not m:
+        return False, float("inf")
+    a, b = [int(m[i]) * 3600 + int(m[i + 1]) * 60 for i in (1, 3)]
+    t = datetime.fromtimestamp(now)
+    t = t.hour * 3600 + t.minute * 60 + t.second
+    inside = a <= t < b if a < b else (t >= a or t < b)
+    return (True, (b - t) % 86400) if inside else (False, (t - b) % 86400)
+
+
+MIN_LEFT_S = 900   # no new pairing with less of the pair window than this left
+
+
 def decide(L, phase, since, waiting, oldest_wait, running, idle_since, last_solo_at, now, child_alive=False):
     """PURE. L = cfg['lease'] thresholds. -> (action, reason, idle_since) with action pair | solo | None."""
     if child_alive or phase == "switching":
         return None, "a bloom-mode run is in progress", idle_since
     if phase == "broken":
         return None, "pair is broken: the guard retries the hand-back", idle_since
+    inside, secs = pair_window(L.get("pair_hours"), now)
+    why_hours = "outside pair hours %s" % L.get("pair_hours") if secs != float("inf") else "unreadable pair_hours %r" % (L.get("pair_hours"),)
     if phase not in bp.PAIRED_PHASES:
         if not waiting:
             return None, "no pair-only job waiting", None
+        if not inside or secs < MIN_LEFT_S:
+            return None, why_hours, None
         if now - float(last_solo_at or 0) < float(L["cooldown_s"]):
             return None, "cooling down after the last solo", None
         if waiting >= int(L["min_jobs"]):
@@ -140,6 +170,8 @@ def decide(L, phase, since, waiting, oldest_wait, running, idle_since, last_solo
         if oldest_wait >= float(L["oldest_wait_s"]):
             return "pair", "oldest pair-only job waited %.0f s" % oldest_wait, None
         return None, "%d waiting, oldest %.0f s: below the thresholds" % (waiting, oldest_wait), None
+    if not inside and not (running and secs < GRACE_S):
+        return "solo", why_hours, idle_since
     if now - float(since or now) >= float(L["max_window_s"]) + (0 if not running else GRACE_S):
         return "solo", "max window %.0f s over" % float(L["max_window_s"]), idle_since
     if running or waiting:

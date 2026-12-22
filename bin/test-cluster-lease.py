@@ -34,6 +34,21 @@ check("idle gap passed: solo", d(phase="big", since=T - 10, idle_since=T - 700)[
 check("max window: solo when idle-less", d(phase="big", since=T - 8000, waiting=1)[0] == "solo")
 check("max window with a running job gets grace", d(phase="big", since=T - 7300, running=1)[0] is None and d(phase="big", since=T - 7600, running=1)[0] == "solo")
 
+# pair_hours clock gate (local time)
+at = lambda h, m=0: time.mktime((2030, 1, 15, h, m, 0, 0, 0, -1))
+dh = lambda hrs, now, **k: cl.decide({**L, "pair_hours": hrs} if hrs else L, **{"phase": "solo", "since": now, "waiting": 3, "oldest_wait": 1, "running": 0, "idle_since": None, "last_solo_at": 0, "now": now, **k})
+check("hours: inside pairs", dh("03:00-08:00", at(4))[0] == "pair")
+r = dh("03:00-08:00", at(14))
+check("hours: outside holds with the reason", r[0] is None and r[1] == "outside pair hours 03:00-08:00", r)
+check("hours: last 15 min refuse", dh("03:00-08:00", at(7, 46))[0] is None and dh("03:00-08:00", at(7, 44))[0] == "pair")
+check("hours: window end goes solo", dh("03:00-08:00", at(8, 1), phase="big", since=at(5))[0:2] == ("solo", "outside pair hours 03:00-08:00"))
+check("hours: running job gets grace past the end", dh("03:00-08:00", at(8, 4), phase="big", since=at(6, 10), running=1)[0] is None and dh("03:00-08:00", at(8, 6), phase="big", since=at(6, 10), running=1)[0] == "solo")
+check("hours: inside keeps a busy pair", dh("03:00-08:00", at(6), phase="big", since=at(5), running=1)[0] is None)
+check("hours: midnight crossing", dh("22:00-02:00", at(23))[0] == "pair" and dh("22:00-02:00", at(1))[0] == "pair" and dh("22:00-02:00", at(12))[0] is None and dh("22:00-02:00", at(2, 5), phase="big", since=at(23))[0] == "solo")
+check("hours: absent = unchanged", dh(None, at(14))[0] == "pair" and dh(None, at(14), phase="big", since=at(13), running=1)[0] is None)
+r = dh("3:00-8:00", at(4))
+check("hours: malformed spec fails closed", r[0] is None and r[1].startswith("unreadable pair_hours") and dh("03:00 - 08:00", at(4))[0] is None and dh("03:00-08:00", at(4), phase="big", since=at(3))[0] is None and dh("3:00-8:00", at(4), phase="big", since=at(3))[0] == "solo", r)
+
 ids = {"nvidia/nvidia-nemotron-3.5-super"}
 check("is_pair_only by id and last segment", cl.is_pair_only("nvidia/nvidia-nemotron-3.5-super", ids) and cl.is_pair_only("nvidia-nemotron-3.5-super", ids) and not cl.is_pair_only("qwen", ids))
 job = lambda i, m, st="pending", age=10: {"id": i, "model": m, "status": st, "enqueued_at": iso(age)}
@@ -112,5 +127,6 @@ check("window: waiting job for the other model closes it", spawned and spawned[-
 spawned.clear()
 cl.hook([job("g", "glm-5.3-flash", "running"), job("m", "mimo-v2.6-flash")], T + 2020, mode="on", spawn=sp, ids=wids, pid=4242)
 check("window: never closed under a running job", not spawned, spawned)
+check("pair_only_model: window backend model, mode on only", cl.pair_only_model("glm-5.3-flash", mode="on") and not cl.pair_only_model("qwen3.5-9b", mode="on") and not cl.pair_only_model("glm-5.3-flash", mode="shadow"))
 bp.api_clear()
 print("FAILED: %s" % fails if fails else "all passed"); sys.exit(1 if fails else 0)

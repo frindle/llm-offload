@@ -120,6 +120,24 @@ def real_sh(argv, cwd=None, env=None):
     return p.returncode, p.stdout
 
 
+PAIR_WAIT_MIN = 1440   # a job for a pair-only model is held till the Studio pair's next window: not a timeout, up to a day
+
+
+_OQ = {}
+
+
+def real_pair_only(model):
+    """True when the queue says `model` runs only in the Studio pair's window (ollama-queue.cluster_pair_only)."""
+    try:
+        if "oq" not in _OQ:
+            spec = importlib.util.spec_from_file_location("oq_for_triage", os.path.join(HERE, "ollama-queue.py"))
+            _OQ["oq"] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(_OQ["oq"])
+        return bool(_OQ["oq"].cluster_pair_only(model))
+    except Exception:
+        return False
+
+
 def real_spawn(argv, env, log):
     """Start a detached process that outlives this tick, output appended to log."""
     with open(log, "a") as fh:
@@ -253,8 +271,9 @@ def slug(s):
 
 
 class Triage(object):
-    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn):
+    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn, pair_only=real_pair_only):
         self.cfg, self.gh, self.sh, self.alert, self.out, self.spawn = cfg, gh, sh, alert, out, spawn
+        self.pair_only = pair_only
         self.now = now or datetime.now(timezone.utc)
         self.dry = cfg["dry_run"]
         self.st = {} if self.dry else load_state(cfg["state_path"])
@@ -430,12 +449,17 @@ class Triage(object):
         ms = self.models()
         model = ms[rec["tries"] % len(ms)]
         base, prep = self.e_case(rec, "prep", rec["cid"])
-        steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup")[1]]
+        wait = ["--wait-s", str(PAIR_WAIT_MIN * 60)] if self.pair_only(model) else []   # fix-trial's lane wait would give up in 2 h
+        steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup", *wait)[1]]
         rec["tries"] += 1
         script = " && ".join(" ".join(shlex.quote(a) for a in s) for s in steps)
         rec["pid"] = self.spawn(["sh", "-c", "%s; echo $? > %s" % (script, shlex.quote("%s.try%d.rc" % (base, rec["tries"])))], self.fix_env(), base + ".out")
         rec.update(action="fixing (E)", submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         rec["models"].append(model)
+
+    def hold_min(self, model, base):
+        """Minutes a try may take: a pair-only model's job also waits, held, for its window."""
+        return base + (PAIR_WAIT_MIN if self.pair_only(model) else 0)
 
     def e_end(self, repo, run, rec, why):
         base, drop = self.e_case(rec, "drop", rec["cid"])
@@ -460,10 +484,11 @@ class Triage(object):
                 rec["relaunched"], rec["tries"] = True, rec["tries"] - 1
                 rec["models"].pop()
                 return self.e_spawn(rec)
-            if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= self.fx("timeout_min"):
+            tmo = self.hold_min(model, self.fx("timeout_min"))
+            if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= tmo:
                 return
             self.attempt_row(repo, run, rec, rec["tries"], model, "timeout", "")
-            return self.e_end(repo, run, rec, "fix lane did not finish in %d min (log %s.out)" % (self.fx("timeout_min"), base))
+            return self.e_end(repo, run, rec, "fix lane did not finish in %d min (log %s.out)" % (tmo, base))
         res = sorted(glob.glob(os.path.join(self.fx("runs"), "runs", rec["cid"] + "-E-*", "result.json")), key=os.path.getmtime)
         if len(res) < rec["tries"]:
             self.attempt_row(repo, run, rec, rec["tries"], model, "harness-error", "")
@@ -586,9 +611,9 @@ class Triage(object):
                 ok, why = self.land(repo, rec)
                 self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"),
                                  out, **({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha") if k in rec} if ok else {}))
-            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.cfg["local_timeout_min"]:
+            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.hold_min(model, self.cfg["local_timeout_min"]):
                 why = "local attempt failed its check" if " FAIL" in first else \
-                    "local job did not finish in %d min" % self.cfg["local_timeout_min"]
+                    "local job did not finish in %d min" % self.hold_min(model, self.cfg["local_timeout_min"])
                 self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL" if " FAIL" in first else "timeout", out)
                 if rec["tries"] < self.cfg["local_attempts"] and self.submit(repo, run, rec, out):
                     self.save()

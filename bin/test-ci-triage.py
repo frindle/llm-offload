@@ -4,7 +4,7 @@ import importlib.util
 import json
 import subprocess
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _l = importlib.machinery.SourceFileLoader("ct", os.path.join(HERE, "ci-triage"))
@@ -87,7 +87,8 @@ def cfg(tmp_path, **kw):
 
 
 def tri(f, c, out=None):
-    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=(out or (lambda s: None)), spawn=f.spawn)
+    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=(out or (lambda s: None)), spawn=f.spawn,
+                     pair_only=lambda m: False)
 
 
 def setup(f, run, log=""):
@@ -205,6 +206,39 @@ def test_local_fail_retries_with_model_cycle_then_escalates(tmp_path):
     assert len(f.alerts) == 1 and state(c)["o/a#1:1"]["action"] == "escalated"
     assert "for Claude" in f.alerts[0][1] and "failed 3 tries (models m1, m2, m1)" in f.alerts[0][1]
     assert "the owner" not in f.alerts[0][1] and state(c)["o/a#1:1"]["tries"] == 3
+
+
+def test_held_pair_only_job_is_not_timed_out_until_a_day_past_the_normal_limit(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, local_models=["m1", "glm"], local_attempts=2)
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\nassert 1 == 2 in test_y\n")
+    tri(f, c).run()                                                       # try 2 is the pair-only model, submitted
+    assert [s[s.index("--model") + 1] for s in news(f)] == ["m1", "glm"]
+    f.sh_out["mini-auto show"] = (0, "")                                  # still held: no result line
+    late = lambda m: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                               pair_only=lambda x: x == "glm")
+    late(c["local_timeout_min"] + 60).run()
+    assert not f.alerts and state(c)["o/a#1:1"]["action"] == "fixing (local)"
+    late(c["local_timeout_min"] + ct.PAIR_WAIT_MIN + 1).run()
+    assert len(f.alerts) == 1 and "did not finish" in f.alerts[0][1]       # the final failure escalates as before
+
+
+def test_pair_only_fix_lane_try_gets_a_long_lane_wait_and_timeout(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    c["local_models"] = ["glm"]
+    mk = lambda m: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                             pair_only=lambda x: x == "glm")
+    mk(0).run()
+    assert "--model glm --cleanup --wait-s %d;" % (ct.PAIR_WAIT_MIN * 60) in f.spawns[0][0][2]
+    mk(c["fix_lane"].get("timeout_min", 240) + 60).run()
+    assert not f.alerts and state(c)["o/a#1:1"]["action"] == "fixing (E)"
+    mk(240 + ct.PAIR_WAIT_MIN + 1).run()
+    assert len(f.alerts) == 1 and "did not finish" in f.alerts[0][1]
 
 
 def test_no_retry_when_head_moved(tmp_path):

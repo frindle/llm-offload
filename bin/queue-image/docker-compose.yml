@@ -17,6 +17,8 @@ services:
       - ${QUEUE_APPDATA}/ollama-dispatch:/home/queue/.ollama-dispatch                               # chain runs, escalations, CPU lane sqlite, hosts.json
       - ${QUEUE_APPDATA}/dispatch-worktrees:/home/queue/dispatch-worktrees                          # job worktrees (large)
       - ${QUEUE_APPDATA}/logs:/home/queue/Library/Logs                                              # API and supervisord logs
+      - ${RUNNER_DIR:-/tmp/no-runner}/state:/runner/state:ro                                       # optional: job runner state for the Runner panel (read-only)
+      - ${RUNNER_DIR:-/tmp/no-runner}/snap:/runner/snap:ro                                         # and its verified job snapshots; never mount the runner dir itself (keys)
       - ${QUEUE_APPDATA}/config:/config:ro                                                          # config.toml
       # The Settings page's own folder, read-write (settings.env inside; the image sets QUEUE_ENV_FILE to it). update.sh
       # creates it 99:100, mode 0700, before compose up. The compose .env above is never mounted into the container.

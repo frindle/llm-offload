@@ -3509,9 +3509,9 @@ function attentionChips() {
         title: String(r.sentence || 'reason unknown') + ' -- POSSIBLE STUCK SEAM (same reason > ' + Math.round((w.stuck_after_s || 300) / 60) + ' min)'});
     }
   }
+  // A Darkbloom sandbox hold is paid work that ends by itself (the Mac card and the CPU lane line show it): no chip.
   const dk = hd.darkbloom || {}, mh = cpu.model_hold || {};
-  if (dk.hold || mh.held) out.push({t: 'Darkbloom sandbox hold: model jobs wait' + ((dk.cause || mh.cause) ? ' (' + (dk.cause || mh.cause) + ')' : ''), href: '#sumNow'});
-  else if (dk.cause && !window.clusterExo) out.push({t: laneLabel('studio-db') + ' Darkbloom down: ' + dk.cause, href: '#sumNow', bad: true});
+  if (!dk.hold && !mh.held && dk.cause && !window.clusterExo) out.push({t: laneLabel('studio-db') + ' Darkbloom down: ' + dk.cause, href: '#sumNow', bad: true});
   const eyes = Object.values((bundleVerdicts && bundleVerdicts.rows) || {}).filter(i => i.group === 'needs_eyes').length;
   if (eyes) out.push({t: eyes + ' review' + (eyes === 1 ? '' : 's') + ' need eyes', href: '#finishedPanel'});
   if (triageOpen && triageOpen.open) out.push({t: triageOpen.open + ' open triage packet' + (triageOpen.open === 1 ? '' : 's'), title: 'python3 ~/bin/triage-emit.py --json'});

@@ -7908,6 +7908,19 @@ def _cluster_held(model):
         return False
 
 
+def cluster_pair_only(model):
+    """True when `model` is one the lease serves only with the Studios paired (lane code asks this to rank it last and wait
+    for its window). The container asks the Mac agent's answer; the Mac reads cluster.json. Never raises."""
+    cl = _cluster_lease_mod()
+    try:
+        if queue_config.agent_url():
+            ep = _cluster_ep()
+            return bool(ep and cl is not None and cl.is_pair_only(model, set(ep[0].get("models") or [])))
+        return bool(cl is not None and cl.pair_only_model(model))
+    except Exception:
+        return False
+
+
 def _cluster_wait_why():
     """The wait note for a held pair-only job."""
     ep = _cluster_ep() if queue_config.agent_url() else None

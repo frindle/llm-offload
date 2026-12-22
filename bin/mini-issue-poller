@@ -328,6 +328,20 @@ def placeable(model, facts):
     return need is None or any(not isinstance(b, (int, float)) or b >= need for b in buds)
 
 
+def pair_only(model):
+    """True when `model` runs only in the Studio pair's window (the queue holds its job until then). POLLER_PAIR_ONLY
+    (tests): a comma list."""
+    v = os.environ.get("POLLER_PAIR_ONLY")
+    if v is not None:
+        return model in [x.strip() for x in v.split(",")]
+    if DB_PROBE_CMD:
+        return False
+    try:
+        return bool(_load_queue_module().cluster_pair_only(model))
+    except Exception:
+        return False
+
+
 def pick_model(cfg, st=None, tried=()):
     """-> (model or None, info). config "models" is the owner's RANKED list, best first. A model is eligible when it is not in
     "exclude_models", has a harness profile (never picked otherwise; listed in info["no_profile"], logged once per model per
@@ -366,12 +380,16 @@ def pick_model(cfg, st=None, tried=()):
         elig.append(m)
         if m in served:
             info["untried_served"].append(m)
+    late = [m for m in elig if pair_only(m)]           # the last rung: only once no normal model is left to try
+    elig = [m for m in elig if m not in late]
     pick = next((m for m in elig if m in cands and (m.lower() in loaded or darkbloom_serving(m))), None)
     if pick:
         info["how"] = "loaded"
     else:
         pick = next((m for m in elig if (m in models or m not in cands) and placeable(m, facts)), None)
         info["how"] = "load requested" if pick else None
+    if not pick and not elig and late:
+        pick, info["how"] = late[0], "pair window"
     if pick:
         info["picked_from"] = "config" if pick in models else "served"
         return pick, info
@@ -1420,6 +1438,13 @@ def guard_brake(st, out, key):
         st["guard_streak"] = 0
 
 
+def last_tried_job(st, key):
+    """The job of the issue's last attempt. A final failure reached through escalate_waiting has no job of its own (that
+    attempt was retired before the wait for another model ran out), but its failed card is still on the dashboard."""
+    tried = [t.get("job") for t in (((st.get("tries") or {}).get(key) or {}).get("models") or []) if isinstance(t, dict) and t.get("job")]
+    return str(tried[-1]) if tried else None
+
+
 def close_card_if_issue_closed(st, repo, n, key, rec):
     """A failed job's card stays on the dashboard until someone closes it. Once the issue itself is closed (fixed
     another way, or closed as not planned) nobody needs the card, so close it through qctl."""
@@ -1433,8 +1458,9 @@ def close_card_if_issue_closed(st, repo, n, key, rec):
         save_state(st)
         return
     why = (d.get("stateReason") or "closed").lower().replace("_", " ")
+    job = rec.get("job") or last_tried_job(st, key)
     try:
-        q = subprocess.run([*QCTL, "close", rec["job"], "--by", f"{repo}#{int(n)}",
+        q = subprocess.run([*QCTL, "close", job, "--by", f"{repo}#{int(n)}",
                             "--reason", f"issue closed on GitHub ({why}); the failed card is no longer needed"],
                            capture_output=True, text=True, timeout=180)
         ok, out = q.returncode == 0, (q.stderr or q.stdout or "")[-150:]
@@ -1442,9 +1468,12 @@ def close_card_if_issue_closed(st, repo, n, key, rec):
         ok, out = False, f"{type(e).__name__}: {str(e)[:120]}"
     if ok:
         rec["card_closed"] = True
-        log(f"{key}: issue closed ({why}); closed its queue card {rec['job']}")
+        log(f"{key}: issue closed ({why}); closed its queue card {job}")
+    elif re.search(r"REFUSED: no \S+\.done\.json", out):
+        rec["card_closed"] = True                           # the job never finished (or its record is gone): no card to close
+        log(f"{key}: issue closed ({why}); job {job} has no finished record, so there is no card to close")
     else:
-        log(f"{key}: issue closed but closing card {rec['job']} failed: {out}")
+        log(f"{key}: issue closed but closing card {job} failed: {out}")
     save_state(st)
 
 
@@ -1459,7 +1488,7 @@ def report_finished(st, dry):
                 else:
                     finalize_handoff(st, repo, n, key, rec, refund=False)
             continue
-        if rec.get("status") == "failed" and rec.get("job") and not rec.get("card_closed"):
+        if rec.get("status") == "failed" and (rec.get("job") or last_tried_job(st, key)) and not rec.get("card_closed"):
             if not dry:
                 if not rec.get("closed_check_at"):         # the first look waits one interval: a just-failed issue is still open
                     rec["closed_check_at"] = time.time() + CLOSED_CHECK_S
