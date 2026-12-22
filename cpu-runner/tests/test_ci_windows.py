@@ -180,6 +180,32 @@ class TestWindowsImages(WinBase):
         rid = ci.request_build(self.cfg)
         self.assertEqual(ci.take_build_request(self.cfg), rid)
 
+    def test_a_windows_build_waits_for_no_queued_linux_job_and_never_drains_ci(self):
+        built = []
+        old = ci.build_windows_image
+        ci.build_windows_image = lambda svc, *a: built.append(a) or "win-x.qcow2"
+        self.addCleanup(setattr, ci, "build_windows_image", old)
+        s = self.svc()
+        ci.request_build(self.cfg, "windows")
+        s.build_request, s.build_guest = ci.take_build_request(self.cfg, with_guest=True)
+        self.gh.add("owner/proj", 31, 311)                                            # a Linux job waits
+        self.gh.add("owner/proj", 32, 321, labels=("self-hosted", "windows", "x64", "unraid"))
+        s.poll()
+        self.assertEqual(s.queued_linux, 1)                                           # the Windows job does not count
+        s.ensure_image(force=True)
+        self.assertIsNone(s.building)
+        self.assertFalse(s.build_wanted)                                              # launches go on
+        self.assertIsNone(s._gate())
+        self.assertTrue([l for l in self.logs if l["event"] == "ci_image_build_deferred" and l.get("guest") == "windows"])
+        self.gh.runs.clear()
+        self.gh.jobs.clear()
+        s.poll()
+        self.assertEqual(s.queued_linux, 0)
+        s.ensure_image(force=True)
+        self.assertIsNotNone(s.building)
+        self.wait_idle(s)
+        self.assertEqual(len(built), 1)
+
 
 class WinBuildHost(test_ci.BuildHost):
     """The Windows build VM: /run/ci and the share have separate free space; it notes where its disk fd lives."""

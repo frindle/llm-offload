@@ -41,5 +41,27 @@ ok("PASS -> success", p.state_for({"verdict": "PASS", "findings": []}) == "succe
 ok("caveats with a high finding -> pending", p.state_for({"verdict": "PASS WITH CAVEATS", "findings": [hi]}) == "pending")
 ok("UNPROVEN -> pending", p.state_for({"verdict": "UNPROVEN", "findings": []}) == "pending")
 ok("FAIL -> failure", p.state_for({"verdict": "FAIL", "findings": []}) == "failure")
+
+# remote queue: review_remote ships task.json's diff as a tree (repo/base dropped), and unpacks work/ into OUT
+import tarfile
+sp = importlib.util.spec_from_file_location("rr", here / "review_remote.py")
+rr = importlib.util.module_from_spec(sp); sp.loader.exec_module(rr)
+with tempfile.TemporaryDirectory() as td:
+    out = Path(td); (out / "change.diff").write_text("+x\n")
+    (out / "task.json").write_text(json.dumps({"mode": "review", "diff": str(out / "change.diff"), "repo": "/Users/x/r", "base": "HEAD"}))
+    seen = {}
+    def fake_upload(base, headers, pkg):
+        with tarfile.open(pkg) as tf:
+            seen["names"] = tf.getnames(); seen["spec"] = json.load(tf.extractfile("spec.json")); seen["man"] = json.load(tf.extractfile("manifest.json"))
+        return {"id": "abc123"}
+    def fake_fetch(base, headers, jid, dest):
+        (Path(dest) / "work").mkdir(); (Path(dest) / "work" / "run.json").write_text('{"verdict": "PASS"}')
+    rr.QR.upload, rr.QR.fetch_result = fake_upload, fake_fetch
+    jid = rr.submit(str(out), "m", "auto", "review-t")
+    ok("submit returns the job id", jid == "abc123")
+    ok("runner and diff ref shipped", seen["man"]["runner"] == "code-review-agent.py" and any(r["path"] == ["diff"] for r in seen["man"]["refs"]))
+    ok("repo/base not sent", "repo" not in seen["spec"] and "base" not in seen["spec"])
+    rr.fetch(str(out), jid)
+    ok("run.json lands in OUT", (out / "run.json").read_text() == '{"verdict": "PASS"}')
 print("FAILED:", bad) if bad else print("all ok")
 sys.exit(1 if bad else 0)

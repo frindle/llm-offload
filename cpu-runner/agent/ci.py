@@ -2250,6 +2250,7 @@ class CiService:
         self.build_wanted = False         # a build is due but waits for the running VMs to end (no launches meanwhile)
         self.build_request = None         # id of an `agent.py ci-image` request being served
         self.build_guest = "linux"        # the guest OS that request (or the deferred build) is for
+        self.queued_linux = 0             # Linux jobs the last poll found waiting: a Windows build waits for 0
         self.build_after = 0.0
         self.latest_check = 0.0
         self.threads = []
@@ -2786,6 +2787,7 @@ class CiService:
                                      "or the App is not installed on it); skipped for 10 minutes")
                 else:
                     self.once(("err", repo), "ci_poll_error", every=60, repo=repo, error=str(e))
+        self.queued_linux = sum(1 for _, _, j in cands if job_guest(j.get("labels")) != "windows")
         return cands
 
     # ---- launching ---------------------------------------------------------------------------------------------
@@ -3422,6 +3424,11 @@ class CiService:
         if not need:
             return
         with self.lock:
+            if guest == "windows" and (self.active or self.queued_linux):
+                # most of an hour with no job VM: wait for an idle CI rather than drain it (build_wanted would stop launches)
+                self.once("win-build-deferred", "ci_image_build_deferred", every=600, guest="windows",
+                          active=len(self.active), queued=self.queued_linux)
+                return
             if self.active:
                 self.build_wanted, self.build_guest = True, guest
                 self.once("build-deferred", "ci_image_build_deferred", every=600, active=len(self.active))
