@@ -95,4 +95,22 @@ check("endpoint never carries the key", "K2" not in json.dumps(e) and "base_url"
 check("api_target from the live record only in mode on", cl.api_target("on") == ("127.0.0.1", 8800) and cl.api_target("shadow") is None)
 bp.api_clear()
 check("api_target none once the record is gone", cl.api_target("on") is None)
+# window backend with two cluster models: a job for the model not loaded closes the window (then the next tick opens it for that model)
+wcfg = Path(home) / "win.json"
+wcfg.write_text(json.dumps({"backend": "exo-window", "exo_window": {"enabled": True, "models": {"glm-5.3-flash": "org/GLM", "mimo-v2.6-flash": "org/MiMo"}}}))
+os.environ["BPAIR_CONFIG"] = str(wcfg)
+wids = {"glm-5.3-flash", "mimo-v2.6-flash"}
+cl._CACHE.update(ids=wids, at=time.time())   # route() reads the cached ids, as refresh_ids leaves them in the agent
+bp.lease_clear(); bp.state_save({"phase": "solo", "since": T, "last_solo_at": 0})
+bp.api_save({"backend": "exo-window", "base_url": "http://127.0.0.1:52415/v1", "model": "org/GLM", "serves": "org/GLM"})
+check("window: GLM job routed to the loaded window", (cl.route("glm-5.3-flash", "on") or {}).get("model") == "org/GLM")
+spawned.clear()
+cl.hook([job("g", "glm-5.3-flash")], T + 2000, mode="on", spawn=sp, ids=wids, pid=4242)
+check("window: waiting job for the loaded model keeps it", not spawned, spawned)
+cl.hook([job("m", "mimo-v2.6-flash")], T + 2010, mode="on", spawn=sp, ids=wids, pid=4242)
+check("window: waiting job for the other model closes it", spawned and spawned[-1][-1] == "down", spawned)
+spawned.clear()
+cl.hook([job("g", "glm-5.3-flash", "running"), job("m", "mimo-v2.6-flash")], T + 2020, mode="on", spawn=sp, ids=wids, pid=4242)
+check("window: never closed under a running job", not spawned, spawned)
+bp.api_clear()
 print("FAILED: %s" % fails if fails else "all passed"); sys.exit(1 if fails else 0)

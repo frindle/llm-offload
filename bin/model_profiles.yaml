@@ -456,7 +456,7 @@ models:
       review:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
 
-  "mimo-v2.6-flash-mopd":   # Darkbloom hf id XiaomiMiMo/MiMo-V2.6-Flash-RL
+  "mimo-v2.6-flash-mopd": &mimo_v26   # Darkbloom hf id XiaomiMiMo/MiMo-V2.6-Flash-RL
     card: models/XiaomiMiMo_MiMo-V2.6-Flash-RL.md
     card_sha256: "6c97b52ac00e81b4b7c82c884a90675222037fbd145d5ccc0bfa50533ceca425"
     backend: darkbloom
@@ -470,3 +470,18 @@ models:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
       review:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+
+  "mimo-v2.6-flash":   # exo cluster queue id: the REAP25 3-bit quant, not the full model above
+    card: models/tacodevs_MiMo-V2.6-Flash-RL-MLX-REAP25-mixed3bit-GPTQ-MTP.md
+    card_sha256: "1473e497e158f5ea10baf26b31dc5902231534ca07d76ed41fe6d1c8e2fe1ff8"
+    backend: exo
+    tool_call_format: native
+    ctx_native: 1048576
+    source: "quant card L64 (--temp 0.6; the full model's T1.0 P0.95 is for the unquantized weights; quant card L41: 79.5% top-1 agreement, L55: expect a real capability loss). Measured 12-21 on 20.8k-token agent turns: T1.0 P0.95 gave 3/8 tool calls with empty or missing required args, T0.6 8/8 valid"
+    modes:
+      thinking_coding:
+        {temperature: 0.6, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: true, stop: []}
+      non_thinking:
+        {temperature: 0.6, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:
+        {temperature: 0.6, top_p: null, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}

@@ -177,6 +177,7 @@ docsum_pdf.py
 docsum_private.py
 docsum_run.py
 error_digest.py
+runner_dash.py
 error-digest-runner.py
 error_digest_noise.json
 error_digest_alerts.json

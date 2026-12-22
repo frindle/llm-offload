@@ -5,10 +5,14 @@ PORT=$((30000 + RANDOM % 9000))
 # Claude Code asks for no thinking budget either
 X=""; [ "$THINK" = off ] && X=", chat_template_kwargs: {enable_thinking: false}" && export MAX_THINKING_TOKENS=0
 # GLM-5.3 and MiMo-V2 model cards (generation_config.json) sample at 1.0 / 0.95; exo's defaults are 0.7 / 1.0 when unsent
-case "${MODEL,,}" in *glm-5.3*|*mimo-v2*) X="$X, temperature: 1.0, top_p: 0.95" ;; esac   # queue ids are lower case
+case "${MODEL,,}" in   # queue ids are lower case
+  *glm-5.3*) X="$X, temperature: 1.0, top_p: 0.95" ;;
+  *mimo-v2*) X="$X, temperature: 0.6" ;;   # the exo REAP25 3-bit quant: its card's --temp 0.6; at 1.0 it broke 3/8 long-prompt tool calls (12-21)
+esac
 # GLM-5.3's template thinks at "max" (~2,750 tokens on a trivial prompt, ~80 s a turn) unless the body has a top-level
 # reasoning_effort (low|high) or enable_thinking; exo ignores chat_template_kwargs
-case "${MODEL,,}" in *glm-5.3*) [ "$THINK" = off ] && X="$X, extra_body: {enable_thinking: false}" || X="$X, extra_body: {reasoning_effort: high}" ;; esac
+case "${MODEL,,}" in *mimo-v2*) [ "$THINK" = off ] && X="$X, extra_body: {enable_thinking: false}" ;; esac   # MiMo has no effort level, only on/off
+case "${MODEL,,}" in *glm-5.3*) case "$THINK" in off) X="$X, extra_body: {enable_thinking: false}" ;; low) X="$X, extra_body: {reasoning_effort: low}" ;; *) X="$X, extra_body: {reasoning_effort: high}" ;; esac ;; esac
 cat > "$OUT/litellm.yaml" <<YAML
 model_list:
   - model_name: "*"

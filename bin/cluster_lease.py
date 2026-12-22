@@ -186,7 +186,7 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
     act, why, idle = decide(cfg["lease"], s.get("phase"), s.get("since"), len(pend), oldest, len(run),
                             lease.get("idle_since"), s.get("last_solo_at"), now, alive)
     if act is None and s.get("phase") in bp.PAIRED_PHASES and not run and not alive and mode != "off":
-        if not is_mlx(cfg) and any(route(j.get("model"), "on") is None for j in pend):     # a waiting model the current pair cannot serve
+        if any(route(j.get("model"), "on") is None for j in pend):     # a waiting model the loaded pair/window cannot serve (exo-window: GLM up, MiMo waiting)
             act, why = "solo", "kind switch: waiting job needs another pair"
     d = {"mode": mode, "action": act, "reason": why, "waiting": len(pend), "running": len(run), "phase": s.get("phase")}
     if s.get("phase") in bp.PAIRED_PHASES and mode == "on":

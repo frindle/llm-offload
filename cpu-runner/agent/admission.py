@@ -241,9 +241,10 @@ class Measure:
                 v["cores"].append((cpu_s - v["last"][1]) / (now - v["last"][0]))
             v["last"] = (now, cpu_s)
 
-    def finish(self, job):
+    def finish(self, job, record=True):
+        """record=False: a VM of another size class (a Windows guest) is not one of the samples guest RAM is derived from."""
         v = self.live.pop(job, None)
-        if v is None or not v["rss"]:
+        if v is None or not v["rss"] or not record:
             return
         self.done.append({"rss": float(v["rss"]), "disk": float(v["disk"]), "cores": float(p90(v["cores"]))})
         self.done = self.done[-self.keep:]
@@ -375,8 +376,8 @@ class Admission:
         self.last_start = self.starts[-1] if self.starts else None
 
     @_locked
-    def vm_finished(self, job):
-        self.measure.finish(job)
+    def vm_finished(self, job, record=True):
+        self.measure.finish(job, record)
 
     # ---- sizes
     def fallback_guest_gb(self):
@@ -439,9 +440,11 @@ class Admission:
 
     # ---- the decision
     @_locked
-    def evaluate(self, vms, now=None, disk_held=0):
-        """vms: [{"job", "pid", "started"}] of the running VMs. disk_held: bytes of /run/ci already promised to running
-        VMs but not yet written. -> Decision."""
+    def evaluate(self, vms, now=None, disk_held=0, extra=0):
+        """vms: [{"job", "pid", "started", "need"}] of the running VMs (need: this VM's own expected RAM + RAM-disk bytes
+        when it is not the usual size, e.g. a Windows guest). disk_held: bytes of /run/ci already promised to running
+        VMs but not yet written. extra: bytes by which the VM about to start is bigger than the expected one (a Windows
+        guest: its RAM plus overlay minus the expectation). -> Decision."""
         now = self.clock() if now is None else now
         cfg = self.cfg
         active = len(vms)
@@ -461,14 +464,16 @@ class Admission:
         fs = src.fs(conf(cfg, "tmp"))
         tfree, ttotal = fs if fs else (None, None)
         tused = (ttotal - tfree) if fs else 0
-        need = e["mem"] + e["disk"]
+        base = e["mem"] + e["disk"]
+        need = base + max(0, extra)
 
         rss = {v.get("job"): (src.proc_rss(v["pid"]) if v.get("pid") else 0) or 0 for v in vms}
         ci_now = sum(rss.values()) + tused                   # what CI's VMs hold now (already out of `avail`)
         # a VM started under SETTLE_VM_S ago has not grown yet: it counts at its expected size against the share, so
         # starts with no gap between them cannot overshoot on readings taken before the new VMs grew
         young = [j for j in rss if (self.measure.live.get(j) or {}).get("t", -1e18) > now - SETTLE_VM_S]
-        ci_ram = ci_now + sum(max(0, need - rss[j]) for j in young)
+        own = {v.get("job"): v.get("need", base) for v in vms}
+        ci_ram = ci_now + sum(max(0, own.get(j, base) - rss[j]) for j in young)
         ceiling = 0
         if mx >= 1:
             # every VM at its expected RAM plus its RAM-disk use must fit at once

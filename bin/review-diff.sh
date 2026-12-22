@@ -79,9 +79,15 @@ pathlib.Path(out,"task.json").write_text(json.dumps({
   **({"repo":repo,"base":base} if send=="1" else {}),**extra},indent=2))
 PY
 
-python3 ~/bin/ollama-queue.py enqueue --model "$MODEL" --host "$HOST" \
-  --num-ctx 32768 --cwd "$OUT" --task-file "$OUT/task.json" \
-  --runner ~/bin/code-review-agent.py --label "review:$(basename "$OUT")" || { echo "enqueue failed; nothing to wait for"; exit 1; }
+if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import queue_config as q; sys.exit(0 if q.queue_is_remote() else 1)' "$HOME/bin"; then
+  # remote queue: upload the task (its diff ships with it), then wait for and unpack the result into $OUT
+  python3 ~/bin/review_remote.py "$OUT" "$MODEL" "$HOST" "review-$(basename "$OUT")" "$([ "$POST" = 1 ] && echo "${REVIEW_WAIT:-3600}" || echo 0)" \
+    || { echo "remote review failed; nothing to wait for"; exit 1; }
+else
+  python3 ~/bin/ollama-queue.py enqueue --model "$MODEL" --host "$HOST" \
+    --num-ctx 32768 --cwd "$OUT" --task-file "$OUT/task.json" \
+    --runner ~/bin/code-review-agent.py --label "review:$(basename "$OUT")" || { echo "enqueue failed; nothing to wait for"; exit 1; }
+fi
 
 if [ "$POST" = 1 ] && [ -n "${PR:-}" ]; then
   # bounded wait for run.json (written last); report.md or skipped.json alone = the runner exited early

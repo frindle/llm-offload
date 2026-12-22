@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", ".DS_Store"}
 PATH_KEYS = ("baseline_from", "ref", "task")
 # every key whose value is a path to ship, as a path of dict keys (the first three are the original PATH_KEYS)
-PATH_KEY_PATHS = (("baseline_from",), ("ref",), ("task",), ("graph",), ("replay", "refs"), ("remote", "deps_lock"))
+PATH_KEY_PATHS = (("baseline_from",), ("ref",), ("task",), ("diff",), ("graph",), ("replay", "refs"), ("remote", "deps_lock"))
 CMD_KEY_PATHS = (("test_cmd",), ("suite_cmd",), ("typecheck_cmd",), ("draft_accept_cmd",), ("mutation_gate", "cmd"))
 CLIENT_ONLY_KEYS = {"auto_repo"}   # read by mini-auto on this machine only; the runner never opens it
 _LOCAL_PREFIXES = ("/Users/", "/private/", "/Volumes/", "/opt/homebrew/", "/tmp/", "/var/folders/", "/home/")

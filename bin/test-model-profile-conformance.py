@@ -255,6 +255,15 @@ def run_matrix(w, dbc):
         check(f"darkbloom_chat think->author {model}", sampling_openai(b), expect_openai(model, "author", think=True))
 
 
+def run_card_temp_flag():
+    """mlx-lm cards state temperature as a CLI flag (--temp 0.6): that backs a profile's temperature; a word like
+    'template' does not."""
+    m = {"temperature": 0.6, "top_p": None, "top_k": None}
+    check("card --temp backs temperature", mp.card_supports("python -m mlx_lm generate --max-tokens 256 --temp 0.6", m), True)
+    check("card 'template 0.6' does not", mp.card_supports("chat template 0.6 is bundled", m), False)
+    check("card --temp 1.0 does not back 0.6", mp.card_supports("mlx_lm generate --temp 1.0", m), False)
+
+
 def run_reasoning_parser(w):
     """REASONING_PARSER=qwen3 lever (default OFF): the wire body gains `reasoning_parser` ONLY for a model whose RAW profile
     declares it for a darkbloom backend, only on the openai-style path to a Darkbloom-lane host, only on a thinking turn.
@@ -618,6 +627,7 @@ def main():
         run_matrix(w, dbc)
         run_nothink_default(w, dbc)
         run_reasoning_parser(w)
+        run_card_temp_flag()
         run_overrides(w)
         run_ladder(w)
         run_e2e_subprocess()

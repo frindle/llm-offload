@@ -45,7 +45,7 @@ r = node("global.window={hostsData:{macs:{'studio-db-sorna':{fresh:false,loaded:
 check("a stalled Studio lane says paused and why, not 'not reporting'", r, ["Lane paused: job j1 has made no progress", "jobs 0"])
 # exo window open: each Mac card shows its share of the cluster, never "Darkbloom down" (it is off on purpose)
 exo = {"model": "GLM-5.3-Flash", "nodes": [{"label": "Nublar", "layers": [0, 18], "n_layers": 45, "status": "Running", "ram_free_gb": 70.1},
-                                         {"label": "Ingen", "layers": [36, 45], "n_layers": 45, "status": "WarmingUp"}]}
+                                         {"label": "controller", "layers": [36, 45], "n_layers": 45, "status": "WarmingUp"}]}
 pre = ("const LANE_LABELS={'studio-db':'Ingen','studio-db-nublar':'Nublar','studio-db-sorna':'Sorna'};global.window={clusterExo:%s,"
        "hostsData:{darkbloom:{cause:'the provider is restarting'}}};" % json.dumps(exo)) + fn("laneLabel") + fn("exoNodeFor") + fn("hostFacts")
 r = node(pre + "console.log(JSON.stringify(['studio-db-nublar','studio-db','studio-db-sorna'].map(l => hostFacts({lane:l,idle:true,jobs:[]}))));")
