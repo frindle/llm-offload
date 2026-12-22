@@ -2,10 +2,12 @@
 """Tests for self-escalation (2026-11-30): escalation_intake.py (POST /api/escalations rules, storage, the decision loop)
 and the issue poller's handling of an issue the intake filed (description, sample commit, per-class model, cap)."""
 import datetime as dt
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -207,7 +209,11 @@ def test_tick():
     chk("body carries the fields but not the sample text", "subject_shape" in body and "Commitment ID" not in body, body)
     meta = E.meta_for(REPO, 41, base)
     chk("record for the poller", meta and meta["file"] == "lib/mail.ts" and meta["error_class"] == "parse"
-        and meta["fixture"]["path"] == "lib/fixtures/escalations/%s-notice.txt" % FP[:12], str(meta))
+        and meta["fixture"]["path"] == "lib/fixtures/escalations/%s-notice-%s.txt" % (
+            FP[:12], hashlib.sha256(Path(meta["fixture"]["store"]).read_bytes()).hexdigest()[:8]), str(meta))
+    one, two = ({"fingerprint": FP, "fixture": {"name": "notice.txt", "text": t}} for t in ("one\n", "two\n"))
+    chk("a new sample under the same fingerprint never lands on an earlier sample's path",
+        E.fixture_dest({}, one) != E.fixture_dest({}, two) and E.fixture_dest({}, one) == E.fixture_dest({}, dict(one)))
     chk("sample stored 0600", stat.S_IMODE(Path(meta["fixture"]["store"]).stat().st_mode) == 0o600)
     chk("report removed once handled", not list((base / "spool").glob("*.json")))
     post(base, report(count=9))
@@ -618,7 +624,7 @@ def test_pointer():
     chk("issue body: files, function, step, test with its command, expected",
         "`src/ok.ts`" in body and "`src/a.ts`" in body and "`runThing`" in body and "node --test test/a.test.ts" in body
         and "The page is read and saved." in body, body)
-    chk("issue body: sample path", "the fix commits it at `test/fixtures/escalations/%s-notice.txt`" % FP[:12] in body, body)
+    chk("issue body: sample path", re.search(r"the fix commits it at `test/fixtures/escalations/%s-notice-[0-9a-f]{8}\.txt`" % FP[:12], body), body)
     meta = E.meta_for(REPO, 51, base)
     ptr = meta["pointer"]
     chk("record has the effective pointer", ptr["files"] == ["src/ok.ts", "src/a.ts", "src/b.ts"] and ptr["fn"] == "runThing"

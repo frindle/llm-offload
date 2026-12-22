@@ -1748,7 +1748,6 @@ FRONTEND_HTML = r"""<!doctype html>
   #cpuRunners { margin: 4px 10px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   #cpuRunners .cpu-runner { padding: 1px 0; overflow-wrap: anywhere; }
   #cpuRunners .cpu-runner.held { color: var(--warn); }
-  #runnerPanel tr.held td { color: var(--warn); }
   #ciPanel tr.held td { color: var(--warn); background: var(--warn-bg); }
   #ciPanel .ci-summary-line { padding: 2px 0; overflow-wrap: anywhere; }
   #ciPanel td { overflow-wrap: anywhere; }
@@ -2000,13 +1999,6 @@ FRONTEND_HTML = r"""<!doctype html>
 </tr></thead><tbody id="ciRecentBody"></tbody></table>
 </div>
 </details>
-</section>
-
-<section class="panel" id="runnerPanel" hidden>
-<div class="panel-head"><h2>Runner</h2><span class="count" id="runnerSummary"></span></div>
-<div class="list tablewrap">
-<table id="runnerTable"><thead><tr><th>state</th><th>lane</th><th>job</th><th>time / rc</th></tr></thead><tbody id="runnerBody"></tbody></table>
-</div>
 </section>
 
 <section class="panel" id="stalledPanel" hidden>
@@ -5348,27 +5340,6 @@ async function openGateDetail(id, label) {
     el.textContent = 'error loading gate detail: ' + e;
   }
 }
-
-// Runner panel (display only, /api/runner): running per lane, pending, recent done with rc. Names come from job files: escaped.
-async function refreshRunner() {
-  try {
-    const d = await (await fetch('/api/runner')).json();
-    const panel = document.getElementById('runnerPanel');
-    if (!d.enabled) { panel.hidden = true; return; }
-    panel.hidden = false;
-    const run = d.running || [], pend = d.pending || [], rec = d.recent || [];
-    const busy = new Set(run.map(r => r.lane));
-    document.getElementById('runnerSummary').textContent = `${d.lanes_running} lanes busy - ${run.length} running - ${pend.length} pending` + (d.held ? ` - held at ${d.held} lanes (memory/CPU gate)` : '');
-    const row = (st, lane, job, t, cls) => `<tr class="${cls || ''}"><td>${st}</td><td>${escapeHtml(lane)}</td><td>${escapeHtml(job)}</td><td>${escapeHtml(t)}</td></tr>`;
-    const fmt = s => s == null ? '' : s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h';
-    document.getElementById('runnerBody').innerHTML =
-      run.map(r => row('running', r.lane, r.job, fmt(r.running_s) + (r.phase === 'claimed' ? ' (claimed)' : ''))).join('') +
-      pend.map(p => row(p.blocked ? 'blocked' : (busy.has(p.lane) ? 'waiting (lane busy)' : 'pending'), p.lane, p.job, '', p.blocked ? 'held' : '')).join('') +
-      rec.map(r => row('done', '', r.job, 'rc=' + r.rc + ' ' + fmt(r.ago_s) + ' ago', r.rc ? 'held' : '')).join('');
-  } catch (e) { /* runner panel is optional */ }
-}
-refreshRunner();
-setInterval(() => { if (!document.hidden) refreshRunner(); }, 15000);   // the runner ticks every 5 min
 
 // CPU lane (read-only): counts, running jobs with runner id, queue depth, recent durations.
 async function refreshCpuLane() {
@@ -10793,14 +10764,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._board("GET")
         if self.path.startswith("/api/cpu/"):
             return self._cpu_lane("GET")
-        if self.path == "/api/runner":
-            # read-only runner state (RUNNER_DIR mounted :ro): job names, lanes, rc, times; same trust as /api/cpu-lane
-            try:
-                import runner_dash
-                return self._json(runner_dash.runner_status())
-            except Exception as e:  # noqa: BLE001
-                print(f"[api] runner: {type(e).__name__}", file=sys.stderr)
-                return self._json({"enabled": False}, 500)
         if self.path == "/api/cpu-lane":
             # read-only dashboard feed (no token: same trust as every other dashboard
             # route, behind Cloudflare Access). Counts and ids only: never the spec/cmd/env.

@@ -50,6 +50,7 @@ thresholds, sources {repo: {component: lane}}, a spool summary (counts only), to
 issue count and the poller's status.json (contract keys only). It never carries fixtures, fields or pointers.
 """
 import datetime as dt
+import hashlib
 import hmac
 import importlib.util
 import json
@@ -236,11 +237,18 @@ def effective_pointer(comp, rec):
     return out
 
 
+def sample_name(rec):
+    """The sample's name with a hash of its text. One fingerprint can come back with another sample (a report sent again
+    after a fix), and that sample must never land on the fixture an earlier fix committed."""
+    stem, _, ext = rec["fixture"]["name"].rpartition(".")
+    return "%s-%s.%s" % (stem, hashlib.sha256(rec["fixture"]["text"].encode()).hexdigest()[:8], ext)
+
+
 def fixture_dest(comp, rec):
     if not rec.get("fixture"):
         return ""
     rel = (comp.get("fixture_dir") or "tests/fixtures/escalations").strip("/")
-    return "%s/%s-%s" % (rel, rec["fingerprint"][:12], rec["fixture"]["name"])
+    return "%s/%s-%s" % (rel, rec["fingerprint"][:12], sample_name(rec))
 
 
 # ------------------------------------------------------------------------------------------------ private-info check
@@ -649,7 +657,7 @@ def tick(gh=None, log=print, notify=_notify, base=None, today=None):
             ptr = effective_pointer(comp, rec)
             meta.update({"lane": why, "file": (ptr["files"][0] if ptr["files"] else comp.get("file") or ""), "pointer": ptr})
             if rec.get("fixture"):
-                store = base / "fixtures" / ("%s--%s" % (rec["fingerprint"], rec["fixture"]["name"]))
+                store = base / "fixtures" / ("%s--%s" % (rec["fingerprint"], sample_name(rec)))
                 try:
                     _write(store, rec["fixture"]["text"])
                     meta["fixture"] = {"store": str(store), "path": fixture_dest(comp, rec)}
