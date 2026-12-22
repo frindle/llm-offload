@@ -17,11 +17,12 @@ class FakeSource:
     """A host with `ncpu` threads and `total_gb` RAM, mostly idle. Every field can be changed between decisions."""
 
     def __init__(self, ncpu=14, total_gb=96, avail_gb=None, busy=0.0, cpu_psi=0.0, mem_psi=0.0, mem_full=0.0, psi=True,
-                 cg_mem_max=None, cg_mem_cur=0, cg_cpus=None, tmp_used_gb=0.0, tmp_total_gb=None):
+                 cg_mem_max=None, cg_mem_cur=0, cg_cpus=None, tmp_used_gb=0.0, tmp_total_gb=None, parent=None):
         self.n, self.total = ncpu, total_gb * GB
         self.avail = (avail_gb if avail_gb is not None else total_gb * 0.9) * GB
         self.busy, self.cpu_psi, self.mem_psi, self.mem_full, self.has_psi = busy, cpu_psi, mem_psi, mem_full, psi
         self.cg_max, self.cg_cur, self.cg_cpu = cg_mem_max, cg_mem_cur, cg_cpus
+        self.parent = parent                                 # (limit, held) bytes of a shared parent cgroup, or None
         self.tmp_total = (tmp_total_gb if tmp_total_gb is not None else total_gb / 2) * GB
         self.tmp_used = tmp_used_gb * GB
         self.rss, self.cpu_s, self.disk = {}, {}, {}
@@ -59,6 +60,9 @@ class FakeSource:
 
     def cgroup_cpus(self):
         return self.cg_cpu
+
+    def parent_mem(self):
+        return self.parent
 
     def fs(self, path):
         return self.tmp_total - self.tmp_used, self.tmp_total
@@ -187,6 +191,20 @@ class TestDecision(unittest.TestCase):
         src3 = FakeSource(total_gb=251, ncpu=88, cg_mem_max=48 * GB)
         self.assertEqual(make(src3)[0].evaluate([])["ceiling"], 2)           # 48 GB / (8 GB guest + 16 GB disk fallback of a 251 GB host)
 
+    def test_a_shared_parent_limit_binds_before_host(self):
+        # Docker caps all containers at 54 GB and holds 30 GB: 24 left - 5.4 GB cache kept = 18.6 GB = one 8+8 GB VM
+        src = FakeSource(total_gb=96, avail_gb=80, parent=(54 * GB, 30 * GB))
+        a, clk = make(src, vm_mem_gb=8, vm_disk_reserve_gb=8)
+        d = a.evaluate([])
+        self.assertEqual((d["ok"], d["now"]), (True, 1))
+        a.vm_started(1, clk.t)                               # young: its 16 GB are still to come out of the 18.6
+        self.assertEqual(a.evaluate([vm(1)])["reason"], "Docker memory")
+        src.parent = (54 * GB, 50 * GB)
+        self.assertEqual(a.evaluate([])["reason"], "Docker memory")
+        src.parent = None                                    # not mounted: the host decides alone
+        self.assertEqual(a.evaluate([])["now"], make(FakeSource(total_gb=96, avail_gb=80), vm_mem_gb=8,
+                                                     vm_disk_reserve_gb=8)[0].evaluate([])["now"])
+
     def test_the_ceiling_fits_every_vm_at_its_expected_ram_and_disk_in_the_container(self):
         # the live numbers: 6.9 GB RAM + 2.5 GB RAM disk per VM, a 213.8 GB container, ci_max_vms 24 = 224.9 GB: 22 fit
         src = FakeSource(total_gb=251, ncpu=88, cg_mem_max=int(213.8 * GB))
@@ -267,6 +285,15 @@ class TestReaders(unittest.TestCase):
         self.assertEqual((s.cgroup_mem_max(), s.cgroup_mem_current(), s.cgroup_cpus()), (16 << 30, 1 << 30, 3.0))
         self.assertEqual((s.proc_rss(4242), s.proc_cpu_s(4242)), (2 << 20, 2.0))      # utime 150 + stime 50 ticks at 100 Hz
         self.assertEqual(s.cpu_times(), (800, 1000))
+        self.assertIsNone(s.parent_mem())                    # not mounted
+        p = admission.PARENT_CGROUP.lstrip("/") + "/"
+        t.write(p + "memory.max", "max\n")
+        t.write(p + "memory.current", "%d\n" % (40 << 30))
+        self.assertIsNone(s.parent_mem())                    # no limit
+        t.write(p + "memory.max", "%d\n" % (54 << 30))
+        self.assertEqual(s.parent_mem(), (54 << 30, 40 << 30))   # no memory.stat: all of it counts as held
+        t.write(p + "memory.stat", "anon %d\nfile %d\nshmem %d\n" % (20 << 30, 15 << 30, 5 << 30))
+        self.assertEqual(s.parent_mem(), (54 << 30, 30 << 30))   # 10 GB of file cache can be dropped, tmpfs cannot
 
     def test_missing_files_fall_back(self):
         t = FakeTree(with_meminfo=False, psi=False)
@@ -511,6 +538,13 @@ class TestGateAndOverload(AutoBase):
         self.clk.t = 1_000_000.0 + 125
         s.monitor_step(self.clk.t)
         self.assertIsNone(s._gate())
+
+    def test_a_full_shared_parent_limit_is_an_emergency(self):
+        s = self.svc()
+        s.active[1] = Vm(1)
+        self.src.parent = (54 * GB, 53 * GB)                                   # 1 GB left, under max(2 GB, 3 %)
+        s.monitor_step(self.clk.t)
+        self.assertTrue(s.active[1].abort.is_set())
 
     def test_sustained_memory_psi_full_is_an_emergency_but_a_blip_is_not(self):
         s = self.svc()

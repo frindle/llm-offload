@@ -1,0 +1,14 @@
+# Optional, read only: CI admission also counts the memory limit Docker shares between ALL containers, when Docker's own
+# cgroup has one (cgroup v2 with the cgroupfs driver puts every container under /sys/fs/cgroup/docker; with another
+# driver, point source at the cgroup that holds the limit). Without it admission sees only this container's limit and
+# the host's free memory, and can start a VM that fills the shared limit for everyone. Add it after the CI override:
+#   docker compose -f docker-compose.yml -f docker-compose.ci.yml -f docker-compose.parent-mem.yml up -d
+services:
+  cpu-runner:
+    volumes:
+      - type: bind
+        source: /sys/fs/cgroup/docker
+        target: /host/parent-cgroup
+        read_only: true
+        bind:
+          create_host_path: false

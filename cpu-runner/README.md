@@ -216,7 +216,8 @@ Setup (owner, once):
    (`host-limits.sh` clamps explicit CPU/memory/tmpfs values to the host and defaults `CPU_RUNNER_CI_MEM` to RAM minus max(8 GB, 15 %)). `docker-compose.ci.yml` adds `/dev/kvm`, the
    key as a read-only long-syntax bind (`create_host_path: false`), the `/ci-images` share, a root-only RAM disk
    (`/run/ci`, mode 0700, no fixed size unless `CPU_RUNNER_CI_TMPFS` is set) and a memory limit (`CPU_RUNNER_CI_MEM`). Without the override the runner starts
-   exactly as before, on a host with no KVM or key file. Template installs: see `unraid/CI.md` (the template itself
+   exactly as before, on a host with no KVM or key file. If Docker caps all containers together, add
+   `-f docker-compose.parent-mem.yml` so CI also leaves room under that shared limit. Template installs: see `unraid/CI.md` (the template itself
    stays CI-free). `docker compose pull && up -d` alone does not apply compose or template changes.
 2. `docker exec dispatch-cpu-runner python3 /opt/runner/agent.py ci-check` (PASS lines for the key, KVM, nft, tmpfs,
    the share and the image).
