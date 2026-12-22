@@ -86,6 +86,13 @@ fresh(EP(mode="shadow"))
 chk("container: shadow -> nothing held or routed", not q._cluster_held(M) and q._candidate_lanes(job, w) == ["http://127.0.0.1:8000"])
 fresh(EP(mode="off"))
 chk("container: off -> unchanged", not q._cluster_held(M))
+# window tail: the answer's tail flag holds a pending pair-only job (no lane), a running lane keeps its route
+fresh(EP(serving=True, routes={M: {"model": "alias"}}, tail=True))
+chk("container, tail: pending pair-only job held, no lane", q._cluster_held(M) and q._candidate_lanes(job, w) == [])
+chk("container, tail: the route itself is kept (a running job keeps its lane)", q._cluster_route(M) == {"base": "http://192.0.2.20:8801", "api_key": "", "model": "alias"})
+chk("container, tail: a normal job is untouched", not q._cluster_held("qwen3.5-9b") and q._candidate_lanes(other, w) == ["http://127.0.0.1:8000"])
+fresh(EP(serving=True, routes={M: {"model": "alias"}}, tail=False))
+chk("container, no tail: routed as before", not q._cluster_held(M) and q._candidate_lanes(job, w) == ["http://192.0.2.20:8801"])
 # agent goes away after an on answer: pair-only jobs wait (with the agent note), normal jobs unchanged, nothing fails
 fresh(EP(serving=True, routes={M: {"model": "alias"}}))
 q._cluster_held(M)

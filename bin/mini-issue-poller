@@ -328,6 +328,20 @@ def placeable(model, facts):
     return need is None or any(not isinstance(b, (int, float)) or b >= need for b in buds)
 
 
+def pair_only(model):
+    """True when `model` runs only in the Studio pair's window (the queue holds its job until then). POLLER_PAIR_ONLY
+    (tests): a comma list."""
+    v = os.environ.get("POLLER_PAIR_ONLY")
+    if v is not None:
+        return model in [x.strip() for x in v.split(",")]
+    if DB_PROBE_CMD:
+        return False
+    try:
+        return bool(_load_queue_module().cluster_pair_only(model))
+    except Exception:
+        return False
+
+
 def pick_model(cfg, st=None, tried=()):
     """-> (model or None, info). config "models" is the owner's RANKED list, best first. A model is eligible when it is not in
     "exclude_models", has a harness profile (never picked otherwise; listed in info["no_profile"], logged once per model per
@@ -366,12 +380,16 @@ def pick_model(cfg, st=None, tried=()):
         elig.append(m)
         if m in served:
             info["untried_served"].append(m)
+    late = [m for m in elig if pair_only(m)]           # the last rung: only once no normal model is left to try
+    elig = [m for m in elig if m not in late]
     pick = next((m for m in elig if m in cands and (m.lower() in loaded or darkbloom_serving(m))), None)
     if pick:
         info["how"] = "loaded"
     else:
         pick = next((m for m in elig if (m in models or m not in cands) and placeable(m, facts)), None)
         info["how"] = "load requested" if pick else None
+    if not pick and not elig and late:
+        pick, info["how"] = late[0], "pair window"
     if pick:
         info["picked_from"] = "config" if pick in models else "served"
         return pick, info

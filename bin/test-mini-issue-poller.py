@@ -14,12 +14,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 POLLER = HERE / "mini-issue-poller"
 FAILS = []
+EXTRA = []
 
 
 def check(name, cond, extra=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  {extra}"))
     if not cond:
         FAILS.append(name)
+        EXTRA.append(str(extra)[:2500])
 
 
 GH_STUB = r'''#!/usr/bin/env python3
@@ -266,6 +268,25 @@ def main():
     check("must-not-offload refusal is handed on: 'needs a person' only", words == ["needs a person"], words)
     check("refusal reason stays local (not on GitHub)", "C3" not in json.dumps(e.gh_writes()))
 
+    # 7a. a pair-only model is the last rung: tried after the normal one failed, then the final failure escalates as before
+    e = Env(); e.config({"models": ["m1", "glm"], "retry_gap_s": 0}); e.issues([issue(90)])
+    mk(e.t / "served", "#!/bin/sh\necho m1\n")
+    x = {"POLLER_SERVED_CMD": str(e.t / "served"), "POLLER_PAIR_ONLY": "glm"}
+    def fail_job(n):
+        (e.t / f"outcome.{json.loads((e.home / 'state.json').read_text())['jobs'][f'frindle/priv#{n}']['job']}").write_text("FAIL step-1 x")
+    e.run(extra_env=x)
+    check("pair-only model ranked after the normal one: first try is m1", e.calls("auto.calls")[-1]["args"][e.calls("auto.calls")[-1]["args"].index("--model") + 1] == "m1")
+    fail_job(90); r = e.run(extra_env=x)
+    a = e.calls("auto.calls")[-1]["args"]
+    check("normal model failed: the pair-only model is submitted next (held by the queue)", a[a.index("--model") + 1] == "glm" and len(e.calls("auto.calls")) == 2, (a, r.stdout[-600:]))
+    e.run(extra_env=x)          # the stub's job id is per label, so the glm job reads as finished and failed
+    words = [c[c.index("--body") + 1] for c in e.gh_writes() if c[:2] == ["issue", "comment"]]
+    check("final pair-only failure escalates with both models named", "failed\n\ntried: m1 (failed), glm (failed)" in words, words)
+    e = Env(); e.config({"models": ["glm"]}); e.issues([issue(91)])
+    mk(e.t / "probe", "#!/bin/sh\nexit 1\n")      # nothing is served
+    e.run(extra_env={"POLLER_SERVED_CMD": str(e.t / "served"), "POLLER_PAIR_ONLY": ""})
+    check("not pair-only (lease off): an unserved glm is not submitted", not e.calls("auto.calls"))
+
     # 7b. one tick = one search call; nothing new = no repo list, no per-repo issue list, no write
     e = Env()
     e.issues([issue(80)])
@@ -496,7 +517,7 @@ def main():
     e.run(extra_env={"T_QCTL_REFUSE": "nodone000000"})
     check("a refused card is not retried every interval", not e.calls("qctl.calls"), e.calls("qctl.calls"))
 
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
+    print("\n%d failed: %s %s" % (len(FAILS), FAILS, EXTRA) if FAILS else "\nall passed")
     return 1 if FAILS else 0
 
 

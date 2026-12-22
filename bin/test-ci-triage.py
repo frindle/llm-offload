@@ -4,7 +4,7 @@ import importlib.util
 import json
 import subprocess
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _l = importlib.machinery.SourceFileLoader("ct", os.path.join(HERE, "ci-triage"))
@@ -87,7 +87,8 @@ def cfg(tmp_path, **kw):
 
 
 def tri(f, c, out=None):
-    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=(out or (lambda s: None)), spawn=f.spawn)
+    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=(out or (lambda s: None)), spawn=f.spawn,
+                     pair_only=lambda m: False)
 
 
 def setup(f, run, log=""):
@@ -205,6 +206,39 @@ def test_local_fail_retries_with_model_cycle_then_escalates(tmp_path):
     assert len(f.alerts) == 1 and state(c)["o/a#1:1"]["action"] == "escalated"
     assert "for Claude" in f.alerts[0][1] and "failed 3 tries (models m1, m2, m1)" in f.alerts[0][1]
     assert "the owner" not in f.alerts[0][1] and state(c)["o/a#1:1"]["tries"] == 3
+
+
+def test_held_pair_only_job_is_not_timed_out_until_a_day_past_the_normal_limit(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, local_models=["m1", "glm"], local_attempts=2)
+    tri(f, c).run()
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\nassert 1 == 2 in test_y\n")
+    tri(f, c).run()                                                       # try 2 is the pair-only model, submitted
+    assert [s[s.index("--model") + 1] for s in news(f)] == ["m1", "glm"]
+    f.sh_out["mini-auto show"] = (0, "")                                  # still held: no result line
+    late = lambda m: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                               pair_only=lambda x: x == "glm")
+    late(c["local_timeout_min"] + 60).run()
+    assert not f.alerts and state(c)["o/a#1:1"]["action"] == "fixing (local)"
+    late(c["local_timeout_min"] + ct.PAIR_WAIT_MIN + 1).run()
+    assert len(f.alerts) == 1 and "did not finish" in f.alerts[0][1]       # the final failure escalates as before
+
+
+def test_pair_only_fix_lane_try_gets_a_long_lane_wait_and_timeout(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path)
+    c["local_models"] = ["glm"]
+    mk = lambda m: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                             pair_only=lambda x: x == "glm")
+    mk(0).run()
+    assert "--model glm --cleanup --wait-s %d;" % (ct.PAIR_WAIT_MIN * 60) in f.spawns[0][0][2]
+    mk(c["fix_lane"].get("timeout_min", 240) + 60).run()
+    assert not f.alerts and state(c)["o/a#1:1"]["action"] == "fixing (E)"
+    mk(240 + ct.PAIR_WAIT_MIN + 1).run()
+    assert len(f.alerts) == 1 and "did not finish" in f.alerts[0][1]
 
 
 def test_no_retry_when_head_moved(tmp_path):
@@ -630,6 +664,153 @@ def test_ci_failing_on_a_pushed_fix_is_escalated_not_refixed(tmp_path):
               open(c["state_path"], "w"))
     tri(f, c).run()
     assert len(f.alerts) == 1 and "fix ci-triage pushed" in f.alerts[0][1] and not f.spawns
+
+
+def night_cfg(tmp_path, model="glm", **kw):
+    c = lane_cfg(tmp_path, **kw)
+    c["local_models"], c["local_attempts"] = ["m1", "m2"], 2
+    if model:
+        c["fix_lane"]["night_model"] = model
+    return c
+
+
+def night_tri(f, c):
+    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=lambda s: None, spawn=f.spawn, pair_only=lambda m: m == "glm")
+
+
+def night_start(tmp_path, model="glm", first="fail", first_final=None):
+    """Case started and try 1 (m1) finished with `first`. With agree 2 a FAIL leaves too few tries to ever agree: the normal
+    rotation is over there; a pass1 gets m2 as its second opinion."""
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path, model)
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", first, patch=FIX_A if first == "pass1" else "", final=first_final)
+    try_done(c, 1)
+    night_tri(f, c).run()
+    return f, c
+
+
+FIX_A = "diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-job_id: j1\n+x\n"
+FIX_B = FIX_A.replace("a.ts", "b.ts")
+
+
+def test_night_try_follows_the_failed_normal_tries_with_the_night_model(tmp_path):
+    f, c = night_start(tmp_path)
+    run = f.spawns[-1][0][2]
+    assert "E --model glm --cleanup --wait-s %d --harness-s 1800; echo" % (ct.PAIR_WAIT_MIN * 60) in run
+    assert " prep " not in run and "--think" not in run and not f.alerts
+    r = state(c)["o/a#1:1"]
+    assert r["night"] is True and r["models"] == ["m1", "glm"] and r["action"] == "fixing (E)"
+    lane_result(c, "ci-a-1-E-glm-2", "fail")           # a night FAIL escalates exactly as before: no second night try
+    try_done(c, 2)
+    night_tri(f, c).run()
+    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, glm), last result fail" in f.alerts[0][1] and len(f.spawns) == 3
+
+
+def test_night_try_not_after_a_diagnosis_or_without_a_night_model(tmp_path):
+    f, c = night_start(tmp_path, first="fail", first_final=["DIAGNOSIS: the test is stale"])
+    assert len(f.alerts) == 1 and len(f.spawns) == 2 and "night" not in state(c)["o/a#1:1"]    # the drop only
+    (tmp_path / "x").mkdir()
+    f, c = night_start(tmp_path / "x", model="")
+    assert len(f.alerts) == 1 and len(f.spawns) == 2 and "--harness-s" not in "".join(s[0][2] for s in f.spawns if s[0][0] == "sh")
+    assert "glm" not in f.alerts[0][1] and "ready candidate" not in f.alerts[0][1]
+
+
+def test_night_pass_alone_escalates_naming_its_patch_as_the_candidate(tmp_path):
+    f, c = night_start(tmp_path, first="pass1")
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    try_done(c, 2)
+    night_tri(f, c).run()
+    d = lane_result(c, "ci-a-1-E-glm-3", "pass1", patch=FIX_B)
+    try_done(c, 3)
+    night_tri(f, c).run()
+    assert not any("apply" in s for s in f.sh_calls) and len(f.alerts) == 1
+    assert "glm: lib/b.ts" in f.alerts[0][1] and "night model's pass is a ready candidate" in f.alerts[0][1]
+    assert "patch " + d + "/patch.keep.diff" in f.alerts[0][1]
+
+
+def test_night_pass_agreeing_with_an_earlier_pass_lands(tmp_path):
+    f, c = night_start(tmp_path, first="pass1")
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    try_done(c, 2)
+    night_tri(f, c).run()
+    d = lane_result(c, "ci-a-1-E-glm-3", "pass1", patch=FIX_A)
+    try_done(c, 3)
+    night_tri(f, c).run()
+    assert [s for s in f.sh_calls if "apply" in s][0][-1] in (d + "/patch.keep.diff", os.path.join(c["fix_lane"]["runs"], "runs", "ci-a-1-E-m1-1", "patch.keep.diff"))
+    assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed"
+
+
+def test_night_try_relaunched_after_a_restart_keeps_the_night_model(tmp_path):
+    f, procs = Fake(), []
+    def spawn(argv, env, log):
+        f.spawns.append((list(argv), env, log)); procs.append(subprocess.Popen(["sleep", "60"])); return procs[-1].pid
+    f.spawn = spawn
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path)
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail")
+    try_done(c, 1)
+    night_tri(f, c).run()
+    assert "--model glm" in f.spawns[-1][0][2]
+    for p in procs:
+        p.kill(); p.wait()
+    night_tri(f, c).run()                # no rc, process gone: relaunched once, still the night model, no prep
+    run = f.spawns[-1][0][2]
+    assert len(f.spawns) == 3 and "--model glm" in run and "--harness-s 1800" in run and " prep " not in run and not f.alerts
+    assert state(c)["o/a#1:1"]["models"] == ["m1", "glm"] and state(c)["o/a#1:1"]["tries"] == 2
+    for p in procs:
+        p.kill(); p.wait()
+
+
+def test_earlier_relaunch_does_not_use_up_the_night_tries_relaunch(tmp_path):
+    f, procs = Fake(), []
+    def spawn(argv, env, log):
+        f.spawns.append((list(argv), env, log)); procs.append(subprocess.Popen(["sleep", "60"])); return procs[-1].pid
+    f.spawn = spawn
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path)
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail")
+    try_done(c, 1)
+    night_tri(f, c).run()                # night try (try 2) spawned
+    st = json.load(open(c["state_path"])); st["runs"]["o/a#1:1"]["relaunched"] = 1     # try 1 was relaunched earlier
+    json.dump(st, open(c["state_path"], "w"))
+    for p in procs:
+        p.kill(); p.wait()
+    night_tri(f, c).run()
+    assert len(f.spawns) == 3 and "--model glm" in f.spawns[-1][0][2] and not f.alerts
+    for p in procs:
+        p.kill(); p.wait()
+
+
+def test_stale_head_kills_only_our_own_try(tmp_path):
+    if not os.path.isdir("/proc"):
+        return                           # the pid check reads /proc (the queue container is Linux)
+    procs = []
+    def run_case(cmd, sub):
+        n0 = len(procs)
+        f = Fake()
+        f.spawn = lambda argv, env, log: (f.spawns.append((argv, env, log)), procs.append(subprocess.Popen(cmd, start_new_session=True)), procs[-1].pid)[2]
+        setup(f, f.run(1), UNITLOG)
+        f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+        (tmp_path / sub).mkdir()
+        c = lane_cfg(tmp_path / sub)
+        tri(f, c).run()
+        f.prs["o/a"] = {"feat": "b" * 40}            # the PR head moves while the try runs
+        tri(f, c).run()
+        assert state(c)["o/a#1:1"]["action"].startswith("stale")
+        return procs[n0]                   # the try; the drop spawned at the end is another process
+    ours = run_case(["sh", "-c", "sleep 60; true # fix-trial run --cases /x/ci-a-1.json"], "a")
+    assert ours.wait(timeout=10) == -15                 # SIGTERM to its group
+    other = run_case(["sleep", "60"], "b")               # a reused pid: not our try, left alone
+    assert other.poll() is None
+    for p in procs:
+        p.kill(); p.wait()
 
 
 def test_shipped_fix_lane_recipes_pick_the_files_real_logs_name():

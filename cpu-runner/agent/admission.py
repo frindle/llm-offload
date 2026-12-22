@@ -7,7 +7,8 @@ methods), a clock, a config object (attributes read with getattr, see CFG_DEFAUL
 Nothing here knows how big the host is. The only numbers are ratios and minimums, named below:
   MIN_GB (1 GB, the least any need is rated and the container-memory slack), MIN_IDLE_CORES (2 cores: the default idle
   requirement and what a just-started VM is assumed to take), RAM_FLOOR_GB (2 GB, with RAM_FLOOR_FRAC the memory
-  emergency line), CPUS_PER_VM (a VM needs 1.5 cores of container CPU), HEADROOM (+15 % on measured peaks).
+  emergency line), CPUS_PER_VM (a VM needs 1.5 cores of container CPU), HEADROOM (+15 % on measured peaks),
+  PARENT_CACHE_FRAC (10 % of a shared parent cgroup's limit is left as page cache for every container under it).
 Admission never stops a VM; only the callers' emergency path does (memory_emergency)."""
 import collections
 import json
@@ -21,6 +22,10 @@ MIN_GB = 1
 MIN_IDLE_CORES = 2
 UNSETTLED_CORES = 2             # cores a VM started less than SETTLE_VM_S ago is assumed to still need
 RAM_FLOOR_GB, RAM_FLOOR_FRAC = 2, 0.03
+# Optional read-only bind mount of the cgroup that caps this container together with its siblings (Docker's own cgroup
+# when Docker has one memory limit for all containers). Not mounted: nothing reads it and admission is unchanged.
+PARENT_CGROUP = "/host/parent-cgroup"
+PARENT_CACHE_FRAC = 0.1         # page cache kept for all containers under that limit, so filling it never thrashes them
 CPUS_PER_VM = 1.5
 HEADROOM = 1.15
 GUEST_RAM_FACTOR = 1.5          # guest RAM = p90 peak RSS x this
@@ -140,9 +145,23 @@ class LinuxSource:
         except (ValueError, IndexError):
             return None
 
-    def _cg_int(self, name):
-        v = (self.read("/sys/fs/cgroup/" + name) or "").strip()
+    def _cg_int(self, name, base="/sys/fs/cgroup/"):
+        v = (self.read(base + name) or "").strip()
         return int(v) if v.isdigit() else None              # "max" = no limit = None
+
+    def parent_mem(self):
+        """(limit, held) bytes of the parent cgroup mounted at PARENT_CGROUP, or None (not mounted, or no limit).
+        held = memory.current minus the page cache the kernel can drop (file pages that are not tmpfs/shmem)."""
+        base = PARENT_CGROUP + "/"
+        mx, cur = self._cg_int("memory.max", base), self._cg_int("memory.current", base)
+        if mx is None or cur is None:
+            return None
+        st = {}
+        for ln in (self.read(base + "memory.stat") or "").splitlines():
+            k, _, v = ln.partition(" ")
+            if v.strip().isdigit():
+                st[k] = int(v)
+        return mx, cur - max(0, st.get("file", 0) - st.get("shmem", 0))
 
     def cgroup_mem_max(self):
         return self._cg_int("memory.max")
@@ -430,6 +449,8 @@ class Admission:
         now = self.clock() if now is None else now
         avail, tot = self.src.mem_available(), self.src.mem_total()
         low = avail is not None and tot and avail < max(RAM_FLOOR_GB * GB, RAM_FLOOR_FRAC * tot)
+        par = getattr(self.src, "parent_mem", lambda: None)()
+        low = low or bool(par and par[0] - par[1] < max(RAM_FLOOR_GB * GB, RAM_FLOOR_FRAC * par[0]))
         p = self.src.psi("memory")
         full = bool(p and p.get("full_avg10", 0) > EMERGENCY_PSI_FULL)
         self.full_since = (self.full_since if self.full_since is not None else now) if full else None
@@ -461,6 +482,7 @@ class Admission:
         src = self.src
         avail, tot = src.mem_available(), src.mem_total()
         cmax, ccur = src.cgroup_mem_max(), src.cgroup_mem_current()
+        par = getattr(src, "parent_mem", lambda: None)()
         fs = src.fs(conf(cfg, "tmp"))
         tfree, ttotal = fs if fs else (None, None)
         tused = (ttotal - tfree) if fs else 0
@@ -500,6 +522,9 @@ class Admission:
                 return "host memory"
             if cmax is not None and ccur is not None and cmax - ccur < (k + 1) * need + MIN_GB * GB:
                 return "container memory"
+            # the shared parent limit: what it has left, minus young VMs' growth still to come and the cache kept for all
+            if par and par[0] - par[1] - (ci_ram - ci_now) - PARENT_CACHE_FRAC * par[0] < (k + 1) * need + MIN_GB * GB:
+                return "Docker memory"
             if tfree is not None and tfree - disk_held < (k + 1) * e["disk"]:
                 return "VM disk space"
             if idle is not None and idle - (unsettled + k) * UNSETTLED_CORES < conf(cfg, "min_idle_cores"):

@@ -29,7 +29,11 @@ runs Claude Code on a queue-held lane against the case on claude-sandbox (confin
 leaves this process). A pass1 result (the check passes on a clean copy with tests/configs restored and no gaming pattern) lands
 only once a second pass1 from another model changes the same functions (fix_lane "agree", default 2; fix-trial changed_funcs):
 its patch.keep.diff lands like a PASS above. Passes that disagree get a third model; when no two can agree any more, or a
-try ends in DIAGNOSIS (a DIAGNOSIS that left a diff is never landed), the run escalates with what each pass changed. A recipe's
+try ends in DIAGNOSIS (a DIAGNOSIS that left a diff is never landed), the run escalates with what each pass changed. Night rung (fix_lane "night_model", off when empty; "night_harness_s", default 1800): when
+the normal tries end without landing and the last result is not a DIAGNOSIS, the case gets ONE more try with that big pair-only
+cluster model (the queue holds it until the Studio pair serves it, in the overnight pair window). It lands only by agreeing with an
+earlier pass like any pass (a lone night pass never lands: GLM games some cases); a lone night pass escalates and names its
+patch.keep.diff as a ready candidate. A stale head kills the detached try (its lane job is cancelled by fix-trial). A recipe's
 "regress" command (the repo's wider suite) runs on that copy too: a failure it names that the base lacks is pass1-regress.
 A log whose TypeScript errors are all misspellings ("Did you mean") in frozen files escalates before any lane runs: only
 the frozen file can be wrong. CI failing on a sha ci-triage pushed is escalated, never fixed again.
@@ -50,6 +54,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -85,7 +90,7 @@ DEFAULTS = {
     "fix_lane": None,                # {"repos": {"owner/repo": {"install", "subdir", "regress", "steps": {step: {"cmd", "files", "editable"}}}}, ...}
 }
 FIX_LANE = {"runs": "~/.ollama-dispatch/ci-fix", "clones": "~/.ollama-dispatch/ci-fix/repos", "ssh_config": "",
-            "sandbox": "claude-sandbox", "timeout_min": 240, "agree": 2}
+            "sandbox": "claude-sandbox", "timeout_min": 240, "agree": 2, "night_model": "", "night_harness_s": 1800}
 STATE_CAP = 500
 MINI_AUTO = os.path.join(HERE, "mini-auto")   # the container's PATH has no ~/bin
 CONCLUSIONS = ("failure", "timed_out", "cancelled")
@@ -118,6 +123,24 @@ def real_sh(argv, cwd=None, env=None):
     except (OSError, subprocess.TimeoutExpired):
         return 127, ""
     return p.returncode, p.stdout
+
+
+PAIR_WAIT_MIN = 1440   # a job for a pair-only model is held till the Studio pair's next window: not a timeout, up to a day
+
+
+_OQ = {}
+
+
+def real_pair_only(model):
+    """True when the queue says `model` runs only in the Studio pair's window (ollama-queue.cluster_pair_only)."""
+    try:
+        if "oq" not in _OQ:
+            spec = importlib.util.spec_from_file_location("oq_for_triage", os.path.join(HERE, "ollama-queue.py"))
+            _OQ["oq"] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(_OQ["oq"])
+        return bool(_OQ["oq"].cluster_pair_only(model))
+    except Exception:
+        return False
 
 
 def real_spawn(argv, env, log):
@@ -253,8 +276,9 @@ def slug(s):
 
 
 class Triage(object):
-    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn):
+    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn, pair_only=real_pair_only):
         self.cfg, self.gh, self.sh, self.alert, self.out, self.spawn = cfg, gh, sh, alert, out, spawn
+        self.pair_only = pair_only
         self.now = now or datetime.now(timezone.utc)
         self.dry = cfg["dry_run"]
         self.st = {} if self.dry else load_state(cfg["state_path"])
@@ -428,14 +452,44 @@ class Triage(object):
     def e_spawn(self, rec):
         """The next fix-lane try, detached: prep on the first try, then the run; <case>.try<N>.rc appears when it ends."""
         ms = self.models()
-        model = ms[rec["tries"] % len(ms)]
+        night = rec.get("night")      # the night rung's one try (a relaunch keeps it)
+        model = self.fx("night_model") if night else ms[rec["tries"] % len(ms)]
         base, prep = self.e_case(rec, "prep", rec["cid"])
-        steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup")[1]]
+        wait = ["--wait-s", str(PAIR_WAIT_MIN * 60)] if self.pair_only(model) else []   # fix-trial's lane wait would give up in 2 h
+        wait += ["--harness-s", str(self.fx("night_harness_s"))] if night else []
+        steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup", *wait)[1]]
         rec["tries"] += 1
         script = " && ".join(" ".join(shlex.quote(a) for a in s) for s in steps)
         rec["pid"] = self.spawn(["sh", "-c", "%s; echo $? > %s" % (script, shlex.quote("%s.try%d.rc" % (base, rec["tries"])))], self.fix_env(), base + ".out")
         rec.update(action="fixing (E)", submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         rec["models"].append(model)
+
+    def hold_min(self, model, base):
+        """Minutes a try may take: a pair-only model's job also waits, held, for its window."""
+        return base + (PAIR_WAIT_MIN if self.pair_only(model) else 0)
+
+    def cancel_lane(self, base):
+        """Cancel the last lane job fix-trial logged for this case (best effort: a finished or running one is refused)."""
+        try:
+            with open(base + ".out", errors="replace") as fh:
+                jobs = re.findall(r"lane job (\S+), waiting", fh.read())
+        except OSError:
+            return
+        if jobs:
+            self.sh([sys.executable, os.path.join(HERE, "ollama-queue.py"), "cancel", jobs[-1].rstrip(",")])
+
+    def e_kill(self, rec):
+        """Stale head while a try runs or is held: SIGTERM its process group so fix-trial cancels its lane job. Only when the
+        rc file is absent, the pid is alive and /proc shows our own try (a pid reused after a container restart is left alone)."""
+        if not rec.get("pid") or os.path.exists("%s.try%d.rc" % (self.e_case(rec)[0], rec["tries"])) or not alive(rec["pid"]):
+            return
+        try:
+            with open("/proc/%d/cmdline" % rec["pid"], "rb") as fh:
+                cmd = fh.read().decode(errors="replace")
+            if "fix-trial" in cmd and "/%s.json" % rec["cid"] in cmd:
+                os.killpg(rec["pid"], signal.SIGTERM)       # spawned with its own session: the group is the try
+        except OSError:
+            pass
 
     def e_end(self, repo, run, rec, why):
         base, drop = self.e_case(rec, "drop", rec["cid"])
@@ -447,6 +501,7 @@ class Triage(object):
         repo, run = key.split("#")[0], {"id": key.split("#")[1].split(":")[0]}
         model = rec["models"][-1]
         if not pr or pr["sha"] != rec["sha"]:
+            self.e_kill(rec)
             rec["action"] = "stale (head moved during fix)"
             return self.e_end(repo, run, rec, "")
         base = self.e_case(rec)[0]
@@ -454,16 +509,18 @@ class Triage(object):
             # a container restart (any queue deploy) kills the detached try before it writes its rc: run it again once
             # shortcut: a pid reused after the restart looks alive, so that try still waits out timeout_min
             if rec.get("pid") and not alive(rec["pid"]):
-                if rec.get("relaunched"):
+                if rec.get("relaunched") == rec["tries"]:       # one relaunch per try: a held night try gets its own
                     self.attempt_row(repo, run, rec, rec["tries"], model, "killed", "")
                     return self.e_end(repo, run, rec, "fix lane try killed twice before it finished (log %s.out)" % base)
-                rec["relaunched"], rec["tries"] = True, rec["tries"] - 1
+                self.cancel_lane(base)      # the killed try's lane job may still be queued: it would hold the pair-only slot
+                rec["relaunched"], rec["tries"] = rec["tries"], rec["tries"] - 1
                 rec["models"].pop()
                 return self.e_spawn(rec)
-            if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= self.fx("timeout_min"):
+            tmo = self.hold_min(model, self.fx("timeout_min"))
+            if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= tmo:
                 return
             self.attempt_row(repo, run, rec, rec["tries"], model, "timeout", "")
-            return self.e_end(repo, run, rec, "fix lane did not finish in %d min (log %s.out)" % (self.fx("timeout_min"), base))
+            return self.e_end(repo, run, rec, "fix lane did not finish in %d min (log %s.out)" % (tmo, base))
         res = sorted(glob.glob(os.path.join(self.fx("runs"), "runs", rec["cid"] + "-E-*", "result.json")), key=os.path.getmtime)
         if len(res) < rec["tries"]:
             self.attempt_row(repo, run, rec, rec["tries"], model, "harness-error", "")
@@ -482,7 +539,7 @@ class Triage(object):
             match = next((q for q in passes if q["funcs"] == funcs), None)
             passes.append({"try": rec["tries"], "model": model, "patch": patch, "funcs": funcs})
             extra["funcs"] = funcs
-            if need <= 1 or match:
+            if (need <= 1 and not rec.get("night")) or match:      # a lone night pass never lands
                 if match:
                     extra["agreed_with"] = {"try": match["try"], "model": match["model"]}
                 if match:   # both passed every check alone: land the one adding fewer files (a leftover scratch test stays out)
@@ -504,8 +561,13 @@ class Triage(object):
         # to it (fix-trial c5: gemma named the stale test, nemotron then rewrote the code to match it and passed)
         if left > 0 and not said.startswith("DIAGNOSIS") and (need <= 1 or len(passes) + left >= need):
             return self.e_spawn(rec)
+        if self.fx("night_model") and not rec.get("night") and not said.startswith("DIAGNOSIS"):
+            rec["night"] = True
+            return self.e_spawn(rec)
         unagreed = "; %d passing tries never agreed on what to change (%s)" % (len(passes), "; ".join(
             "%s: %s" % (q["model"], ", ".join("%s:%s" % tuple(f) for f in q["funcs"])) for q in passes)) if passes else ""
+        if rec.get("night") and passes and passes[-1]["try"] == rec["tries"]:
+            unagreed += "; the night model's pass is a ready candidate, not landed alone: patch %s" % passes[-1]["patch"]
         self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)%s%s" % (
             rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"], unagreed,
             "; last model said: " + said[:400] if said else ""))
@@ -586,9 +648,9 @@ class Triage(object):
                 ok, why = self.land(repo, rec)
                 self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"),
                                  out, **({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha") if k in rec} if ok else {}))
-            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.cfg["local_timeout_min"]:
+            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.hold_min(model, self.cfg["local_timeout_min"]):
                 why = "local attempt failed its check" if " FAIL" in first else \
-                    "local job did not finish in %d min" % self.cfg["local_timeout_min"]
+                    "local job did not finish in %d min" % self.hold_min(model, self.cfg["local_timeout_min"])
                 self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL" if " FAIL" in first else "timeout", out)
                 if rec["tries"] < self.cfg["local_attempts"] and self.submit(repo, run, rec, out):
                     self.save()

@@ -23,9 +23,12 @@ exactly as before. To turn CI on (README "CI jobs in a throwaway VM"), edit the 
 6. Optional, a Variable `CPU_RUNNER_CI_BLOCK_EXTRA`: comma-separated CIDRs or host names the VMs may not reach on top of
    the private ranges, e.g. your own dynamic-DNS name, so a VM cannot reach your port-forwarded services through the
    router's hairpin NAT (the agent cannot learn your WAN address without asking a third party).
+7. Optional, when Docker has one memory limit for all containers: add a Path, container `/host/parent-cgroup`, host
+   `/sys/fs/cgroup/docker`, access Read Only. CI then also leaves room under that shared limit for the other containers
+   (`docker-compose.parent-mem.yml` is the compose equivalent).
 
 Apply, then `docker exec dispatch-cpu-runner python3 /opt/runner/agent.py ci-check` (all PASS), then list the repos on
-the queue: `cpu_lane.py config ci_repos=owner/name`. To turn CI off again, undo the six edits (or just clear
+the queue: `cpu_lane.py config ci_repos=owner/name`. To turn CI off again, undo these edits (or just clear
 `ci_repos` on the queue: the device, RAM disk and mounts are then unused).
 
 ## Superseded runs

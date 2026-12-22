@@ -26,7 +26,7 @@ Cases: --cases FILE (default $FIX_TRIAL_CASES, else <runs>/cases.json): [{"id","
 A pass1 whose regress_cmd run names a failure the unpatched base does not have is pass1-regress, never landed.
 Runs: $FIX_TRIAL_RUNS (default ~/.ollama-dispatch/fix-trial).
 """
-import argparse, base64, hashlib, io, json, os, re, secrets, shlex, subprocess, sys, tarfile, tempfile, time
+import argparse, base64, hashlib, io, json, os, re, secrets, shlex, signal, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -292,6 +292,16 @@ def lane_release(url, tok, job):
     print(f"lane job {job}: still running a minute after /release; stopped it", file=sys.stderr)
 
 
+LANE = {}   # the lane job this process holds or waits on: (url, token, job id); dropped by lane_drop
+
+
+def lane_drop():
+    """Release or cancel the held lane job, once (a pending job is cancelled, a running one released then cancelled)."""
+    held = LANE.pop("held", None)
+    if held:
+        lane_release(*held)
+
+
 def merge_base(c):
     """(git argv for the clone, merge base of the failing sha with the default branch), or None when the clone, the sha or a
     merge base is missing, or the sha is already on the default branch."""
@@ -417,6 +427,23 @@ def brief(c, setup, diagnosis="", diagnose_only=False):
 
 
 def cmd_run(a):
+    # a killed run must not leave its lane job queued or running: the signal ends the run through SystemExit, and the
+    # finally below (or this handler's own lane_drop, while still waiting) releases the job
+    def _bye(n, _frame):
+        lane_drop()
+        if a.cleanup and LANE.get("rem"):       # the ~1 GB worktree copy would otherwise stay (cleanup runs only after scoring)
+            sb(f"rm -rf ~/{LANE['rem']}", timeout=120)
+        sys.exit(128 + n)
+    old = {n: signal.signal(n, _bye) for n in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        return _cmd_run(a)
+    finally:
+        LANE.pop("rem", None)
+        for n, h in old.items():
+            signal.signal(n, h)
+
+
+def _cmd_run(a):
     c = cases(a.cases)[a.case]
     if a.setup not in HARNESS:
         die(f"setup {a.setup}: one of {sorted(HARNESS)}")
@@ -425,7 +452,7 @@ def cmd_run(a):
     out_dir = RUNS / "runs" / rid
     out_dir.mkdir(parents=True)
     t0 = time.time()
-    rem = f"fixtrial/runs/{rid}"
+    rem = LANE["rem"] = f"fixtrial/runs/{rid}"
     rc, o = sb(f"test -d ~/fixtrial/cases/{c['id']}/base || exit 4; mkdir -p ~/{rem}/out && cp -a ~/fixtrial/cases/{c['id']}/base ~/{rem}/wt")
     if rc:
         die(f"case {c['id']} has no base on the sandbox: run `fix-trial prep {c['id']}` first ({o[-200:]})")
@@ -435,6 +462,7 @@ def cmd_run(a):
         job, tok, up = "endpoint", "none", sb('curl -s -o /dev/null -m 8 --fail "$U/models"', env={"U": url}, timeout=60)[0] == 0
     for attempt in (1, 2, 3) if not ep else ():          # a lane job that ends before answering (its random port was taken) gets a new port
         job, url, tok = lane_up(a.model, f"fixtrial-{rid}"[:60], a.max_s)
+        LANE["held"] = (url, tok, job)
         print(f"{rid}: lane job {job}, waiting for it to start", flush=True)
         up = lane_wait(url, tok, a.wait_s, job)
         if up or job_status(job) not in ("failed", "done"):
@@ -486,7 +514,7 @@ def cmd_run(a):
             if tun:
                 tun.terminate()
         else:
-            lane_release(url, tok, job)
+            lane_drop()
     excl = " ".join(f"':!{j}*'" for j in JUNK)
     # diff against the case's base commit, not HEAD: a harness that commits (git via its shell tool) must not hide its edits
     base_rev = f"$(git -C ~/fixtrial/cases/{c['id']}/base rev-parse HEAD)"
