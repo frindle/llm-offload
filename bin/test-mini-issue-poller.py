@@ -63,6 +63,9 @@ if args[0] == "show":
 QCTL_STUB = r'''#!/usr/bin/env python3
 import json, os, sys
 open(os.environ["T_DIR"] + "/qctl.calls", "a").write(json.dumps(sys.argv[1:]) + "\n")
+if len(sys.argv) > 2 and sys.argv[2] in os.environ.get("T_QCTL_REFUSE", "").split(","):
+    sys.stderr.write("REFUSED: no %s.done.json -- job not finished or unknown\n" % sys.argv[2])
+    sys.exit(1)
 '''
 QUEUE_STUB = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -468,6 +471,30 @@ def main():
     (e.t / "state.8").write_text(json.dumps({"state": "CLOSED", "stateReason": "COMPLETED"}))
     e.run()
     check("re-check waits for its interval; a closed card is never closed twice", not e.calls("qctl.calls"), e.calls("qctl.calls"))
+
+    # 13b. a final failure reached through escalate_waiting has no job of its own: the last attempt's card is closed; a job
+    #      qctl has no finished record for is marked once and never retried
+    e = Env()
+    st = {"jobs": {"frindle/priv#5": {"status": "failed", "name": "issue-priv-5", "job": None, "closed_check_at": 1},
+                   "frindle/priv#4": {"status": "failed", "name": "issue-priv-4", "job": "nodone000000", "closed_check_at": 1}},
+          "tries": {"frindle/priv#5": {"models": [{"model": "A", "outcome": "failed", "job": "first0000000"},
+                                                  {"model": "B", "outcome": "failed", "job": "last00000000"}], "infra": 0}}}
+    (e.home / "state.json").write_text(json.dumps(st))
+    for n in (5, 4):
+        (e.t / f"state.{n}").write_text(json.dumps({"state": "CLOSED", "stateReason": "COMPLETED"}))
+    e.run(extra_env={"T_QCTL_REFUSE": "nodone000000"})
+    qc = sorted(c[1] for c in e.calls("qctl.calls") if c[:1] == ["close"])
+    full = json.loads((e.home / "state.json").read_text())
+    s2 = full["jobs"]
+    check("no job of its own: the last attempt's card is closed; the refused one is tried once", qc == ["last00000000", "nodone000000"], qc)
+    check("both marked, so neither is looked at again", s2["frindle/priv#5"].get("card_closed") is True
+          and s2["frindle/priv#4"].get("card_closed") is True, s2)
+    for k in ("frindle/priv#5", "frindle/priv#4"):
+        s2[k]["closed_check_at"] = 1
+    (e.home / "state.json").write_text(json.dumps(full))
+    e.clear()
+    e.run(extra_env={"T_QCTL_REFUSE": "nodone000000"})
+    check("a refused card is not retried every interval", not e.calls("qctl.calls"), e.calls("qctl.calls"))
 
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     return 1 if FAILS else 0
