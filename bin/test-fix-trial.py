@@ -301,4 +301,32 @@ check("a diagnosis-only brief forbids edits and asks for a DIAGNOSIS line; the n
 RC = Path(HERE, "fix-trial-harness", "run-claude.sh").read_text()
 check("run-claude: DIAG_ONLY drops every writing tool", '[ "$DIAG_ONLY" = 1 ] && TOOLS="Bash Read Glob Grep"' in RC
       and "Edit Write MultiEdit NotebookEdit" in RC and "--allowedTools $TOOLS --disallowedTools $DENY" in RC)
+# SIGTERM / SIGINT during a run cancels the lane job it holds or waits on, then exits non-zero (pending and running)
+import signal
+cj2 = rd / "cases2.json"; cj2.write_text(json.dumps([{"id": "c3", "repo": "o/r", "failing_sha": "abc", "check_cmd": "true"}]))
+ra = types.SimpleNamespace(cases=str(cj2), case="c3", setup="E", model="m", endpoint=None, wait_s=60, max_s=60, turns=1, think=None, diagnose=False, served_model=None, harness_s=60, cleanup=False)
+rel, sbs = [], []
+def killed(sig, where):
+    rel.clear(); ft.LANE.clear()
+    ft.lane_up = lambda *x: ("J9", "http://u/v1", "tok")
+    ft.lane_release = lambda url, tok, job: rel.append(job)
+    def fake_sb(cmd, *x, **k):
+        if where == "running" and "ls-files" in cmd:
+            os.kill(os.getpid(), sig)
+        sbs.append(cmd); return 0, ""
+    ft.sb = fake_sb
+    sbs.clear()
+    ft.lane_wait = lambda *x, **k: (os.kill(os.getpid(), sig) if where == "pending" else None, where != "pending")[1]
+    ra.model = "m" + where             # the run id carries the model: one run dir per call
+    try:
+        ft.cmd_run(ra); return None
+    except SystemExit as e:
+        return e.code
+old_term = signal.getsignal(signal.SIGTERM)
+check("SIGTERM while the lane job is still pending: cancelled, exit 143", killed(signal.SIGTERM, "pending") == 143 and rel == ["J9"])
+check("SIGINT while the lane is running: released once, exit 130", killed(signal.SIGINT, "running") == 130 and rel == ["J9"])
+import time; ra.cleanup = True; time.sleep(1.1)     # the run id carries the second
+check("signal with --cleanup removes the run's sandbox copy", killed(signal.SIGTERM, "pending") == 143 and any(c.startswith("rm -rf ~/fixtrial/runs/c3-E-") for c in sbs))
+ra.cleanup = False
+check("handlers are restored after the run", signal.getsignal(signal.SIGTERM) is old_term)
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

@@ -147,7 +147,14 @@ def pair_window(spec, now):
     return (True, (b - t) % 86400) if inside else (False, (t - b) % 86400)
 
 
-MIN_LEFT_S = 900   # no new pairing with less of the pair window than this left
+TAIL_S = 1800   # inside pair_hours no pair-only job may START in the last TAIL_S s: a night fix try is capped at 1800 s, so it ends inside the window plus GRACE_S
+MIN_LEFT_S = TAIL_S + 900   # no new pairing with less of the pair window than this left: it keeps 15 min of job starts (else every job would be held, a drain for nothing)
+
+
+def in_tail(cfg, now):
+    """True inside pair_hours with less than TAIL_S left."""
+    inside, secs = pair_window(((cfg or {}).get("lease") or {}).get("pair_hours"), now)
+    return inside and secs < TAIL_S
 
 
 def decide(L, phase, since, waiting, oldest_wait, running, idle_since, last_solo_at, now, child_alive=False):
@@ -172,6 +179,8 @@ def decide(L, phase, since, waiting, oldest_wait, running, idle_since, last_solo
         return None, "%d waiting, oldest %.0f s: below the thresholds" % (waiting, oldest_wait), None
     if not inside and not (running and secs < GRACE_S):
         return "solo", why_hours, idle_since
+    if inside and secs < TAIL_S and not running:
+        return "solo", "pair window tail: no pair-only job running", idle_since
     if now - float(since or now) >= float(L["max_window_s"]) + (0 if not running else GRACE_S):
         return "solo", "max window %.0f s over" % float(L["max_window_s"]), idle_since
     if running or waiting:
@@ -313,10 +322,12 @@ def endpoint(mode=None, now=None):
     serves now, the pair-only model ids and, per id the pair serves, the request alias. Never the key, never a URL
     (the agent adds its relay base). Mode not on: no ids, nothing serving."""
     mode = mode or bp.control_mode()
-    out = {"mode": mode, "serving": False, "models": [], "routes": {}, "serves": None}
+    out = {"mode": mode, "serving": False, "models": [], "routes": {}, "serves": None, "tail": False}
     if mode != "on":
         return out
-    ids = sorted(refresh_ids(bp.load_config(), time.time() if now is None else now))
+    cfg, now = bp.load_config(), time.time() if now is None else now
+    ids = sorted(refresh_ids(cfg, now))
+    out["tail"] = in_tail(cfg, now)
     routes = {i: {"model": r["model"]} for i in ids for r in [route(i, mode)] if r}
     rec = bp.api_load() or {}
     out.update(serving=bool(routes), models=ids, routes=routes, serves=rec.get("serves") if routes else None)
@@ -340,10 +351,10 @@ def api_target(mode=None):
         return None
 
 
-def held(model, mode=None):
-    """True when a pair-only job must wait (mode on, pair not serving it)."""
+def held(model, mode=None, now=None):
+    """True when a pair-only job must wait (mode on, pair not serving it, or the pair window is in its tail)."""
     mode = mode or bp.control_mode()
-    return mode == "on" and is_pair_only(model) and route(model, mode) is None
+    return mode == "on" and is_pair_only(model) and (route(model, mode) is None or in_tail(bp.load_config(), time.time() if now is None else now))
 
 
 # ------------------------------------------------------------------ dashboard: manual pair / unpair + status

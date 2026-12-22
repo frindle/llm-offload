@@ -7902,7 +7902,7 @@ def _cluster_held(model):
         if queue_config.agent_url():
             ep = _cluster_ep()
             return bool(ep and cl is not None and cl.is_pair_only(model, set(ep[0].get("models") or []))
-                        and _cluster_ep_route(ep, model) is None)
+                        and (_cluster_ep_route(ep, model) is None or ep[0].get("tail")))
         return bool(cl is not None and cl.held(model))
     except Exception:
         return False
@@ -17197,7 +17197,7 @@ def _candidate_lanes(job, w):
     # CLUSTER LEASE (cluster-control.mode on only): a model that needs both Studios holds until the pair serves
     # it, then runs on the pair's API. Mode off/shadow: this branch never fires.
     if job.get("model") and (_cluster_held(job.get("model")) or _cluster_route(job.get("model"))):
-        _cr = _cluster_route(job.get("model"))
+        _cr = None if _cluster_held(job.get("model")) else _cluster_route(job.get("model"))   # held in the window's tail: no new start
         return [_cr["base"]] if _cr else []
     if _mr_bench_off_local(job) and str(pref).startswith("http") and _is_local_bloom_url(pref):
         return []                           # a bench row pinned to Ingen's own URL: never there (see _mr_bench_strip_local)
