@@ -55,6 +55,7 @@ import re
 import shlex
 import shutil
 import signal
+import time
 import subprocess
 import sys
 import tempfile
@@ -185,6 +186,17 @@ def real_alert(key, msg):
         return False
 
 
+def real_note(key, msg):
+    """A quiet row for the Mac's session (ESCALATIONS.md, tag CI NIGHT): no page, no notification, unlike real_alert."""
+    try:
+        idx = os.path.expanduser(DEFAULTS["index_path"])
+        os.makedirs(os.path.dirname(idx), exist_ok=True)
+        with open(idx, "a") as fh:
+            fh.write("- [x] `%s` **CI NIGHT** Q - %s - queued: %s\n" % (key, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg))
+    except OSError as e:
+        print("!!! %s not written: %s" % (key, type(e).__name__), file=sys.stderr)
+
+
 def load_state(path):
     try:
         with open(path) as fh:
@@ -276,8 +288,9 @@ def slug(s):
 
 
 class Triage(object):
-    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn, pair_only=real_pair_only):
+    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn, pair_only=real_pair_only, note=real_note):
         self.cfg, self.gh, self.sh, self.alert, self.out, self.spawn = cfg, gh, sh, alert, out, spawn
+        self.note = note
         self.pair_only = pair_only
         self.now = now or datetime.now(timezone.utc)
         self.dry = cfg["dry_run"]
@@ -563,7 +576,10 @@ class Triage(object):
             return self.e_spawn(rec)
         if self.fx("night_model") and not rec.get("night") and not said.startswith("DIAGNOSIS"):
             rec["night"] = True
-            return self.e_spawn(rec)
+            self.e_spawn(rec)
+            if not self.dry:      # informational only, after the spawn took: a live session can push a fix first (ci-triage then drops the GLM try as stale)
+                self.note("ci-night-%s-%s" % (slug(repo.split("/")[-1]), run["id"]), "%s PR #%s run %s sha %s" % (repo, rec.get("pr"), run["id"], rec.get("sha")))
+            return
         unagreed = "; %d passing tries never agreed on what to change (%s)" % (len(passes), "; ".join(
             "%s: %s" % (q["model"], ", ".join("%s:%s" % tuple(f) for f in q["funcs"])) for q in passes)) if passes else ""
         if rec.get("night") and passes and passes[-1]["try"] == rec["tries"]:

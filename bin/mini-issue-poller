@@ -98,7 +98,7 @@ Next rung (owner rule 12-10: no Claude API): a final failure (every local model 
 hand-off to a Claude Code session on the subscription: the issue gets local-failed AND claude-fix, one comment "failed" that lists
 each model tried with its failure class, and one open row in ~/.ollama-dispatch/escalations/ESCALATIONS.md (the index the
 SessionStart hook reads; env POLLER_ESC_INDEX overrides the path). Nothing here calls the Claude API or any paid path.
-(The old paid API rung, local-fix-escalator, was removed 2026-12-17.)
+(~/bin/local-fix-escalator, the old paid API rung, is no longer part of this flow.)
 
 Later: when ~/bin/mini-lane exists, the submit+report steps (submit_issue, outcome_of) can be replaced by one
 `mini-lane run` call with a judge that returns the same three words; the lock, allow-list, author check, cap and Darkbloom

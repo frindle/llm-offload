@@ -132,6 +132,7 @@
   "test-lane-plan.py": "pass",
   "test-lane-restart.py": "pass",
   "test-launch-baseline-creation-stub.py": "pass",
+  "test-local-fix-escalator.py": "pass",
   "test-log-rotate.py": "pass",
   "test-merge-when-green.py": "pass",
   "test-mini-anchored-edit.py": "pass",

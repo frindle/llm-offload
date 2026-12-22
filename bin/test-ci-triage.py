@@ -25,6 +25,7 @@ class Fake(object):
         self.calls = []
         self.sh_calls = []
         self.alerts = []
+        self.notes = []
         self.abs_mini = False
         self.after = []     # runs of the pushed sha
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
@@ -72,6 +73,9 @@ class Fake(object):
 
     def alert(self, key, msg):
         self.alerts.append((key, msg))
+
+    def note(self, key, msg):
+        self.notes.append((key, msg))
 
     def run(self, rid, concl="failure", branch="feat", sha=SHA):
         return {"id": rid, "conclusion": concl, "head_branch": branch, "head_sha": sha, "name": "ci",
@@ -675,7 +679,7 @@ def night_cfg(tmp_path, model="glm", **kw):
 
 
 def night_tri(f, c):
-    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=lambda s: None, spawn=f.spawn, pair_only=lambda m: m == "glm")
+    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=lambda s: None, spawn=f.spawn, pair_only=lambda m: m == "glm", note=f.note)
 
 
 def night_start(tmp_path, model="glm", first="fail", first_final=None):
@@ -707,6 +711,41 @@ def test_night_try_follows_the_failed_normal_tries_with_the_night_model(tmp_path
     try_done(c, 2)
     night_tri(f, c).run()
     assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, glm), last result fail" in f.alerts[0][1] and len(f.spawns) == 3
+
+
+def test_night_start_writes_one_quiet_notice_and_no_alert(tmp_path):
+    f, c = night_start(tmp_path)
+    night_tri(f, c).run()                               # a second pass: rec["night"] guards re-entry
+    assert not f.alerts and len(f.notes) == 1
+    assert f.notes[0][0].startswith("ci-night-") and "o/a PR #7 run 1 sha " + SHA in f.notes[0][1]
+
+
+def test_real_note_row_is_closed_and_read_by_escalator(tmp_path, monkeypatch):
+    idx = tmp_path / "ESCALATIONS.md"
+    monkeypatch.setitem(ct.DEFAULTS, "index_path", str(idx))
+    ct.real_note("ci-night-a-1", "o/a PR #7 run 1 sha " + SHA)
+    line = idx.read_text()
+    assert line.startswith("- [x] `ci-night-a-1` **CI NIGHT** Q - ")   # closed: janitor/watchers never treat it as open
+    l = importlib.machinery.SourceFileLoader("lfe_night", os.path.join(HERE, "local-fix-escalator"))
+    lfe = importlib.util.module_from_spec(importlib.util.spec_from_loader("lfe_night", l))
+    l.exec_module(lfe)
+    assert lfe.NIGHT_ROW.match(line.rstrip("\n")).groups()[1:] == ("o/a", "7", "1", SHA)
+
+
+def test_night_spawn_failure_writes_no_note(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path)
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail")
+    try_done(c, 1)
+    f.spawn = lambda argv, env, log: (_ for _ in ()).throw(OSError("no spawn"))
+    try:
+        night_tri(f, c).run()
+    except OSError:
+        pass
+    assert not f.notes
 
 
 def test_night_try_not_after_a_diagnosis_or_without_a_night_model(tmp_path):
