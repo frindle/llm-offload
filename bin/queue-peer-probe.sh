@@ -11,8 +11,11 @@
 # can edit that file runs commands as this user on every probe.
 # (restrict = no port forwarding, no pty, no agent/X11). sshd then runs this file whatever command the client asks for
 # and ignores the client's stdin; the queue still sends "bash -s" with this script on stdin, which an unrestricted
-# key runs and a restricted key ignores. Either way the output is the same. No ssh -L is needed: the Studios' Darkbloom
-# local API listens on the LAN, so the queue calls the base_url in local.json directly (key-gated).
+# key runs and a restricted key ignores. Either way the output is the same. This is enough only when the peer's
+# Darkbloom listens on the LAN (the queue then calls the base_url in local.json directly, key-gated). A Darkbloom on
+# 127.0.0.1 (BloomGauge needs that) is reached through ssh -L, which `restrict` blocks: also add, after restrict,
+#   port-forwarding,permitopen="127.0.0.1:<Darkbloom port>"
+# Without it the queue skips that Mac ("Darkbloom did not answer at the lane's address").
 #
 # The same key also carries the batch pin: sshd puts the client's command in $SSH_ORIGINAL_COMMAND and this wrapper
 # accepts ONLY (1) the status probe (empty, or "bash -s"), (2) "autopilot pin <model>" where <model> is exactly one of

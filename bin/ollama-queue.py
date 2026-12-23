@@ -11556,9 +11556,20 @@ def _xl_forward(name, idx, cfg, host, rport):
     atexit.register(lambda pp=p: pp.poll() is None and pp.terminate())
 
 
-def _xl_probe(name, idx, cfg, now, run=None):
+def _xl_answers(base, key, timeout=5):
+    """True when a peer's Darkbloom answers /v1/models at the address its jobs would use."""
+    try:
+        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer " + str(key or "")})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _xl_probe(name, idx, cfg, now, run=None, answers=None):
     """One probe of a peer's Darkbloom over ssh (script on stdin). Stores the observation; never raises."""
     ql = _ql()
+    answers = answers or (_xl_answers if run is None else (lambda base, key: True))      # an injected run is a fake Mac
     run = run or (lambda argv, script: subprocess.run(argv, input=script, capture_output=True, text=True, timeout=25))
     obs = {"at": now, "ok": False}
     try:
@@ -11601,6 +11612,9 @@ def _xl_probe(name, idx, cfg, now, run=None):
             break
         if not obs["ok"]:
             obs["why"] = "ssh probe failed"
+        elif not answers(_xl_base(name, idx), _xl_env("KEY", name) or obs.get("api_key")):
+            # ssh works but jobs can't get through: a key without tunnel rights resets every request (2026-12-23)
+            obs.update(ok=False, why="Darkbloom did not answer at the lane's address")
     except Exception as e:  # noqa: BLE001
         obs["why"] = type(e).__name__
     st = obs.get("status") or {}
