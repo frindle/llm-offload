@@ -73,8 +73,17 @@ case "$age" in (*[!0-9]*|"") echo STALE; exit 0;; esac
 import json, os, sys, tempfile
 path, linux, mac = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 cfg = json.load(open(path))
-cfg["workers"]["linux_arm64"]["slots"] = linux
-cfg["workers"]["macos_arm64"]["slots"] = mac
+if linux + mac == 0 or min(linux, mac) < 0:
+    sys.exit("need at least one platform")
+for plat, n in (("linux_arm64", linux), ("macos_arm64", mac)):
+    if n == 0:
+        cfg["workers"].pop(plat, None)       # the agent rejects slots 0: zero means no workers entry
+        if plat == "linux_arm64":            # as the 1.4.2 installer writes it: agent sessions keep only their macOS images
+            (cfg.get("agent_sessions") or {}).pop("images_root", None)
+    elif plat in cfg["workers"]:
+        cfg["workers"][plat]["slots"] = n
+    else:
+        sys.exit("no workers entry for " + plat)
 disks = cfg.get("disks") or []
 if disks:
     if len(disks) != 1:
@@ -179,11 +188,12 @@ def parse_slots(agent_json_text):
     """(linux, macos) from agent.json workers.*.slots, or None."""
     try:
         w = json.loads(agent_json_text)["workers"]
-        lin, mac = int(w["linux_arm64"]["slots"]), int(w["macos_arm64"]["slots"])
-        if lin < 0 or mac < 0:
+        lin = int(w["linux_arm64"]["slots"]) if "linux_arm64" in w else 0   # missing platform = 0 slots
+        mac = int(w["macos_arm64"]["slots"]) if "macos_arm64" in w else 0
+        if lin < 0 or mac < 0 or lin + mac == 0:
             return None
         return lin, mac
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -200,7 +210,7 @@ def load_desired(path=None):
             lin, mac = int(v["linux"]), int(v["macos"])
         except (KeyError, TypeError, ValueError):
             continue
-        if lin >= 0 and mac >= 0:
+        if lin >= 0 and 0 <= mac <= 2 and lin + mac > 0:
             out[name] = (lin, mac)
     return out
 

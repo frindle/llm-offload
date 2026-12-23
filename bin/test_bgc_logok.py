@@ -28,7 +28,7 @@ IDLE = {"busy": False, "why": "queue done", "target": None}
 
 def view(**kw):
     v = {"agent_on": True, "manager_on": True, "can_enable": True, "blocker": None,
-         "current": "m2", "serving": ["m1", "m2"], "switching": False}
+         "current": "m2", "serving": ["m2", "m3"], "switching": False}
     v.update(kw)
     return v
 

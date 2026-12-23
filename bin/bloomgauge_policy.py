@@ -586,14 +586,14 @@ def budget(ledger, events, now, cfg):
 
 
 def _pick_step(lease, view, target, now, bud):
-    """PURE. The queue holds the lease and wants model target served alone. Wait (lease returned
+    """PURE. The queue holds the lease and wants model target served. Wait (lease returned
     unchanged) when lease 'picked' == target and 'picked_at' is less than an hour (HOUR) before now
     ("pick: already sent for this model this hour"), when bud 'log_ok' is not True ("pick: activity
     log unreadable": a manual pick could not be seen), when view 'switching' ("pick: BloomGauge is
     mid-change"), when bud 'picks_left' <= 0 ("pick: pick budget used this hour"), or before bud
     'pick_retry_at' after a failed pick ("pick: last pick failed; backing off"). Otherwise
     pick: a NEW lease dict (input not mutated) with picked=target, picked_at=now, and the decision
-    {action 'pick', model target, reason "hold: target is not the sole served model"}.
+    {action 'pick', model target, reason "hold: target is not served"}.
     Every decision carries model=target. -> (decision, lease)."""
     lease = lease if isinstance(lease, dict) else {}
     view = view if isinstance(view, dict) else {}
@@ -618,7 +618,7 @@ def _pick_step(lease, view, target, now, bud):
     new_lease["picked"] = target
     new_lease["picked_at"] = now
     return {"action": "pick", "model": target,
-            "reason": "hold: target is not the sole served model"}, new_lease
+            "reason": "hold: target is not served"}, new_lease
 
 
 def _unseen(lease):
@@ -687,7 +687,7 @@ def busy_step(lease, view, work, now, cfg, bud):
     yield (_yielded) makes no change: Manager off -> hold with no pick; Manager on -> released (the
     owner's state stands, nothing to hand back). Otherwise, when the Manager is on anyway, turn it
     off again (_reassert_step, 2026-11-02); else, with cfg allow_picks, pick the target model when
-    it is not the sole served model (once per model per hour, within the pick budget).
+    it is not served (once per model per hour, within the pick budget); served next to others is enough.
     -> (decision, lease)."""
     target = work.get("target")
     # No lease: IDLE case
@@ -724,7 +724,7 @@ def busy_step(lease, view, work, now, cfg, bud):
     if view["manager_on"]:
         return _reassert_step(lease, view, target, now, bud)
     if cfg.get("allow_picks") and target:
-        if not (view["current"] == target and view["serving"] == [target]):
+        if target not in view["serving"]:       # a pick restarts Darkbloom: it cut a running review off (2026-12-23)
             lease.pop("blocked_since", None)
             return _pick_step(lease, view, target, now, bud)
         if target in (view.get("unloaded") or {}) and work.get("hold") is False:

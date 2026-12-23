@@ -31,7 +31,7 @@ def test_read_view_switching_agent_and_bad_inputs():
 def test_pick_step_picks_without_mutating_the_lease():
     lease = {"state": "HELD", "since": 1.0, "target": "m2"}
     d, new = P._pick_step(lease, {"switching": False}, "m2", 5000.0, {"picks_left": 1, "log_ok": True})
-    assert d == {"action": "pick", "model": "m2", "reason": "hold: target is not the sole served model"}
+    assert d == {"action": "pick", "model": "m2", "reason": "hold: target is not served"}
     assert new["picked"] == "m2" and new["picked_at"] == 5000.0
     assert new["since"] == 1.0 and new["state"] == "HELD"
     assert "picked" not in lease

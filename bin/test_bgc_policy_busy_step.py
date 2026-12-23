@@ -51,16 +51,18 @@ def test_held_lease_stays_and_drain_is_cancelled():
     assert drain["state"] == "DRAIN"
 
 
-def test_picks_only_when_allowed_manager_off_and_target_not_sole():
+def test_picks_only_when_allowed_manager_off_and_target_not_served():
     held = {"state": "HELD", "since": 1.0, "target": "m1", "prior_manager_on": True}
     on = dict(CFG, allow_picks=True)
-    d, lease = P.busy_step(held, view(manager_on=False), {"busy": True, "target": "m1"}, NOW, on, BUD)
-    assert d == {"action": "pick", "model": "m1", "reason": "hold: target is not the sole served model"}
+    other = view(manager_on=False, current="m2", serving=["m2", "m3"])
+    d, lease = P.busy_step(held, other, {"busy": True, "target": "m1"}, NOW, on, BUD)
+    assert d == {"action": "pick", "model": "m1", "reason": "hold: target is not served"}
     assert lease["picked"] == "m1" and lease["picked_at"] == NOW
-    sole = view(manager_on=False, current="m1", serving=["m1"])
-    d, _ = P.busy_step(held, sole, {"busy": True, "target": "m1"}, NOW, on, BUD)
-    assert d["action"] == "none" and d["reason"] == "held"
-    d, _ = P.busy_step(held, view(manager_on=True), {"busy": True, "target": "m1"}, NOW, on, BUD)
+    # served, alone or next to others, current or not: never a pick (2026-12-23: it cut a running review off)
+    for cur, srv in (("m1", ["m1"]), ("m1", ["m1", "m2"]), ("m2", ["m2", "m1"])):
+        d, lease = P.busy_step(held, view(manager_on=False, current=cur, serving=srv), {"busy": True, "target": "m1"}, NOW, on, BUD)
+        assert d["action"] == "none" and d["reason"] == "held" and "picked" not in lease
+    d, _ = P.busy_step(held, dict(other, manager_on=True), {"busy": True, "target": "m1"}, NOW, on, BUD)
     assert d["action"] != "pick"          # Manager on: never a pick (it is turned off again: test_bgc_reassert.py)
-    d, _ = P.busy_step(held, view(manager_on=False), {"busy": True, "target": "m1"}, NOW, CFG, BUD)
+    d, _ = P.busy_step(held, other, {"busy": True, "target": "m1"}, NOW, CFG, BUD)
     assert d["action"] == "none"

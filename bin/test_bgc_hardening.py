@@ -10,7 +10,7 @@ from bgc_fake_client import FakeClient, Unavailable
 
 R429 = "Unavailable: Agents can switch models or restart Darkbloom at most 2 times an hour, try later"
 VIEW = {"agent_on": True, "manager_on": False, "can_enable": True, "blocker": None,
-        "current": "m1", "serving": ["m1", "m2"], "switching": False}
+        "current": "m2", "serving": ["m2", "m3"], "switching": False}
 CFG = {"idle_s": 900, "yield_s": 7200, "allow_picks": True}
 
 
@@ -150,6 +150,10 @@ def test_bad_rows_are_skipped():
 
 # ---------------------------------------------------------------- tick: failed writes
 class PickFails(FakeClient):
+    def get(self, path, params=None):                          # m1 is not served, so it needs a pick
+        out = super().get(path, params)
+        return dict(out, currentModel="m2", servingModels=["m2"]) if "servingModels" in out else out
+
     def pick_model(self, args):
         self.writes.append(("pick_model", args))
         raise Unavailable(R429)
