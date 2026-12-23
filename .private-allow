@@ -15,3 +15,4 @@ bin/offload-repo-sync	a private range's own network address with "len" 16 or sho
 bin/test-offload-repo-sync.py	^ *(e\.add\("plain\.py", 'NETS = \[\{"addr": "10\.0\.0\.0"|check\(all\(x in pub for x in \('\{"addr": "10\.0\.0\.0", "len": 8\})	scrubber test inputs: RFC 1918 range network addresses, not hosts
 cpu-runner/agent/npmcache.py	10\.0\.2\.2	QEMU user-net's fixed in-VM alias for the host loopback (the npm cache address), not a host
 cpu-runner/tests/test_npmcache.py	10\.0\.2\.2	QEMU user-net's fixed in-VM alias for the host loopback (the npm cache address), not a host
+bin/logsum	^EMAIL = re\.compile\(r"\[\\w\.\+-\]\{1,64\}@|^ +assert .*"(x\.y@163\.com|icon@[23]x\.(png|jpg|PNG)|a\.b@1x\.example|a@2x\.example\.com|a\.b\+c@ex-ample\.co\.uk)"	logsum's EMAIL regex and its self-test inputs (x.y@163.com, a.b@1x.example, icon@2x.png): fake addresses and image names, not real ones
