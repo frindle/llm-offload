@@ -101,3 +101,4 @@ cashback-unwrap/
 !queue-image/github-workflow-tests.yml
 !queue-image/ci-test-baseline.json
 !mlx-dist
+!logsum

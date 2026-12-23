@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""logsum: deterministic digest of a large log (no LLM). Usage: logsum FILE|- [--top N] [--errors-only] [--no-mask] | --self-test"""
+import argparse, getpass, gzip, os, re, sys, time, zlib
+from collections import Counter
+from datetime import datetime
+
+MAX_LINES, MAX_BYTES, ERR_CAP, TPL_W, LINE_CUT = 60, 6000, 20, 200, 4096
+QBUDGET = 1.2  # CPU s per 1000 QUERY.sub calls, best of 5 batches; passing <=0.21 s at 12 parallel runs, quadratic mutants >=3.8 s
+REDACT = os.path.expanduser("~/.config/logsum/redact.txt")
+
+ISO = r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"
+SYS = r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) {1,2}\d{1,2} \d\d:\d\d:\d\d"
+ACC = r"\d\d/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d\d:\d\d:\d\d(?: [+-]\d{4})?"
+TS = re.compile(ISO + "|" + SYS + "|" + ACC)
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+EMAIL = re.compile(r"[\w.+-]{1,64}@(?!(?i:\d+x\.(?:png|jpe?g|gif|webp|heic|svg|pdf))\b)[\w-]+(?:\.[\w-]+)+")  # icon@2x.png etc. are image names
+# one scan per run: a URL stops at the next ://, a path starts only where a [\w./-] run starts
+QUERY = re.compile(r"(\bhttps?://[^\s?\"':]*(?::(?!//)[^\s?\"':]*)*|(?<![\w./-])[\w.-]*/[\w./-]*)\?[^\s\"']+")
+# value after a secret key (also DB_PASSWORD and accessToken-style names) or Bearer/Basic; auth/session need '=' so 'auth: failed' stays readable
+# (?=[tspacbj]) only skips non-key positions fast (3x cheaper per line): every key and scheme starts with one of these letters
+# shortcut: one value per key, so a Cookie header's later pairs and a quoted value's words after a space show; widen if digests leak them
+SECRET = re.compile(r"(?=[tspacbj])((?:(?:\b|(?<=_)|(?-i:(?<=[a-z0-9])(?=[A-Z])))(?:token|secret|passw(?:or)?d|pwd|(?:api|secret|private|access)[_-]?key|authorization|(?:j|php)?sess(?:ion)?[_-]?id|cookie)"
+                    r"\b[\"']?\s*[=:]|\b(?:auth|session)\b[\"']?\s*=)\s*[\"']?(?:(?:Bearer|Basic|token)\s+)?|\b(?:Bearer|Basic)\s+)[^\s\"',;&]+", re.I)
+TID = re.compile(r"(?<=\w)\[\d+:[0-9a-fA-F]+\]")  # log show compact: MyApp[pid:tid]
+UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+IP6 = re.compile(r"(?<![\w:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?|::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6}))(?![\w:])")
+IP4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+HEX = re.compile(r"\b(?:0x[0-9a-fA-F]+|(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,})\b")
+QUOTED = re.compile(r"\"[^\"]{64,}\"|'[^']{64,}'")
+STATUS = r"(?<![A-Za-z0-9])(?:(?:(?:http|response)[ _-]?)?status(?:[ _-]?code)?|(?:http|response)[ _-]?code|HTTP(?:/\d(?:\.\d)?)?)\W{0,3}[45]\d\d\b"
+NUM = re.compile(r"(?P<k>(?-i:\bCode)=-\d+|(?<=Domain )(?-i:Code)=\d+|(?-i:Domain=[\w.-]+ Code=\d+)|(?<=error code: )-\d+|\[-\d+\]|(?:%s)|(?<=[\">] )[45]\d\d\b)|\d+" % STATUS, re.I)  # keep error codes
+ERR = re.compile(r"error|fail|exception|timed out|denied|refused|unreachable|NSURLErrorDomain|Code=-\d+"
+                 r"|\b(?:fatal|panic|crash|fault|killed)|" + STATUS + r"|\"\s[45]\d\d\s", re.I)
+
+
+def template(line, words_re, mask):
+    line = CTRL.sub(" ", ANSI.sub("", line[:LINE_CUT]))
+    if mask:
+        line = EMAIL.sub("<email>", line)
+        line = SECRET.sub(r"\1<secret>", line)
+        if words_re:
+            line = words_re.sub("<user>", line)
+    line = QUERY.sub(r"\1?<q>", line)
+    line = TS.sub("<ts>", line)
+    line = TID.sub("[<n>:<hex>]", line)
+    line = UUID.sub("<uuid>", line)
+    line = IP6.sub("<ip>", line)
+    line = IP4.sub("<ip>", line)
+    line = HEX.sub("<hex>", line)
+    line = QUOTED.sub("<str>", line)
+    line = NUM.sub(lambda m: m.group("k") or "<n>", line)
+    return re.sub(r"\s+", " ", line).strip()[:TPL_W]
+
+
+def parse(ts):
+    try:
+        s = ts.replace(",", ".").replace("Z", "+00:00")
+        if re.match(r"\d{4}-", s):
+            d = datetime.fromisoformat(s)
+            return d.replace(tzinfo=None) - d.utcoffset() if d.tzinfo else d  # aware -> naive UTC
+        if re.match(r"\d\d/", s):
+            return datetime.strptime(s.split()[0], "%d/%b/%Y:%H:%M:%S")  # shortcut: tz offset ignored
+        return datetime.strptime(f"{datetime.now().year} {' '.join(s.split())}", "%Y %b %d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def login():
+    try:
+        return getpass.getuser()  # runtime only, never stored
+    except (KeyError, OSError, ImportError):
+        return ""
+
+
+def words_regex(words):
+    words = sorted({w for w in words if w}, key=len, reverse=True)
+    long_, short = [w for w in words if len(w) >= 4], [w for w in words if len(w) < 4]
+    parts = ["|".join(map(re.escape, long_))] if long_ else []  # 4+ chars match inside tokens
+    if short:
+        parts.append(r"\b(?:%s)\b" % "|".join(map(re.escape, short)))
+    return re.compile("|".join(parts), re.I) if parts else None
+
+
+def digest(lines, top=12, errors_only=False, mask=True, words=()):
+    words_re = words_regex(list(words) + [login()]) if mask else None
+    n = size = 0
+    first = last = None
+    tops, errs, seen = Counter(), Counter(), {}
+    # shortcut: one Counter entry per distinct template, fine to ~millions of distinct lines
+    for raw in lines:
+        n += 1
+        size += len(raw)
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        line = line[:LINE_CUT].rstrip("\r\n")  # bound every regex below
+        m = TS.search(line)
+        ts = m.group(0) if m else None
+        if ts:
+            first = first or ts
+            last = ts
+        tpl = template(line, words_re, mask)
+        if not tpl:
+            continue
+        tops[tpl] += 1
+        if ERR.search(line):
+            errs[tpl] += 1
+            lo, hi = seen.get(tpl, (ts, ts))
+            seen[tpl] = (lo or ts, ts or hi)
+    a, b = parse(first) if first else None, parse(last) if last else None
+    try:
+        span = str(b - a) if a and b else "n/a"
+    except TypeError:  # naive vs aware mix
+        span = "n/a"
+    head = f"lines={n} bytes={size} first={first or 'n/a'} last={last or 'n/a'} span={span}"
+    toplines = [f"{c:>7}  {t}" for t, c in tops.most_common(top)] if not errors_only else []
+    ranked = errs.most_common()
+    errlines = []
+    for t, c in ranked[:ERR_CAP]:
+        lo, hi = seen[t]
+        errlines.append(f"{c:>7}  [{lo or '?'} .. {hi or '?'}]  {t}")
+    more = max(0, len(ranked) - ERR_CAP)
+
+    def render(trunc):
+        out = [head]
+        if not errors_only and (toplines or not trunc):
+            out.append(f"== top {top} templates ==")
+        out += toplines
+        out.append(f"== errors ({len(errs)} distinct) ==")
+        out += errlines
+        if more:
+            out.append(f"+{more} more")
+        if trunc:
+            out.append("... truncated")
+        return [l[:300] for l in out]
+
+    budget = max(0, MAX_LINES - len(errlines) - 5)  # head, 2 headers, +N more, truncated
+    trunc = len(toplines) > budget
+    del toplines[budget:]
+    out = render(trunc)
+    # hard cap: trim the top-templates block first, then error lines (counted into +N more)
+    while len(out) > MAX_LINES or len("\n".join(out).encode()) > MAX_BYTES:
+        trunc = True
+        if toplines:
+            toplines.pop()
+        elif errlines:
+            errlines.pop()
+            more += 1
+        else:
+            break
+        out = render(trunc)
+    return "\n".join(out)
+
+
+def load_words():
+    if not os.path.exists(REDACT):
+        os.makedirs(os.path.dirname(REDACT), exist_ok=True)
+        with open(REDACT, "w") as f:
+            f.write("# one word per line, masked as <user>: 4+ chars match anywhere in a token, shorter ones whole-word, case-insensitive\n")
+        return []
+    with open(REDACT) as f:
+        return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+
+
+def self_test():
+    L = []
+    for i in range(50):
+        L.append(f"2026-12-22 11:37:{i % 60:02d}.123 INFO req {i} ok id=deadbeef{i:02d} from 10.1.2.{i}")
+    for i in range(7):
+        L.append(f"Dec 22 13:10:{i:02d} host app: ERROR connect to 2001:db8::{i + 1} refused for zorblax@example.com")
+    L += ["2026-12-22T14:00:00Z GET /a?x=1&y=2 HTTP status 503", "2026-12-22T14:00:05+00:00 Domain=NSURLErrorDomain Code=-1009 user Zorblax",
+          "2026-12-22T15:30:00Z uuid 123e4567-e89b-12d3-a456-426614174000 done"]
+    L += [f"2026-12-22T16:00:00Z failure kind{chr(97 + i)}x {i}" for i in range(30)]  # 30 distinct error templates
+    out = digest(L, words=["zorblax"])
+    ln = out.split("\n")
+    assert ln[0].startswith(f"lines={len(L)} ") and "first=2026-12-22 11:37:00.123" in ln[0], ln[0]
+    assert "last=2026-12-22T16:00:00Z" in ln[0] and "span=" in ln[0] and "span=n/a" not in ln[0], ln[0]
+    assert any(l.strip().startswith("50  ") and "<ip>" in l and "<hex>" in l for l in ln), out  # 50 lines, one template
+    assert any(l.strip().startswith("7  ") and "<email>" in l and "<ip>" in l for l in ln), out
+    assert "zorblax" not in out.lower() and "example.com" not in out and "10.1.2" not in out, out
+    assert "<user>" in out and "?<q>" in out and "<uuid>" in out, out
+    assert "NSURLErrorDomain" in out and "status 503" in out, out
+    assert re.search(r"^\+\d+ more$", out, re.M), out  # error cap
+    assert sum(1 for l in out.split("== errors")[1].split("\n") if "failure" in l) <= ERR_CAP
+    assert len(ln) <= MAX_LINES and len(out.encode()) <= MAX_BYTES
+    assert "== top" not in digest(L, errors_only=True)
+    assert "zorblax@example.com" in digest(L, mask=False, words=["zorblax"])
+    T = lambda x: template(x, None, True)
+    # cap: 100 distinct letter-only templates, then with errors (error section must survive), then multibyte
+    ab = [chr(97 + i // 26) + chr(97 + i % 26) for i in range(100)]
+    def capped(o, ok_lines=MAX_LINES):
+        assert "... truncated" in o and len(o.split("\n")) <= ok_lines and len(o.encode()) <= MAX_BYTES, o
+    capped(digest([f"svc {x} started" for x in ab], top=100))
+    o = digest([f"svc {x} started" for x in ab] + [f"failure {x} happened" for x in ab[:30]], top=100)
+    capped(o)
+    assert "== errors (30 distinct) ==" in o and re.search(r"^\+10 more$", o, re.M) and "failure" in o, o
+    capped(digest([f"日{x}" + "日" * 140 for x in ab], top=100))
+    # error-like words, control chars, ANSI
+    for e in ["fatal: x", "kernel panic", "app crashed", "page fault", "killed by oom"]:
+        assert ERR.search(e), e
+    assert not ERR.search("default value"), "fault must be a word start"
+    assert "ERROR boom" in digest(["\x1b[31mERROR\x1b[0m\x07 boom"]) and "\x1b" not in digest(["\x1b[31mERROR\x1b[0m"])
+    # status regex, kept digits
+    for e in ["statusCode: 500", "status_code=503", "http_status=502", "HTTP/1.1 404 Not Found", '"status": 503']:
+        assert ERR.search(e), e
+    assert T('x "status": 503 y') != T('x "status": 500 y') and T("HTTP/1.1 404 x") != T("HTTP/1.1 500 x")
+    assert T("Code=-1009 x") != T("Code=-1001 x") and "-1009" in T("Code=-1009 x")
+    assert T('"GET /a HTTP/1.1" 404 12') != T('"GET /a HTTP/1.1" 500 12')
+    # hex: any-length 0x ids collapse; all-digit runs are numbers, not hex
+    assert T("id 0x2f4a1 x") == T("id 0x9e01 x") == "id <hex> x", T("id 0x2f4a1 x")
+    assert T("n 1234567") == T("n 12345678") == "n <n>" and T("id deadbeef12") == "id <hex>"
+    # quoted: request lines survive, user agents collapse
+    assert T('"GET /api/items/123 HTTP/1.1"') == '"GET /api/items/<n> HTTP/<n>.<n>"', T('"GET /api/items/123 HTTP/1.1"')
+    assert T('"' + "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" + '"') == "<str>"
+    # nginx: long request lines become <str>, statuses must still stay apart
+    P = '1.2.3.4 - - [22/Dec/2026:13:10:12 +0000] "GET /wp-content/plugins/contact-form-7/includes/js/index.js?ver=%d HTTP/1.1" %d 512 "-" "curl"'
+    assert len({T(P % (5, c)) for c in (200, 404, 500)}) == 3 and T(P % (5, 404)) == T(P % (9, 404))
+    o = digest([P % (i, c) for i, c in enumerate((200, 404, 500, 404, 200, 500))])
+    assert "(2 distinct)" in o, o
+    # iOS log show: bracketed codes survive the template width
+    I = '2026-12-22 10:00:%02d.123456-0800 0x1f%02x Default 0x0 %d 0 %s: (CFNetwork) [com.apple.CFNetwork:Default] Task %s.<1> finished with error [%d] Error Domain=NSURLErrorDomain Code=%d "The Internet connection appears to be offline."'
+    for pr in ("nsurlsessiond", "com.apple.WebKit.Networking", "MyApp"):
+        got = {c: T(I % (1, 1, 100, pr, "123e4567-e89b-12d3-a456-426614174000", c, c)) for c in (-1009, -1001, -1004)}
+        assert len(set(got.values())) == 3, got
+        assert T(I % (7, 9, 4242, pr, "223e4567-e89b-12d3-a456-426614174000", -1009, -1009)) == got[-1009]
+    assert len(digest([I % (i % 60, i, 1000 + i, "MyApp", "123e4567-e89b-12d3-a456-426614174000", -1009, -1009) for i in range(50)]).split("== errors")[1].strip().split("\n")) == 2
+    # width and bracket keep are independent: Code= past 150 but within 200; [code] early with Code= past 200
+    z = "z" * 100
+    assert T("z" * 160 + " Code=-1009") != T("z" * 160 + " Code=-1001")
+    assert T(f"{z} [-1009] " + "z" * 150 + " Code=-1009") != T(f"{z} [-1001] " + "z" * 150 + " Code=-1009")
+    # the cap loop is not quadratic in --top
+    names = ["".join(chr(97 + j) for j in (i // 17576 % 26, i // 676 % 26, i // 26 % 26, i % 26)) for i in range(20000)]
+    t0 = time.monotonic()
+    digest([f"svc {x} up" for x in names], top=20000)
+    tcap = time.monotonic() - t0
+    assert tcap < 2, f"cap loop quadratic: {tcap:.2f} s"
+    # compact style: bare hex tid in MyApp[pid:tid]
+    C = [f"2026-12-22 10:00:{i % 60:02d}.123 Df MyApp[{1000 + i}:{i * 4099 + 0x2f0a5:x}] hello world" for i in range(300)]
+    assert digest(C).split("\n")[2].strip().startswith("300  "), digest(C)
+    # privacy: only the NSError spelling of Code= is kept
+    for e in ["passcode=123456 accepted", "verification code=482913", "authcode=482913", "zipcode=94110"]:
+        assert re.search(r"\d", T(e)) is None and "<n>" in T(e), T(e)
+    assert "Code=4" in T("NSCocoaErrorDomain Code=4") and "Code=-1009" in T("x Code=-1009")
+    assert "<email>" in T("x.y@163.com") and "163" not in T("x.y@163.com")
+    assert T("icon@2x.png") == "icon@<n>x.png" and T("icon@3x.png") == "icon@<n>x.png"
+    # QUERY scans each run once: best of 5 batches of 200 calls, CPU time, scaled to 1000 (shared with 12 parallel runs)
+    worst = 0
+    for run in ("../" * 1365, "/" * 4096, "http://" * 585, ",http://a" * 455, "-a/" * 1365):
+        best = 9e9
+        for _ in range(5):
+            t0 = time.process_time()
+            for _ in range(200):
+                QUERY.sub(r"\1?<q>", run)
+            best = min(best, 5 * (time.process_time() - t0))
+        assert best < QBUDGET, f"QUERY quadratic on {run[:9]!r}: {best:.2f} s"
+        worst = max(worst, best)
+    for s in ("url:https://h.example/a%20b?token=FAKEtokA", "proxy/https://h.example/a;b?token=FAKEtokB"):  # URL glued to ':' or '/'
+        assert QUERY.sub(r"\1?<q>", s) == s.split("?")[0] + "?<q>", QUERY.sub(r"\1?<q>", s)
+    # no length cap on either branch: on QUERY itself (template() cuts at TPL_W), and in a digest where HEX shrinks the path under TPL_W
+    for s in ("GET /" + "a/" * 300 + "x?tok=abc HTTP/1.1", "see http://h/%" + "a" * 600 + "?tok=abc"):
+        assert "tok" not in QUERY.sub(r"\1?<q>", s), s[:20]
+    assert "tok" not in digest(["GET /" + "deadbeef0123/" * 25 + "x?tok=abc"])
+    assert T("Is it read/write? yes") == "Is it read/write? yes"
+    # privacy: secret values masked (the probes leak without masking); auth/session need '=' so prose stays
+    S = ["token=FAKEtokenValueXyz password=FAKEpassWd api_key=sk_test_FAKEkeyQq", "Authorization: Bearer eyJFAKEhdr.eyJFAKEbody.FAKEsig",
+         "GET index.php?token=FAKEsecret HTTP/1.1", 'DB_PASSWORD=FAKEdb "client_secret": "FAKEcs" X-Api-Key: FAKEak AWS_SECRET_ACCESS_KEY=FAKEaws',
+         "retry Bearer FAKEbr Basic FAKEb64==", "auth=FAKEau session=FAKEse", "pwd=FAKEpw passwd=FAKEpd session_id: FAKEsi Cookie: FAKEck",
+         'curl -H "Authorization: token FAKEgh" -H "private_key: FAKEpk"', "GET /app;jsessionid=FAKEjs PHPSESSID=FAKEphp",
+         '{"accessToken":"FAKEat","clientSecret":"FAKEcsc","userPassword":"FAKEup"}', "auth: failed for x", "session: started", "OLDPWD=/x"]
+    o = digest(S, top=len(S))
+    assert "FAKE" not in o and "auth: failed for x" in o and "session: started" in o and "OLDPWD=/x" in o, o
+    assert all("FAKE" in template(s, None, False) for s in S[:10])
+    # privacy: Code= kept only in NSError shapes; status only after status/HTTP/response
+    for e in ["Code=-1009", "Error Domain=NSCocoaErrorDomain Code=4", "NSCocoaErrorDomain Code=4", "Domain=NSPOSIXErrorDomain Code=2",
+              "Error Domain=kCFErrorDomainCFNetwork Code=303", "Error Domain=com.apple.accounts Code=7"]:
+        assert re.search(r"Code=-?\d", T(e)), T(e)
+    for e in ["Verification Code=482913", "SMS Code=4821", "smsCode=482913", "authCode=482913", "passcode=123456", "verification code=482913", "zipcode=94110"]:
+        assert re.search(r"\d", T(e)) is None and "<n>" in T(e), T(e)
+    for e in ["status code: 404", "status=500", "HTTP/1.1 503", "http_code=503", "response_code=500", "responseCode=500", "httpStatus=502",
+              "HttpStatusCode=500", "Response Code: 404"]:
+        assert re.search(r"[45]\d\d", T(e)) and ERR.search(e), T(e)
+    for e in ["passcode=512 accepted", "security code: 456 ok", "code 482 913"]:
+        assert re.search(r"\d", T(e)) is None and not ERR.search(e), T(e)
+    E = "HTTP load failed, 0/0 bytes (error code: %d [1:50])"
+    assert T(E % -1009) != T(E % -1001) and "-1009" in T(E % -1009)
+    assert "(2 distinct)" in digest([E % -1009, E % -1001])
+    # email: real domains starting with a digit+x are masked, image scale names are not
+    assert "<email>" in T("a.b@1x.example") and "<email>" in T("a@2x.example.com")
+    assert "<email>" not in T("icon@2x.png") and "<email>" not in T("icon@3x.jpg") and "<email>" not in T("icon@2x.PNG")
+    # cap: highest count survives; errors-only multibyte shown + N == distinct
+    big = ["svc zz started"] * 5 + [f"svc {x} started" for x in ab]
+    assert re.search(r"^\s+5  svc zz started", digest(big, top=100), re.M)
+    assert re.search(r"^\s+5  " + "日" * 5, digest(["日" * 140 + "x"] * 5 + [f"日{x}" + "日" * 140 for x in ab], top=100), re.M)
+    o = digest(["error big" + "日" * 140] * 5 + [f"error {x}" + "日" * 140 for x in ab], errors_only=True)
+    assert re.search(r"^\s+5  \[", o, re.M), o
+    m = re.search(r"\((\d+) distinct\)", o)
+    shown = sum(1 for l in o.split("\n") if re.match(r"\s+\d+  \[", l))
+    assert shown + int(re.search(r"^\+(\d+) more$", o, re.M).group(1)) == int(m.group(1)), o
+    # access-log timestamp
+    assert T("[22/Dec/2026:13:10:12 +0000] x") == "[<ts>] x" and parse("22/Dec/2026:13:10:12 +0000")
+    assert "span=0:00:05" in digest(["[22/Dec/2026:13:10:12 +0000] a", "[22/Dec/2026:13:10:17 +0000] b"])
+    # email: bounded, domain starts with a letter; long lines are cut
+    assert "<email>" in T("a.b+c@ex-ample.co.uk") and "<email>" not in T("icon@2x.png")
+    t0 = time.monotonic()
+    EMAIL.sub("<email>", "a" * 200000)
+    digest(["a.b" * 70000])
+    temail = time.monotonic() - t0
+    assert temail < 2, f"email/line-cut regression: {temail:.2f} s"
+    assert "(0 distinct)" in digest(["x" * (LINE_CUT + 10) + " ERROR late"])  # cut at LINE_CUT
+    # privacy: login name and redact words (4+ chars inside tokens, short ones whole-word)
+    u = login()
+    if u:
+        assert "/home/<user>/x" in digest([f"2026-12-22 10:00:00 opened /home/{u}/x"])
+    o = digest(["Zorblaxs-MacBook-Pro up", "zorblax42 up", "a_zorblax_x up", "banana up", "bobcat bob up"], words=["zorblax", "bob"])
+    assert "zorblax" not in o.lower() and "banana" in o and "bobcat" in o and "<user>s-MacBook-Pro" in o and "<user> up" in o, o
+    assert "zorblax" in digest(["zorblax up"], mask=False, words=["zorblax"])
+    # CLI: missing file -> one stderr line, exit 2; .gz is read
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        env = dict(os.environ, HOME=d)
+        r = subprocess.run([sys.executable, __file__, os.path.join(d, "nope")], capture_output=True, text=True, env=env)
+        assert r.returncode == 2 and len(r.stderr.strip().split("\n")) == 1 and "Traceback" not in r.stderr, r
+        with gzip.open(os.path.join(d, "a.log.gz"), "wb") as f:
+            f.write(b"one\ntwo\nthree\n")
+        r = subprocess.run([sys.executable, __file__, os.path.join(d, "a.log.gz")], capture_output=True, text=True, env=env)
+        assert r.returncode == 0 and r.stdout.startswith("lines=3 "), r
+        with gzip.open(os.path.join(d, "t.log.gz"), "wb") as f:
+            f.write(b"".join(b"line %d %s\n" % (i, os.urandom(8).hex().encode()) for i in range(5000)))
+        raw = open(os.path.join(d, "t.log.gz"), "rb").read()
+        open(os.path.join(d, "t.log.gz"), "wb").write(raw[:len(raw) // 2])
+        r = subprocess.run([sys.executable, __file__, os.path.join(d, "t.log.gz")], capture_output=True, text=True, env=env)
+        assert r.returncode == 2 and len(r.stderr.strip().split("\n")) == 1 and "Traceback" not in r.stderr, r
+        mid = len(raw) // 2  # corrupt, not truncated
+        open(os.path.join(d, "c.log.gz"), "wb").write(raw[:mid] + bytes(b ^ 0xFF for b in raw[mid:mid + 64]) + raw[mid + 64:])
+        r = subprocess.run([sys.executable, __file__, os.path.join(d, "c.log.gz")], capture_output=True, text=True, env=env)
+        assert r.returncode == 2 and len(r.stderr.strip().split("\n")) == 1 and "Traceback" not in r.stderr, r
+        open(os.path.join(d, "z.log.gz"), "wb").write(b"\x1f\x8b\x08" + bytes(7) + b"\xff" * 64)  # invalid deflate block: zlib.error
+        r = subprocess.run([sys.executable, __file__, os.path.join(d, "z.log.gz")], capture_output=True, text=True, env=env)
+        assert r.returncode == 2 and len(r.stderr.strip().split("\n")) == 1 and "Traceback" not in r.stderr, r
+    assert parse("Dec 22 13:10:12") and parse("2026-12-22 11:37:29.123")
+    print(f"self-test ok (QUERY worst {worst:.3f} s per 1000 calls, budget {QBUDGET} s, headroom {QBUDGET / worst:.1f}x; "
+          f"cap loop {tcap:.2f} s, email {temail:.2f} s, budget 2 s)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Digest a large log file.")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("--top", type=int, default=12)
+    ap.add_argument("--errors-only", action="store_true")
+    ap.add_argument("--no-mask", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        return self_test()
+    if not a.file:
+        ap.error("FILE required")
+    words = [] if a.no_mask else load_words()
+    try:
+        f = sys.stdin.buffer if a.file == "-" else (gzip.open if a.file.endswith(".gz") else open)(a.file, "rb")
+        print(digest(f, a.top, a.errors_only, not a.no_mask, words))
+    except (OSError, EOFError, zlib.error) as e:
+        print(f"logsum: {a.file}: {getattr(e, 'strerror', None) or e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -9,7 +9,7 @@ For every failed run (failure / timed_out / cancelled) of an allowlisted repo, o
              Action: `gh run rerun <id> --failed` at most ONCE per run id (the state is written BEFORE the call).
   legit      anything else on the current head. A dependency conflict (npm ERESOLVE, pip ResolutionImpossible) is
              escalated at once as needing a decision: no local attempt.
-             Action: up to `local_attempts` (default 3) local attempts when the repo has a checkout in config, each
+             Action: up to `local_attempts` (default 2) local attempts when the repo has a checkout in config, each
              with the next model of `local_models` (default [local_model], cycled). If the log names exactly one
              failing pytest file (1-3 test ids): `mini-auto new --review-test F --review-ids I --submit` (the
              existing failing test is the frozen check; the model writes only the fix). Any other failure (tsc,
@@ -84,7 +84,7 @@ DEFAULTS = {
     "local_enabled": True,
     "local_model": "qwen3.6-35b-a3b-vl-mtp-mxfp8",
     "local_models": None,            # models for attempts 1..N, cycled; default [local_model]
-    "local_attempts": 3,
+    "local_attempts": 2,
     "local_timeout_min": 90,
     "attempts_path": None,           # evaluation rows; default $OFFLOAD_HOME/ci-triage-attempts.jsonl
     "scan_path": None,               # private-info scan script; default <bin>/queue-image/..., in the container /opt/queue/ci/scan-private-info.py
@@ -427,6 +427,11 @@ class Triage(object):
         if typos:
             return self.fix_fallback(repo, run, rec, fixkey, "fix lane skipped: TypeScript calls it a misspelling in a frozen file "
                                      "(%s: %s), so the test is out of step with the code and no lane edit is a real fix" % typos[0])
+        # a TS compile error inside a test file can only be fixed there: open exactly those files (fix-trial rejects a patch that
+        # drops an assertion from them); every other test stays frozen
+        tsf = sorted({f for f, _ in ft.TS_ERR.findall(log) if ft.FROZEN.search(f) and ".." not in f and f not in editable
+               and not re.search(r"\.config\.", f)})   # never a config file, even if tsc names it
+        editable = sorted(set(editable) | set(tsf))
         if self.dry:
             return self.say(repo, run, "WOULD fix (lane E): " + check)
         name = repo.split("/")[-1]
@@ -445,7 +450,7 @@ class Triage(object):
             fh.write(log)
         with open(base + ".json", "w") as fh:
             json.dump([{"id": cid, "repo": repo, "failing_sha": run["head_sha"], "subdir": lane.get("subdir") or ".",
-                        "install_cmd": lane["install"], "check_cmd": check, "kind": "fix", "editable": editable,
+                        "install_cmd": lane["install"], "check_cmd": check, "kind": "fix", "editable": editable, "weak_guard": tsf,
                         "regress_cmd": lane.get("regress"), "log": base + ".log"}], fh, indent=1)
         rec.update(co=co, cid=cid, check=check, tries=0, models=[])
         self.st["fix"][fixkey] = run["id"]
@@ -549,7 +554,7 @@ class Triage(object):
             # two runs (different models) must pass every check AND change the same functions before anything lands: one
             # run passing a check can still be the wrong fix (fix-trial c7, c1: a pass1 patch at the wrong layer)
             funcs = [list(f) for f in ft.changed_funcs(open(patch).read(), lambda f: self.base_file(rec, f))]
-            match = next((q for q in passes if q["funcs"] == funcs), None)
+            match = next((q for q in passes if q["funcs"] == funcs and q["model"] != model), None)
             passes.append({"try": rec["tries"], "model": model, "patch": patch, "funcs": funcs})
             extra["funcs"] = funcs
             if (need <= 1 and not rec.get("night")) or match:      # a lone night pass never lands
@@ -572,7 +577,7 @@ class Triage(object):
         left = self.cfg["local_attempts"] - rec["tries"]
         # a DIAGNOSIS says no code edit is the fix (a stale test, a conflict): the next model's "fix" would bend correct code
         # to it (fix-trial c5: gemma named the stale test, nemotron then rewrote the code to match it and passed)
-        if left > 0 and not said.startswith("DIAGNOSIS") and (need <= 1 or len(passes) + left >= need):
+        if left > 0 and not said.startswith("DIAGNOSIS") and (need <= 1 or len(passes) + left + (1 if self.fx("night_model") and not rec.get("night") else 0) >= need):
             return self.e_spawn(rec)
         if self.fx("night_model") and not rec.get("night") and not said.startswith("DIAGNOSIS"):
             rec["night"] = True
