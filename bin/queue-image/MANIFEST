@@ -164,6 +164,7 @@ verify-quality.py
 bloomgauge_control.py
 bloomgauge_policy.py
 bloomgauge_tick.py
+bloom_window.py
 dispatch-diagnostics.py
 dispatch-self-heal.py
 dispatch-stall-detect.py

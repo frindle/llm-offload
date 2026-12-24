@@ -303,18 +303,22 @@ def call(path, body=None, key=None, action=None):
         return json.loads(f.read() or b"{}")
 def out(**kw):
     print(json.dumps(kw)); sys.exit(0)
+def why(e):   # only a refused connection means BloomGauge is not running; a timeout or the like is not "nothing to turn off"
+    return "bloomgauge_down" if isinstance(getattr(e, "reason", e), ConnectionRefusedError) else "bloomgauge_timeout"
 try:
     acc = call("/api/agent-access")
 except Exception as e:
-    out(ok=False, refused="bloomgauge_down", detail=str(e)[:120])
+    out(ok=False, refused=why(e), detail=str(e)[:120])
 try:
     oc = call("/api/optimizer/control")
 except Exception as e:
-    out(ok=False, refused="bloomgauge_down", detail=str(e)[:120])
+    out(ok=False, refused=why(e), detail=str(e)[:120])
 auto = oc.get("automatic") if isinstance(oc.get("automatic"), dict) else {}
 on = auto.get("mode") not in (None, "", "manual")
+op = oc.get("operation") if isinstance(oc.get("operation"), dict) else {}   # a Manager-on reads "on" while it is still pending
 if WANT == "read":
-    out(ok=True, manager_on=on, provider_running=bool(oc.get("providerRunning")))
+    out(ok=True, manager_on=on, op_id=op.get("id"), op_status=op.get("status"), provider_running=bool(oc.get("providerRunning")),
+        agent_access=bool(acc.get("enabled") and isinstance(acc.get("keyPath"), str)))
 if (WANT == "on") == on:
     out(ok=True, manager_on=on, changed=False)
 if not acc.get("enabled") or not isinstance(acc.get("keyPath"), str):
@@ -330,7 +334,8 @@ except Exception as e:
     out(ok=False, refused="post_failed", detail=str(e)[:160])
 if isinstance(ans, dict) and ans.get("status") == "session":
     out(ok=False, refused="agent_access_off", detail="BloomGauge answered session: agents are off")
-out(ok=True, manager_on=(WANT == "on"), changed=True)
+aop = ans.get("operation") if isinstance(ans, dict) and isinstance(ans.get("operation"), dict) else {}
+out(ok=True, manager_on=(WANT == "on"), changed=True, op_id=aop.get("id") or body["requestId"])
 '''
 
 

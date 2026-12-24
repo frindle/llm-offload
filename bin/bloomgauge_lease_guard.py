@@ -19,6 +19,7 @@ from pathlib import Path
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+import bloom_window  # noqa: E402
 
 
 SKEW_S = 120.0     # a heartbeat further ahead of now than this is a clock that went back: stale
@@ -60,7 +61,8 @@ def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, ti
     a later run or the daemon sees it settled (2026-11-03: a blocked turn-on must be retried, so the
     lease outlives the answer); cleared when the answer named no operation. While a turn-on is under way
     the decision waits. Every decision carries cause 'deadman' and a 'deadman: ' reason.
-    -> the decision dict or None."""
+    While an exo window is open on this Mac (bloom_window.window_open) it does nothing at all, the autopilot
+    resume included. -> the decision dict or None."""
     if ctl is None:
         import bloomgauge_control as ctl
     if policy is None:
@@ -70,6 +72,8 @@ def guard(now=None, cfg=None, client=None, ctl=None, policy=None, alive=None, ti
     now = time.time() if now is None else now
     cfg = cfg or ctl.config()
     alive = alive or pid_alive
+    if bloom_window.window_open(now, cfg["home"]):   # an exo window holds the Manager and Autopilot here; the tick keeps beating
+        return None
     deliver = alert or (lambda key, msg: print(f"[guard] !!! {key}: {msg}", file=sys.stderr))
     _autopilot_deadman(ctl, cfg, now, alive, ap, deliver)       # before the lease: it has nothing to do with one
     lease = ctl.lease_load(cfg["lease_path"])

@@ -10,6 +10,12 @@ when cluster.json says "backend": "exo-window" (cluster_lease.go_argv), like mlx
 
 The Studios' Darkbloom handoff reuses mlx-dist (its state file also makes `mlx-dist down` a valid fallback
 restore). A detached watcher runs `down` at the deadline so a dead session never leaves Darkbloom off.
+
+BloomGauge's Manager (it starts and restarts Darkbloom by itself) is read on all three Macs before anything is
+stopped; one that is on but cannot be turned off (agent access off) refuses the window. Each Manager that is on is
+turned off by the window (recorded as ours first) and turned back on at the close, once Darkbloom runs again; one
+that was off stays off. Ingen's changes go into the queue's control ledger (bloom_window), and the queue's control
+step there stands still while the window's state files say it is open.
 """
 import argparse, importlib.machinery, importlib.util, json, os, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
@@ -62,10 +68,16 @@ def model_complete(n):
 
 def ingen_handoff(rec):
     pre = md.probe(None)
-    if md.manager(None, "read").get("manager_on"):
-        raise RuntimeError("BloomGauge Manager is on for Ingen: refusing (never toggled here)")
+    m = md.manager(None, "read")
+    if not m.get("ok") and m.get("refused") != "bloomgauge_down":
+        raise RuntimeError("ingen: cannot read the BloomGauge Manager (%s)" % m.get("refused"))
+    pre["manager"] = m.get("manager_on")
     rec.update(pre=pre, ours={})
     INGEN.write_text(json.dumps(rec))
+    if m.get("manager_on"):
+        rec["ours"]["mgr"] = True; INGEN.write_text(json.dumps(rec))   # before the off request: a half-done step is restored
+        if not md.set_manager(None, "off"):
+            raise RuntimeError("ingen: could not turn the BloomGauge Manager off")
     if not pre["ap_paused"]:
         rc, out, _ = md.run(None, "%s autopilot pause 2>&1\n" % md.DB)
         if rc != 0:
@@ -92,24 +104,25 @@ def ingen_restore():
         rec = json.loads(INGEN.read_text())
     except (OSError, ValueError):
         return True
-    pre, ours, tried = rec["pre"], rec["ours"], {}
+    pre, ours, tried, live = rec["pre"], rec["ours"], {}, None
     for i in range(14):
         try:
-            live = md.probe(None)
+            live = md.probe(None, mgr=bool(ours.get("mgr")))
         except RuntimeError:
             time.sleep(15); continue
         acts = md.restore_actions(pre, ours, live)
-        if not acts:
+        if not acts and not md.mgr_pending(ours, live):
             INGEN.unlink(missing_ok=True)
             log("ingen restored")
             return True
         for act in acts:
             if tried.get(act, -99) <= i - 6 and tried.get(act + "#", 0) < 2:
                 tried[act], tried[act + "#"] = i, tried.get(act + "#", 0) + 1
-                cmd, tmo = md.restore_cmd(act)
-                rc, out, _ = md.run(None, cmd + "\n", tmo)
+                rc, out = md.restore_run(None, act)
                 log("ingen %s rc=%s %s" % (act, rc, out.strip()[-120:]))
         time.sleep(15)
+    if md.mgr_pending(ours, live or {}):
+        log("ingen: BloomGauge Manager not back on (%s)" % md.mgr_why(live, tried))
     log("ingen restore INCOMPLETE, state kept in %s" % INGEN)
     return False
 
@@ -156,13 +169,22 @@ def check_split(expect):
 def cmd_up(a):
     global MODEL
     MODEL = a.model or MODEL
-    if md.load():
+    st = md.load()
+    if st and st.get("mode") == "exo" and time.time() >= st.get("deadline", float("inf")):   # a past window's kept Studio state: heal it, as for Ingen below
+        if md.cmd_down(argparse.Namespace(json=False), quiet=True) != 0:
+            sys.exit("refused: the Studios are still not restored from the last window (%s); fix it, then run: exo-window down" % md.STATE)
+    elif st:
         sys.exit("refused: an mlx-dist window is open (%s)" % md.STATE)
     if md.KILL.exists():
         sys.exit("refused: %s exists" % md.KILL)
+    if INGEN.exists() and not ingen_restore():   # a kept file holds ours.mgr: a new window must not overwrite it
+        sys.exit("refused: Ingen is still not restored from the last window (%s); fix it, then run: exo-window down" % INGEN)
     for n in ("sorna", "nublar", None):
         if not model_complete(n):
             sys.exit("refused: model not complete on %s" % (n or "ingen"))
+    bad = md.precheck_managers(("sorna", "nublar", None))
+    if bad:
+        sys.exit("refused, nothing stopped: " + "; ".join(bad))
     t0 = time.time()
     deadline = t0 + a.max_min * 60
     md.ST = {"t0": t0, "deadline": deadline, "model": MODEL.split("/")[-1], "mode": "exo", "stage": "handoff", "log_at": 0, "studios": {}}
@@ -173,7 +195,7 @@ def cmd_up(a):
         for n in md.STUDIOS:
             md.handoff(n, md.ST["studios"])
         log("studios: Darkbloom off")
-        ingen_handoff({})
+        ingen_handoff({"deadline": deadline})
         log("ingen: Darkbloom off")
         for n in ("sorna", "nublar"):
             if not exo(n, "start"):
@@ -271,11 +293,22 @@ def cmd_down(a):
     return 0 if rc == 0 and ok else 1
 
 
+def mine(deadline):
+    """True while a state file of the window with this deadline is there. A watcher must not close a newer window."""
+    try:
+        ing = json.loads(INGEN.read_text())
+    except (OSError, ValueError):
+        ing = None
+    return any(st and st.get("deadline") == float(deadline) for st in (md.load(), ing))
+
+
 def cmd_watch(a):
     while time.time() < float(a.deadline):
-        if not md.load() and not INGEN.exists():
-            return 0   # window already closed
+        if not mine(a.deadline):
+            return 0   # window already closed, or a newer one is open
         time.sleep(30)
+    if not mine(a.deadline):
+        return 0
     log("watch: deadline reached, closing the window")
     return cmd_down(None)
 
