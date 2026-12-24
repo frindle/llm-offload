@@ -42,7 +42,10 @@ def main(argv=None):
     if not base:
         print("ERROR: no lane endpoint", file=sys.stderr)
         return 2
-    model, key = dbk.alias_model(a.model), dbk.api_key()
+    # the queue maps a tag to its Darkbloom id before it starts a job on a Darkbloom lane: a tag that arrives with a URL is an
+    # Ollama lane's own (alias_model would turn it into another model), and that lane gets no Darkbloom key
+    ollama = ":" in a.model and a.host.startswith("http")
+    model, key = (a.model, None) if ollama else (dbk.alias_model(a.model), dbk.api_key())
     try:
         import model_profile as mp
         fill = mp.build_request_fields(a.model, "author", "openai")

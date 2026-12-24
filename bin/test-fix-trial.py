@@ -472,4 +472,43 @@ for sep in ("\x0c", "\u2028"):
 check("CRLF line ends still parse (a trailing \\r is stripped)", ft.scan("diff --git a/x.ts b/x.ts\r\n+++ b/x.ts\r\n@@ -1 +1 @@\r\n+x as any\r\n") == [("x.ts", "x as any")]
       and len(ft.weakened(H("-expect(r).toBe(1);\n").replace("\n", "\r\n"), [TL])) == 1)
 
+# run --tried: the queue's model ladder picks the lane's model, the result names it, and a used-up list is said as such
+import shutil
+def laddered(rows, refuse=None, up=True, tried="m1,m2"):
+    """One --tried run. rows: what /api/jobs answers in turn. -> (result, next-model calls, lanes started, lanes dropped, harness env)."""
+    for d in rd.glob("runs/c4-E-next-*"): shutil.rmtree(d)
+    wired()                                                        # leaves the stubs of a run that passes
+    base_sb, rows, asked, ups, dropped, envs = ft.sb, list(rows), [], [], [], []
+    def fsb(cmd, *a, **k):
+        if "harness_rc" in cmd: envs.append(k.get("env") or {})
+        return base_sb(cmd, *a, **k)
+    ft.sb, ft.lane_wait = fsb, lambda *x, **k: up
+    ft.lane_up = lambda *x: (ups.append(x[0]), (f"J{len(ups)}", "http://u/v1", "tok"))[1]
+    ft.lane_release = lambda url, tok, job: dropped.append(job)
+    ft.job_row = lambda job: rows.pop(0) if len(rows) > 1 else rows[0]
+    ft.lane_next = lambda job, t: (asked.append((job, t)), refuse)[1]
+    old_sleep, ft.time.sleep = ft.time.sleep, lambda s: None
+    try:
+        ft.cmd_run(types.SimpleNamespace(cases=str(cj4), case="c4", setup="E", model="m3", tried=tried, endpoint=None, wait_s=60, max_s=60, turns=1,
+                                         think=None, diagnose=False, served_model=None, harness_s=60, cleanup=False))
+    finally:
+        ft.time.sleep = old_sleep
+    return json.loads(next(rd.glob("runs/c4-E-next-*/result.json")).read_text()), asked, ups, dropped, envs
+res, asked, ups, dropped, envs = laddered([{"status": "pending", "model": "m3"}, {"status": "running", "model": "m9"}])
+check("--tried: the ladder is asked with the tried models, and result and harness carry the model it picked (not a cached pending row's)",
+      asked == [("J1", "m1,m2")] and ups == ["m3"] and res["model"] == "m9" and envs[0]["MODEL"] == "m9" and dropped == ["J1"])
+END = {"status": "failed", "terminal_reason": "ladder_exhausted", "failure_detail": "x | models tried: m1, m2; skipped: m3 (local: too big)"}
+res, asked, ups, dropped, envs = laddered([END], up=False)
+check("--tried: a used-up list ends at once as no-lane, used_up, with what was tried and skipped",
+      (res["result"], res.get("used_up"), res.get("why")) == ("no-lane", True, END["failure_detail"]) and ups == ["m3"] and dropped == ["J1"] and not envs)
+res, asked, ups, dropped, envs = laddered([{"status": "failed", "terminal_reason": "port_taken"}], up=False, tried="")
+check("--tried: a lane that failed for another reason gets a new port and asks the ladder again, and is not called used up",
+      res["result"] == "no-lane" and "used_up" not in res and [t for _, t in asked] == ["", "", ""] and len(ups) == 3)
+res, asked, ups, dropped, envs = laddered([{}], refuse="the model ladder is not live")
+check("--tried: a refused ladder never runs the placeholder: no-lane with the reason, the lane job dropped",
+      res["result"] == "no-lane" and res["why"] == "the model ladder is not live" and "used_up" not in res and dropped == ["J1"] and not envs)
+res, asked, ups, dropped, envs = laddered([{}])
+check("--tried: when the queue does not say which model the lane serves, no result is booked on a model",
+      res["result"] == "plumbing" and "which model" in res["why"] and dropped == ["J1"] and not envs)
+
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

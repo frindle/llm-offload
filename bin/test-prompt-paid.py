@@ -187,7 +187,8 @@ class FakeQ:
 def post(app, **kw):
     d = {"app": app, "ref": "r" + str(N[0]), "system": "s", "text": "hello"}
     d.update(kw)
-    return PJ.handle(FakeQ(), "POST", "/api/prompt-jobs", AUTH, json.dumps(d).encode(), base=TMP / "qel" / "prompt-jobs")
+    post.q = FakeQ()
+    return PJ.handle(post.q, "POST", "/api/prompt-jobs", AUTH, json.dumps(d).encode(), base=TMP / "qel" / "prompt-jobs")
 
 
 def t_api():
@@ -206,6 +207,9 @@ def t_api():
     chk("paid_now needs fallback", post("good-app", paid_now=True)[0] == 400)
     chk("paid_now allowed with fallback", post("good-app", fallback="paid", paid_now=True)[0] == 202)
     chk("no fallback from unlisted app is fine", post("other-app")[0] == 202)
+    for kw, want in (({"fallback": "paid"}, True), ({"fallback": "sonnet"}, True), ({"fallback": "paid", "paid_now": True}, False), ({}, False)):
+        post("good-app", **kw)
+        chk("the row lets the queue switch a Mac only before a paid call: %s" % kw, post.q.state["jobs"][-1]["paid_fallback"] is want)
     st, out = PJ.handle(FakeQ(), "GET", "/api/prompt-jobs/paid-burn", AUTH, base=TMP / "qel" / "prompt-jobs")
     chk("paid-burn route", st == 200 and set(out) >= {"day_usd", "month_usd", "day_cap", "month_cap", "calls_today", "calls_month",
                                                       "month_usd_by_model", "shadow_agree_rate"} and out["day_cap"] == 2.0 and out["month_cap"] == 15.0, out)

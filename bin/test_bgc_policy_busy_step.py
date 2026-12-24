@@ -7,7 +7,7 @@ BUD = {"mgr_left": 3, "picks_left": 2, "manual_at": None, "log_ok": True}
 
 def view(**kw):
     v = {"agent_on": True, "manager_on": True, "can_enable": True, "blocker": None,
-         "current": "m1", "serving": ["m1", "m2"], "switching": False}
+         "current": "m1", "serving": ["m1", "m2"], "switching": False, "allowed": ["m1", "m2"]}
     v.update(kw)
     return v
 
@@ -66,3 +66,13 @@ def test_picks_only_when_allowed_manager_off_and_target_not_served():
     assert d["action"] != "pick"          # Manager on: never a pick (it is turned off again: test_bgc_reassert.py)
     d, _ = P.busy_step(held, other, {"busy": True, "target": "m1"}, NOW, CFG, BUD)
     assert d["action"] == "none"
+
+
+def test_ingen_picks_without_a_models_list_as_before_a_studio_waits_for_one():
+    held = {"state": "HELD", "since": 1.0, "target": "m1", "prior_manager_on": True}
+    on = dict(CFG, allow_picks=True)
+    v = view(manager_on=False, current="m2", serving=["m2", "m3"], allowed=None)
+    d, _ = P.busy_step(held, v, {"busy": True, "target": "m1"}, NOW, on, BUD)
+    assert d["action"] == "pick"
+    d, _ = P.busy_step(held, v, {"busy": True, "target": "m1"}, NOW, dict(on, studio="sorna"), BUD)
+    assert d["action"] == "wait" and "does not list" in d["reason"]

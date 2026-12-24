@@ -103,6 +103,14 @@ def resolve_alias(model, lane=None, data=None):
     return a["to"], model
 
 
+def canonical_key(model, data=None):
+    """One lower-cased key per model: an alias is resolved and a catalog id listed under a profile's `names:` (BloomGauge's
+    gemma-4-26b-8bit) folds into that profile's own name (gemma-4-26b). An id with no profile keeps its own spelling."""
+    data = data or load_profiles()
+    m = resolve_alias(model, None, data)[0]
+    return str(_find_entry(data, m)[0] or m or "").strip().lower()
+
+
 def alias_targets(model, lane=None, data=None):
     """[to, *also] for an alias that applies on `lane`, else []. `also` is the ordered list of acceptable substitutes."""
     data = data or load_profiles()
@@ -448,8 +456,14 @@ def check_sampling(data):
 
 
 def escalation_models(role, data=None):
-    """Ordered list of model names a bigger-model/escalation step may use for `role` (from the
-    YAML `escalation:` section; [] when none is configured)."""
+    """The one ordered list of models a failed job tries before Claude or paid credits (YAML `escalation.models`,
+    the same for every role; [] when none is configured)."""
+    data = data or load_profiles()
+    return [str(m) for m in ((data.get("escalation") or {}).get("models") or []) if m]
+
+
+def nsample_models(role, data=None):
+    """The pair the N-sample escalation attempt uses while the model ladder is not live (YAML `escalation.roles.<role>.models`)."""
     data = data or load_profiles()
     e = ((data.get("escalation") or {}).get("roles") or {}).get(str(role or "author")) or {}
     return [str(m) for m in (e.get("models") or []) if m]
@@ -484,6 +498,9 @@ def check_policy(data):
         for m in (e or {}).get("models") or []:
             if _find_entry(data, m)[1] is None:
                 out.append(f"escalation.roles.{role}: model {m!r} has no profile entry (add one citing its card)")
+    for m in escalation_models(None, data):
+        if _find_entry(data, m)[1] is None:
+            out.append(f"escalation.models: {m!r} has no profile entry (add one citing its card)")
     return out
 
 

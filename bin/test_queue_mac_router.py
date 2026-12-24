@@ -196,6 +196,63 @@ class Pure(unittest.TestCase):
         self.assertFalse(mr.enabled({"MAC_ROUTER": "0"}))
 
 
+def listed(mc, allowed, refused=None):
+    """A Mac dict carrying what BloomGauge there said about its models (refused: {model_key: reason})."""
+    refused = dict(refused or {})
+    mc.update(allowed=set(allowed), refused_why=refused, list_seen=True,
+              never={k: v for k, v in refused.items() if "memory eligibility" in v})
+    return mc
+
+
+class AllowedLists(unittest.TestCase):
+    Q4 = "qwen4-35b-a3b"
+    WHY = "Exceeds this Mac's memory eligibility"
+
+    def test_refused_model_can_never_be_held_and_says_why(self):
+        ok, why = mr.can_ever_hold(listed(mac("local"), [], {self.Q4: self.WHY}), self.Q4, {})
+        self.assertFalse(ok)
+        self.assertIn(self.WHY, why)
+        self.assertIn("BloomGauge", why)
+
+    def test_unknown_size_model_listed_nowhere_keeps_the_size_rule(self):
+        self.assertTrue(mr.can_ever_hold(mac("local"), "made-up-model", {})[0])          # never listed: as before
+        self.assertTrue(mr.can_ever_hold(listed(mac("local"), ["other"]), "made-up-model", {})[0])
+
+    def test_allowed_model_is_not_refused(self):
+        self.assertTrue(mr.can_ever_hold(listed(mac("sorna"), [self.Q4]), self.Q4, {})[0])
+
+    def test_plan_never_tries_ingen_for_a_refused_model_and_picks_a_studio(self):
+        ms = [listed(mac("local"), [], {self.Q4: self.WHY}), listed(mac("sorna"), [self.Q4]), listed(mac("nublar"), [self.Q4])]
+        d = mr.plan(self.Q4, ms, 100)
+        self.assertEqual((d["action"], d["mac"]), ("try", "sorna"))
+        self.assertIn("BloomGauge", d["skipped"]["local"])
+
+    def test_loaded_model_still_runs_even_if_a_list_says_refused(self):
+        ms = [listed(mac("local", [self.Q4]), [], {self.Q4: self.WHY}), mac("sorna"), mac("nublar")]
+        d = mr.plan(self.Q4, ms, 100)
+        self.assertEqual((d["action"], d["mac"], d["tier"]), ("go", "local", "resident"))
+
+    def test_a_refusal_that_can_clear_waits_and_never_ends_the_job(self):
+        for why in ("Runtime requirements are not verified", "Not available in the local CLI model list"):
+            ms = [listed(mac(n), [], {self.Q4: why}) for n in ("local", "sorna", "nublar")]
+            self.assertTrue(mr.can_ever_hold(ms[0], self.Q4, {})[0])
+            d = mr.plan(self.Q4, ms, 100)
+            self.assertEqual(d["action"], "wait")
+            self.assertIn(why, d["skipped"]["local"])
+            self.assertIsNone(mr.reserve_pick(self.Q4, ms, 100))
+        ms = [listed(mac("local"), ["other"], {self.Q4: self.WHY})]             # the RAM can never hold it: that one ends
+        self.assertEqual(mr.plan(self.Q4, ms, 100)["action"], "fail")
+
+    def test_no_list_ever_received_ingen_does_not_try_a_model_of_unknown_size(self):
+        ms = MACS()
+        ms[0]["list_seen"] = False
+        d = mr.plan(self.Q4, ms, 100)
+        self.assertEqual((d["action"], d["mac"]), ("try", "sorna"))
+        self.assertEqual(mr.reserve_pick(self.Q4, ms, 100), "sorna")
+        self.assertEqual(mr.plan(self.Q4, ms[:1], 100)["action"], "wait")       # no Studio: it waits
+        self.assertEqual(mr.plan("Qwen3.8-27B-mlx", ms, 100)["mac"], "local")       # a known size keeps today's rule
+
+
 class Exclusions(unittest.TestCase):
     """Darkbloom's .live.placement_exclusions: a (Mac, model) it refuses is never pinned, loaded or reserved."""
     def probe(self, ap):
@@ -317,12 +374,21 @@ def reset():
     for k in ("refused", "needs", "tries", "go", "seen", "progress", "resv", "rest", "forced_ref", "alerted", "rest_n"):
         m._MR[k].clear()
     m._MR["restored"] = False
+    m._BG_REMOTE["macs"].clear()
+    m.BG_NEVER_PATH = Path(tempfile.mkdtemp(dir=TMP)) / "never.json"
+    m._BG_NEVER["book"] = {"local": {}}              # Ingen's list was received once; tests of a first start clear it
 
 
 def probe_out(base_url, loaded=("a",)):
     return ('@@local\n{"base_url": "%s", "api_key": "k-test"}\n@@loaded\n{"models": %s}\n'
             "@@status\ndarkbloom 1.2.3\nDaemon: running\n0 unfinished requests\nRequests served: 7\nWarm models: a\n"
             % (base_url, json.dumps(list(loaded))))
+
+
+def bg_list(allowed, refused=None, never=(), age=0.0, mode="on", can=None, blocked=None):
+    """One Mac's entry in the agent's reply."""
+    return {"age_s": age, "mode": mode, "allowed": list(allowed), "refused": dict(refused or {}), "never": list(never),
+            "can_switch": list(allowed if can is None else can), "blocked": blocked}
 
 
 class DirectLanBase(Env):
@@ -511,6 +577,91 @@ class WiringBase(Env):
     def post_ok(self, url, headers, body, timeout):
         self.posts.append((url, headers["Authorization"]))
         return 200, "{}"
+
+
+class BloomGaugeLists(WiringBase):
+    """The lists each Mac's BloomGauge gives, from the agent's reply to the router's choice and Ingen's control target."""
+    Q4, OK = "qwen4-35b-a3b", "qwen3.6-35b-a3b-vl-mtp-mxfp8"
+    WHY = "Exceeds this Mac's memory eligibility"
+
+    def reply(self, **macs):
+        m._bloomgauge_remote_round({"busy": False, "why": "", "target": None}, post=lambda p, b, timeout=0: {
+            "mode": "on", "epoch": "e", "alerts": [], "macs": macs})
+
+    def ingen(self, **kw):
+        self.reply(local=bg_list([self.OK], {self.Q4: self.WHY}, [self.Q4], **kw))
+
+    def row(self, **kw):
+        return dict(self.job, id="q1", label="x", model=self.Q4, **kw)
+
+    def pick(self):
+        return mr.reserve_pick(self.Q4, m._mr_macs({}, self.now), self.now)
+
+    def test_first_start_without_any_list_neither_tries_nor_reserves_ingen(self):
+        m._BG_NEVER["book"] = {}
+        self.assertEqual(self.pick(), "alpha")
+        self.step(job=self.row())
+        self.assertEqual([u for u, _k in self.posts], ["http://127.0.0.1:18100/v1/chat/completions"])
+
+    def test_the_never_list_survives_a_restart(self):
+        self.ingen()
+        m._BG_REMOTE["macs"].clear()
+        m._BG_NEVER["book"] = None                                          # the new process reads the file
+        c = m._mr_catalog("local", self.now)
+        self.assertEqual((c["never"], c["allowed"], c["list_seen"]), ({self.Q4: self.WHY}, None, True))
+        self.assertEqual(self.pick(), "alpha")
+        self.assertTrue(m._never_on_ingen(self.row()))
+        self.reply(local=bg_list([], {self.Q4: self.WHY, self.OK: self.WHY}))    # no hardware reading: keeps what is known
+        self.assertEqual(m._bg_never_book()["local"], {self.Q4: self.WHY})
+
+    def test_a_first_list_with_nothing_allowed_does_not_open_ingen_to_qwen4_once_it_is_stale(self):
+        m._BG_NEVER["book"] = {}
+        m._BG_REMOTE["macs"].clear()
+        self.reply(local=bg_list([], {self.Q4: self.WHY, self.OK: self.WHY}))        # no hardware reading yet: everything refused
+        self.assertEqual(m._bg_never_book(), {})                                     # says nothing, so Ingen is still "no list yet"
+        t = time.time() + 400                                                        # the list is now older than BG_LIST_FRESH_S
+        self.assertFalse(m._mr_catalog("local", t)["list_seen"])
+        m._XL["obs"]["local"] = {"at": t, "ok": True, "loaded": [], "status": {"unfinished": 0, "daemon_running": True}}
+        macs = [x for x in m._mr_macs(self.row(), t) if x["name"] == "local"]
+        d = mr.plan(self.Q4, macs, t)
+        self.assertNotEqual(d["mac"], "local")
+
+    def test_a_refusal_counts_for_both_spellings_of_a_model(self):
+        self.reply(local=bg_list([self.OK], {"gemma-4-26b-8bit": self.WHY}, ["gemma-4-26b-8bit"]))
+        mac = next(x for x in m._mr_macs({}, self.now) if x["name"] == "local")
+        for name in ("gemma-4-26b", "gemma-4-26b-8bit"):
+            self.assertFalse(mr.can_ever_hold(mac, name)[0], name)
+            self.assertIn(name, m._mr_catalog("local", time.time())["refused_why"])
+
+    def test_a_list_is_as_old_as_its_read_not_as_the_reply(self):
+        self.ingen(age=3 * 86400.0)
+        c = m._mr_catalog("local", time.time())
+        self.assertEqual((c["allowed"], c["refused_why"], c["can_switch"]), (None, {}, set()))
+        self.assertIn(self.Q4, c["never"])                                  # RAM does not change: that part stays
+        self.ingen(age=20.0)
+        self.assertEqual(m._mr_catalog("local", time.time())["allowed"], {self.OK: self.OK})
+        self.reply(alpha={"mode": "on", "allowed": [self.Q4]})              # an agent that sends no age: unknown
+        self.assertIsNone(m._mr_catalog("alpha", time.time())["allowed"])
+
+    def test_a_temporary_refusal_leaves_a_private_job_waiting(self):
+        self.reply(local=bg_list([], {self.OK: "Not available in the local CLI model list"}))
+        job = dict(self.job, id="p1", label="docsum", runner="docsum_run.py", model=self.OK)
+        with mock.patch.object(ql, "load_peers", lambda *a, _f=ql.load_peers, **k: {n: dict(v, private_ok=False)
+                                                                                     for n, v in _f(*a, **k).items()}):
+            lanes, note, _ = self.step(job=job, now=time.time())
+        self.assertNotIn(job.get("status"), ("failed", "error"))
+        self.assertIsNone(job.get("terminal_reason"))
+        self.assertIsNotNone(note)
+        self.assertEqual(self.posts, [])
+
+    def test_ingens_control_never_gets_a_model_its_ram_cannot_hold(self):
+        self.ingen()
+        pk = lambda j: j.get("bundle") or j["id"]                           # noqa: E731
+        w = m._bloomgauge_work({"jobs": [self.row(status="pending")]}, pk, self.now)
+        self.assertEqual((w["busy"], w["target"]), (False, None))
+        ok = dict(self.job, id="q2", label="y", model=self.OK, status="pending")
+        w = m._bloomgauge_work({"jobs": [self.row(status="pending"), ok]}, pk, self.now)
+        self.assertEqual((w["busy"], w["target"]), (True, self.OK))
 
 
 class Wiring(WiringBase):
@@ -2072,6 +2223,21 @@ class Item4IngenRam(WiringBase):
         self.assertEqual(d["macs"], {"local": {"fresh": True, "loaded": ["a", "b"], "budget_gb": 28.0},
                                      "sorna": {"fresh": False, "loaded": [], "budget_gb": None}})
         self.assertEqual(m.load_wait_state(p)["written_at"], self.now)
+
+    def test_export_adds_the_allowed_list_only_when_bloomgauge_gave_one(self):
+        import json, tempfile, pathlib
+        p = pathlib.Path(tempfile.mkdtemp()) / "mr.json"
+        macs = [{"name": "local", "fresh": True, "loaded": {"a"}, "budget_gb": 28.0, "allowed": {"a", "b"}, "lane": "local",
+                 "switch": "on", "list_seen": True},
+                {"name": "sorna", "fresh": True, "loaded": {"a"}, "budget_gb": 70.0}]
+        self.assertTrue(m.mr_loaded_export(self.now, path=p, macs=macs))
+        d = json.loads(p.read_text())["macs"]
+        self.assertEqual((d["local"]["allowed"], d["local"]["switch"]), (["a", "b"], "on"))
+        self.assertNotIn("allowed", d["sorna"])
+        macs[0].update(allowed=None, switch=None)                    # the list went stale: unknown, not "nothing allowed"
+        self.assertTrue(m.mr_loaded_export(self.now, path=p, macs=macs))
+        d = json.loads(p.read_text())["macs"]
+        self.assertEqual((d["local"]["allowed"], d["local"]["switch"]), (None, "unknown"))
 
     def test_export_names_why_a_lane_is_down(self):
         import json, tempfile, pathlib

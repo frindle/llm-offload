@@ -36,7 +36,11 @@ earlier pass like any pass (a lone night pass never lands: GLM games some cases)
 patch.keep.diff as a ready candidate. A stale head kills the detached try (its lane job is cancelled by fix-trial). A recipe's
 "regress" command (the repo's wider suite) runs on that copy too: a failure it names that the base lacks is pass1-regress.
 A log whose TypeScript errors are all misspellings ("Did you mean") in frozen files escalates before any lane runs: only
-the frozen file can be wrong. CI failing on a sha ci-triage pushed is escalated, never fixed again.
+the frozen file can be wrong. CI failing on a sha ci-triage pushed is escalated, never fixed again (model ladder off).
+Model ladder (`ttc set ladder live`): local_models and local_attempts no longer end the tries. Each fix-lane try lets the queue pick
+the next model of its list this failure has not tried (fix-trial run --tried), until two agree, one ends in DIAGNOSIS, or no model is
+left; only then does the run escalate, with the models tried and skipped. CI failing on a pushed fix goes on with the models that
+fix did not use. A mini-auto job climbs inside the queue, so its FAIL with a used-up list escalates at once.
 One failing sha is handled once: a second legit run of the same (repo, sha) is recorded as covered.
 Evaluation data ($OFFLOAD_HOME/ci-triage-attempts.jsonl, no log text): one "attempt" row per local attempt (model, failure_kind,
 verdict PASS|PASS-review|FAIL|timeout|submit-failed|scan-hit, wall_s, files_changed/diff_lines/pushed_sha when landed), an "escalation" row
@@ -68,7 +72,8 @@ cifo = importlib.util.module_from_spec(_s)
 _l.exec_module(cifo)
 _l = importlib.machinery.SourceFileLoader("fix_trial_for_triage", os.path.join(HERE, "fix-trial"))
 ft = importlib.util.module_from_spec(importlib.util.spec_from_loader("fix_trial_for_triage", _l))
-_l.exec_module(ft)
+_l.exec_module(ft)      # puts HERE on sys.path
+import escalation_ladder as el
 Unreadable = cifo.Unreadable
 
 DEFAULTS = {
@@ -142,6 +147,18 @@ def real_pair_only(model):
         return bool(_OQ["oq"].cluster_pair_only(model))
     except Exception:
         return False
+
+
+def real_ladder():
+    """The queue's model list while its model ladder is live, else [] (local_models and local_attempts decide, as before)."""
+    if el.mode() != "live":
+        return []
+    try:
+        import model_profile
+        return list(model_profile.escalation_models("author"))
+    except Exception as e:
+        print("model ladder list unreadable (%s): local_models decide" % type(e).__name__, file=sys.stderr)
+        return []
 
 
 def real_spawn(argv, env, log):
@@ -288,10 +305,12 @@ def slug(s):
 
 
 class Triage(object):
-    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn, pair_only=real_pair_only, note=real_note):
+    def __init__(self, cfg, gh=cifo.real_gh, sh=real_sh, alert=real_alert, now=None, out=print, spawn=real_spawn, pair_only=real_pair_only, note=real_note,
+                 ladder=real_ladder):
         self.cfg, self.gh, self.sh, self.alert, self.out, self.spawn = cfg, gh, sh, alert, out, spawn
         self.note = note
         self.pair_only = pair_only
+        self.order = ladder()
         self.now = now or datetime.now(timezone.utc)
         self.dry = cfg["dry_run"]
         self.st = {} if self.dry else load_state(cfg["state_path"])
@@ -375,13 +394,17 @@ class Triage(object):
         if owner:
             rec["action"] = "covered by run %s" % owner
             return self.say(repo, run, rec["action"])
-        if run.get("head_sha") and run["head_sha"] in {r.get("pushed_sha") for r in self.st["runs"].values()}:
-            return self.fix_fallback(repo, run, rec, fixkey, "CI fails on the fix ci-triage pushed: no second local attempt")
+        lane = ((self.cfg.get("fix_lane") or {}).get("repos") or {}).get(repo)
+        ours = next((r for r in self.st["runs"].values() if run.get("head_sha") and r.get("pushed_sha") == run["head_sha"]), None)
+        if ours:
+            rec["used"] = list(ours.get("used") or ours.get("models") or [])
+            if not (lane and self.cfg["local_enabled"] and self.untried(rec)):
+                return self.fix_fallback(repo, run, rec, fixkey, "CI fails on the fix ci-triage pushed: no second local attempt" + (
+                    " (models tried: %s)" % ", ".join(rec["used"]) if self.order and rec["used"] else ""))
         rec["kind"] = failure_kind(log)
         if rec["kind"] == "dependency":      # every fix-lane trial setup "fixed" these by reverting the bump or forcing the install
             return self.fix_fallback(repo, run, rec, fixkey, "dependency conflict: needs a decision (bump the blocking "
                                      "package or close the bump PR); no local fix attempted")
-        lane = ((self.cfg.get("fix_lane") or {}).get("repos") or {}).get(repo)
         if lane and self.cfg["local_enabled"]:
             return self.e_start(repo, run, rec, log, lane, fixkey)
         cand = local_candidate(log)
@@ -456,6 +479,10 @@ class Triage(object):
         self.st["fix"][fixkey] = run["id"]
         self.e_spawn(rec)
 
+    def untried(self, rec):
+        """The models of the live ladder this failure has not had a real try of (never the placeholder of a running try)."""
+        return el.untried(self.order, None, rec.get("used") or ())
+
     def fix_env(self):
         env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}     # nothing in the fix lane talks to GitHub
         env.update(FIX_TRIAL_RUNS=self.fx("runs"), FIX_TRIAL_CLONES=self.fx("clones"))
@@ -471,9 +498,12 @@ class Triage(object):
         """The next fix-lane try, detached: prep on the first try, then the run; <case>.try<N>.rc appears when it ends."""
         ms = self.models()
         night = rec.get("night")      # the night rung's one try (a relaunch keeps it)
-        model = self.fx("night_model") if night else ms[rec["tries"] % len(ms)]
+        left = [] if night else self.untried(rec)
+        # the ladder picks the model when the lane starts; --model is a placeholder the queue can take at any hour
+        model = self.fx("night_model") if night else next((m for m in left if not self.pair_only(m)), left[0]) if left else ms[rec["tries"] % len(ms)]
         base, prep = self.e_case(rec, "prep", rec["cid"])
-        wait = ["--wait-s", str(PAIR_WAIT_MIN * 60)] if self.pair_only(model) else []   # fix-trial's lane wait would give up in 2 h
+        wait = ["--tried", ",".join(rec.get("used") or [])] if left else []
+        wait += ["--wait-s", str(PAIR_WAIT_MIN * 60)] if left or self.pair_only(model) else []   # fix-trial's lane wait would give up in 2 h
         wait += ["--harness-s", str(self.fx("night_harness_s"))] if night else []
         steps = ([prep] if not rec["tries"] else []) + [self.e_case(rec, "run", rec["cid"], "E", "--model", model, "--cleanup", *wait)[1]]
         rec["tries"] += 1
@@ -483,8 +513,8 @@ class Triage(object):
         rec["models"].append(model)
 
     def hold_min(self, model, base):
-        """Minutes a try may take: a pair-only model's job also waits, held, for its window."""
-        return base + (PAIR_WAIT_MIN if self.pair_only(model) else 0)
+        """Minutes a try may take: a pair-only model's job also waits, held, for its window, and a ladder's for its next model."""
+        return base + (PAIR_WAIT_MIN if self.order or self.pair_only(model) else 0)
 
     def cancel_lane(self, base):
         """Cancel the last lane job fix-trial logged for this case (best effort: a finished or running one is refused)."""
@@ -545,9 +575,24 @@ class Triage(object):
             return self.e_end(repo, run, rec, "fix lane prep or run failed (log %s.out)" % base)
         with open(res[-1]) as fh:
             r = json.load(fh)
+        walking = bool(self.order) and not rec.get("night")
+        if walking and r.get("result") in ("no-lane", "plumbing"):      # no model answered: this try used none
+            self.attempt_row(repo, run, rec, rec["tries"], model, "harness-error", "", result=r["result"], fix_run=r.get("run"))
+            rec["models"].pop()
+            if not r.get("used_up"):
+                rec["faults"] = rec.get("faults", 0) + 1
+                if rec["faults"] < 2:
+                    return self.e_spawn(rec)
+                return self.e_end(repo, run, rec, "fix lane fault twice in a row (%s: %s), not a model's failure; models tried: %s (log %s.out)" % (
+                    r["result"], r.get("why") or "no detail", ", ".join(rec.get("used") or []) or "none", base))
+            rec["ladder"] = r.get("why") or "no model is left"
+            return self.e_last(repo, run, rec, *(rec.get("last") or ["no-lane", ""]))
+        model = rec["models"][-1] = r.get("model") or model             # the ladder's pick; without it the model we asked for
+        rec.setdefault("used", rec["models"][:-1]).append(model)
         patch = os.path.join(os.path.dirname(res[-1]), "patch.keep.diff")
         extra = {"lane_min": r.get("lane_min"), "result": r.get("result"), "fix_run": r.get("run")}
         said = (r.get("final") or [""])[-1]     # the model's DIAGNOSIS:/DONE: line, a head start for whoever takes it
+        rec.update(last=[r.get("result"), said], faults=0)
         need, passes = self.fx("agree"), rec.setdefault("passes", [])
         # a DIAGNOSIS with a diff contradicts itself (the model says no code edit is the fix): never landed, never counted
         if r.get("result") == "pass1" and os.path.exists(patch) and os.path.getsize(patch) and not said.startswith("DIAGNOSIS"):
@@ -574,12 +619,19 @@ class Triage(object):
             self.attempt_row(repo, run, rec, rec["tries"], model, "PASS-unconfirmed", "", **extra)
         else:
             self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL", "", **extra)
-        left = self.cfg["local_attempts"] - rec["tries"]
+        left = len(self.untried(rec)) if walking else 0 if self.order else self.cfg["local_attempts"] - rec["tries"]
         # a DIAGNOSIS says no code edit is the fix (a stale test, a conflict): the next model's "fix" would bend correct code
         # to it (fix-trial c5: gemma named the stale test, nemotron then rewrote the code to match it and passed)
-        if left > 0 and not said.startswith("DIAGNOSIS") and (need <= 1 or len(passes) + left + (1 if self.fx("night_model") and not rec.get("night") else 0) >= need):
+        # the ladder runs its last model too: a lone pass never lands, but Claude then has a candidate instead of an untried model
+        if left > 0 and not said.startswith("DIAGNOSIS") and (walking or need <= 1 or len(passes) + left + (1 if self.fx("night_model") and not rec.get("night") else 0) >= need):
             return self.e_spawn(rec)
-        if self.fx("night_model") and not rec.get("night") and not said.startswith("DIAGNOSIS"):
+        self.e_last(repo, run, rec, r.get("result"), said)
+
+    def e_last(self, repo, run, rec, result, said):
+        """No normal try is left: the night rung's one try, else the hand-off to Claude."""
+        passes = rec.get("passes") or []
+        if self.fx("night_model") and not rec.get("night") and not said.startswith("DIAGNOSIS") and not (
+                self.order and el.mkey(self.fx("night_model")) in map(el.mkey, rec.get("used") or ())):
             rec["night"] = True
             self.e_spawn(rec)
             if not self.dry:      # informational only, after the spawn took: a live session can push a fix first (ci-triage then drops the GLM try as stale)
@@ -589,8 +641,9 @@ class Triage(object):
             "%s: %s" % (q["model"], ", ".join("%s:%s" % tuple(f) for f in q["funcs"])) for q in passes)) if passes else ""
         if rec.get("night") and passes and passes[-1]["try"] == rec["tries"]:
             unagreed += "; the night model's pass is a ready candidate, not landed alone: patch %s" % passes[-1]["patch"]
-        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)%s%s" % (
-            rec["tries"], ", ".join(rec["models"]), r.get("result"), self.fx("runs"), rec["cid"], unagreed,
+        self.e_end(repo, run, rec, "local model failed %d fix-lane tries (models %s), last result %s (runs %s/runs/%s-E-*)%s%s%s" % (
+            len(rec["models"]), ", ".join(rec["models"]), result, self.fx("runs"), rec["cid"], unagreed,
+            "; model ladder used up: " + rec["ladder"] if rec.get("ladder") else "",
             "; last model said: " + said[:400] if said else ""))
 
     def base_file(self, rec, path):
@@ -661,6 +714,8 @@ class Triage(object):
             _, out = self.sh([MINI_AUTO, "show", rec["job"]])
             first = (out.splitlines() or [""])[0]
             model = rec["models"][-1] if rec.get("models") else ""
+            # one job climbs the whole ladder in the queue: the time of every model's attempt, not of one
+            tmo = self.hold_min(model, self.cfg["local_timeout_min"] * max(1, len(self.order)))
             if " PASS" in first and (not rec.get("cand") or "needs-review" in first):
                 # the model wrote its own test (description mode) or a soft gate failed: never pushed unreviewed
                 self.attempt_row(repo, run, rec, rec["tries"], model, "PASS-review", out)
@@ -669,11 +724,13 @@ class Triage(object):
                 ok, why = self.land(repo, rec)
                 self.attempt_row(repo, run, rec, rec["tries"], model, "PASS" if ok else ("scan-hit" if "scan" in why else "FAIL"),
                                  out, **({k: rec[k] for k in ("files_changed", "diff_lines", "pushed_sha") if k in rec} if ok else {}))
-            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > self.hold_min(model, self.cfg["local_timeout_min"]):
-                why = "local attempt failed its check" if " FAIL" in first else \
-                    "local job did not finish in %d min" % self.hold_min(model, self.cfg["local_timeout_min"])
+            elif " FAIL" in first or (cifo.minutes_since(rec["submitted"], self.now) or 0) > tmo:
+                why = "local attempt failed its check" if " FAIL" in first else "local job did not finish in %d min" % tmo
                 self.attempt_row(repo, run, rec, rec["tries"], model, "FAIL" if " FAIL" in first else "timeout", out)
-                if rec["tries"] < self.cfg["local_attempts"] and self.submit(repo, run, rec, out):
+                used_up = next((l.strip() for l in out.splitlines() if l.strip().startswith("ladder used up:")), "") if self.order else ""
+                if used_up:                     # the queue already walked every model: another job would only repeat them
+                    why += "; " + used_up
+                elif rec["tries"] < self.cfg["local_attempts"] and self.submit(repo, run, rec, out):
                     self.save()
                     continue
                 ok, why = False, "local model failed %d tries (models %s): %s" % (rec["tries"], ", ".join(rec["models"]), why)

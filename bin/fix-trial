@@ -325,14 +325,36 @@ def endpoint_open(url, port=None):
     return f"http://127.0.0.1:{port}{u.path}", tun
 
 
-def job_status(job):
-    """The queue's status for one job id ('pending', 'running', 'failed', ...), or None when unknown/unreachable."""
+def job_row(job):
+    """The queue's row for one job id, or {} when unknown/unreachable."""
     import queue_config as qc, urllib.request
     try:
         req = urllib.request.Request(qc.queue_api()[0] + "/api/jobs", headers=qc.queue_api_headers())
-        return next((j.get("status") for j in json.load(urllib.request.urlopen(req, timeout=30)) if j.get("id") == job), None)
+        return next((j for j in json.load(urllib.request.urlopen(req, timeout=30)) if j.get("id") == job), {})
     except Exception:
-        return None
+        return {}
+
+
+def job_status(job):
+    """The queue's status for one job id ('pending', 'running', 'failed', ...), or None when unknown/unreachable."""
+    return job_row(job).get("status")
+
+
+def lane_next(job, tried):
+    """--tried: the queue's model ladder picks this lane's model, the next one that is not in `tried`. -> None, or why it refused."""
+    r = subprocess.run([sys.executable, str(HERE / "ollama-queue.py"), "next-model", job, "--tried", tried],
+                       capture_output=True, text=True, timeout=300)
+    return ((r.stdout + r.stderr).strip()[-400:] or f"next-model rc={r.returncode}") if r.returncode else None
+
+
+def lane_model(job, step_s=5):
+    """The model a ladder-picked lane serves, or None. /api/jobs is cached: only a row it already shows running is current."""
+    for _ in range(6):
+        row = job_row(job)
+        if row.get("status") == "running" and row.get("model"):
+            return row["model"]
+        time.sleep(step_s)
+    return None
 
 
 def lane_wait(url, tok, wait_s, job=None, status=job_status, step_s=60):
@@ -527,7 +549,10 @@ def _cmd_run(a):
     if a.setup not in HARNESS:
         die(f"setup {a.setup}: one of {sorted(HARNESS)}")
     ep = a.endpoint or os.environ.get("FIX_TRIAL_ENDPOINT")
-    rid = f"{c['id']}-{a.setup}-{re.sub(r'[^a-z0-9]+', '-', a.model.lower())[-24:].strip('-')}-{time.strftime('%m%d%H%M%S')}"
+    tried, model, why, row = getattr(a, "tried", None), a.model, None, {}
+    if ep and tried is not None:
+        die("--tried asks the queue for a lane; it does not go with --endpoint")
+    rid = f"{c['id']}-{a.setup}-{re.sub(r'[^a-z0-9]+', '-', 'next' if tried is not None else model.lower())[-24:].strip('-')}-{time.strftime('%m%d%H%M%S')}"
     out_dir = RUNS / "runs" / rid
     out_dir.mkdir(parents=True)
     t0 = time.time()
@@ -543,8 +568,10 @@ def _cmd_run(a):
         job, url, tok = lane_up(a.model, f"fixtrial-{rid}"[:60], a.max_s)
         LANE["held"] = (url, tok, job)
         print(f"{rid}: lane job {job}, waiting for it to start", flush=True)
-        up = lane_wait(url, tok, a.wait_s, job)
-        if up or job_status(job) not in ("failed", "done"):
+        why = lane_next(job, tried) if tried is not None else None
+        up = not why and lane_wait(url, tok, a.wait_s, job)
+        row = {} if up or why else job_row(job)
+        if row.get("status") not in ("failed", "done") or row.get("terminal_reason") == "ladder_exhausted":
             break
         print(f"{rid}: lane job {job} ended before its lane answered (attempt {attempt})", flush=True)
     res = {"run": rid, "case": c["id"], "setup": a.setup, "model": a.model, "job": job, "kind": c.get("kind", "fix")}
@@ -553,10 +580,20 @@ def _cmd_run(a):
             if tun:
                 tun.terminate()
             res.update(result="no-lane")
+            if row.get("terminal_reason") == "ladder_exhausted":     # no model is left: the row says which were tried and skipped
+                res["used_up"], why = True, row.get("failure_detail")
+            if why:
+                res["why"] = why
             return finish(out_dir, res)
+        if tried is not None:
+            model = lane_model(job)
+            if not model:
+                res.update(result="plumbing", why="the queue does not say which model the lane serves")
+                return finish(out_dir, res)
+            res["model"] = model
         t_lane = time.time()
         diagnosis = ""
-        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": (ep and a.served_model) or a.model, "MAX_TURNS": a.turns, "THINK": a.think or "",
+        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": (ep and a.served_model) or model, "MAX_TURNS": a.turns, "THINK": a.think or "",
                "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or "", "DIAG_ONLY": "1" if a.diagnose else ""}
         envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
@@ -989,6 +1026,8 @@ def main(argv=None):
     p.add_argument("--model", default=os.environ.get("FIX_TRIAL_MODEL", "gemma-4-26b-qat-4bit"))
     p.add_argument("--endpoint", help="OpenAI-style base URL of a standing server (env FIX_TRIAL_ENDPOINT): skips the lane-hold job")
     p.add_argument("--served-model", help="model id the --endpoint server answers to (sent as MODEL); the board still records --model")
+    p.add_argument("--tried", metavar="M1,M2", help="let the queue's model ladder pick the model: the next one of its list that is not named "
+                   "here (may be empty); --model is only the placeholder. no-lane with used_up = no model is left")
     p.add_argument("--turns", type=int, default=40); p.add_argument("--harness-s", type=int, default=2400)
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")

@@ -22,6 +22,11 @@ the shadow model is also asked after a used paid answer and only "shadow": {"mod
 "paid_now": true skips the local run (local = {"ok": false, "error": "skipped"}) for back-tests.
 A rerun of a job whose result.json already shows a paid step (escalation used or failed) returns that result unchanged:
 a requeued finished job never pays twice.
+MODEL LADDER: --hold-paid (from the queue, when another model is untried) means no paid call after an unusable
+answer: the model is added to <cwd>/tried.json (0600, with the last readable answer) and the runner exits NEXT_MODEL_EXIT
+without a result.json; the queue runs the row again on another model. "all" = whatever went wrong, "lane" = only when the
+lane did not answer (the same model may answer on another Mac). "skip" = the queue's ladder is used up or out of time: no
+local call, the paid step now. A run on a model that tried.json already names does the same.
 Prints only ids, sizes, timing and codes, never the text, the answer or the key.
 """
 import argparse
@@ -40,6 +45,7 @@ sys.path.insert(0, HERE)
 JSON_HINT = "\n\nAnswer with one JSON object only, no other text."
 RETRY_HINT = "\n\n(Your last answer was not a valid JSON object. Reply with the JSON object only.)"
 MAX_TOKENS_CAP = 4096
+NEXT_MODEL_EXIT = 75          # ollama-queue.py PROMPT_NEXT_MODEL_EXIT
 
 
 def emit(msg):
@@ -170,10 +176,10 @@ def parse_object(raw):
     return None
 
 
-def write_result(cwd, rec):
+def write_result(cwd, rec, name="result.json"):
     """Durable and atomic: temp file, fsync, rename, fsync the dir. Raises OSError (then the paid marker stays)."""
-    p = Path(cwd) / "result.json"
-    tmp = p.with_name(".result.json.tmp")
+    p = Path(cwd) / name
+    tmp = p.with_name(".%s.tmp" % name)
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(rec, f)
@@ -196,6 +202,15 @@ def finished_paid(cwd):
     except (OSError, ValueError):
         return None
     return d if isinstance(d, dict) and d.get("escalation") in ("used", "failed") else None
+
+
+def read_tried(cwd):
+    """{"models": [{"model", "host", "error"}], "best": the last readable local record or None} of the earlier attempts."""
+    try:
+        d = json.loads((Path(cwd) / "tried.json").read_text())
+        return {"models": [x for x in d["models"] if isinstance(x, dict)], "best": d.get("best")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"models": [], "best": None}
 
 
 def needs_escalation(task, rec):
@@ -334,7 +349,14 @@ def run(a, call=None, paid_opener=None, paid_alert=None):
     sys_full = system + (JSON_HINT if want_json else "")
     user = text
     raw, lane_fail = None, 0
-    for attempt in (1, 2):
+    past = read_tried(a.cwd)
+    before = next((x for x in past["models"] if x.get("model") == a.model and x.get("error") != "E_LANE"), None)
+    hold = getattr(a, "hold_paid", None)
+    if hold == "skip":
+        before = past["models"][-1] if past["models"] else {"error": "E_LANE"}      # no Mac ever took it
+        rec["model"] = before.get("model") or a.model
+    hold = None if before else hold
+    for attempt in () if before else (1, 2):
         rec["attempts"] = attempt
         try:
             raw = call(sys_full, user)
@@ -351,7 +373,9 @@ def run(a, call=None, paid_opener=None, paid_alert=None):
             rec["result"] = obj
             break
         user = text + RETRY_HINT
-    if lane_fail == 2:
+    if before:
+        rec["error"] = before.get("error")
+    elif lane_fail == 2:
         rec["error"] = "E_LANE"
     elif not want_json:
         if raw and raw.strip():
@@ -361,6 +385,19 @@ def run(a, call=None, paid_opener=None, paid_alert=None):
     elif rec["result"] is None:
         rec["error"] = "E_EMPTY" if not (raw or "").strip() else "E_NOT_JSON"
     rec["ok"] = rec["error"] is None
+    if task.get("fallback") == "paid" and needs_escalation(task, rec):
+        if rec["ok"]:
+            past["best"] = dict(rec)
+        if hold == "all" or (hold == "lane" and rec["error"] == "E_LANE"):
+            past["models"].append({"model": a.model, "host": a.host, "error": rec["error"] or "unusable"})
+            write_result(a.cwd, past, "tried.json")
+            emit("%s: %s on %s, next model" % (jid, rec["error"] or "unusable", a.model))
+            return dict(rec, next_model=True)
+        if not rec["ok"] and past["best"]:            # a model before this one did answer: that is the local answer
+            rec = dict(past["best"])
+        if past["models"]:
+            emit("%s: paid step after %s" % (jid, ", ".join("%s (%s)" % (x.get("model"), x.get("error"))
+                                                            for x in past["models"])))
     paid_step(task, rec, jid, a.cwd, sys_full, text, max_tokens, want_json, paid_opener, paid_alert)
     rec["seconds"] = round(time.time() - t0, 1)
     write_result(a.cwd, rec)
@@ -381,9 +418,11 @@ def main(argv=None):
     ap.add_argument("--num-ctx", type=int, default=6144)
     ap.add_argument("--cwd", required=True)
     ap.add_argument("--task-file", required=True)
+    ap.add_argument("--hold-paid", choices=("all", "lane", "skip"))
     a = ap.parse_args(argv)
     try:
-        run(a)
+        if run(a).get("next_model"):
+            return NEXT_MODEL_EXIT
     except OSError as e:          # could not even write result.json: the row fails, the API says E_QUEUE
         emit("cannot write result (%s)" % type(e).__name__)
         return 1

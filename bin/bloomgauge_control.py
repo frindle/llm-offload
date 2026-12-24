@@ -220,6 +220,27 @@ def config(env=None, home=None):
     }
 
 
+def studio_config(name, env=None, home=None):
+    """config() for the control of another Mac: its files live in <dispatch dir>/bloomgauge-<name>, its mode is env
+    QUEUE_BG_STUDIO_CONTROL, else the first word of <dispatch dir>/bloomgauge-studio.mode; missing or unknown = shadow. The
+    kill switch bloomgauge-control.off stops it too. No reloads: they read this Mac's own log. window_home: where the
+    windows' state files are."""
+    env = os.environ if env is None else env
+    main = config(env, home)["home"]
+    mode = str(env.get("QUEUE_BG_STUDIO_CONTROL") or "").strip().lower()
+    if not mode:
+        try:
+            mode = (Path(main) / "bloomgauge-studio.mode").read_text().split()[0].lower()
+        except (OSError, IndexError):
+            pass
+    if mode not in ("off", "shadow", "on"):
+        mode = "shadow"
+    if (Path(main) / "bloomgauge-control.off").exists():
+        mode = "off"
+    cfg = config(dict(env, QUEUE_BLOOMGAUGE_CONTROL=mode, QUEUE_BG_ALLOW_RELOAD="0"), Path(main) / ("bloomgauge-" + name))
+    return dict(cfg, window_home=main, studio=name)
+
+
 def load_client(path=None):
     """Load BloomGauge's agent_mcp.py by path (path, else MCP_CANDIDATES in order) as a module.
     -> the module, or None when no candidate exists, it fails to load, or it lacks get /

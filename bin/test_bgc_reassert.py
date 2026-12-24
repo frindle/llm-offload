@@ -24,7 +24,7 @@ OFF = {"action": "mgr_off", "model": "m1", "reason": "hold: Manager came back on
 
 def view(**kw):
     v = {"agent_on": True, "manager_on": True, "can_enable": True, "blocker": None,
-         "current": "m2", "serving": ["m2"], "switching": False}
+         "current": "m2", "serving": ["m2"], "switching": False, "allowed": ["m1", "m2"]}
     v.update(kw)
     return v
 

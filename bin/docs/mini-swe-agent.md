@@ -839,3 +839,10 @@ Each item came from a bench job that failed, or that passed when it should not h
   - **Why** [bench-cfgkeys2]: 9 config tests stopped derive although the diagnosis was right. With the limit raised, all 9 run
     in the suite and are green at baseline.
   - `mini-spec --impact-max N` sets the same limit by hand.
+
+## Who takes a job the local models could not do
+
+- An issue filed by an app (`auto-escalated`) or a CI failure, in a public repo of the escalator's config: one paid Sonnet try
+  (`local-fix-escalator`, draft PR only), then a Claude Code session.
+- A code job dispatched by hand (a bundle): straight to a Claude Code session. Its brief is private and never goes to the API.
+- An app's prompt job (email text, orders): never to the API, the data is private.

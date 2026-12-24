@@ -142,8 +142,36 @@ def read_view(mc, oc, access):
         "can_enable": can_enable, "blocker": blocker_code,
         "current": current, "serving": serving, "switching": switching,
         "op_id": op_id, "op_status": op_status, "op_detail": " ".join(str(op.get("detail") or "").split())[:200],
-        "unloaded": unloaded,
+        "unloaded": unloaded, "allowed": (catalog(mc) or {}).get("allowed"),
     }
+
+
+NEVER_FITS = "memory eligibility"      # BloomGauge optimizer.candidates: "Exceeds this Mac's memory eligibility"
+
+
+def catalog(mc):
+    """PURE. GET /api/model-control -> {"allowed": [ids], "refused": {id: BloomGauge's reason}, "never": [ids],
+    "can_switch": [ids]}, or None when the answer has no models list. Allowed = available and not retired; can_switch =
+    allowed and canSwitch (BloomGauge's own answer: eligibility, memory, a switch in progress). Every other listed model
+    is refused. never = the refused models this Mac's RAM can never hold; every other refusal can clear. BloomGauge
+    refuses EVERY model for memory while it has no hardware reading, so never stays empty unless it allows some model."""
+    rows = mc.get("models") if isinstance(mc, dict) else None
+    if not isinstance(rows, list):
+        return None
+    allowed, refused, can = [], {}, []
+    for r in rows:
+        mid = (r.get("id") or r.get("model")) if isinstance(r, dict) else None
+        if not isinstance(mid, str) or not mid:
+            continue
+        if r.get("available") is True and not r.get("retired"):
+            allowed.append(mid)
+            if r.get("canSwitch") is True:
+                can.append(mid)
+        else:
+            why = r.get("reason") or r.get("switchReason") or ("retired" if r.get("retired") else "not available")
+            refused[mid] = " ".join(str(why).split())[:160]
+    return {"allowed": allowed, "refused": refused, "can_switch": can,
+            "never": [k for k, v in refused.items() if allowed and NEVER_FITS in v]}
 
 
 def _row_kind(etype, f):
@@ -585,11 +613,21 @@ def budget(ledger, events, now, cfg):
             "reloads_day": sum(1 for r in own if r.get("action") == "reload" and (_num(r.get("ts")) or 0.0) > now - 24 * HOUR)}
 
 
-def _pick_step(lease, view, target, now, bud):
+def _folded(model):
+    """The queue's key for a model id (model_profile.canonical_key: a catalog id and its profile's name are one)."""
+    try:
+        import model_profile
+        return model_profile.canonical_key(model)
+    except Exception:  # noqa: BLE001 -- no yaml here: the plain spelling
+        return str(model or "").strip().lower()
+
+
+def _pick_step(lease, view, target, now, bud, need_list=True):
     """PURE. The queue holds the lease and wants model target served. Wait (lease returned
     unchanged) when lease 'picked' == target and 'picked_at' is less than an hour (HOUR) before now
     ("pick: already sent for this model this hour"), when bud 'log_ok' is not True ("pick: activity
-    log unreadable": a manual pick could not be seen), when view 'switching' ("pick: BloomGauge is
+    log unreadable": a manual pick could not be seen), when view 'allowed' does not list target or was
+    not read (fail closed; with need_list False, Ingen's old way, a view that has no list at all passes), when view 'switching' ("pick: BloomGauge is
     mid-change"), when bud 'picks_left' <= 0 ("pick: pick budget used this hour"), or before bud
     'pick_retry_at' after a failed pick ("pick: last pick failed; backing off"). Otherwise
     pick: a NEW lease dict (input not mutated) with picked=target, picked_at=now, and the decision
@@ -605,6 +643,10 @@ def _pick_step(lease, view, target, now, bud):
     if bud.get("log_ok") is not True:
         return {"action": "wait", "model": target,
                 "reason": "pick: activity log unreadable"}, lease
+    allowed = view.get("allowed")
+    if (allowed is not None or need_list) and _folded(target) not in {_folded(x) for x in allowed or ()}:
+        return {"action": "wait", "model": target,
+                "reason": "pick: BloomGauge does not list the target as allowed on this Mac"}, lease
     if view.get("switching"):
         return {"action": "wait", "model": target,
                 "reason": "pick: BloomGauge is mid-change"}, dict(lease)
@@ -726,7 +768,7 @@ def busy_step(lease, view, work, now, cfg, bud):
     if cfg.get("allow_picks") and target:
         if target not in view["serving"]:       # a pick restarts Darkbloom: it cut a running review off (2026-12-23)
             lease.pop("blocked_since", None)
-            return _pick_step(lease, view, target, now, bud)
+            return _pick_step(lease, view, target, now, bud, need_list=bool(cfg.get("studio")))
         if target in (view.get("unloaded") or {}) and work.get("hold") is False:
             return _reload_step(lease, view, target, now, cfg, bud)
     lease.pop("blocked_since", None)

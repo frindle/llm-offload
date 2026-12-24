@@ -194,13 +194,18 @@ def autopilot_enrolled(m):
         src = (Path(__file__).resolve().parent / "darkbloom_autopilot.py").read_text()
     except OSError:
         return None
-    script = (PATH_FIX + "python3 - <<'AP_PY_EOF'\n" + src + "\n_r = enrolled()\n"
-              "print('AUTOPILOT=' + ('1' if _r is True else '0' if _r is False else '?'))\nAP_PY_EOF\n")
-    rc, out, err = run_on(m, script, 60)
+    rc, out, err = run_on(m, PATH_FIX + _enrolled_script(src), 60)
+    return _enrolled_answer(out) if rc == 0 else None
+
+
+def _enrolled_script(src):
+    return ("python3 - <<'AP_PY_EOF'\n" + src + "\n_r = enrolled()\n"
+            "print('AUTOPILOT=' + ('1' if _r is True else '0' if _r is False else '?'))\nAP_PY_EOF\n")
+
+
+def _enrolled_answer(out):
     lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip().startswith("AUTOPILOT=")]
-    if rc != 0 or not lines:
-        return None
-    return {"AUTOPILOT=1": True, "AUTOPILOT=0": False}.get(lines[-1])
+    return {"AUTOPILOT=1": True, "AUTOPILOT=0": False}.get(lines[-1]) if lines else None
 
 
 AP_REFUSED_NAME = "bloom-pair-autopilot-refused.json"
@@ -243,6 +248,11 @@ def autopilot_probe(macs):
         elif enr:
             enrolled_.append(m["name"])
     return enrolled_, unknown
+
+
+def studios(cfg):
+    """{name: entry} of the configured Macs that are reached over ssh (every one but the queue Mac itself)."""
+    return {n: dict(m, name=n) for n, m in cfg["macs"].items() if isinstance(m, dict) and not m.get("local")}
 
 
 def manager_budget_ok(m, cfg, s, extra=1):
@@ -345,15 +355,146 @@ def bloom_manager(m, want, cfg, s):
     if want != "read" and not manager_budget_ok(m, cfg, s):
         return {"ok": False, "refused": "budget", "detail": "BloomGauge hourly Manager change limit reached here"}
     script = "python3 - <<'PYEOF'\n" + (BLOOM_PY % {"want": json.dumps(want)}) + "\nPYEOF\n"
-    rc, out, err = run_on(m, script, 90)
-    try:
-        r = json.loads(out.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return {"ok": False, "refused": "unreachable" if rc in (255, 124) else "bad_answer",
-                "detail": (err or out or "no answer")[-160:]}
+
+    def call():
+        rc, out, err = run_on(m, script, 90)
+        try:
+            return json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {"ok": False, "refused": "unreachable" if rc in (255, 124) else "bad_answer",
+                    "detail": (err or out or "no answer")[-160:]}
+    if want == "read" or m.get("local"):
+        r = call()
+    else:            # in the queue's ledger for that Mac, or its policy takes the change for the owner's
+        import bloom_window
+        r = bloom_window.ledger_change(want, call, mac=m["name"])
     if want != "read" and r.get("changed"):
         manager_note(m, s)
     return r
+
+
+# Sent over ssh stdin. Uses the app's own agent_mcp.py on that Mac, so the key is read there by the app's code and never
+# printed: only a BloomGauge answer, its own error text, or an exception's type name comes back.
+REMOTE_BLOOM_PY = r"""
+import importlib.util, json, os, sys
+WANT, CANDIDATES, LOG = json.loads(%(want)r), json.loads(%(candidates)r), json.loads(%(log)r)
+def out(**kw):
+    print(json.dumps(kw)); sys.exit(0)
+c = None
+for p in CANDIDATES:
+    if os.path.isfile(p):
+        spec = importlib.util.spec_from_file_location("bloomgauge_agent_mcp", p)
+        c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
+        break
+if c is None:
+    out(ok=False, err="agent_mcp.py not found")
+def err(e):
+    return " ".join(str(e).split())[:160] if isinstance(e, c.Unavailable) else type(e).__name__
+if WANT["op"] == "read":
+    doc, errs = {}, {}
+    for path, params in (("/api/model-control", None), ("/api/optimizer/control", None), ("/api/agent-access", None),
+                         ("/api/activity/log", LOG)):
+        try:
+            doc[path] = c.get(path, params)
+        except Exception as e:
+            errs[path] = err(e)
+    acc = doc.get("/api/agent-access")
+    if isinstance(acc, dict):          # the key file's path stays on that Mac
+        doc["/api/agent-access"] = {"enabled": bool(acc.get("enabled")), "keyPath": "set" if isinstance(acc.get("keyPath"), str) else None}
+    out(ok=True, doc=doc, errs=errs)
+try:
+    if WANT["op"] == "manager":
+        a = c.set_manager({"on": WANT["on"]})
+        a = a if isinstance(a, dict) else {}
+        out(ok=True, answer={k: a[k] for k in ("operation", "lastRequestId", "status") if k in a})
+    rows = c.get("/api/model-control").get("models") or []
+    row = next((r for r in rows if isinstance(r, dict) and r.get("id") == WANT["model"]), {})
+    if not (row.get("available") and not row.get("retired") and row.get("canSwitch") is True):
+        out(ok=False, err="not picked: " + " ".join(str(row.get("switchReason") or row.get("reason") or "BloomGauge does not allow it now").split())[:120])
+    post = c.post                      # the app's own pick asks for a memory override when short of memory: never from here
+    c.post = lambda path, body: post(path, {k: v for k, v in body.items() if k != "memoryOverride"})
+    c.pick_model({"model": WANT["model"]})
+    out(ok=True, answer={})
+except Exception as e:
+    out(ok=False, err=err(e))
+"""
+
+
+class RemoteBloom:
+    """BloomGauge on another Mac, with the names the control uses of the app's agent_mcp.py: get, set_manager, pick_model,
+    Unavailable; and enrolled(), what bloomgauge_control.apply asks of darkbloom_autopilot. All reads come from ONE ssh
+    call, made at the first of them, so one object is one control step. A Manager change is taken from the per-Mac hourly
+    budget the pair and the exo window use too (manager_budget_ok), before it is sent: a lost answer counts as spent."""
+    READ_S, WRITE_S = 25, 40
+
+    class Unavailable(Exception):
+        pass
+
+    def __init__(self, m, cfg):
+        self.m, self.cfg, self.snap = m, cfg, None
+        self.lost_answer = False        # a write was sent and its answer never came: it may have gone through
+
+    def _run(self, want, timeout, more=""):
+        import bloomgauge_control as ctl
+        import bloomgauge_tick as bgt
+        py = REMOTE_BLOOM_PY % {"want": json.dumps(want), "candidates": json.dumps(ctl.MCP_CANDIDATES),
+                                "log": json.dumps({"kind": "manager", "limit": bgt.LOG_LIMIT})}
+        rc, out, _err = run_on(self.m, PATH_FIX + "python3 - <<'RB_PY_EOF'\n" + py + "\nRB_PY_EOF\n" + more, timeout)
+        if rc in (255, 124):
+            self.lost_answer = True
+            raise self.Unavailable("%s is not answering over ssh" % self.m["name"])
+        ans = None
+        for ln in (out or "").splitlines():
+            if ln.startswith("{"):
+                try:
+                    ans = json.loads(ln)
+                except ValueError:
+                    pass
+        if not isinstance(ans, dict):
+            self.lost_answer = True
+            raise self.Unavailable("%s gave no readable answer" % self.m["name"])
+        if not ans.get("ok"):
+            raise self.Unavailable("%s: %s" % (self.m["name"], ans.get("err")))
+        return ans, out
+
+    def _snapshot(self):
+        if self.snap is None:
+            try:
+                src, more = Path(__file__).resolve().parent / "darkbloom_autopilot.py", ""
+                if src.is_file():
+                    more = _enrolled_script(src.read_text())
+                ans, out = self._run({"op": "read"}, self.READ_S, more)
+                self.snap = (ans.get("doc") or {}, ans.get("errs") or {}, _enrolled_answer(out))
+            except self.Unavailable as e:
+                self.snap = e           # the next get() must not wait out ssh again
+        if isinstance(self.snap, Exception):
+            raise self.snap
+        return self.snap
+
+    def get(self, path, params=None):
+        doc, errs, _enr = self._snapshot()
+        if path not in doc:
+            raise self.Unavailable(errs.get(path) or "BloomGauge gave no answer for " + path)
+        return doc[path]
+
+    def enrolled(self):
+        return self._snapshot()[2]
+
+    def set_manager(self, args):
+        on = bool(args["on"])
+        with Lock() as lk:
+            if not lk.held:
+                raise self.Unavailable("a pair switch is running")
+            s = state_load()
+            if not manager_budget_ok(self.m, self.cfg, s, extra=1 if on else 2):       # off needs room for the later on
+                raise self.Unavailable("the shared hourly Manager budget is used")
+            manager_note(self.m, s)
+            state_save(s)
+        self.lost_answer = False
+        return self._run({"op": "manager", "on": on}, self.WRITE_S)[0].get("answer")
+
+    def pick_model(self, args):
+        return self._run({"op": "pick", "model": args["model"]}, self.WRITE_S)[0].get("answer")
 
 
 # `darkbloom cluster status` exit codes (Darkbloom docs/provider/cli-reference.md, "darkbloom cluster status").

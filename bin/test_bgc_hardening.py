@@ -10,7 +10,7 @@ from bgc_fake_client import FakeClient, Unavailable
 
 R429 = "Unavailable: Agents can switch models or restart Darkbloom at most 2 times an hour, try later"
 VIEW = {"agent_on": True, "manager_on": False, "can_enable": True, "blocker": None,
-        "current": "m2", "serving": ["m2", "m3"], "switching": False}
+        "current": "m2", "serving": ["m2", "m3"], "switching": False, "allowed": ["m1", "m2", "m3"]}
 CFG = {"idle_s": 900, "yield_s": 7200, "allow_picks": True}
 
 

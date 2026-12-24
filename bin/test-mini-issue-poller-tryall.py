@@ -221,6 +221,22 @@ for i in range(16):
     OUTCOME[last_job()] = "failed"
 check("default ceiling is 12", SUBMITS == list("ABCDEFGHIJKL") and "local-failed" in labels_added(), str(SUBMITS))
 
+# 4b. the queue's model ladder is live: it walks the whole list for each job, so no ceiling here and no second walk after it
+reset({"max_local_attempts": 2}, served=("A", "B", "C"))
+os.environ["QUEUE_TTC_LADDER_MODE"] = "live"
+for i in range(3):
+    tick(); OUTCOME[last_job()] = "failed"
+GH.clear(); tick()
+check("ladder live: the attempt ceiling does not end the walk", SUBMITS == ["A", "B", "C"] and comments() == ["failed\n\ntried: A (failed), B (failed), C (failed)"], str((SUBMITS, GH)))
+reset(served=("A", "B"))
+tick(); OUTCOME[last_job()] = "failed"
+m.LADDER_USED[last_job()] = "models tried: A, B; skipped: C (context too small)"
+GH.clear(); tick(); tick()
+check("a job whose ladder is used up escalates at once, with what was tried and skipped",
+      SUBMITS == ["A"] and "local-failed" in labels_added() and comments() == ["failed\n\nmodels tried: A, B; skipped: C (context too small)"], str((SUBMITS, GH)))
+m.LADDER_USED.clear()
+os.environ.pop("QUEUE_TTC_LADDER_MODE")
+
 # 5. infrastructure stop does not count against the model
 reset(served=("A", "B"))
 tick(); OUTCOME[last_job()] = "infra"
@@ -281,6 +297,104 @@ reset(served=("A",)); tick(); OUTCOME[last_job()] = "failed"; GH.clear(); tick()
 check("an index write error never blocks local-failed", "local-failed" in [c[i + 1] for c in GH if c[:2] == ["issue", "edit"] for i, x in enumerate(c) if x == "--add-label"] and m.load_state()["jobs"][K]["status"] == "failed", str(GH))
 os.environ.pop("POLLER_ESC_INDEX")
 
+# 7c. the paid step is live in the repo (its label exists there): the row says Sonnet goes first, and is replaced by how that ended
+VIEW, LIVE, PRS = {}, [0], []
+_gh1 = m.gh
+
+
+def _r(rc=0, out="", err=""):
+    r = R(); r.returncode, r.stdout, r.stderr = rc, out, err
+    return r
+
+
+def gh_sonnet(*a, **k):
+    r = _gh1(*a, **k)
+    if a[:2] == ("issue", "view") and "labels,comments,state" in a:
+        return _r(0, json.dumps(VIEW)) if VIEW else _r(1)
+    if a[0] == "api" and a[1].endswith("/labels/api-queued"):
+        return _r(LIVE[0], err="gh: Not Found (HTTP 404)" if LIVE[0] == 1 else "")
+    return _r(0, json.dumps(PRS)) if a[:2] == ("pr", "list") else r
+
+
+m.gh = gh_sonnet
+
+
+def view(*labels, comments=(), state="OPEN"):
+    VIEW.clear(); VIEW.update(labels=[{"name": x} for x in labels], comments=[{"body": b} for b in comments], state=state)
+
+
+def exhausted(*labels, live=True):
+    ESC.write_text("")
+    reset(served=("A",)); LIVE[0] = 0 if live else 1
+    view(*labels); tick(); OUTCOME[last_job()] = "failed"; tick()
+    return ESC.read_text()
+
+
+def later(s=601):
+    Clock.now += s; GH.clear(); tick()
+    rows = ESC.read_text().splitlines()
+    return [r for r in rows if r.startswith("- [ ] ")], [r for r in rows if r.startswith("- [x] ")]
+
+
+AE = "auto-escalated"
+row = exhausted(AE)
+check("paid step live: the row says Sonnet goes first, not a session", m.SONNET_FIRST in row and m.SESSION_NEXT not in row and row.count("\n") == 1, row)
+check("not live, or an issue the escalator never takes: the row names a session at once",
+      all(m.SESSION_NEXT in r and m.SONNET_FIRST not in r for r in (exhausted(AE, live=False), exhausted(), exhausted(AE, "api-skip"))))
+exhausted(AE)
+check("Sonnet not done yet: the row stays", later()[0][0].count(m.SONNET_FIRST) == 1 and later(10)[1] == [] and GH == [])
+with ESC.open("a") as fh:
+    fh.write("- [ ] `other` **x** L - 2026-01-01T00:00:00Z - y\n")
+view(AE, "api-review"); PRS[:] = []
+check("draft PR not readable: the row stays", len(later()[0]) == 2 and later()[1] == [])
+PRS[:] = [{"number": 99, "isCrossRepository": True}, {"number": 12, "isCrossRepository": False}]
+op, done = later()
+check("draft PR open: one new row names it, the old row is ticked, others stay",
+      len(op) == 2 and "`other`" in op[0] and "Sonnet's draft PR #12 is ready to review" in op[1] and len(done) == 1 and m.SONNET_FIRST in done[0], str((op, done)))
+check("the row is settled once", later() == (op, done) and not [c for c in GH if c[0] == "pr"])
+import re
+esc_consts = dict(re.findall(r'^(COMMENT_[A-Z]+) = ((?:.|\n)*?")\)?$', (HERE / "local-fix-escalator").read_text(), re.M))
+for const, why in (("COMMENT_FAIL", "produced no change"), ("COMMENT_TIMEOUT", "ran out of time"), ("COMMENT_BLOCKED", "held back before the push")):
+    exhausted(AE); view(AE, "api-queued"); later(); view(AE, "api-failed", comments=["failed", esc_consts[const]])
+    op, done = later()
+    check(f"Sonnet failed ({const}): a session takes it, with the reason", len(op) == 1 and m.SESSION_NEXT in op[0] and why in op[0] and len(done) == 1, str(op))
+exhausted(AE); view(AE, "api-skip"); op, done = later()
+check("issue held back from Sonnet: a session takes it", len(op) == 1 and "never sent to Sonnet" in op[0], str(op))
+exhausted(AE); op, done = later(m.SONNET_WAIT_S + 1)
+check("no paid try in time (off, out of budget): a session takes it and Sonnet no longer may",
+      len(op) == 1 and "out of budget" in op[0] and len(done) == 1 and labels_added() == ["api-skip"], str((op, GH)))
+exhausted(AE); view(AE, "api-queued"); op, done = later(m.SONNET_WAIT_S + 1)
+check("Sonnet's call is running when the wait ends: no api-skip, the row stays", len(op) == 1 and m.SONNET_FIRST in op[0] and not done and labels_added() == [], str((op, GH)))
+view(AE, "api-review"); op, done = later()
+check("and its draft PR still gets the row", len(op) == 1 and "draft PR #12" in op[0] and len(done) == 1, str(op))
+exhausted(AE); view(AE, "api-queued"); op, done = later(2 * m.SONNET_WAIT_S + 1)
+check("a paid try stuck for the double wait: a session takes it", len(op) == 1 and "never ended" in op[0] and labels_added() == ["api-skip"], str(op))
+exhausted(AE); LIVE[0] = 1; op, done = later()
+check("the step was switched off (label deleted): a session at the next look", len(op) == 1 and "not live" in op[0] and len(done) == 1 and labels_added() == [], str(op))
+exhausted(AE); LIVE[0] = 2; op, done = later()
+check("label lookup fails without a 404: nothing is decided", len(op) == 1 and m.SONNET_FIRST in op[0] and not done, str(op))
+for live in (0, 1):
+    ESC.write_text(""); reset(served=("A",)); LIVE[0] = live; VIEW.clear(); tick(); OUTCOME[last_job()] = "failed"; tick()
+    first = ESC.read_text(); view(AE); op, done = later()
+    check(f"GitHub unreadable when the models run out: the next look decides (live={not live})",
+          m.SONNET_FIRST in first and len(op) == 1 and (m.SESSION_NEXT if live else m.SONNET_FIRST) in op[0], str((first, op)))
+gh_ok = m.gh
+
+
+def gh_hangs(*a, **k):
+    if a[:2] == ("issue", "view"):
+        raise m.subprocess.TimeoutExpired("gh", 120)
+    return gh_ok(*a, **k)
+
+
+m.gh = gh_hangs; row = exhausted(AE); m.gh = gh_ok
+check("a hanging gh counts as unreadable, the failure is still recorded once", row.count("\n") == 1 and m.SONNET_FIRST in row and m.load_state()["jobs"][K]["status"] == "failed", row)
+exhausted(AE); VIEW.clear(); op, done = later(m.SONNET_WAIT_S + 1)
+check("GitHub not readable: nothing is decided", m.SONNET_FIRST in op[0] and labels_added() == [], str(op))
+view(AE, state="CLOSED"); later()
+check("issue closed: no more looks", "sonnet" not in m.load_state()["jobs"][K])
+m.gh = _gh1
+
 # 8. the real catalog readers
 os.environ["POLLER_CATALOG_CMD"] = "printf C\\nD\\n"
 os.environ.pop("POLLER_CATALOG_CMD")
@@ -291,6 +405,51 @@ check("catalog_models: config key when no command", m2.catalog_models({"catalog_
 (T / "cat.sh").write_text("#!/bin/sh\necho C\necho D\n"); (T / "cat.sh").chmod(0o755)
 os.environ["POLLER_CATALOG_CMD"] = str(T / "cat.sh")
 check("catalog_models: POLLER_CATALOG_CMD lines", m2.catalog_models({}) == ["C", "D"])
+(T / "show.sh").write_text("#!/bin/sh\necho \"job $2  issue-x  FAIL mode=auto\"\n[ $2 = plain ] || echo \"ladder used up: models tried: a-1, x/b:30b; skipped: c (Exceeds this Mac's \\$limit)\"\n")
+m2.MINI_AUTO = ["sh", str(T / "show.sh")]
+check("outcome_of keeps the ladder's hand-off text, in the characters a comment may hold",
+      (m2.outcome_of("plain"), m2.outcome_of("j7"), m2.LADDER_USED) == ("failed", "failed", {"j7": "models tried: a-1, x/b:30b; skipped: c (Exceeds this Macs limit)"})
+      and m2.DETAIL_RE.fullmatch(m2.LADDER_USED["j7"]), str(m2.LADDER_USED))
+
+# 9. a job that ends without a judged result (refused before a run, parked, needs_opus) counts for its model
+(T / "noshow.sh").write_text("#!/bin/sh\n[ $2 = pausedrun ] && { echo \"job $2  issue-x  PAUSED\"; exit 0; }\nexit 1\n")
+(T / "q.sh").write_text(f"#!/bin/sh\necho \"$@\" >> {T}/q.log\n[ $1 = cancel ] && exit $(cat {T}/cancel.rc)\ncat {T}/rows.json\n")
+m2.MINI_AUTO, m2.QUEUE_CLI = ["sh", str(T / "noshow.sh")], ["sh", str(T / "q.sh")]
+
+
+def dead(jid="q1", **row):
+    (T / "rows.json").write_text(json.dumps([{"id": "other", "status": "failed"}, dict(row, id=jid)]))
+    return m2.outcome_of(jid)
+
+
+check("refused before a run (prompt too long): the model's failure", dead(status="failed", terminal_reason="too_big", failure_class="context") == "failed")
+check("too_big on a later round, after a launch, too", dead(status="failed", terminal_reason="too_big", log_path="/l") == "failed")
+check("needs_opus counts", dead(status="needs_opus", log_path="/l") == "failed")
+check("parked for good counts, also when show says PAUSED",
+      dead(status="paused", pause_reason="context_threshold", _auto_resume_gaveup_logged=True, log_path="/l") == "failed"
+      and dead("pausedrun", status="paused", pause_reason="needs_info", log_path="/l") == "failed" and m2.PARKED == {"q1", "pausedrun"}, str(m2.PARKED))
+check("the lane's resume budget is spent: infra, not the model", dead(status="paused", pause_reason="chat_request_failed", _lane_fail_surfaced="t", log_path="/l") == "infra")
+check("never launched for an infra reason: infra", dead(status="failed", failure_class="infra") == "infra")
+check("a launch that failed on the host: infra, not the model", [dead(status="failed", error=f"launch failed: {e}") for e in (
+    "[Errno 28] No space left on device", "[Errno 24] Too many open files", "[Errno 2] No such file or directory: '/w'")] == ["infra"] * 3)
+WAIT = [dict(status="failed", terminal_reason="force_stopped"), dict(status="pending"), dict(status="running", log_path="/l"), dict(status="held"), dict(status="failed", log_path="/l"),
+        dict(status="paused", pause_reason="chat_request_failed", log_path="/l"), dict(status="paused", pause_reason="context_threshold"),
+        dict(status="paused", pause_reason="needs_info", user_hold=True), dict(status="paused", _auto_resume_gaveup_logged=True, force_stop=1)]
+check("Mac asleep, Darkbloom down, still running, a person's hold: wait", [dead(**w) for w in WAIT] == [None] * len(WAIT), str([dead(**w) for w in WAIT]))
+(T / "rows.json").write_text("not json")
+check("queue unreadable: wait", m2.outcome_of("q1") is None)
+
+m.QUEUE_CLI = m2.QUEUE_CLI
+reset(served=("A",)); tick(); m.PARKED.add(last_job()); OUTCOME[last_job()] = "failed"
+(T / "cancel.rc").write_text("1"); GH.clear(); (T / "q.log").write_text("")
+with contextlib.redirect_stdout(io.StringIO()):
+    m.main(["--dry-run"])
+check("dry run never cancels", (T / "q.log").read_text() == "")
+tick()
+check("a parked job that cannot be cancelled: no next step yet", labels_added() == [] and m.load_state()["jobs"][K]["status"] == "queued", str(GH))
+(T / "cancel.rc").write_text("0"); tick()
+check("a parked job is cancelled, then its issue escalates", f"cancel {last_job()}" in (T / "q.log").read_text() and "local-failed" in labels_added(), str(GH))
+m.PARKED.clear()
 check("status detail text is validated", not m2.DETAIL_RE.fullmatch("tried: a\nrm -rf") and m2.DETAIL_RE.fullmatch("tried: A, B; the remaining models were not served in time"))
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nALL PASS")

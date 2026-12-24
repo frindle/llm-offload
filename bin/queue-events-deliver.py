@@ -392,7 +392,7 @@ ESC_DETAILS = {"pushed", "no change", "timed out", "diff scan hit", "branch move
                "draft PR opened", "issue text scan hit", "paid attempt timed out", "paid attempt produced no change",
                "diff held back by the private-info scan", "no checkout configured", "repo not verifiably public",
                "needs a decision", "pr or run unreadable", "pr closed", "fork", "pr moved", "pr already had a paid try",
-               "log unavailable", "private-info scan could not run", "log scan hit", "protected path", "origin mismatch",
+               "log unavailable", "private-info scan could not run", "log scan hit", "protected path", "money or auth path", "origin mismatch",
                "bot pr", "head is a protected branch", "claude-api exit 75 (workspace spend limit)",
                "claude-api exit 3 (cap or locked Keychain)", "claude-api exit 65 (model refused)"}
 ESC_HEADER = "CI/FIX ESCALATIONS for this session"

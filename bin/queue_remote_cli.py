@@ -23,7 +23,7 @@ API_NATIVE = {"clear-card", "results", "needs-opus", "wait", "doctor"}
 # The ones with a per-route forward below keep it for their flag-free form.
 PASSTHROUGH_VERBS = frozenset((
     "plan-add", "plan-clear", "focus", "accept-bundle", "unpin-group", "bundle", "nsample", "ttc", "escalate",
-    "retag-bundles", "hold", "resume", "promote", "cancel", "stop", "resolve", "promote-group", "run-now", "move-group",
+    "next-model", "retag-bundles", "hold", "resume", "promote", "cancel", "stop", "resolve", "promote-group", "run-now", "move-group",
     "status", "set-model", "log"))
 CLI_TIMEOUT = 200          # the server gives a command 180 s
 

@@ -155,15 +155,32 @@ sampling_escalation:
     1: {temperature_min: 0.8, repetition_penalty_min: 1.2, fresh_seed: true}
     2: {presence_penalty: 1.0, thinking: off, requires_thinking_arm: hybrid, fresh_seed: true}
 
-# Escalation (bigger-model) steps: ordered models per role. NOT hardcoded anywhere else (the queue's
-# N-sample escalation reads this via model_profile.escalation_models). operator 2026-10-09: any model he
-# can host on Darkbloom is allowed. A model must have a `models:` entry (card + sha) to be listed.
-# The model that just failed is skipped. While bloom_control holds the queue's PAIR only
-# (Qwen3.5-9B + qwen3.6-35b-a3b), an escalation model outside the pair needs the pair widened first:
-# see darkbloom-apply-wide-models.sh / BLOOMCTL_PAIR. Candidates with a vendored card but no profile
-# yet (add an entry before listing): Nemotron-3.5-Lightning-30B-A3B,
-# Nemotron-Cascade-2-30B-A3B, gemma-4-12b.
+# Escalation: ONE ordered list of every model a failed job tries before Claude or paid credits (operator
+# 2026-12-23), strongest first, for every role. NOT hardcoded anywhere else: escalation_ladder.next_model
+# walks it (loaded models first, then BloomGauge switches, in this order). A model must have a `models:`
+# entry (card + sha) to be listed; one BloomGauge allows that is missing here is skipped with that reason
+# and alerted once. Where a line says "no measurement" its place is judgment, not data: re-order after a bake-off.
 escalation:
+  models:
+    - gemma-4-26b                             # bake-off 2026-12-18, 8 real CI cases: 3 real fixes, the most
+    - nvidia-nemotron-3.5-lightning           # same bake-off: 1 real fix, one gemma missed; cannot do Plex JSON decisions
+    - qwen3.6-35b-a3b-vl-mtp-mxfp8            # lane default; 0 of 8 there; about 3 in 10 local passes hid a bug
+    - gemma-4-26b-qat-4bit                    # Plex decisions joint best, PR review recall 21%; no code-fix score
+    - qwen3.5-35b-a3b                         # 0 of 8; 60% agreement as a judge
+    - qwen4-35b-a3b                           # no measurement
+    - EigenLabs/Qwen3.8-27B-4bit-mtp          # no measurement of this build
+    - ternary-bonsai-2-27b                    # no measurement
+    - gpt-oss-20b                             # 0 of 8
+    - thinkingmachines/Inkling-2-Mini         # 0 of 8
+    - Qwen3.5-9B                              # 2 passes that failed the re-run
+    - EigenLabs/Ternary-Bonsai-2-9B-MLX-2bit  # no measurement; the smallest
+    - "qwen3.8:27b-q4_K_M"                    # Unraid Ollama (an id with ":"), only while that lane is up
+    - "qwen3:14b"                             # Unraid Ollama
+    - "qwen3:8b"                              # Unraid Ollama
+    - glm-5.3-flash                           # exo cluster, only while a window is serving; no measurement
+    - qwen3.8-flash-next                      # exo cluster, only while a window is serving; no measurement
+  # The N-sample escalation attempt while the model ladder is not live (ollama-queue.py nsample_escalation_model): the first of
+  # this pair that is not the model that failed, as before the ladder. A live ladder walks `models` above instead.
   roles:
     author:   {models: [qwen3.6-35b-a3b-vl-mtp-mxfp8, gemma-4-26b-qat-4bit], claude: false}
     coding:   {models: [qwen3.6-35b-a3b-vl-mtp-mxfp8, gemma-4-26b-qat-4bit], claude: false}

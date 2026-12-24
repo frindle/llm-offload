@@ -434,10 +434,10 @@ def lane_cfg(tmp_path, **kw):
     return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2", "m3"], local_attempts=3, **kw)
 
 
-def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None):
+def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None, **kw):
     d = os.path.join(c["fix_lane"]["runs"], "runs", run_name)
     os.makedirs(d)
-    json.dump({"run": run_name, "result": result, "lane_min": 3.0, "final": final}, open(os.path.join(d, "result.json"), "w"))
+    json.dump(dict({"run": run_name, "result": result, "lane_min": 3.0, "final": final}, **kw), open(os.path.join(d, "result.json"), "w"))
     open(os.path.join(d, "patch.keep.diff"), "w").write(patch)
     return d
 
@@ -1074,6 +1074,125 @@ def test_shipped_config_keeps_two_attempts_and_covers_books_db():
     sh = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "queue-image", "ci-triage.json")))
     assert sh["local_attempts"] == 2 and len(sh["local_models"]) == 2 and sh["fix_lane"]["night_model"]   # the rotation tests above run on these
     assert sh["fix_lane"]["repos"]["frindle/resell-tracker"]["steps"]["Books DB tests"] == {"cmd": "npm run test:books-db"}
+
+
+# ---- the model ladder is live: every model of its list before Claude (owner rule 12-23) ----
+ORDER = ["big", "m2", "m1", "small"]
+
+
+def walk_start(tmp_path, order=ORDER, night=None, prior=None, **kw):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path, **kw)
+    c["local_attempts"] = 1                       # must not end a walk
+    c["fix_lane"]["night_model"] = night
+    if prior:
+        json.dump({"runs": {"o/a#0:1": dict({"action": "fixed (local), pushed", "pushed_sha": SHA, "ci_after": "failure"}, **prior)}, "fix": {}},
+                  open(c["state_path"], "w"))
+    tick = lambda m=0: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                                 pair_only=lambda x: x == "big", note=f.note, ladder=lambda: list(order)).run()
+    def step(result, model=None, **res):
+        """Try N ended with `result`, on the model the queue picked; one more tick. -> the last command started"""
+        n = state(c)["o/a#1:1"]["tries"]
+        lane_result(c, "ci-a-1-E-next-%d" % n, result, **dict({"model": model} if model else {}, **res))
+        try_done(c, n)
+        tick()
+        return f.spawns[-1][0]
+    tick()
+    return f, c, tick, step
+
+
+def test_ladder_walks_every_model_then_says_what_was_tried_and_skipped(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    first = f.spawns[0][0][2]
+    assert "--model m2 " in first and "--tried '' --wait-s %d" % (ct.PAIR_WAIT_MIN * 60) in first      # never a pair-only placeholder
+    assert "--tried m1 " in step("fail", "m1")[2]                 # the queue took m1 first (it was loaded): that one is used, not m2
+    assert "--tried m1,big " in step("pass1-suspect", "big")[2] and not f.alerts
+    step("no-lane", used_up=True, why="models tried: m1, big; skipped: m2 (context too small), small (not allowed)")
+    why = f.alerts[0][1]
+    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, big), last result pass1-suspect" in why
+    assert "model ladder used up: models tried: m1, big; skipped: m2 (context too small)" in why
+    assert state(c)["o/a#1:1"]["used"] == ["m1", "big"] and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+
+
+def test_ladder_stops_when_the_list_is_used_and_at_a_diagnosis(tmp_path):
+    f, c, tick, step = walk_start(tmp_path, order=["m1", "m2"])
+    step("fail", "m1")
+    assert not f.alerts and step("fail", "m2")[-2:] == ["drop", "ci-a-1"]
+    assert "failed 2 fix-lane tries (models m1, m2)" in f.alerts[0][1]
+    (tmp_path / "d").mkdir()
+    f, c, tick, step = walk_start(tmp_path / "d")
+    assert step("fail", "m1", final=["DIAGNOSIS: the test is stale"])[-2:] == ["drop", "ci-a-1"] and len(f.alerts) == 1
+
+
+def test_ladder_two_models_that_agree_land(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    step("pass1", "m1", patch=FIX_A)
+    assert not any("push" in s for s in f.sh_calls) and not f.alerts
+    step("pass1", "small", patch=FIX_A)
+    assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and any("push" in s for s in f.sh_calls) and not f.alerts
+
+
+def test_ladder_a_lane_fault_uses_no_model_and_two_in_a_row_end_as_a_fault(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    assert "--tried '' " in step("no-lane")[2] and state(c)["o/a#1:1"]["models"] == ["m2"]             # again, nothing used
+    assert "--tried m1 " in step("fail", "m1")[2]                                                     # a real try clears the count
+    assert "--tried m1 " in step("plumbing", why="the queue does not say which model the lane serves")[2] and not f.alerts
+    step("no-lane")
+    assert len(f.alerts) == 1 and "not a model's failure; models tried: m1 " in f.alerts[0][1]
+    assert [r["verdict"] for r in rows(c) if r["type"] == "attempt"] == ["harness-error", "FAIL", "harness-error", "harness-error"]
+
+
+def test_ladder_try_may_wait_for_its_model(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    tmo = c["fix_lane"].get("timeout_min", 240)
+    tick(tmo + 60)
+    assert not f.alerts
+    tick(tmo + ct.PAIR_WAIT_MIN + 1)
+    assert "did not finish" in f.alerts[0][1]
+
+
+def test_ladder_goes_on_after_ci_fails_on_our_pushed_fix(tmp_path):
+    f, c, tick, step = walk_start(tmp_path, prior={"used": ["m1", "m2"]})
+    assert "--tried m1,m2 " in f.spawns[0][0][2] and not f.alerts
+    (tmp_path / "d").mkdir()
+    f, c, tick, step = walk_start(tmp_path / "d", prior={"models": list(ORDER)})       # a row from before the ladder names them too
+    assert not f.spawns and "fix ci-triage pushed: no second local attempt (models tried: big, m2, m1, small)" in f.alerts[0][1]
+
+
+def test_ladder_keeps_the_night_rung_but_not_for_a_model_already_used(tmp_path):
+    f, c, tick, step = walk_start(tmp_path, order=["m1"], night="big")
+    assert "--model big " in step("fail", "m1")[2] and "--tried" not in f.spawns[-1][0][2] and state(c)["o/a#1:1"]["night"] is True
+    assert step("fail")[-2:] == ["drop", "ci-a-1"] and "(models m1, big)" in f.alerts[0][1]
+    (tmp_path / "d").mkdir()
+    f, c, tick, step = walk_start(tmp_path / "d", order=["big"], night="big")
+    assert step("fail", "big")[-2:] == ["drop", "ci-a-1"] and len(f.alerts) == 1
+
+
+def test_ladder_mini_auto_job_with_a_used_up_list_is_not_submitted_again(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, local_models=["m1", "m2"], local_attempts=3)
+    tick = lambda m=0: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                                 pair_only=lambda x: False, ladder=lambda: list(ORDER)).run()
+    tick()
+    f.sh_out["mini-auto show"] = (1, "")                              # the job climbs in the queue: no verdict yet
+    tick(c["local_timeout_min"] * len(ORDER))
+    assert not f.alerts and len(news(f)) == 1
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\nladder used up: models tried: m1, big; skipped: small (not allowed)\n")
+    tick()
+    assert len(news(f)) == 1 and "ladder used up: models tried: m1, big; skipped: small (not allowed)" in f.alerts[0][1]
+
+
+def test_ladder_list_is_read_only_while_the_mode_is_live(monkeypatch):
+    import model_profile
+    monkeypatch.setenv("QUEUE_TTC_LADDER_MODE", "shadow")
+    assert ct.real_ladder() == []
+    monkeypatch.setenv("QUEUE_TTC_LADDER_MODE", "live")
+    assert ct.real_ladder() == list(model_profile.escalation_models("author")) != []
+    monkeypatch.setattr(model_profile, "escalation_models", lambda role: 1 / 0)
+    assert ct.real_ladder() == []
 
 
 def test_default_local_attempts_matches_the_shipped_json():

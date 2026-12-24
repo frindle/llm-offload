@@ -499,9 +499,16 @@ def bloomgauge_ledger_payload(now=None, cfg=None, tail_bytes=LEDGER_TAIL_BYTES):
     """What escalation_index_janitor reads to close BloomGauge control alerts: the control mode and the tail of the
     bloomgauge_control ledger (bloomgauge-control.jsonl). The ledger is written on the Mac (the control tick and the
     lease guard talk to BloomGauge there). rows: the raw JSON lines of the last `tail_bytes`, without a cut first
-    line. ledger: "ok" | "missing" | "unreadable". Read-only."""
+    line. ledger: "ok" | "missing" | "unreadable". studios: the same three for each Studio's control. Read-only."""
     now = _now() if now is None else now
+    studios = {}
     if cfg is None:
+        try:
+            bp = _load_module("bloom_pair", "bloom_pair.py", "bloom_pair")
+            ctl = _load_module("bgc", "bloomgauge_control.py", "bloomgauge_control")
+            studios = {n: bloomgauge_ledger_payload(now, ctl.studio_config(n), tail_bytes) for n in bp.studios(bp.load_config())}
+        except Exception as e:  # noqa: BLE001
+            print(f"[queue-agent] bloomgauge-ledger studios: {type(e).__name__}", file=sys.stderr)
         cfg = _load_module("bgc", "bloomgauge_control.py", "bloomgauge_control").config()
     path = cfg.get("ledger_path")
     rows, state = [], "missing"
@@ -519,7 +526,8 @@ def bloomgauge_ledger_payload(now=None, cfg=None, tail_bytes=LEDGER_TAIL_BYTES):
         pass
     except OSError:
         state = "unreadable"
-    return {"generated_at": now, "mode": str(cfg.get("mode") or "off"), "ledger": state, "rows": rows}
+    return {"generated_at": now, "mode": str(cfg.get("mode") or "off"), "ledger": state, "rows": rows,
+            **({"studios": studios} if studios else {})}
 
 
 # ------------------------------------------------------------------ /v1/bloomgauge-tick
@@ -530,6 +538,7 @@ def bloomgauge_ledger_payload(now=None, cfg=None, tail_bytes=LEDGER_TAIL_BYTES):
 # through the Mac notify path at once (the container has no desktop). Its mode (bloomgauge_control.config: env
 # QUEUE_BLOOMGAUGE_CONTROL over the mode file) is the authority, also for /v1/bloomgauge-ledger.
 BG_ALERTS_MAX = 50
+BG_CATALOG_EVERY_S = 60.0
 BG_WHY_MAX = 300
 BG_MSG_MAX = 600
 _BG_TARGET_RE = re.compile(r"^[A-Za-z0-9._/:@+-]{1,200}$")
@@ -563,15 +572,136 @@ def validate_bg_work(body):
     return work, ack, epoch, None
 
 
+def studio_wants(body):
+    """body["studios"] {Mac name: {"model", "why"} | null} -> {name: {"model", "why"}}: the model a job waits for on that
+    Mac. "shadow": True marks what a Studio in shadow would be asked: never acted on by one that is on. A bad entry is dropped, never the request: Ingen's control must not stop over it."""
+    raw, out = body.get("studios") if isinstance(body, dict) else None, {}
+    for name, w in (raw.items() if isinstance(raw, dict) else ()):
+        if w is None:
+            continue
+        model = w.get("model") if isinstance(w, dict) else None
+        if not isinstance(model, str) or not _BG_TARGET_RE.match(model):
+            print("[queue-agent] bloomgauge-tick: a Studio want without a model id was dropped", file=sys.stderr)
+            continue
+        out[str(name)] = {"model": model, "why": " ".join(_CTRL_RE.sub(" ", str(w.get("why") or "")).split())[:BG_WHY_MAX],
+                          **({"shadow": True} if w.get("shadow") else {})}
+    return out
+
+
 class BloomTick:
-    """Runs bloomgauge_tick for a queue that runs elsewhere. bgt/ctl: the bloomgauge_tick / bloomgauge_control
-    modules (loaded from HERE when None); notify: do_notify's notify function (tests)."""
+    """Runs bloomgauge_tick for a queue that runs elsewhere, and the same step for every Studio over ssh. bgt/ctl: the
+    bloomgauge_tick / bloomgauge_control modules (loaded from HERE when None); notify: do_notify's notify function (tests)."""
 
     def __init__(self, bgt=None, ctl=None, notify=None, clock=time.time):
         self._bgt, self._ctl, self.notify, self.clock = bgt, ctl, notify, clock
         self.epoch = f"{os.getpid()}-{int(time.time() * 1000)}"
         self.lock, self.run_lock = threading.Lock(), threading.Lock()
         self.alerts, self.seq = [], 0
+        self.cat, self.cat_busy = {}, {}     # Mac name -> its last BloomGauge model list; Mac name -> the thread reading it
+
+    def refresh_catalog(self, name, get_client, mode="off", now=None):
+        """Read BloomGauge's own list of models for Mac `name` (GET only) on a daemon thread, at most every
+        BG_CATALOG_EVERY_S, never inside handle(): ssh to a Studio can hang. get_client() -> the client or None."""
+        now = self.clock() if now is None else now
+        with self.lock:
+            th, cur = self.cat_busy.get(name), self.cat.get(name) or {}
+            if (th is not None and th.is_alive()) or 0 <= now - float(cur.get("tried") or 0) < BG_CATALOG_EVERY_S:
+                return False
+            self.cat[name] = dict(cur, tried=now)
+
+        def work():
+            try:
+                client = get_client()
+                mc = client.get("/api/model-control") if client is not None else None
+                cat = _load_module("bgp", "bloomgauge_policy.py", "bloomgauge_policy").catalog(mc)
+            except Exception as e:  # noqa: BLE001
+                print(f"[queue-agent] bloomgauge catalog {name}: {type(e).__name__}", file=sys.stderr)
+                return
+            if cat is not None:
+                with self.lock:
+                    self.cat[name] = dict(self.cat.get(name) or {}, **cat, at=now)
+        th = threading.Thread(target=work, name="bloomgauge-catalog-" + name, daemon=True)
+        with self.lock:
+            self.cat_busy[name] = th
+        th.start()
+        return True
+
+    def macs(self, modes, now=None):
+        """The `macs` reply key: per Mac, its list as BloomGauge gave it, how old that read is (age_s: failed reads leave
+        the last list, and the queue's clock is another machine's), the control mode there and why no switch can start there
+        now (blocked, None = it can; Studios only)."""
+        now = self.clock() if now is None else now
+        with self.lock:
+            return {n: {"age_s": max(0.0, round(now - c["at"], 1)), "mode": modes.get(n) or c.get("mode") or "off",
+                        "blocked": c.get("blocked"),
+                        "allowed": list(c.get("allowed") or []), "refused": dict(c.get("refused") or {}),
+                        "never": list(c.get("never") or []), "can_switch": list(c.get("can_switch") or [])}
+                    for n, c in self.cat.items() if c.get("at") is not None}
+
+    def studio_tick(self, wants, now):
+        """One control step for each configured Studio, each on its own thread with its own bloomgauge_tick (its throttle and
+        _STATE): a Studio that hangs or is off never delays Ingen or the other one."""
+        bp = _load_module("bloom_pair", "bloom_pair.py", "bloom_pair")
+        pair = bp.load_config()
+        for name, m in bp.studios(pair).items():
+            bgt = _load_module("bgt-" + name, "bloomgauge_tick.py", "bloomgauge_tick")
+            bgt._STATE["deliver"] = lambda key, msg, n=name: self.deliver(f"{key}-{n}", f"{n}: {msg}")
+            w = wants.get(name) or {}
+            cfg = dict(self.ctl().studio_config(name), owner_pid=None)
+            if w.get("shadow") and cfg["mode"] == "on":
+                w = {}
+            work = {"busy": bool(w), "why": w.get("why", ""), "target": w.get("model"), "hold": None}
+            bgt.run_async(work, now, cfg,
+                          fn=lambda wk, t, c, b=bgt, n=name, mm=m: self.studio_step(b, n, bp.RemoteBloom(mm, pair), wk, t, c))
+
+    def studio_step(self, bgt, name, client, work, now, cfg):
+        """The list and state of one Studio, read at most every BG_CATALOG_EVERY_S while nothing goes on there, and
+        bloomgauge_tick.tick ONLY while a job needs a model that is not served there or a lease is still to be handed back:
+        otherwise BloomGauge alone manages it. Control that could not end in a pick does not start."""
+        import bloom_window
+        ctl, bp = self.ctl(), _load_module("bloom_pair", "bloom_pair.py", "bloom_pair")
+        policy = _load_module("bgp", "bloomgauge_policy.py", "bloomgauge_policy")
+        mode = cfg["mode"]
+        lease = ctl.lease_load(cfg["lease_path"]) or (ctl.lease_load(cfg["shadow_lease_path"]) if mode == "shadow" else None)
+        busy = work["busy"] and mode != "off"
+        with self.lock:
+            cur = dict(self.cat.get(name) or {}, mode=mode)
+        if bloom_window.window_open(now, cfg["window_home"], studios=True):
+            bgt.tick(work, now, cfg, client=client, ap=client)          # keeps a lease beating, reads and changes nothing
+            with self.lock:
+                self.cat[name] = dict(cur, blocked="a cluster window is open")
+            return None
+        if not busy and lease is None and 0 <= now - float(cur.get("tried") or 0) < BG_CATALOG_EVERY_S:
+            return None
+        view, events, ledger = bgt.read_inputs(client, cfg, lease, mode, policy)
+        bud = policy.budget(ledger, events, now, cfg)
+        cat = None
+        if view is not None:
+            cat = policy.catalog(client.get("/api/model-control"))
+        blocked = None
+        if mode == "off":
+            blocked = "Studio control is off"
+        elif view is None:
+            blocked = "BloomGauge there is not answering"
+        elif not view["agent_on"]:
+            blocked = "agent changes are off in BloomGauge there"
+        elif client.enrolled() is not False:
+            blocked = "Darkbloom Autopilot picks the model there"
+        elif events is None:
+            blocked = "BloomGauge's activity log there is unreadable"
+        elif bud["manual_at"] is not None and now - bud["manual_at"] < cfg["yield_s"]:
+            blocked = "a manual change there less than 2 h ago"
+        elif bud["picks_left"] <= 0 or now < (bud["pick_retry_at"] or 0):
+            blocked = "no model pick left there this hour"
+        elif lease is None and view["manager_on"] and (
+                bud["mgr_left"] < 2 or now < (bud["mgr_retry_at"] or 0)
+                or not bp.manager_budget_ok(client.m, client.cfg, bp.state_load(), extra=2)):
+            blocked = "no Manager changes left there this hour"
+        with self.lock:
+            self.cat[name] = dict(cur, **(dict(cat, at=now) if cat else {}), tried=now, blocked=blocked)
+        if lease is None and (not busy or blocked or work["target"] in (view["serving"] if view else ())):
+            return None
+        return bgt.tick(work, now, cfg, client=client, ap=client)
 
     def bgt(self):
         return self._bgt or _load_module("bgt", "bloomgauge_tick.py", "bloomgauge_tick")
@@ -612,7 +742,7 @@ class BloomTick:
         th = st.get("thread")
         return {"generated_at": _now(), "epoch": self.epoch, "mode": mode, "wanted": wanted, "started": started,
                 "running": bool(th is not None and th.is_alive()), "last_step_at": st.get("last") or None,
-                "alerts": self._pending()}
+                "alerts": self._pending(), "macs": self.macs({"local": mode})}
 
     def handle(self, body, now=None):
         """POST body -> (answer, None) or (None, error text)."""
@@ -627,6 +757,7 @@ class BloomTick:
         mode = str(cfg.get("mode") or "off")
         wanted = bool(bgt.wanted(cfg, ctl))
         started = False
+        self.refresh_catalog("local", lambda: ctl.load_client(cfg.get("mcp_path")), mode, now)
         if wanted:
             with self.run_lock:
                 st = getattr(bgt, "_STATE", None)
@@ -639,6 +770,11 @@ class BloomTick:
             left = st.pop("alert", None) if isinstance(st, dict) else None
             if isinstance(left, dict) and left.get("msg"):
                 self.deliver(left.get("key"), left["msg"])
+        try:
+            with self.run_lock:
+                self.studio_tick(studio_wants(body), self.clock() if now is None else now)
+        except Exception as e:  # noqa: BLE001
+            print(f"[queue-agent] bloomgauge studios: {type(e).__name__}: {e}", file=sys.stderr)
         return self.status(mode=mode, wanted=wanted, started=started), None
 
 

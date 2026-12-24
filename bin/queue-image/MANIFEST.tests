@@ -314,3 +314,7 @@ test-bundle-infra-wait.py
 test-issue-poke.py
 test_mini_selftest_env.py
 test-runner-dash.py
+test_bloom_studios.py
+test_model_ladder.py
+test_model_ladder_exits.py
+test_model_ladder_queue.py

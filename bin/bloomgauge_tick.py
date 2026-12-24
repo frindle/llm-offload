@@ -417,7 +417,7 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
 
     # An exo window holds the Manager and Darkbloom on this Mac (bloom_window): change nothing, only keep a lease's
     # heartbeat fresh so the stale-lease guard does not hand it back mid-window.
-    if bloom_window.window_open(now, cfg["home"]):
+    if bloom_window.window_open(now, cfg.get("window_home") or cfg["home"], studios=bool(cfg.get("studio"))):
         _STATE["idle_since"] = None
         real = ctl.lease_load(cfg["lease_path"])
         if real is not None and not real.get("corrupt"):
@@ -444,6 +444,8 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
     # Step 4: Idle with no lease -> maybe turn a Manager that is off back on (else no reads)
     if work.get("busy") or lease is not None:
         _STATE["idle_since"] = None
+    elif cfg.get("studio"):
+        return None                # BloomGauge manages a Studio unless a job needs a model there: never touch its Manager
     else:
         return ownerless(now, cfg, client, policy, ctl, eff)
 
@@ -489,6 +491,8 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
                     new[k] = lease[k]
                 else:
                     new.pop(k, None)
+        elif dec.get("action") == "mgr_off" and getattr(client, "lost_answer", False) and isinstance(new, dict):
+            pass        # a Studio's Manager-off whose answer was lost may be done: keep the lease so the hand-back finds it
         else:
             new = lease
         note_failure(dec, bud, result, policy, ctl, cfg, eff, now)

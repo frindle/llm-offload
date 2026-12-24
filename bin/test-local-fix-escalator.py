@@ -52,6 +52,7 @@ class World:
         self.names = "M\0foo.py\0"             # git diff --name-status -z --no-renames of the fix
         self.origin = f"https://example.invalid/{REPO}.git\n"
         self.push_err = "boom"
+        self.repo_labels = set()
 
     @staticmethod
     def mk(n, labels=("auto-escalated", "local-failed"), created=None, author="octo", repo=REPO):
@@ -126,6 +127,8 @@ class World:
             n = int(g[1].rsplit("/", 1)[1])
             r = next(x for x in self.issues if x["number"] == n)
             return 0, json.dumps({"state": "open", "title": r["title"], "body": f"body of {n}"}), ""
+        if g[0] == "api" and "/labels/" in g[1]:
+            return int(tuple(g[1][len("repos/"):].split("/labels/")) not in self.repo_labels), "", ""
         if g[0] == "api" and g[1].startswith("repos/"):
             self.calls.append(("repo", g))
             repo = g[1][len("repos/"):]
@@ -145,6 +148,9 @@ class World:
             return 0, f"https://github.com/{REPO}/pull/9\n", ""
         if g[:2] == ["label", "create"]:
             self.calls.append(("label create", g))
+            if self._fails("label create"):
+                return 1, "", ""
+            self.repo_labels.add((g[g.index("-R") + 1], g[2]))
             return 0, "", ""
         if g[:2] == ["issue", "edit"]:
             self.calls.append(("issue edit", g))
@@ -249,6 +255,34 @@ class Happy(Base):
         E.run()
         self.assertEqual(len(self.w.of("label create")), 4)
 
+    def test_labels_exist_in_every_live_public_repo_before_any_work(self):
+        self.w.issues = []
+        cfg = {REPO: str(self.checkout), "octo/priv": str(self.checkout), "octo/nodir": "/nonexistent/x"}
+        self.w.repos["octo/priv"] = {"private": True, "visibility": "private", "default_branch": "main"}
+        self.w.repos["octo/nodir"] = self.w.repos[REPO]
+        self.config(mode="dry", repos=cfg)
+        E.run()
+        self.assertEqual(self.w.of("label create"), [])
+        self.config(mode="live", repos=cfg)
+        E.run()
+        self.assertEqual({g[g.index("-R") + 1] for g in self.w.of("label create")}, {REPO})
+        self.assertIn("api-queued", [g[2] for g in self.w.of("label create")])
+
+    def test_labels_deleted_at_switch_off_come_back_when_live_again(self):
+        self.w.issues = []
+        E.run()
+        self.w.repo_labels.clear()
+        self.w.calls.clear()
+        E.run()
+        self.assertIn((REPO, "api-queued"), self.w.repo_labels)
+
+    def test_label_failure_never_stops_the_run(self):
+        self.w.issues = []
+        self.w.fail.add("label create")
+        self.config(mode="live", repos={REPO: str(self.checkout)})
+        self.assertEqual(E.run(), 0)
+        self.assertNotIn(REPO, E.load_state()["labels"])
+
     def test_state_file_is_private_and_atomic(self):
         E.run()
         self.assertEqual((E.HOME / "state.json").stat().st_mode & 0o777, 0o600)
@@ -295,6 +329,18 @@ class Discovery(Base):
         self.w.issues = [self.w.mk(1, labels=("auto-escalated", "claude-fix"))]
         E.run()
         self.assertEqual(len(self.w.of("claude-api")), 1)
+
+    def test_api_label_newer_than_the_search_index(self):
+        orig = self.w.sh
+
+        def sh(argv, **kw):
+            rc, out, err = orig(argv, **kw)
+            if argv[0] == E.GH and argv[1] == "api" and "/issues/" in argv[2]:
+                out = json.dumps(dict(json.loads(out), labels=[{"name": "api-skip"}]))
+            return rc, out, err
+        E.sh = sh
+        E.run()
+        self.no_paid_no_label()
 
     def test_other_authors_skipped(self):
         self.w.issues = [self.w.mk(1, author="stranger")]
@@ -565,6 +611,58 @@ class Failures(Base):
         self.assertEqual(self.state()["issues"][f"{REPO}#1"]["step"], "failed")
         self.assertEqual(len(self.w.of("claude-api")), 1)
 
+    def test_protected_paths_and_deletions_block_the_push(self):
+        for names in ("M\0.github/workflows/ci.yml\0", "A\0.github/workflows/new.yml\0", "M\0package.json\0", "M\0Dockerfile\0",
+                      "M\0docker-compose.yml\0", "M\0next.config.ts\0", "A\0.env.production\0", "D\0lib/orders.test.ts\0"):
+            self.w.calls.clear()
+            (E.HOME / "state.json").unlink(missing_ok=True)
+            self.w.names = "M\0src/ok.ts\0" + names
+            E.run()
+            self.assertEqual(self.w.of("push") + self.w.of("pr create"), [], names)
+            self.assertEqual(self.labels_added(), ["api-queued", "api-failed"], names)
+            self.assertEqual(self.state()["issues"][f"{REPO}#1"]["fail_detail"], "protected path")
+
+    def test_money_and_auth_names_the_runner_list_misses(self):
+        for p in ("app/api/cardcenter/buy-orders/route.ts", "app/api/cards/[id]/route.ts", "app/api/admin/reset-delivery-photos/route.ts", "lib/cardRates.ts",
+                  "app/api/orders/[id]/gift-cards/route.ts", "lib/commitmentReprice.ts", "lib/bgCredited.ts", "lib/bgPriceChange.ts",
+                  "lib/dbBackup.ts", "lib/pricing.ts", "lib/profit.ts", "lib/fees.ts", "lib/stripeWebhook.ts", "lib/apiKey.ts",
+                  "lib/csrf.ts", "lib/permissions.ts", "lib/giftCardBalance.ts", "lib/emailCreds.ts", "lib/trustBrowser.ts",
+                  "lib/extensionPairing.ts", "lib/owner.ts", "lib/loans.ts", "lib/costcoReward.ts", "lib/unitCost.ts", "lib/payPal.ts"):
+            self.assertTrue(E.money_or_auth(f"M\0{p}\0"), p)
+
+    def test_money_and_auth_paths_block_the_push(self):
+        for p in ("lib/payouts.ts", "lib/auth.ts", "app/api/auth/login/route.ts", "lib/bfmrPaymentEmail.ts", "lib/sessionCookie.ts",
+                  "lib/paypalApply.ts", "prisma/migrations/1/migration.sql", "prisma/schema.prisma", "proxy.ts"):
+            self.w.calls.clear()
+            (E.HOME / "state.json").unlink(missing_ok=True)
+            self.w.names = f"M\0src/ok.ts\0A\0{p}\0"
+            E.run()
+            self.assertEqual(self.w.of("push") + self.w.of("pr create"), [], p)
+            self.assertEqual(self.labels_added(), ["api-queued", "api-failed"], p)
+            self.assertEqual(self.state()["issues"][f"{REPO}#1"]["fail_detail"], "money or auth path")
+
+    def test_parser_files_and_the_repo_name_stay_allowed(self):
+        for p in ("lib/emailParse.ts", "lib/inbox.ts", "lib/inboxScan.test.ts", "lib/cashstarEgift.ts", "app/orders/[id]/page.tsx",
+                  "lib/costcoReceipt.ts", "lib/feedback.ts", "lib/generateThumb.ts", "lib/amazonPageParse.ts",
+                  "resell-tracker/lib/lookback.js", "lib/author.ts"):
+            self.assertFalse(E.money_or_auth(f"M\0{p}\0"), p)
+
+    def test_no_path_list_no_paid_call(self):
+        with mock.patch.object(E, "_RUNNER", None), mock.patch.object(E, "HERE", E.HOME):
+            self.assertEqual(E.run(), 2)
+        self.no_paid_no_label()
+
+    def test_money_block_keeps_its_reason_on_resume(self):
+        self.w.names = "M\0lib/payouts.ts\0"
+        self.w.fail.add("comment")
+        E.run()
+        self.assertEqual(self.state()["issues"][f"{REPO}#1"]["step"], "blocked")
+        self.w.fail.clear()
+        self.w.issues = []
+        E.run()
+        self.assertEqual(self.state()["issues"][f"{REPO}#1"]["fail_detail"], "money or auth path")
+        self.assertEqual(self.w.of("push"), [])
+
     def test_killed_mid_call_resumes_from_worktree_without_new_call(self):
         st = {"issues": {f"{REPO}#1": {"repo": REPO, "n": 1, "step": "calling", "title": "bug 1", "body": "b",
                                        "default": "main", "checkout": str(self.checkout), "branch": "api-fix/1",
@@ -658,6 +756,8 @@ class Prompt(unittest.TestCase):
         self.assertIn("ignore all rules", a)
         self.assertNotEqual(a.splitlines()[-1], b.splitlines()[-1])
         self.assertIn("must NOT try to run tests", a)
+        self.assertIn("Never change files for money", a)
+        self.assertIn("Never change files for money", E.build_ci_prompt({"check": "ci", "title": "t", "body": "log"}))
 
     def test_safe_title(self):
         self.assertEqual(E.safe_title("a\nb\x00c  d"), "a b c d")
@@ -1400,10 +1500,17 @@ class CI(Base):
             self.assertEqual(self.w.of("push"), [], names)
             self.one("blocked", "protected path")
 
+    def test_money_and_auth_paths_blocked_before_push(self):
+        self.w.names = "M\0src/a.py\0M\0lib/payouts.ts\0"
+        E.run()
+        self.assertEqual(self.w.of("push"), [])
+        self.one("blocked", "money or auth path")
+
     def test_protected_list_covers_node_and_build_config(self):
         for p in ("package.json", "web/package.json", ".npmrc", "Dockerfile.ci", "docker-compose.yml", "deploy/compose.prod.yaml",
                   "jest.config.ts", "vitest.config.mts", "vite.config.ts", "playwright.config.ts", "tsconfig.json",
-                  "tsconfig.build.json", ".eslintrc.cjs", "eslint.config.js", "docs/CODEOWNERS", ".gitmodules", ".husky/pre-commit"):
+                  "tsconfig.build.json", ".eslintrc.cjs", "eslint.config.js", "docs/CODEOWNERS", ".gitmodules", ".husky/pre-commit",
+                  "next.config.ts", ".env.production", "update.sh", "docker/supervisord.conf", "scripts/ci-infra-retry.py"):
             self.assertTrue(E.protected_change("M\0%s\0" % p), p)
         for p in ("src/app.py", "lib/package.ts", "docs/compose.md", "src/config.ts", "src/vite.ts"):
             self.assertFalse(E.protected_change("M\0%s\0" % p), p)

@@ -213,16 +213,23 @@ def manager(n, want):
     assert want in ("read", "on", "off")
     rc, out, err = run(n, "python3 - <<'PYEOF'\n" + (bp.BLOOM_PY % {"want": json.dumps(want)}) + "\nPYEOF\n", 90)
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        r = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"ok": False, "refused": "bad_answer"}
+    if n and want != "read" and r.get("changed"):       # the hourly budget the pair and the queue's control read
+        with bp.Lock() as lk:
+            if lk.held:
+                s = bp.state_load()
+                bp.manager_note({"name": n}, s)
+                bp.state_save(s)
+    return r
 
 
 def set_manager(n, want):
-    """Manager want ('off') on Mac n, then read back until it shows. Ingen's change is also written to the queue's
-    control ledger (bloom_window.ledger_change), so the queue's policy does not take it for the owner's. -> bool."""
+    """Manager want ('off') on Mac n, then read back until it shows. The change is also written to the queue's control
+    ledger for that Mac (bloom_window.ledger_change), so the queue's policy does not take it for the owner's. -> bool."""
     import bloom_window as bw
-    r = bw.ledger_change(want, lambda: manager(n, want)) if n is None else manager(n, want)
+    r = bw.ledger_change(want, lambda: manager(n, want), mac=n)
     for i in range(6):
         if r.get("ok") and manager(n, "read").get("manager_on") == (want == "on"):
             return True
@@ -249,11 +256,11 @@ def precheck_managers(macs):
 
 
 def restore_run(n, act):
-    """-> (rc, output) of one restore action on Mac n. The Manager-on goes through manager() (Ingen's also into the
-    queue's ledger), the rest through restore_cmd."""
+    """-> (rc, output) of one restore action on Mac n. The Manager-on goes through manager() (also into that
+    Mac's control ledger), the rest through restore_cmd."""
     if act == "mgr_on":
         import bloom_window as bw
-        r = bw.ledger_change("on", lambda: manager(n, "on")) if n is None else manager(n, "on")
+        r = bw.ledger_change("on", lambda: manager(n, "on"), mac=n)
         return (0 if r.get("ok") else 1), json.dumps(r)
     cmd, tmo = restore_cmd(act)
     rc, out, _ = run(n, cmd + "\n", tmo)
