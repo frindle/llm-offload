@@ -174,16 +174,20 @@ try:
 except SystemExit:
     check("drop refuses a path-like case id", True)
 import subprocess, tempfile
-def litellm_yaml(think):
+def litellm_yaml(think, model="m"):
     """run-claude.sh's config step only (up to the YAML heredoc), with THINK set or not."""
     sh = Path(HERE, "fix-trial-harness", "run-claude.sh").read_text()
     step = sh[sh.index("PORT="):sh.index("\nYAML\n") + 6]
     with tempfile.TemporaryDirectory() as td:
-        subprocess.run(["bash", "-c", step], check=True, env=dict(os.environ, OUT=td, MODEL="m", LANE_URL="http://l", THINK=think))
+        subprocess.run(["bash", "-c", step], check=True, env=dict(os.environ, OUT=td, MODEL=model, LANE_URL="http://l", THINK=think))
         return Path(td, "litellm.yaml").read_text()
 on, off = litellm_yaml(""), litellm_yaml("off")
 check("E: THINK=off sends enable_thinking false on every model route", off.count("chat_template_kwargs: {enable_thinking: false}}") == 3
       and "chat_template_kwargs" not in on and on.count('api_key: "os.environ/LANE_TOKEN"}') == 3)
+qw = {t: litellm_yaml(t, "Qwen3.8-Flash-Next") for t in ("", "low", "off")}
+check("E: Qwen3.8-Flash-Next gets its card's sampling; low sends reasoning_effort low, off the switch exo reads",
+      qw[""].count("temperature: 1.0, top_p: 0.95}") == 3 and qw["low"].count("top_p: 0.95, extra_body: {reasoning_effort: low}}") == 3
+      and qw["off"].count("extra_body: {enable_thinking: false}}") == 3 and "temperature" not in qw["off"])
 with tempfile.TemporaryDirectory() as home:
     real_sb = ft.sb
     ft.sb = lambda script, env=None, timeout=0: (lambda p: (p.returncode, p.stdout + p.stderr))(

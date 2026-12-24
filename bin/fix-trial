@@ -992,7 +992,7 @@ def main(argv=None):
     p.add_argument("--turns", type=int, default=40); p.add_argument("--harness-s", type=int, default=2400)
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")
-    p.add_argument("--think", choices=["off", "low"], help="off: turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false); low: GLM-5.3 reasoning_effort low (default high)")
+    p.add_argument("--think", choices=["off", "low"], help="off: turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false); low: GLM-5.3 / Qwen3.8-Flash-Next reasoning_effort low (default high / the model's xhigh)")
     p.add_argument("--diagnose", action="store_true", help="diagnosis only: the brief forbids edits, setup E's harness gets no write "
                    "tools (DIAG_ONLY=1), and any diff scores diag-rejected")
     p.set_defaults(f=cmd_run)
