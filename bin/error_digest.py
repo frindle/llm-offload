@@ -1418,7 +1418,7 @@ def digest_view(rec):
             since += [("Plex buffering", _short(x, 240)) for x in plex_playback.notify_lines(rec["playback"])]
         except Exception:  # noqa: BLE001 - the message goes out without it
             pass
-    since += [("Below its alert bar", "%s (%s; %s)" % (it["what"], _when(it), it["held"])) for it in held_show]
+    since += [("On watch", "%s (%s; %s)" % (it["what"], _when(it), it["held"])) for it in held_show]
     cs = rec.get("containers") or {}
     new_kinds = [k for k in al.get("new_for_claude") or [] if k.get("id") not in promoted]
     ck = _claude_kinds(al)
@@ -1466,14 +1466,15 @@ def _plural(n, one, many=None):
 
 
 def _rest_line(r):
-    bits = ["%s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container"))]
+    bits = []
     c = (["fixed %d since %s" % (r["cleared"], r["since_wd"])] if r.get("cleared") and r.get("since_wd") else []) + (
         ["%d waiting" % r["claude"]] if r["claude"] else [])    # routed to Claude, nothing works them until a session does
     if c:
         bits.append("Claude: " + ", ".join(c))
     if r["held"]:
-        bits.append("%s below its alert bar" % _plural(r["held"], "item"))
-    return "Not for you: " + "; ".join(bits) + "."
+        bits.append("On watch: " + _plural(r["held"], "minor item"))
+    bits.append("Logs: %s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container")))
+    return "Not for you. " + ". ".join(bits) + "."
 
 
 def _headline(v):
@@ -1577,7 +1578,7 @@ _CSS = ("@media (prefers-color-scheme:dark){.g{background:%(ground)s!important}.
         ".am{color:%(act)s!important}.ab{background:%(act_bg)s!important;border-color:%(act)s!important}"
         ".cm{color:%(calm)s!important}.k{background:%(code_bg)s!important;color:%(ink)s!important}"
         ".tg{color:%(act)s!important;border-color:%(act)s!important}"
-        ".pa{background:%(act)s!important}.pc{background:%(calm)s!important}.pl{color:%(paper)s!important}"
+        ".pa{background:%(act)s!important}.pc{background:%(calm)s!important}.tr{background:%(rule)s!important}.pl{color:%(paper)s!important}"
         ".bt{background:%(act)s!important;color:%(paper)s!important}}"
         "@media (max-width:520px){.px{padding-left:18px!important;padding-right:18px!important}"
         ".h1{font-size:26px!important}}" % _C_DARK)
@@ -1633,6 +1634,50 @@ def _stat_tiles(lines):
         else:
             left.append(x)
     return [tiles[i] for i in sorted(tiles)], left
+
+
+def _bloom_panel(lines):
+    """The Darkbloom app's lines -> (its rows as one HTML block, the lines the block does not show): the earnings
+    multiple as a big number with tokens and power beside it, then a bar per Mac, paid hours of the hours it was on.
+    Without a per-Mac line everything stays plain text."""
+    earned = tokens = None
+    macs, left = [], []
+    for x in lines:
+        e = re.fullmatch(r"Earned ([\d.]+x) a normal day", x)
+        t = re.fullmatch(r"(\S+ tokens), (\S+ kWh)", x)
+        m = re.fullmatch(r"Paid work \d+ of \d+ hours on: (.+)", x)
+        rows = [re.fullmatch(r"(.+) (\d+) of (\d+)", y) for y in m.group(1).split(", ")] if m else []
+        if e:
+            earned = e.group(1)
+        elif t:
+            tokens = " &middot; ".join(_e(y) for y in t.groups())
+        elif rows and all(rows):
+            macs = [(r.group(1), int(r.group(2)), int(r.group(3))) for r in rows]
+        else:
+            left.append(x)
+    if not macs:
+        return "", lines
+    big = ('<span class="i" style="font-size:26px;line-height:1.1;font-weight:800;color:%s">%s</span>'
+           '<span class="s" style="font-size:14px;color:%s"> a normal day</span>' % (_C["ink"], _e(earned), _C["soft"])
+           if earned else "")
+    o = ['<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" border="0"><tr>'
+         '<td style="padding:8px 0 10px">%s</td><td class="s" align="right" valign="bottom" style="font-size:13px;'
+         'color:%s;padding:8px 0 12px">%s</td></tr></table>' % (big, _C["soft"], tokens or "")
+         if earned or tokens else "",
+         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">']
+    for name, paid, on in macs:
+        pct = min(100, round(100 * paid / on)) if on else 0
+        fill = "".join('<td class="%s" width="%d%%" height="8" style="background:%s;border-radius:4px;font-size:0;'
+                       'line-height:8px">&nbsp;</td>' % c for c in (("pc", pct, _C["calm"]),
+                                                                   ("tr", 100 - pct, _C["rule"])) if c[1])
+        o.append('<tr><td class="i" style="font-size:14px;line-height:1.4;color:%s;padding:5px 12px 5px 0;white-space:'
+                 'nowrap" width="1%%">%s</td><td style="padding:5px 0"><table role="presentation" width="100%%" '
+                 'cellpadding="0" cellspacing="0" border="0"><tr>%s</tr></table></td><td class="s" align="right" '
+                 'style="font-size:13px;line-height:1.4;color:%s;padding:5px 0 5px 12px;white-space:nowrap" width="1%%">'
+                 '%d of %d h</td></tr>' % (_C["ink"], _e(name), fill, _C["soft"], paid, on))
+    o.append('</table><div class="s" style="font-size:12px;line-height:1.4;color:%s;padding-top:4px">'
+             'Hours with paid work, of the hours each Mac was on</div>' % _C["soft"])
+    return "".join(o), left
 
 
 def _age_chip(since, day):
@@ -1752,9 +1797,14 @@ def notify_html(rec):
                                                for a, b in v["since"])))
     for ap in v["rest"]["routine"]:
         lines = left if tiles and ap is stats else ap["lines"]
-        if not lines:
+        panel, lines = _bloom_panel(lines) if (ap["app"] or {}).get("app") == "bloom" else ("", lines)
+        if not lines and not panel:
             continue
         heading(ap["title"])
+        if panel:
+            o.append('<tr><td class="px" style="padding:4px 30px 0">%s</td></tr>' % panel)
+        if not lines:
+            continue
         o.append('<tr><td class="px i" style="padding:4px 30px 0;font-size:15px;line-height:1.5;color:%s">%s</td>'
                  '</tr>' % (_C["ink"], "".join('<div style="padding:3px 0">%s</div>' % _linked(_short(x, 200), ap["app"])
                                                for x in lines)))

@@ -644,6 +644,15 @@ def test_headline_and_sections():
     chk("stat tiles: a stat with data is a tile, a missing stat (tokens, network, sandbox) is left out, not 0",
         ">$4.20<" in hs and ">5<" in hs and "Tokens generated" not in hs and "Network down" not in hs
         and "Sandbox runs" not in hs and ">0<" not in hs, hs[:2500])
+    bl = {"app": "bloom", "title": "Darkbloom", "needs_you": False, "lines": [
+        "Earned 2.4x a normal day", "Paid work 24 of 42 hours on: Ingen 6 of 18, Isla Nublar 18 of 24, Studio 0 of 0",
+        "11.5M tokens, 3.1 kWh", "Check: m on Ingen earns under 2x its power (1.4x)"]}
+    hb = ED.notify_html(dict(rec, extra=[bl]))
+    chk("Darkbloom: big multiple, a bar per Mac (0 hours on is an empty bar), and a line it does not know stays text",
+        ">2.4x<" in hb and 'width="33%" height="8"' in hb and 'width="75%" height="8"' in hb and ">0 of 0 h<" in hb
+        and "11.5M tokens &middot; 3.1 kWh" in hb and "Paid work 24" not in hb and "Check: m on Ingen" in hb, hb[2500:6500])
+    hb = ED.notify_html(dict(rec, extra=[dict(bl, lines=["Earned 2.4x a normal day", "Paid work 0 of 0 hours on"])]))
+    chk("Darkbloom without a per-Mac line stays plain text", "Earned 2.4x a normal day" in hb and "Paid work 0 of 0" in hb)
     allact = dict(rec, extra=[dict(extra[0], lines=["ALERT one", "ALERT two"])])
     chk("only ALERT lines: no routine count", "routine" not in ED.notify_text(allact)[1])
     hint = dict(rec, extra=[{"app": "bloom", "title": "Darkbloom", "needs_you": True, "lines": [
@@ -711,7 +720,7 @@ def test_notify(base):
             and not FakeNotify.calls and nt.startswith("Subject: Unraid ") and "1 thing needs you" in nt, (out, err, nt))
         chk("the message: owner item and its sample; vaultwarden under 3 held back but of a security class: named "
             "with its reason, no example line; claude items only counted", "Lutron Pico buttons went silent" in nt
-            and "Log line: [Lutron] Failed to re-subscribe" in nt and "* Below its alert bar: Failed Vaultwarden logins" in nt
+            and "Log line: [Lutron] Failed to re-subscribe" in nt and "* On watch: Failed Vaultwarden logins" in nt
             and "Failed Vaultwarden logins" in nt and "3 needed" in nt and "incorrect" not in nt
             and "192.0.2.9" not in nt and "CUDA" not in nt and "Claude: 1 waiting" in nt, nt)
         hrec = dict(r)
@@ -1697,7 +1706,7 @@ def test_mail_layout():
     blip = dict(held, what="Downloader blip", sample="connection refused", **{"class": ""})
     vh = ED.digest_view(dict(crit, containers={}, alerts=dict(none, held=[held, blip])))
     chk("a held item of a never-hide class (the rule's class) is named with its reason and no log line; other held "
-        "items are only counted", [a for a, _ in vh["since"]] == ["Below its alert bar"]
+        "items are only counted", [a for a, _ in vh["since"]] == ["On watch"]
         and vh["since"][0][1].startswith("Vault sign-ins (1×, ") and "3 needed" in vh["since"][0][1]
         and "bad attempt" not in vh["since"][0][1] and vh["rest"]["held"] == 1, vh)
 
@@ -2253,13 +2262,13 @@ def test_held_owner_never_hide():
         al, v, subj = mail("nas", lines, own)
         chk("a held rule of the disk class holds its own disk line, never a data line: %d lines" % len(lines),
             [i["route"] for i in al["held"]] == ["owner"] and [i["title"] for i in v["needs"]] == ["Possible data loss in nas"]
-            and [a for a, _ in v["since"]] == ["Below its alert bar"], (al["held"], v["needs"], v["since"], subj))
+            and [a for a, _ in v["since"]] == ["On watch"], (al["held"], v["needs"], v["since"], subj))
 
     vw = "[ERROR] Invalid password. IP: 192.0.2.9"
     al, v, subj = mail("vaultwarden", [vw], ar)
     chk("the Vaultwarden rule (class security) still holds its own login error below its bar",
         (ED.level(vw), ED.critical_class(vw)) == ("error", "security") and [i["route"] for i in al["held"]] == ["owner"]
-        and not v["needs"] and subj.endswith(": nothing needs you") and [a for a, _ in v["since"]] == ["Below its alert bar"]
+        and not v["needs"] and subj.endswith(": nothing needs you") and [a for a, _ in v["since"]] == ["On watch"]
         and v["since"][0][1].startswith("Failed Vaultwarden logins"), (al["held"], v["needs"], v["since"], subj))
 
     with tempfile.TemporaryDirectory() as d:
