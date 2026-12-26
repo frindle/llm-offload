@@ -94,11 +94,15 @@ mini-lane's describe step (judge_describe), which writes the job description; th
 Test hooks (env): POLLER_CLONE_BASE (clone URL prefix), POLLER_HOME, POLLER_GH, POLLER_MINI_AUTO, POLLER_QUEUE_CLI, POLLER_DB_PROBE (a command; exit 0 = up and
 serving the model named in $POLLER_MODEL), POLLER_NOTIFY (the notify command; it gets --dedupe-key K title message).
 
-Next rung (owner rule 12-10: no Claude API): a final failure (every local model failed, a spec problem, the PR step failed) is a
-hand-off to a Claude Code session on the subscription: the issue gets local-failed AND claude-fix, one comment "failed" that lists
-each model tried with its failure class, and one open row in ~/.ollama-dispatch/escalations/ESCALATIONS.md (the index the
-SessionStart hook reads; env POLLER_ESC_INDEX overrides the path). Nothing here calls the Claude API or any paid path.
-(The old paid API rung, local-fix-escalator, was removed 2026-12-17.)
+Next rung: on a final failure (every local model failed, a spec problem, the PR step failed) the issue gets local-failed AND
+claude-fix, one comment "failed" that lists each model tried with its failure class, and one open row in
+~/.ollama-dispatch/escalations/ESCALATIONS.md (the index the SessionStart hook reads; env POLLER_ESC_INDEX overrides the path).
+Order: every local model, then ONE paid Sonnet try by ~/bin/local-fix-escalator (on the Mac, public repos of its config, issues
+with auto-escalated), then a Claude Code session. While that paid step is live in the repo the row says Sonnet goes first; the
+poller replaces it when the escalator's labels show the end (draft PR ready, or a session should take it and why), or after
+SONNET_WAIT_S without one (twice that while api-queued says a try is running; then with api-skip, so Sonnet does not start on it later). Otherwise the row names a session at once.
+Live = the label api-queued exists in the repo: after switching the escalator off for good, delete that label.
+Nothing here calls the Claude API or any paid path.
 
 Later: when ~/bin/mini-lane exists, the submit+report steps (submit_issue, outcome_of) can be replaced by one
 `mini-lane run` call with a judge that returns the same three words; the lock, allow-list, author check, cap and Darkbloom
@@ -413,16 +417,26 @@ def tried_models(st, key):
     return [str(e.get("model")) for e in ((st.get("tries") or {}).get(key) or {}).get("models", []) if e.get("model")]
 
 
+def ladder_live():
+    """Is the queue's model ladder live? Then a failed job already tried every model, and no attempt ceiling may cut that short."""
+    try:
+        import escalation_ladder
+        return escalation_ladder.mode() == "live"
+    except Exception:  # noqa: BLE001 -- no ladder module here: as before
+        return False
+
+
 def next_step(cfg, st, key, now=None):
     """What a failed issue does next, by the owner rule "try every available Darkbloom model before the paid rung".
     -> (step, detail, info): ("submit", model) | ("wait", None) | ("escalate", reason: ceiling|exhausted|not-served|infra).
     Candidates: pick_model's order (config models, then other served ones with a profile, minus exclude_models) minus the
     models this issue already failed on. Escalate only when none is left that is served now, no profiled catalog model is
-    waiting to be served, or the wait passed try_all_wait_s, or max_local_attempts models have been tried."""
+    waiting to be served, or the wait passed try_all_wait_s, or max_local_attempts models have been tried (no ceiling while
+    the queue's model ladder is live)."""
     now = time.time() if now is None else now
     tr = (st.setdefault("tries", {})).setdefault(key, {"models": [], "infra": 0})
     tried = tried_models(st, key)
-    if len(tried) >= int(cfg.get("max_local_attempts", 12)):
+    if len(tried) >= int(cfg.get("max_local_attempts", 12)) and not ladder_live():
         return "escalate", "ceiling", None
     if int(tr.get("infra") or 0) > int(cfg.get("max_infra_retries", 10)):
         return "escalate", "infra", None
@@ -447,7 +461,7 @@ def escalation_detail(cfg, st, key, reason):
         if e.get("model"):
             classes[str(e["model"])] = str(e.get("class") or "failed")          # the last try on a model decides
     names = ", ".join(f"{m} ({'guard stop' if c == 'guard' else c})" for m, c in classes.items()) or "none"
-    names = names[:300]                                                         # DETAIL_RE allows 400 characters in all
+    names = names[:2000]                                                        # DETAIL_RE allows 4000 characters in all
     if reason == "ceiling":
         return f"tried: {names}; stopped at the limit of {int(cfg.get('max_local_attempts', 12))} attempts"
     if reason == "not-served":
@@ -532,7 +546,7 @@ def ensure_label(repo, name, force=True):
         _ENSURED.add(k)
 
 
-DETAIL_RE = re.compile(r"[A-Za-z0-9 .,;:_/+()-]{1,400}")
+DETAIL_RE = re.compile(r"[A-Za-z0-9 .,;:_/+()-]{1,4000}")          # room for every model of the ladder, with the skip reasons
 
 
 def set_status(repo, n, word, label, extra=None, detail=None, also_label=None):
@@ -1253,21 +1267,60 @@ INFRA_RE = re.compile(r"\bclass=INFRA\b|Provider capacity|provider stayed unavai
                       r"Connection(?:Error| refused| reset)|ServiceUnavailable|bad-cwd|git-stall|disk-stall|model-not-served|\bremote-(?:infra|scope)\b")
 
 
+LADDER_USED = {}      # {job id: the queue's own hand-off text}, filled by outcome_of when its model ladder walked the whole list
+
+
+PARKED = set()        # job ids queue_dead_end found parked for good: cancelled before the next model's job, their bundle waits on them
+
+
+def queue_dead_end(jid):
+    """A job without a judged result that the queue will never run again by itself -> 'failed' | 'infra'; None = it still can,
+    a person holds or stopped it, or the queue could not be read. Without this the issue keeps only local-queued for good."""
+    try:
+        p = subprocess.run([*QUEUE_CLI, "status", "--json"], capture_output=True, text=True, timeout=120)
+        job = next((j for j in json.loads(p.stdout or "[]") if j.get("id") == jid), None) if p.returncode == 0 else None
+    except Exception:
+        job = None
+    if not job:
+        return None
+    st, why = job.get("status"), job.get("pause_reason")
+    if st == "failed":              # one that ran and has no record yet is still being written: next tick
+        end = job.get("terminal_reason")
+        dead = end in ("too_big", "bench_no_peer", "no_mac_fits", "context_ceiling")
+        if not dead and not job.get("log_path") and end != "force_stopped":
+            return "infra"          # never started and no named reason: "launch failed: disk full" and the like, not the model
+    elif st == "paused":
+        dead = (job.get("_auto_resume_gaveup_logged") or why in ("needs_info", "verify_uninformative")
+                or (why == "chat_request_failed" and job.get("_lane_fail_surfaced"))) \
+            and not any(job.get(k) for k in ("user_hold", "force_stop", "preempt_kind", "preempt_sigterm_at"))
+        if dead:
+            PARKED.add(jid)
+    else:
+        dead = st == "needs_opus"
+    if not dead:
+        return None
+    text = " ".join(str(job.get(k) or "") for k in ("failure_detail", "error", "pause_detail"))
+    return "infra" if job.get("failure_class") == "infra" or why == "chat_request_failed" or INFRA_RE.search(text) else "failed"
+
+
 def outcome_of(jid):
     """'passed' | 'failed' | 'spec' (spec or baseline is broken, another model fails the same way) | 'guard' (failed on a guard stop, GUARD_RE) | 'infra' (the RESULT line is class=INFRA: the provider, host or harness stopped it, the model never got
     a fair try) | 'refused' (the runner's must-not-offload refusal) | None (not finished, or paused). Read through `mini-auto show` (it fetches a finished remote
-    job's record); a job with no finished record makes it exit non-zero."""
+    job's record); a job with no finished record makes it exit non-zero: then the queue's own row decides (queue_dead_end)."""
     try:
         p = subprocess.run([*MINI_AUTO, "show", jid], capture_output=True, text=True, timeout=300)
     except Exception:
         return None
     if p.returncode:
-        return None
+        return queue_dead_end(jid)
     first = (p.stdout or "").splitlines()[0] if (p.stdout or "").strip() else ""
     m = re.match(r"job\s+\S+\s+\S*\s+(.*)$", first)
     res = (m.group(1) if m else first).strip()
+    used = re.search(r"^ladder used up: (.+)$", p.stdout or "", re.M)
+    if used:
+        LADDER_USED[jid] = re.sub(r"[^A-Za-z0-9 .,;:_/+()-]", "", used.group(1))[:4000]
     if res.startswith("PAUSED"):
-        return None
+        return queue_dead_end(jid)
     if re.match(r"(PASS|NEEDS-REVIEW)\b", res):
         return "passed"
     if is_refusal(res):
@@ -1314,20 +1367,116 @@ def _gh_pending(st, key, rec, pending, final, what):
     return True
 
 
-def escalation_row(repo, n, detail):
+# The paid step (~/bin/local-fix-escalator) runs on the Mac, this poller in a container, and the Mac's ESCALATIONS.md is only a
+# mirror of this one: GitHub labels are all both sides see. So the poller keeps the row right, from the escalator's labels.
+SONNET_FIRST = "Sonnet's paid try goes first, leave it until this row is replaced"
+SESSION_NEXT = "a Claude Code session should take it"
+SONNET_LOOK_S = 600
+SONNET_WAIT_S = 12 * 3600          # a night with the Mac asleep, or the rest of a day whose budget is spent
+SONNET_FAILS = {"ran out of time": "Sonnet's paid try ran out of time", "held back before pushing": "Sonnet's paid fix was held back before the push",
+                "produced no change": "Sonnet's paid try produced no change"}      # parts of the escalator's fixed comments
+
+
+def _gh_try(*args):
+    """gh that never raises: a hanging or missing gh reads as a failed call."""
+    try:
+        return gh(*args, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+
+def _issue_view(repo, n):
+    """-> ({label names}, [comment bodies], state) of the issue, or None when it cannot be read."""
+    p = _gh_try("issue", "view", str(int(n)), "-R", repo, "--json", "labels,comments,state")
+    try:
+        d = json.loads(p.stdout) if p.returncode == 0 else None
+        return {x["name"] for x in d["labels"]}, [c.get("body") or "" for c in d["comments"]], d["state"]
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def sonnet_first(repo, n, v=None):
+    """True when the paid step is live for this repo (it creates its labels only then) and may still take this issue, else
+    False; None when GitHub could not be read."""
+    v = v or _issue_view(repo, n)
+    if not v:
+        return None
+    if "auto-escalated" not in v[0] or any(x.startswith("api-") for x in v[0]):
+        return False
+    p = _gh_try("api", f"repos/{repo}/labels/api-queued")
+    return True if p.returncode == 0 else False if "HTTP 404" in p.stderr else None
+
+
+def sonnet_outcome(st, repo, n, key, rec):
+    """Replace a "Sonnet goes first" row once the escalator's labels show how it ended, or when it never came."""
+    s = rec["sonnet"]
+    s["look_at"] = time.time() + SONNET_LOOK_S
+    v = _issue_view(repo, n)
+    labels, notes, state = v or (set(), [], "")
+    who = None
+    if state == "CLOSED":
+        rec.pop("sonnet")
+    elif "api-review" in labels:
+        p = _gh_try("pr", "list", "-R", repo, "--head", f"api-fix/{int(n)}", "--state", "all", "--json", "number,isCrossRepository")
+        try:
+            pr = max(int(x["number"]) for x in json.loads(p.stdout) if not x["isCrossRepository"])    # a fork can use the same branch name
+            who = f"Sonnet's draft PR #{pr} is ready to review"
+        except (ValueError, TypeError, KeyError):
+            pass                                                   # not readable now: next look
+    elif "api-failed" in labels:
+        why = next((w for b in reversed(notes) for k, w in SONNET_FAILS.items() if k in b), "Sonnet's paid try failed")
+        who = f"{SESSION_NEXT} ({why})"
+    elif "api-skip" in labels:
+        who = f"{SESSION_NEXT} (never sent to Sonnet: api-skip)"
+    elif v and "api-queued" not in labels and sonnet_first(repo, n, v) is False:
+        who = f"{SESSION_NEXT} (Sonnet's step is not live for it)"
+    elif v and time.time() >= s["until"] + (SONNET_WAIT_S if "api-queued" in labels else 0):    # a running paid try gets as long again
+        # api-skip: from here a session owns it, a paid try that starts later would be double work
+        if _gh_try("issue", "edit", str(int(n)), "-R", repo, "--add-label", "api-skip").returncode == 0:
+            who = f"{SESSION_NEXT} (" + ("Sonnet's paid try started and never ended)" if "api-queued" in labels else
+                  f"no paid try in {SONNET_WAIT_S // 3600} hours: Sonnet's step is off, out of budget or paused)")
+    if who and escalation_row(repo, n, rec.get("fail_detail"), who):
+        close_sonnet_row(repo, n)
+        rec.pop("sonnet")
+        log(f"{key}: escalation row replaced: {who}")
+    save_state(st)
+
+
+def esc_index():
+    return Path(os.environ.get("POLLER_ESC_INDEX") or HOME.parent / "escalations" / "ESCALATIONS.md")
+
+
+def close_sonnet_row(repo, n):
+    """Tick the row the new one replaces, in place (the janitor's flip): rows other tools append meanwhile are untouched."""
+    try:
+        _intake()                                                  # puts HERE on sys.path
+        from escalation_index_janitor import _flip
+        off = 0
+        for ln in esc_index().read_bytes().splitlines(keepends=True):
+            if ln.startswith(f"- [ ] `local-fix` **{repo}#{n}** ".encode()) and SONNET_FIRST.encode() in ln:
+                _flip(esc_index(), off, ln.decode())
+            off += len(ln)
+    except Exception as e:  # noqa: BLE001
+        log(f"old escalation row not ticked ({type(e).__name__})")
+
+
+def escalation_row(repo, n, detail, who=SESSION_NEXT):
     """One open row in ESCALATIONS.md (format of dispatch-escalation-watcher.append_index) so the next Claude Code session
-    sees the issue. Best effort: a write error is logged, never raised. Text is repo#n plus the validated detail only."""
-    idx = Path(os.environ.get("POLLER_ESC_INDEX") or HOME.parent / "escalations" / "ESCALATIONS.md")
+    sees the issue. Best effort: a write error is logged, never raised (-> False). Text is repo#n, the validated detail and
+    `who`, one of the fixed phrases above."""
+    idx = esc_index()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     what = detail if detail and DETAIL_RE.fullmatch(detail) else "see the issue"
     row = (f"- [ ] `local-fix` **{repo}#{n}** L - {stamp} - local-failed, labelled claude-fix: {what}; "
-           f"a Claude Code session should take it - `https://github.com/{repo}/issues/{n}`\n")
+           f"{who} - `https://github.com/{repo}/issues/{n}`\n")
     try:
         idx.parent.mkdir(parents=True, exist_ok=True)
         with idx.open("a") as fh:
             fh.write(row)
+        return True
     except Exception as e:  # noqa: BLE001
         log(f"escalation index write failed ({type(e).__name__})")
+        return False
 
 
 def finalize_failed(st, repo, n, key, rec):
@@ -1342,8 +1491,11 @@ def finalize_failed(st, repo, n, key, rec):
         _gh_pending(st, key, rec, "failed-pending", "failed", "the local fix failed")
         return
     rec["status"] = "failed"
+    first = sonnet_first(repo, n) is not False          # not readable now: the next look decides
+    if first:
+        rec["sonnet"] = {"look_at": time.time() + SONNET_LOOK_S, "until": time.time() + SONNET_WAIT_S}
     save_state(st)
-    escalation_row(repo, n, rec.get("fail_detail"))
+    escalation_row(repo, n, rec.get("fail_detail"), SONNET_FIRST if first else SESSION_NEXT)
     if st.get("claude_seen") is not None and key not in st["claude_seen"]:
         st["claude_seen"].append(key)               # the claude-fix lister must not alert a second time for this issue
         save_state(st)
@@ -1488,6 +1640,8 @@ def report_finished(st, dry):
                 else:
                     finalize_handoff(st, repo, n, key, rec, refund=False)
             continue
+        if rec.get("status") == "failed" and rec.get("sonnet") and not dry and time.time() >= float(rec["sonnet"]["look_at"]):
+            sonnet_outcome(st, repo, n, key, rec)
         if rec.get("status") == "failed" and (rec.get("job") or last_tried_job(st, key)) and not rec.get("card_closed"):
             if not dry:
                 if not rec.get("closed_check_at"):         # the first look waits one interval: a just-failed issue is still open
@@ -1505,12 +1659,24 @@ def report_finished(st, dry):
             log(f"{key}: job {rec['job']} finished: {out}")
             if dry:
                 continue
+            if rec["job"] in PARKED:
+                try:
+                    rc = subprocess.run([*QUEUE_CLI, "cancel", rec["job"]], capture_output=True, text=True, timeout=120).returncode
+                except Exception as e:
+                    rc = type(e).__name__
+                if rc:
+                    log(f"{key}: parked job {rec['job']} not cancelled ({rc}); retry next tick")
+                    continue
             guard_brake(st, out, key)
             rec["fail_class"] = out                 # failed | guard | spec | infra: the comment names it per model
             if out == "guard":
                 out = "failed"
             if out == "spec":
                 rec["fail_detail"] = "spec/baseline problem, needs a direct fix"
+                finalize_failed(st, repo, n, key, rec)
+                continue
+            if out in ("failed", "infra") and rec["job"] in LADDER_USED:      # the queue tried every model: no second walk here
+                rec["fail_detail"] = LADDER_USED[rec["job"]]
                 finalize_failed(st, repo, n, key, rec)
                 continue
             if out in ("failed", "infra"):

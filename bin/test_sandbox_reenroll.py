@@ -4,6 +4,7 @@
 """
 import importlib.util
 import json
+import sys
 import subprocess
 import unittest
 from pathlib import Path
@@ -376,6 +377,44 @@ class Drift(Base):
                                                 "b": {"linux": "x", "macos": 1}, "c": {"linux": -1, "macos": 1}}}))
         self.assertEqual(R.load_desired(p), {"a": (3, 2)})
         self.assertEqual(R.load_desired(os.path.join(d, "missing.json")), {})
+
+    def test_load_desired_zero_rules(self):
+        import tempfile, os
+        p = os.path.join(tempfile.mkdtemp(), "d.json")
+        open(p, "w").write(json.dumps({"macs": {"a": {"linux": 0, "macos": 2}, "b": {"linux": 0, "macos": 0},
+                                                "c": {"linux": 1, "macos": 3}, "d": {"linux": 3, "macos": -1}}}))
+        self.assertEqual(R.load_desired(p), {"a": (0, 2)})
+
+    def test_parse_slots_missing_platform_is_zero(self):
+        self.assertEqual(R.parse_slots(json.dumps({"workers": {"macos_arm64": {"slots": 2}}})), (0, 2))
+        self.assertIsNone(R.parse_slots(json.dumps({"workers": {}})))
+        self.assertIsNone(R.parse_slots("junk"))
+
+    def fix(self, linux, mac, cfg):
+        import tempfile, os, re, subprocess as sp
+        p = os.path.join(tempfile.mkdtemp(), "agent.json")
+        open(p, "w").write(json.dumps(cfg))
+        code = re.search(r"<<'EOFJ'.*?\n(.*?)\nEOFJ", R.FIXSLOTS % (linux, mac), re.S).group(1)
+        r = sp.run([sys.executable, "-", p, str(linux), str(mac)], input=code, capture_output=True, text=True)
+        return r.returncode, json.load(open(p))
+
+    def test_fixslots_zero_linux_removes_worker(self):
+        cfg = {"workers": {"linux_arm64": {"slots": 3}, "macos_arm64": {"slots": 1}},
+               "disks": [{"linux_slots": 3, "macos_slots": 1}],
+               "agent_sessions": {"enabled": True, "images_root": "/x/agent-images", "macos_images_root": "/x/m", "macos_worker": "/x/w"}}
+        rc, out = self.fix(0, 2, cfg)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["workers"], {"macos_arm64": {"slots": 2}})
+        self.assertEqual(out["disks"], [{"linux_slots": 0, "macos_slots": 2}])
+        # what the installer wrote on Ingen at 0 Linux: images_root needs a linux worker, the macOS fields stay
+        self.assertEqual(out["agent_sessions"], {"enabled": True, "macos_images_root": "/x/m", "macos_worker": "/x/w"})
+
+    def test_fixslots_refuses_both_zero_and_missing_entry(self):
+        cfg = {"workers": {"macos_arm64": {"slots": 2}}}
+        self.assertNotEqual(self.fix(0, 0, cfg)[0], 0)
+        rc, out = self.fix(3, 2, cfg)             # linux has no workers entry: error, nothing invented
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, cfg)
 
     def test_matching_slots_do_nothing(self):
         t = DriftTarget(slots=(3, 2))

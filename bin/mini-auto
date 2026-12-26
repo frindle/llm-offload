@@ -405,6 +405,10 @@ def cmd_show(a):
         die(f"no run dir for {a.job}")
     line = result_line(run) or str(rec.get("runner_verdict") or "?")
     print(f"job {a.job}  {rec.get('label', '')}  {line}")
+    lad = rec.get("ladder") or {}
+    if lad.get("used_up") and "skipped" in lad:      # the queue tried every model it could: no caller walks the list again
+        import escalation_ladder
+        print("ladder used up: " + escalation_ladder.summary(rec, macs=False))
     fsp = run / "spec.auto.json"
     if fsp.is_file():
         fs = json.loads(fsp.read_text())

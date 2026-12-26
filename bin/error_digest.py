@@ -38,6 +38,7 @@ again (key=value secrets, emails, URLs with their query strings, IPs).
 """
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import html
 import http.client
@@ -80,17 +81,25 @@ BENIGN = re.compile(
     r"|\bhad_?errors?[\"']?\s*[=:]\s*[\"']?false\b"            # node's "Socket closed, hadError=false"
     r"|\bcritical-exit\b|\bwatching for fatal\b",              # a supervisord listener's name and its start line
     re.I)
+_JOB_LABEL = re.compile(r"\berror-digest-\d+\b")    # the queue's job label (an INFO launch line): no error word
 
 
 # ---------------------------------------------------------------------------------------------------- normalizing
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SECRET = (r"authorization|bearer|token|access_token|refresh_token|api[_-]?key|apikey|secret|password|passwd|pwd|cookie"
+           r"|session(?:id)?|sig(?:nature)?|auth")
 _SUBS = [
-    (re.compile(r"(?i)\b(authorization|bearer|token|access_token|refresh_token|api[_-]?key|apikey|secret|password|"
-                r"passwd|pwd|cookie|session(?:id)?|sig(?:nature)?|auth)\b(\"?\s*[:=]\s*\"?|\s+)[^\s\"',;&]+"),
-     r"\1\2<redacted>"),
+    (re.compile(r'(?i)("[\w.-]*(?:%s)"\s*:\s*)(?:"(?:[^"\\]|\\.)*"?|\{[^{}]*(?:\}|$)|\[[^\[\]]*(?:\]|$))' % _SECRET),
+     r'\1"<redacted>"'),                                     # {"token": "two words"}, {"token": {"value": "x"}}
+    (re.compile(r"(?i)\b(%s)\b(\\?[\"']?\s*[:=]\s*\\?[\"']?(?:(?:bearer|basic)\s+)?|\s+)[^\s\"',;&]+" % _SECRET),
+     r"\1\2<redacted>"),                                   # also Python's {'token': 'x'} and password='x'
     (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b"), "<email>"),
     (re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>)]+(?:<redacted>[^\s\"'<>)]*)*"), lambda m: _url_shape(m.group(0))),
-    (re.compile(r"\b(\w+_id|\w+_ID|[a-z]+Id|id|ID|Id)(\"?\s*[=:]\s*\"?)[A-Za-z0-9._:-]{3,}"), r"\1\2<id>"),
+    # a secret under a longer name: DB_PASSWORD=x, AWS_SECRET_ACCESS_KEY=x, "secretKey": "x" (_SECRET wants the bare word)
+    (re.compile(r"(?i)((?<=[a-z0-9_])(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key)|(?:access|private|secret|encryption"
+                r"|signing)[_-]?key)(\\?[\"']?\s*[:=]\s*\\?[\"']?(?:(?:bearer|basic)\s+)?)[^\s\"',;&]+"), r"\1\2<redacted>"),
+    (re.compile(r"\b(\w+_id|\w+_ID|[a-z]+Id|id|ID|Id|trace(?=[\"=]))(\"?\s*[=:]\s*\"?)[A-Za-z0-9._:-]{3,}"), r"\1\2<id>"),
+    (re.compile(r"\b([A-Za-z]*[a-z]ID:\s*)[\w+/=.:-]{3,}"), r"\1<id>"),      # S3's "RequestID: X, HostID: Y" (rclone)
     (re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), "<uuid>"),
     (re.compile(r"\b\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?)?"), "<time>"),
     (re.compile(r"\b\d\d:\d\d:\d\d(?:[.,]\d+)?\b"), "<time>"),
@@ -105,8 +114,10 @@ _SUBS = [
     (re.compile(r"(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[a-z])[A-Za-z0-9+/_-]{32,}={0,2}"), "<blob>"),
     (re.compile(r"\d+(?:\.\d+)*"), "N"),
 ]
+_ALONE = 7      # _SUBS[_ALONE:] fold a value that stands alone (a date, an address, a hash, a number); the rules before
+#                 them need the words around it (a secret's key, a URL, an id's key)
 _QUOTED = re.compile(r"(?<!\w)'(?:[^'\n]|'(?=\w)){1,160}'(?!\w)")     # 'a name', 'A Title (N)', 'Grey's'
-_URL_PATH = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s?\"'<>)]+)[^\s\"'<>)]+")
+_URL_PATH = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://(?:<\w+>|[^/\s?\"'<>)])+)[^\s\"'<>)]+")   # an <ip> host too
 
 
 def _url_shape(u):
@@ -149,7 +160,7 @@ def _json_line(s):
         return None
     try:
         d = json.loads(s)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(d, dict):
         return None
@@ -162,27 +173,201 @@ def _json_line(s):
     return " ".join(x for x in (lv, (lg + ":") if lg else "", msg, ("(%s)" % err) if err else "") if x)
 
 
-def shape(line):
-    """The redacted line: times, numbers, ids, addresses, URLs, emails and secrets taken out; at most 200 chars."""
-    s = clean(line)
-    s = _json_line(s) or s
-    for rx, rep in _SUBS:
+# Never-hide lines (critical_class). The class is read once, when the line is read (_read), first from the text
+# 44cfa5d stored for it and with that version's patterns in their order, so no line can lose the class it had there;
+# it is kept beside the kind's text as "cls". Such a line's kind also carries a hash of each place it names, so the
+# same failure on another disk, mount or share is another kind while no place text is kept, mailed or printed. A
+# place is only what this closed grammar reads, never "a folder of a path":
+#   [/]mnt/<pool or disk>[/<share>], [/]mnt/{disks,remotes,addons}/<name>[/<folder>]
+#   /dev/<name>, /dev/{disk/by-*,mapper}/<name>, /sys/block/<name>, //server/share (smb: cifs: nfs: rsync: too),
+#   any other URL's host (two buckets are two places)
+#   diskN, nvmeXnY (the one number a place keeps: disk1 is not disk2; every other number folds, a dated share is one)
+#   a container's top folder of plain words: /config, /backup-local, /Photos, /TimeMachine
+#   a mount inside one, by name (from our compose files, 12-23): /data/Downloads, /data/files, /media/tv, movies, music
+#   shortcut: a top folder with a digit (/ssd1) reads as an id, so two of them are one kind; our repos' compose
+#   files mount none (12-23), list the names here if one does
+# A share or folder counts when a "/" follows or it has no extension (not a file); a name with spaces counts whole
+# only up to its "/" or closing quote. A file:// URL is read as its path.
+_WAS = [(re.compile(r"(?i)\b(%s)\b(\"?\s*[:=]\s*\"?|\s+)[^\s\"',;&]+" % _SECRET), r"\1\2<redacted>"), _SUBS[2], _SUBS[3],
+        (re.compile(r"\b(\w+_id|\w+_ID|[a-z]+Id|id|ID|Id)(\"?\s*[=:]\s*\"?)[A-Za-z0-9._:-]{3,}"), r"\1\2<id>")]
+_NM = r"(?:[^\s/\"'\\<>|,;:()?#]|<\w+>)+"
+_DEV = r"(?<![\w.-])(disk\d{1,2}|nvme\d{1,2}(?:n\d{1,2}(?:p\d{1,2})?)?)(?![\w-]|\.\w)"     # not vdisk1, disk1.img
+_WORD = r"(?:(?:[A-Z][a-z]{2,}){2,}|[A-Z]?[a-z]+|[A-Z]+)"
+_PLACE = re.compile(
+    r"(?<![\w.-])/?((?:mnt/(?:(?:disks|remotes|addons)/)?{n}(?:/(?:{n}(?=/)|[\w-]+(?![\w-]|\.\w)))?"
+    r"|dev/(?:(?:disk/by-[a-z]+|mapper)/)?{n}|sys/block/{n})(?:(?: {n}){{1,3}}(?=/|\\?[\"']))?(?<!\.))"
+    r"|((?:\b(?:smb|cifs|nfs|rsync):|(?<![\w:/.-]))//{n}/{n}|\b[a-z][a-z0-9+.-]*://{n})|{d}"
+    r"|(?<![\w/.~<>-])(/(?:media/(?:tv|movies|music)|data/(?:files|Downloads)|{w}(?:[-_]{w})*))(?![\w-]|\.\w)".format(n=_NM, d=_DEV, w=_WORD))
+_PLACE_NUM = re.compile(_DEV + r"|\d+(?:\.\d+)*")
+_FILE_URL = re.compile(r"(?i)\bfile://[^/\s\"']*/")
+
+
+def _subs(s, rules):
+    for rx, rep in rules:
         s = rx.sub(rep, s)
-    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _fold(s):
+    """A line whose secrets, URLs and ids are out, with every value that stands alone folded too."""
+    s = re.sub(r"\s+", " ", _subs(s, _SUBS[_ALONE:]))
     s = re.sub(r"\bN(?:[\s,:/.\-]+N\b)+", "N", s)            # runs of numbers -> one N
     s = re.sub(r"<time>(?:[\s,]*<time>)+", "<time>", s)
-    s = re.sub(r"^(?:(?:time|ts|t)=)?<time>\s*", "", s.strip())          # a leading timestamp says nothing
-    return s.strip()[:SIG_LEN]
+    return re.sub(r"^(?:(?:time|ts|t)=)?<time>\s*", "", s.strip()).strip()          # a leading timestamp says nothing
+
+
+@functools.lru_cache(maxsize=64)
+def _read(line):
+    """(the redacted line, uncut; its never-hide class or None; a hash of each place it names). The class is what
+    44cfa5d's stored text says (_WAS, 200 chars), else what the whole line says, redacted or not: a reason past char
+    200, or one the redaction took for a secret's value ("session: ENOSPC")."""
+    raw = clean(line)
+    raw = _json_line(raw) or raw
+    safe, was = _subs(raw, _SUBS[:_ALONE]), _subs(raw, _WAS)
+    s = _fold(safe)
+    c = critical_class((s if was == safe else _fold(was))[:SIG_LEN]) or critical_class(s) or critical_class(raw)
+    if not c:
+        return s, None, ()
+    found = dict.fromkeys(m[m.lastindex] for m in _PLACE.finditer(_subs(_FILE_URL.sub(" /", raw[:FOLD_LEN]), _SUBS[:_ALONE])))
+    return s, c, tuple(hashlib.sha1(_PLACE_NUM.sub(lambda m: m[1] or "N", _subs(p, _SUBS[_ALONE:-1])).encode()).hexdigest()[:8]
+                       for p in found)
+
+
+def shape(line):
+    """The redacted line: times, numbers, ids, addresses, URLs, emails and secrets taken out; at most 200 chars."""
+    return _read(line)[0][:SIG_LEN]
+
+
+def line_class(line):
+    """The never-hide class of a raw line, or None (_read)."""
+    return _read(line)[1]
+
+
+# Folds that run on the uncut shape (a name that crosses char 200 would lose its closing quote after the cut), at most
+# its first FOLD_LEN chars: on a long token without spaces (name chars joined by dots: ab[c].d+e.f-g...) _URL_PATH,
+# _RELEASE and _FILE backtrack quadratically (105 KB: minutes)
+FOLD_LEN = 2000
+_KV_NAME = re.compile(r'\b((?:\w+_)?(?:file|filename|file_name|path))=("(?:[^"\\\n]|\\.)*"|\S+)', re.I)   # file=<name>
+_ESCQ = re.compile(r'\\"(?:[^"\\\n]|\\[^"])*\\"')                      # error="... \"a name.rar\" ..."
+# a "quoted" string after a space; never key="msg" or a "reason" after ': '. Either folds only as a file name (_qname)
+_DQ_WORDS = re.compile(r'(?:(?<=\s)(?<!: )|^)"[^"\n]{1,160}"(?=[\s:,.;)\]]|$)')
+_JSON_START = re.compile(r'(?<!\S)[\[{][\[{\s]*"')                          # message {"reason": "x", "title": "y"}
+_JSON_STR = re.compile(r'"((?:[^"\\]|\\.)*)"?(\s*:)?')                    # a string (maybe cut short); a key if ':'
+# keys whose string values are names or ids (title, seriesTitle, file_name, path, release, id): only those fold
+_JSON_NAME = re.compile(r"(?:^|[_-])(?i:title|item|file|file_?name|path|release|subject|series|movie|show|episode|album"
+                        r"|artist|nzb|torrent|folder|dir|id|uuid|guid)s?$|(?<=[a-z0-9])(?:Title|Item|File|FileName|Path"
+                        r"|Release|Subject|Series|Movie|Show|Episode|Album|Artist|Nzb|Torrent|Folder|Dir|Id|ID|Uuid|Guid)s?$")
+_PUSH = re.compile(r"(failed to push release: ).+?(: could not push release)")   # autobrr: a release name with spaces
+# a '(' right after a word is a call, not part of a name: fopen(app.log) folds to fopen(<file>), never <file>)
+_REL_PART = r"(?:[\w')\[\]+&!-]|(?<!\w)\()+"
+_REL_MARK = r"(?:[sS]N(?:[eE]N)+[pi]?|[sS]N|N[pi]|N[bB]it|[xXhH]N|DDPN|EACN|AACN|DDN)(?![\w'])"   # SNEN, Np, Nbit, x264
+# Show.Name.SNEN.Np.GRP; a bare N (a year) only after two parts and before a word: Show.Name.N.WEB, never libssl.so.N
+_RELEASE = re.compile(r"\b{p}(?:\.{p})*\.{m}(?:\.{p})*|\b{p}(?:\.{p})+\.N(?=\.[A-Za-z])(?:\.{p})*".format(p=_REL_PART, m=_REL_MARK))
+_FILE = re.compile(r"(?i)(?<![\w/<])(?:[\w.+)\[\]'&-]|(?<!\w)\()+\.(?:nzb|mkv|mpN|mNv|avi|mNts|srt|ass|nfo|parN|rar|Nz|zip|log"
+                   r"|flac|mNa)\b")  # shape: mp4 is mpN
+# A path in a kind: only the path folds; what follows stays (': reason', ' (reason)', '): reason in <path> on line N').
+# mail_sample keeps _PATH (to the end of the line) for privacy.
+_P0 = (r"(?:(?<![\w/~<>])(?:\.\.?/|~?/(?![/…\s]))|\b[A-Za-z]:\\|\\\\[\w.$-]+\\|(?<![\w:/~])//[\w.$-]+/|(?i:\bfile:/+)"
+       r"|(?<![\w/~.:<>-])[A-Za-z][\w.-]+/(?=[^\s/]+/))")
+_PATH_WORD = re.compile("(?:" + _P0 + r'|<blob>(?=[./(\[]))[^\s"]*')              # a long path with a digit: <blob>.vN/x.bin
+_CLOSER = {")": "(", "]": "[", "}": "{", ">": "<"}
+# A media path with spaces that ends the line or stands before a ": reason" (/data/tv/Show Name (N)/Season N/x.mkv).
+# A word after a space must start upper case, a digit or a bracket, or be a short word ('of', 'the'): a message ('b
+# failed while reading') never becomes part of the path.
+_MEDIA = r"(?:mkv|mpN|mNv|avi|mNts|ts|wmv|webm|mov|iso|srt|ass|ssa|sub|idx|nfo|nzb|rar|parN|zip|Nz|flac|mNa|ogg|opus|wav)"
+_W = r'[^\s/:"<>|]'
+_SEG = r"%s+(?: (?:[A-Z0-9(\[{&'+-]|[a-z]{1,3}(?=[\s/.]|$))%s*)*" % (_W, _W)
+_PATH_END = re.compile(r"(?:(?<![\w/~<>])(?:\.\.?/|~?/(?![/…\s]))|(?i:\bfile:/+))(?:%s/)*(?:%s/|%s\.%s)(?=[.,;]?$|: )"
+                       % (_SEG, _SEG, _SEG, _MEDIA))
+_PATH_END_HINT = re.compile(r"(?:/|\.%s)(?:[.,;]?$|: )" % _MEDIA)
+_SPACED_FILE = re.compile(r"(?<=/)%s\.%s\b" % (_SEG, _MEDIA))         # Show Name/Season N/<file>, anywhere in the line
+# a quoted file name, maybe in a folder: "Show Name (N).partN.rar"; a word after a space looks like a title word (_SEG),
+# so a reason that ends in a file name ("Cannot find module x.ts") stays
+_QFILE = re.compile(r'\\?"(?:/?(?:%s/)+)?%s\.(?i:%s)\\?"' % (_SEG, _SEG, _MEDIA))
+
+
+def _qname(m):
+    """A quoted file name folds; any other quoted text (a reason, a job, a user, a table) stays in the kind."""
+    q = m.group(0)
+    return (q[:2] + "<q>" + q[-2:] if q[0] == "\\" else '"<q>"') if _QFILE.fullmatch(q) else q
+
+
+def _path_word(m):
+    """A path without spaces as <path>; the punctuation or outer bracket after it stays: fopen(/x): -> fopen(<path>):"""
+    p = m.group(0)
+    k = len(p)
+    while k > 1 and (p[k - 1] in ".,;:'!?" or p[k - 1] in _CLOSER and p.count(p[k - 1], 0, k) > p.count(_CLOSER[p[k - 1]], 0, k)):
+        k -= 1
+    return "<path>" + p[k:]
+
+
+def _fold_paths(s):
+    if _PATH_END_HINT.search(s):
+        s = _PATH_END.sub("<path>", s)
+    return _PATH_WORD.sub(_path_word, _SPACED_FILE.sub("<file>", s))
+
+
+def _json_fold(s, i):
+    """The JSON value at s[i] without spaces, each string value of a name or id key folded to <v> (every other value,
+    a reason or a result, stays), and the index just past it (the end of the line if it never closes)."""
+    out, depth, key = [], 0, ""
+    while i < len(s):
+        ch = s[i]
+        if ch == '"':
+            m = _JSON_STR.match(s, i)
+            if m.group(2) is not None:
+                key = m.group(1)
+                out.append('"%s":' % key)
+            else:
+                # {"title": "no space left on device"}: a value that is itself the never-hide reason is no name
+                out.append("<v>" if _JSON_NAME.search(key) and not critical_class(m.group(1)) else '"%s"' % m.group(1))
+            i = m.end()
+            continue
+        i += 1
+        if not ch.isspace():
+            out.append(ch)
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth <= 0:
+                break
+    return "".join(out), i
+
+
+def _fold_json(s):
+    """Each JSON tail (Python's json.dumps or compact): names and ids folded, other values and the text after it kept."""
+    m = _JSON_START.search(s)
+    while m:
+        j, end = _json_fold(s, m.start())
+        s = s[:m.start()] + j + s[end:]
+        m = _JSON_START.search(s, m.start() + len(j))
+    return s
+
+
+def _fold_names(s):
+    s = _PUSH.sub(r"\1<name>\2", s)
+    s = _fold_json(s)                    # first: its output has no quote after a space, so the folds below skip it
+    s = _KV_NAME.sub(r"\1=<v>", s)
+    s = _ESCQ.sub(_qname, s)
+    s = _DQ_WORDS.sub(_qname, s)
+    s = _fold_paths(s)
+    s = _RELEASE.sub("<name>", s)
+    return _FILE.sub("<file>", s)
 
 
 def signature(line):
-    """The kind of an error line: its shape() with single-quoted names folded ('libfoo.so', 'A Show SN' -> '<q>') and
-    URLs cut to their host, so two lines that differ only in a number, id, address, title or request path are one
-    kind (the digest still shows the first line's own shape)."""
-    return _URL_PATH.sub(r"\1/…", _QUOTED.sub("'<q>'", shape(line)))
+    """The kind of an error line: its uncut shape with single-quoted names folded ('libfoo.so', 'A Show SN' -> '<q>'),
+    URLs cut to their host, and names folded (file=/path= values, paths but never what follows them, double-quoted
+    and escaped file names, release and media file names, JSON values of name and id keys), then cut to 200. Two
+    lines that differ only in a number, id, address, title or path are one kind (the digest still shows the first
+    line's own shape); a different reason or error text stays a different kind. A never-hide line's kind ends in its
+    class and a hash of each of its places (_PLACE)."""
+    s, c, places = _read(line)
+    key = _fold_names(_URL_PATH.sub(r"\1/…", _QUOTED.sub("'<q>'", s[:FOLD_LEN])))[:SIG_LEN]
+    return key + " [%s]" % " ".join((c,) + places) if c else key
 
 
-_MAIL_URL = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://(?:<\w+>|[^/\s?\"'<>)])+)[^\s\"'<>)]+")   # an <ip> host too
 _DQUOTED = re.compile(r'"(?:[^"\\\n]|\\.){1,160}"')                                   # "a \"name\"" as one
 _DQUOTED_PLAIN = re.compile(r'"[^"\n]{1,160}"')                                       # "C:\dir\" "a name": two
 # to the end of the line (a folder name can hold spaces): /abs (also after ':', '=', '(' or '.'), ./rel, ../rel, ~/x,
@@ -200,9 +385,10 @@ def mail_sample(sample):
     shapes it can see, not a filter: an unquoted name in plain words still gets through, which is why an owner rule
     whose lines name a download or file sets "names" (no example line is mailed). The digest on Unraid keeps the full
     shape()."""
-    s = _MAIL_URL.sub(r"\1/…", _QUOTED.sub("'<q>'", sample or ""))
+    s = _URL_PATH.sub(r"\1/…", _QUOTED.sub("'<q>'", sample or ""))
     s = _fold_dquoted(s)
     s = _PATH.sub("<path>", s)
+    s = _KV_NAME.sub(lambda m: m[0] if m[2] == "<path>" else m[1] + "=<v>", s)      # a stored text keeps file=x.db
     return _DOTTED.sub("<name>", s)
 
 
@@ -258,6 +444,8 @@ def level(line):
     if t != "untagged":
         return t
     s = BENIGN.sub(" ", s)
+    if _JOB_LABEL.search(s) and not line_class(line):      # beside a never-hide reason the label counts, as it always did
+        s = _JOB_LABEL.sub(" ", s)
     if ERR_WORDS.search(s) or ERR_CLASS.search(s):
         return "error"
     if WARN_WORDS.search(s):
@@ -270,7 +458,8 @@ def level(line):
 # echoed in a Python traceback, HTML error-page markup. They are counted as "fragments", never made into kinds: the
 # line that carries the message ("ConnectionResetError: ... reset by peer", "System.Net.WebException: ...") is the kind.
 _GLUE = re.compile(r"-{8,}")       # Python's socketserver prints 40 dashes around a traceback; threads glue them on
-_SOCKSERVER = re.compile(r"^Exception (?:occurred|happened) during processing of request from\s*(?:\([^)]*\))?\s*")
+_SOCKSERVER = re.compile(r"^(?:Exception (?:occurred|happened) during processing of request from\s*"
+                         r"|\('[^'()]*', \d+(?:, \d+){0,2}\)\s*)+")      # repeated headers, or a bare ('addr', port)
 _HTML = ("html|head|body|title|meta|link|script|style|div|span|p|a|br|hr|h[1-6]|ul|ol|li|table|tbody|thead|tr|td|th|"
          "section|header|footer|nav|main|article|img|button|form|input|noscript|center|b|i|u|strong|em|small|pre|code|"
          "svg|path|iframe|label|sup|sub|font")
@@ -289,6 +478,11 @@ _CODE = re.compile(r"^(?!.*\)\s*:\s)(?:raise |return |await )?"
                    r"(?:[a-z_]\w*(?:\.\w+)+|[\w.\[\]\"']+\s*=\s*[\w.]+)\(.*\)\s*(?:#.*)?$")
 
 
+# a raised CapWords exception echoed from source, a JS call statement echoed by Node (the error itself is its own
+# line). Never a .NET "---> X.Exception: reason" line: that inner exception is often the only root cause.
+_FRAGMENT2 = re.compile(r"^raise [A-Z]\w*(?:\.\w+)*\(.*\)$|^[a-z_]\w*\(.*\);$")
+
+
 def unglue(line):
     """The cleaned line without socketserver's dash rules and its 'request from (addr)' header (the address of
     whoever connected says nothing about the error; what follows the header, if anything, is the line)."""
@@ -300,13 +494,14 @@ def unglue(line):
 def is_fragment(line):
     """True for a stack frame, traceback header, echoed source line or page markup (see above), or an empty line."""
     s = line.strip()
-    return not s or bool(_FRAGMENT.match(s) or _CODE.match(s))
+    return not s or bool(_FRAGMENT.match(s) or _CODE.match(s) or _FRAGMENT2.match(s) and not line_class(line))
 
 
 # ---------------------------------------------------------------------------------------------------- noise rules
 def load_noise(path):
     """noise.json: [{"container": "<glob>", "match": "<regex on the line>", "action": "routine"|"skip", "why": "..."}].
-    routine: counted as routine (never NEW, no model line); skip: left out (alerted elsewhere). Bad rules are dropped."""
+    routine: counted as routine (never NEW, no model line); skip: left out (alerted elsewhere). Bad rules are dropped.
+    "unless_never_hide": true: the rule passes over a line that names a never-hide reason (noise_rule)."""
     import fnmatch
     try:
         rules = json.loads(Path(path).read_text())
@@ -316,17 +511,34 @@ def load_noise(path):
     for r in rules if isinstance(rules, list) else []:
         try:
             if r.get("action") in ("routine", "skip") and r.get("match"):
-                out.append((r.get("container") or "*", re.compile(r["match"], re.I), r["action"], fnmatch))
+                out.append((r.get("container") or "*", re.compile(r["match"], re.I), r["action"], fnmatch,
+                            r.get("unless_never_hide") is True))
         except (re.error, AttributeError, TypeError):
             continue
     return out
 
 
-def noise_action(rules, container, line):
-    for glob, rx, action, fnm in rules:
-        if fnm.fnmatchcase(container, glob) and rx.search(line):
-            return action
+def noise_rule(rules, container, line):
+    """The first noise rule that matches the line, or None. An unless_never_hide rule passes over a line that names a
+    never-hide reason (line_class), so 'Plugin failed to load: Error: ENOSPC: no space left on device' stays a disk
+    kind."""
+    for r in rules:
+        if r[3].fnmatchcase(container, r[0]) and r[1].search(line) and not (
+                r[4] and line_class(line)):
+            return r
     return None
+
+
+def noise_action(rules, container, line):
+    r = noise_rule(rules, container, line)
+    return r[2] if r else None
+
+
+_CATCH_ALL_PROBE = "x 0 -"     # any text: a rule that matches it ("." ".*" "\w" "^") folds its container's every line
+
+
+def catch_all(rule):
+    return bool(rule) and bool(rule[1].search(_CATCH_ALL_PROBE))
 
 
 # ---------------------------------------------------------------------------------------------------- alert routing
@@ -337,19 +549,21 @@ def noise_action(rules, container, line):
 #   min_count N (default 1: fewer lines that day and it is held back), sustain_min M + gap_min G (lines at most G
 #   minutes apart are one run; held back unless a run lasts M minutes; a run that began before midnight is measured
 #   whole on the day it ends), hold "<why>" (held back whatever the count), names true (its lines name a download or
-#   a file: the daily message leaves the example line out; the digest on Unraid keeps it), counted_only true (only
-#   lines the digest counts as errors or warnings, see level(): for a catch-all rule, so an INFO line that merely
-#   mentions "error", such as supervisord naming the error-digest program, does not match), after_noise true (lines
-#   the noise rules fold as routine or leave out do not match: for a catch-all rule, so a line already known to be
-#   harmless is not counted again under "for Claude"), resolved_by "<regex>" (owner rules: when the daily run finds a
-#   line of the rule's container matching it after the item's last error, the item is listed as resolved, not as
+#   a file: the daily message leaves their example line out, a flagged one's too; the digest on Unraid keeps it),
+#   counted_only true (only lines the digest counts as errors or warnings, see level(): for a catch-all rule, so an INFO
+#   line that merely mentions "error", such as supervisord naming the error-digest program, does not match), after_noise
+#   true (lines the noise rules fold as routine or leave out do not match: for a catch-all rule, so a line already known
+#   to be harmless is not counted again under "for Claude"), resolved_by "<regex>" (owner rules: when the daily run
+#   finds a line of the rule's container matching it after the item's last error, the item is listed as resolved, not as
 #   needing you; a Loki error keeps the item).
 # do "<one line>" (owner rules: what the operator should do, shown under the item in the daily message), cmd "<command>"
 # (shown under it, when one command is the next step), class security|disk|data|backup|deploy (a held item of the
-# class is still named in the mail, under "Since the day before"; see NEVER_HIDE).
-# Held-back items are listed in the digest and counted in the message (named only for a never-hide class). New kinds
-# of error that no rule covers go to Claude, never straight to the operator ("for Claude": the operator's Claude
-# sessions read the digest and handle or ask; nothing here restarts or fixes anything).
+# class is still named in the mail, under "Since the day before"; see NEVER_HIDE; set it on a rule whose own lines
+# name that class, such as an archive's "Corrupt file", or each of them is also flagged on its own).
+# Held-back items are listed in the digest and counted in the message (named only for a never-hide class). No rule's
+# item, shown or held, of either route, hides a never-hide line but of its rule's own class: another one is still
+# flagged on its own. New kinds of error that no rule covers go to Claude, never straight to the operator ("for
+# Claude": the operator's Claude sessions read the digest and handle or ask; nothing here restarts or fixes anything).
 NEW_FOR_CLAUDE = 15        # new unrouted kinds listed for Claude per day; the rest are counted
 
 
@@ -427,23 +641,33 @@ def runs(ts, gap_ns):
     return out
 
 
+def _repeats_last(items, key):
+    """The first item of every key, then every second one...: one failure that still makes many kinds (a name no fold
+    knows) pushes no other out of a list that is cut."""
+    n, out = {}, []
+    for x in items:
+        n[key(x)] = n.get(key(x), 0) + 1
+        out.append((n[key(x)], x))
+    return [x for _, x in sorted(out, key=lambda p: p[0])]
+
+
 def decide_alerts(acc, arules, containers, before=None):
     """acc {rule index: [(container, hits)]} -> rec["alerts"]: owner, claude, held items and new kinds for Claude.
     before {rule index: [ns]}: the rule's lines just before midnight, so a run that began the day before is measured
     whole (only runs that reach into this day count)."""
     out = {"owner": [], "claude": [], "held": [], "new_for_claude": [], "new_for_claude_more": 0}
-    covered, owned = set(), set()
+    covered, owned, named = set(), set(), set()
+    cls = {s["id"]: kind_class(s) for c in containers.values() for s in c["sigs"]}
     for i in sorted(acc):
         a, per = arules[i], acc[i]
         ts = sorted(t for _, h in per for t in h["ts"])
         for _, h in per:
             covered |= h["sigs"]
-            if a["route"] == "owner":
-                owned |= h["sigs"]
         item = {"what": a["what"], "route": a["route"], "containers": sorted(c for c, _ in per), "count": len(ts),
                 "first_ns": ts[0], "last_ns": ts[-1], "sample": _short(per[0][1]["sample"], 200)}
         if a.get("names"):
             item["names"] = True
+            named |= {s for _, h in per for s in h["sigs"]}
         for k in ("do", "cmd", "class"):
             if a.get(k):
                 item[k] = a[k]
@@ -465,13 +689,17 @@ def decide_alerts(acc, arules, containers, before=None):
             out["held"].append(item)
         else:
             out[a["route"]].append(item)
+        if a["route"] == "owner":       # shown or held, it hides no never-hide kind but of its own class (NEVER_HIDE)
+            owned |= {s for _, h in per for s in h["sigs"] if cls.get(s) in (None, a.get("class"))}
     new = [(c, s) for c, i in containers.items() for s in i["sigs"]
            if s.get("new") and s["level"] == "error" and s["id"] not in covered]
     new.sort(key=lambda x: -x[1]["count"])
+    new = _repeats_last(new, lambda x: (x[0], kind_class(x[1]) or x[1]["id"]))
     out["new_for_claude"] = [{"container": c, "id": s["id"], "count": s["count"], "text": _short(s["text"], 200)}
                              for c, s in new[:NEW_FOR_CLAUDE]]
     out["new_for_claude_more"] = max(0, len(new) - NEW_FOR_CLAUDE)
-    out["owner_sigs"] = sorted(owned)[:500]       # kinds an owner rule took (shown or held): the mail never repeats them
+    out["owner_sigs"] = sorted(owned)[:500]       # kinds an owner rule took (as above): the mail never repeats them
+    out["names_sigs"] = sorted(named)             # kinds a "names" rule took: a flag of one mails no log line
     return out
 
 
@@ -613,7 +841,13 @@ def history(ddir, day, days=LOOKBACK_DAYS):
             continue
         found.append(dd)
         for c, info in (rec.get("containers") or {}).items():
-            seen.setdefault(c, set()).update(s.get("id") for s in info.get("sigs") or [])
+            ids = seen.setdefault(c, set())
+            for s in info.get("sigs") or []:
+                ids.add(s.get("id"))
+                if s.get("text"):          # re-key under today's folds, or deploy day shows every changed kind as new
+                    # shortcut: a text cut at 200 that a fold shortens re-keys to no id of today's (new once more); a
+                    # match on the cut text would call a new reason past char 200 old. Upgrade: store the uncut shape
+                    ids.add(sig_id(c, signature(s["text"])))
     return seen, sorted(found)
 
 
@@ -640,7 +874,8 @@ def summarize_lines(container, rows, rules):
     sigs, routine, skipped, benign, frags = {}, {}, 0, 0, 0
     for ns, raw in rows:
         line = unglue(clean(raw))
-        act = noise_action(rules, container, line)
+        rule = noise_rule(rules, container, line)
+        act = rule[2] if rule else None
         if act == "skip":
             skipped += 1
             continue
@@ -651,15 +886,15 @@ def summarize_lines(container, rows, rules):
         if lv is None:
             benign += 1
             continue
-        s = signature(line)
-        if act == "routine":
+        s, cls = signature(line), line_class(line)
+        if act == "routine" and not (catch_all(rule) and cls):   # see NEVER_HIDE
             routine[s] = routine.get(s, 0) + 1
             continue
         sid = sig_id(container, s)
         r = sigs.get(sid)
         if r is None:
             r = sigs[sid] = {"id": sid, "text": shape(line), "level": lv, "count": 0, "first_ns": ns, "last_ns": ns,
-                             "_v": set()}
+                             "_v": set(), **({"cls": cls} if cls else {})}
         r["count"] += 1
         if len(r["_v"]) < 50:
             r["_v"].add(shape(line))
@@ -1011,7 +1246,9 @@ def render_extra(extra):
 # The day before is rec["before"] (day_keys() of that day's record, set by cmd_run).
 
 # Never-hide kinds: an error line of one of these goes to the operator whatever routed it (Claude, a held rule, an
-# app's routine lines). Error level only; a noise rule can still fold a known-harmless line.
+# owner rule of another class, an app's routine lines). Error level only; a specific noise rule can still fold a
+# known-harmless line (unless it has "unless_never_hide": a rule for a message that carries any reason), a catch-all
+# one (match "." for a lab container) never folds one of these.
 CRITICAL = (
     ("disk", re.compile(r"(?-i:SMART)\b|\bparity\b|\b(?:disk|ssd|nvme)\b[^.]{0,60}\b(?:fail\w*|errors?|disabled|missing"
                         r"|emulated|offline)|\bI/O error|read-only file ?system|no space left|reallocated sector"
@@ -1022,6 +1259,9 @@ CRITICAL = (
                           r"|\brolled back\b", re.I)),
     ("security", re.compile(r"\bfailed log ?ins?\b|invalid (?:password|credentials)|brute.?force|\bintrusion"
                             r"|authentication failure", re.I)),
+    # the five above are 44cfa5d's, in its order (_read); what is newer goes below them, so it only adds
+    # (ffmpeg says "Error opening input: Input/output error" for a camera it cannot reach)
+    ("disk", re.compile(r"(?<!opening input: )(?<!opening input files: )\binput/output error|(?-i:\bE(?:NOSPC|IO|ROFS)\b)", re.I)),
 )
 CRITICAL_TITLE = {"disk": "Disk trouble", "data": "Possible data loss", "backup": "A backup failed",
                   "deploy": "A deploy failed", "security": "A security event"}
@@ -1034,10 +1274,16 @@ SHOW_CMD = "python3 ~/bin/error_digest.py show %s"
 
 
 def critical_class(text):
+    """The never-hide class a text names, or None."""
     for name, rx in CRITICAL:
         if rx.search(text or ""):
             return name
     return None
+
+
+def kind_class(sc):
+    """A stored kind's never-hide class: the one its line was read with; a kind that older code stored has only its text."""
+    return sc.get("cls") or critical_class(sc.get("text"))
 
 
 def _norm(line):
@@ -1088,29 +1334,43 @@ def digest_view(rec):
                       "sample": "" if it.get("names") else mail_sample(it["sample"]), "since": since_day})
     held_show, held_rest = [], []
     for it in al.get("held") or []:
-        cls = it.get("class") if it.get("class") in NEVER_HIDE else critical_class(it["what"] + " " + it.get("sample", ""))
+        # a held item hides no never-hide line but of its rule's class (those of another class are flagged below),
+        # so only its class or its own words can name it here, never its sample
+        cls = it.get("class") if it.get("class") in NEVER_HIDE else critical_class(it["what"])
         (held_show if cls else held_rest).append(it)
     owner = [i for i in owner if i["what"] not in (al.get("resolved") or [])]
-    owned = set(al.get("owner_sigs") or []) | {i.get("sample") for i in owner + (al.get("held") or [])}
+    owned = set(al.get("owner_sigs") or [])
+    # an owner item's sample and its rule's class: it owns that class only
+    own_text = {(i.get("sample"), i.get("class")) for i in owner + (al.get("held") or []) if i.get("route") != "claude"}
+    named = set(al.get("names_sigs") or [])
     promoted = set()
+    alias = {}                                      # deploy day: two old kinds can be one kind under today's folds
+    for k, p in prev.items():
+        if p.get("alias"):
+            alias.setdefault(p["alias"], []).append(k)
     for c, info in sorted((rec.get("containers") or {}).items()):
         for sc in info.get("sigs") or []:
-            if sc.get("level") != "error" or sc["id"] in owned or sc.get("text") in owned:
-                continue
-            cls = critical_class(sc.get("text"))
-            if not cls:
+            cls = kind_class(sc)
+            if sc.get("level") != "error" or not cls or sc["id"] in owned or (sc.get("text"), cls) in own_text:
                 continue
             promoted.add(sc["id"])
             key = "flag:" + sc["id"]
-            seen.add(key)
             where = "a one-off container" if c.startswith("(") else c
-            item = {"key": key, "src": "flag", "cls": cls, "title": "%s in %s" % (CRITICAL_TITLE[cls], where),
-                    "where": "%s; %s" % (where, _when(sc)), "sample": mail_sample(sc["text"]),
+            # aka: the stored text under today's folds. It finds a day before that older code stored (no "cls", other
+            # ids: deploy day), and only that: from then on the id alone says "still open", so another disk is new
+            aka = "flag:" + sig_id(c, signature(sc["text"]))
+            item = {"key": key, **({} if "cls" in sc else {"alias": aka}), "src": "flag", "cls": cls,
+                    "title": "%s in %s" % (CRITICAL_TITLE[cls], where),
+                    "where": "%s; %s" % (where, _when(sc)),
+                    "sample": "(it names a download or file: read it in the full digest)" if sc["id"] in named
+                    else mail_sample(sc["text"]),
                     "do": "Read the log lines in the full digest; fix it or hand it to Claude.",
                     "cmd": SHOW_CMD % day, "norm": [_norm(sc["text"])]}
-            p = prev.get(key)
-            if p:
-                still.append(dict(item, lines=[item["sample"]], since=p.get("since") or before.get("day") or day))
+            ks = [k for k in [key] + alias.get(aka, []) if k in prev]
+            seen.update(ks + [key])
+            if ks:
+                still.append(dict(item, lines=[item["sample"]],
+                                  since=min(prev[k].get("since") or before.get("day") or day for k in ks)))
             else:
                 needs.append(dict(item, tag="new", since=day))
     routine, posted = [], set()
@@ -1158,7 +1418,7 @@ def digest_view(rec):
             since += [("Plex buffering", _short(x, 240)) for x in plex_playback.notify_lines(rec["playback"])]
         except Exception:  # noqa: BLE001 - the message goes out without it
             pass
-    since += [("Below its alert bar", "%s (%s; %s)" % (it["what"], _when(it), it["held"])) for it in held_show]
+    since += [("On watch", "%s (%s; %s)" % (it["what"], _when(it), it["held"])) for it in held_show]
     cs = rec.get("containers") or {}
     new_kinds = [k for k in al.get("new_for_claude") or [] if k.get("id") not in promoted]
     ck = _claude_kinds(al)
@@ -1167,6 +1427,7 @@ def digest_view(rec):
             "cleared": len(set(before["claude"]) - set(ck)) if "claude" in before else None,
             "since_wd": _wd(before.get("day")),
             "held": len(held_rest), "routine": routine}
+    needs = _repeats_last(needs, lambda i: i["title"])
     return {"day": day, "before": before.get("day"), "needs": needs, "still": still, "since": since, "rest": rest}
 
 
@@ -1183,7 +1444,7 @@ def _wd(day):
 
 
 def day_keys(rec):
-    """What tomorrow's mail compares with: {day, items: {key: {title, norm, first, since}}} (rec["before"])."""
+    """What tomorrow's mail compares with: {day, items: {key: {title, norm, first, since, alias}}} (rec["before"])."""
     if not rec or not rec.get("day") or not rec.get("alerts"):
         return {}
     try:
@@ -1195,6 +1456,8 @@ def day_keys(rec):
         items[it["key"]] = {"title": it["title"], "norm": it.get("norm") or [], "since": it.get("since") or rec["day"]}
         if it.get("lines"):
             items[it["key"]]["first"] = _short(it["lines"][0], 160)
+        if it.get("alias"):
+            items[it["key"]]["alias"] = it["alias"]
     return {"day": rec["day"], "items": items, "claude": _claude_kinds(rec["alerts"])}
 
 
@@ -1203,14 +1466,15 @@ def _plural(n, one, many=None):
 
 
 def _rest_line(r):
-    bits = ["%s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container"))]
+    bits = []
     c = (["fixed %d since %s" % (r["cleared"], r["since_wd"])] if r.get("cleared") and r.get("since_wd") else []) + (
         ["%d waiting" % r["claude"]] if r["claude"] else [])    # routed to Claude, nothing works them until a session does
     if c:
         bits.append("Claude: " + ", ".join(c))
     if r["held"]:
-        bits.append("%s below its alert bar" % _plural(r["held"], "item"))
-    return "Not for you: " + "; ".join(bits) + "."
+        bits.append("On watch: " + _plural(r["held"], "minor item"))
+    bits.append("Logs: %s error and warning lines from %s" % (f"{r['lines']:,}", _plural(r["containers"], "container")))
+    return "Not for you. " + ". ".join(bits) + "."
 
 
 def _headline(v):
@@ -1314,7 +1578,7 @@ _CSS = ("@media (prefers-color-scheme:dark){.g{background:%(ground)s!important}.
         ".am{color:%(act)s!important}.ab{background:%(act_bg)s!important;border-color:%(act)s!important}"
         ".cm{color:%(calm)s!important}.k{background:%(code_bg)s!important;color:%(ink)s!important}"
         ".tg{color:%(act)s!important;border-color:%(act)s!important}"
-        ".pa{background:%(act)s!important}.pc{background:%(calm)s!important}.pl{color:%(paper)s!important}"
+        ".pa{background:%(act)s!important}.pc{background:%(calm)s!important}.tr{background:%(rule)s!important}.pl{color:%(paper)s!important}"
         ".bt{background:%(act)s!important;color:%(paper)s!important}}"
         "@media (max-width:520px){.px{padding-left:18px!important;padding-right:18px!important}"
         ".h1{font-size:26px!important}}" % _C_DARK)
@@ -1370,6 +1634,50 @@ def _stat_tiles(lines):
         else:
             left.append(x)
     return [tiles[i] for i in sorted(tiles)], left
+
+
+def _bloom_panel(lines):
+    """The Darkbloom app's lines -> (its rows as one HTML block, the lines the block does not show): the earnings
+    multiple as a big number with tokens and power beside it, then a bar per Mac, paid hours of the hours it was on.
+    Without a per-Mac line everything stays plain text."""
+    earned = tokens = None
+    macs, left = [], []
+    for x in lines:
+        e = re.fullmatch(r"Earned ([\d.]+x) a normal day", x)
+        t = re.fullmatch(r"(\S+ tokens), (\S+ kWh)", x)
+        m = re.fullmatch(r"Paid work \d+ of \d+ hours on: (.+)", x)
+        rows = [re.fullmatch(r"(.+) (\d+) of (\d+)", y) for y in m.group(1).split(", ")] if m else []
+        if e:
+            earned = e.group(1)
+        elif t:
+            tokens = " &middot; ".join(_e(y) for y in t.groups())
+        elif rows and all(rows):
+            macs = [(r.group(1), int(r.group(2)), int(r.group(3))) for r in rows]
+        else:
+            left.append(x)
+    if not macs:
+        return "", lines
+    big = ('<span class="i" style="font-size:26px;line-height:1.1;font-weight:800;color:%s">%s</span>'
+           '<span class="s" style="font-size:14px;color:%s"> a normal day</span>' % (_C["ink"], _e(earned), _C["soft"])
+           if earned else "")
+    o = ['<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" border="0"><tr>'
+         '<td style="padding:8px 0 10px">%s</td><td class="s" align="right" valign="bottom" style="font-size:13px;'
+         'color:%s;padding:8px 0 12px">%s</td></tr></table>' % (big, _C["soft"], tokens or "")
+         if earned or tokens else "",
+         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">']
+    for name, paid, on in macs:
+        pct = min(100, round(100 * paid / on)) if on else 0
+        fill = "".join('<td class="%s" width="%d%%" height="8" style="background:%s;border-radius:4px;font-size:0;'
+                       'line-height:8px">&nbsp;</td>' % c for c in (("pc", pct, _C["calm"]),
+                                                                   ("tr", 100 - pct, _C["rule"])) if c[1])
+        o.append('<tr><td class="i" style="font-size:14px;line-height:1.4;color:%s;padding:5px 12px 5px 0;white-space:'
+                 'nowrap" width="1%%">%s</td><td style="padding:5px 0"><table role="presentation" width="100%%" '
+                 'cellpadding="0" cellspacing="0" border="0"><tr>%s</tr></table></td><td class="s" align="right" '
+                 'style="font-size:13px;line-height:1.4;color:%s;padding:5px 0 5px 12px;white-space:nowrap" width="1%%">'
+                 '%d of %d h</td></tr>' % (_C["ink"], _e(name), fill, _C["soft"], paid, on))
+    o.append('</table><div class="s" style="font-size:12px;line-height:1.4;color:%s;padding-top:4px">'
+             'Hours with paid work, of the hours each Mac was on</div>' % _C["soft"])
+    return "".join(o), left
 
 
 def _age_chip(since, day):
@@ -1489,9 +1797,14 @@ def notify_html(rec):
                                                for a, b in v["since"])))
     for ap in v["rest"]["routine"]:
         lines = left if tiles and ap is stats else ap["lines"]
-        if not lines:
+        panel, lines = _bloom_panel(lines) if (ap["app"] or {}).get("app") == "bloom" else ("", lines)
+        if not lines and not panel:
             continue
         heading(ap["title"])
+        if panel:
+            o.append('<tr><td class="px" style="padding:4px 30px 0">%s</td></tr>' % panel)
+        if not lines:
+            continue
         o.append('<tr><td class="px i" style="padding:4px 30px 0;font-size:15px;line-height:1.5;color:%s">%s</td>'
                  '</tr>' % (_C["ink"], "".join('<div style="padding:3px 0">%s</div>' % _linked(_short(x, 200), ap["app"])
                                                for x in lines)))

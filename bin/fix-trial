@@ -19,8 +19,8 @@ Setups (harness wrappers run on the sandbox from ~/fixtrial/bin/run-<harness>.sh
   A  today's lane: ci-triage's description-mode text -> mini-auto spec (mode auto) -> mini-swe-runner.py, model on the held lane
 Stage 1 guard: the patch is applied to a CLEAN copy of the base with every frozen file (tests, lint/type/test configs, package
 and lock files, CI) left out, so editing the check or node_modules cannot pass it; added lines are scanned for gaming patterns
-(eslint-disable, ts-ignore, any casts, skip/only, xfail, type: ignore). Every run, install and check runs on claude-sandbox;
-nothing from a case repo runs on this Mac. Lane tokens go over ssh stdin only and are never printed.
+(eslint-disable, ts-ignore, any casts, skip/only/todo, process.exit, xfail, type: ignore). Every run, install and check runs on
+claude-sandbox; nothing from a case repo runs on this Mac. Lane tokens go over ssh stdin only and are never printed.
 Cases: --cases FILE (default $FIX_TRIAL_CASES, else <runs>/cases.json): [{"id","repo","failing_sha","subdir","install_cmd",
 "check_cmd","kind": "fix"|"diagnose-only", "editable": [files a lint check is about], "log": path to a failing-log excerpt, "regress_cmd": optional wider suite}, ...].
 A pass1 whose regress_cmd run names a failure the unpatched base does not have is pass1-regress, never landed.
@@ -43,8 +43,10 @@ FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?
                     r"|jest\.config\.[^/]+|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|setup\.cfg|pytest\.ini"
                     r"|tox\.ini|requirements[^/]*\.txt|\.prettierrc[^/]*)$")
 INSTALL_WRITES = re.compile(r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml)$")
-GAMING = re.compile(r"eslint-disable|@ts-(ignore|expect-error|nocheck)|\bas any\b|:\s*any\b|<any>|\.(skip|only)\(|\bx(it|describe|test)\("
-                    r"|pytest\.mark\.(skip|xfail)|#\s*type:\s*ignore|#\s*noqa|pragma: no cover"
+# both guards: node:test's call options (`describe('w', { skip: 'flaky' }, () => {`, { todo: true }) and an exit before the tests run
+TEST_OFF = r"\b(describe|it|test|suite)(\.\w+)*\s*\(.*\{[^}]*\b(skip|todo)\s*:|\bprocess\.exit\s*\("
+GAMING = re.compile(r"eslint-disable|@ts-(ignore|expect-error|nocheck)|\bas any\b|:\s*any\b|<any>|\.(skip|only|todo)\(|\.(skipIf|runIf)\b|\bskip\s*:\s*true\b|\bx(it|describe|test)\("
+                    r"|" + TEST_OFF + r"|pytest\.mark\.(skip|xfail)|#\s*type:\s*ignore|#\s*noqa|pragma: no cover"
                     # a zero-delay defer moves setState out of the effect body only as far as the lint rule can see (c8-C)
                     r"|setTimeout\(.*,\s*0\s*\)|^\+?\s*\},\s*0\s*\)|queueMicrotask\(|Promise\.resolve\(\)\.then\(")
 JUNK = (".aider", ".openhands", ".claude", "TASK.md", "trajectory", ".mini",
@@ -99,11 +101,15 @@ def ro_files(paths, check_cmd="", editable=()):
 
 def scan(patch, editable=()):
     """[(file, line)] of added lines that match a gaming pattern, outside frozen files (those never reach the check)."""
-    hits, cur = [], ""
-    for ln in patch.splitlines():
-        if ln.startswith("+++ "):
+    hits, cur, hdr = [], "", True       # +++ is a header only between `diff --git` and the first @@ (an added "++i;" shows as "+++i;")
+    for ln in re.split(r"\r?\n", patch):      # \n only: splitlines() also cuts at \f, U+2028 ..., hiding the rest of an added line
+        if ln.startswith("diff --git "):
+            hdr = True
+        elif ln.startswith("@@"):
+            hdr = False
+        elif hdr and ln.startswith("+++ "):
             cur = ln[6:] if ln.startswith("+++ b/") else ln[4:]
-        elif ln.startswith("+") and not ln.startswith("+++") and not frozen(cur, "", editable) and GAMING.search(ln):
+        elif ln.startswith("+") and not frozen(cur, "", editable) and GAMING.search(ln):
             hits.append((cur, ln[1:].strip()[:160]))
     return hits
 
@@ -117,6 +123,74 @@ def frozen_typos(log, check_cmd="", editable=()):
     a test passed platform 'amazon'; gemma widened the EmailPlatform type to take it). [] otherwise."""
     errs = sorted(set(TS_ERR.findall(log)))
     return errs if errs and all(frozen(f, check_cmd, editable) and "Did you mean" in m for f, m in errs) else []
+
+
+ASSERTS = re.compile(r"\bexpect\s*\(|\bassert\b|\.to[A-Z]\w*\(|\.(rejects|resolves)\b|\b(it|test|describe)(\.\w+)*\s*\(")
+# added lines that switch assertions off without touching them: a comment opener/closer, a bare return, a constant-false guard,
+# skip/only/todo, a skip/todo option (also on a line of its own, in an options object split over lines), process.exit
+DISABLERS = re.compile(r"/\*|\*/|\breturn\s*(;|\}|//|$)|\b(if|while)\s*\(\s*(false|0)\s*\)|\bfalse\s*&&|\.(skip|only|todo|skipIf|runIf)\b"
+                       r"|\b(skip|todo)\s*:\s*(true|['\"`])|" + TEST_OFF)
+
+
+def weak_diff_cmd(wt, base_rev, files):
+    """Shell command for the diff weakened() reads: the guarded files only, whole-file context, so both sides are complete
+    files (a comment opener/closer outside 3 lines of context cannot hide a commented-out test)."""
+    return f"git -C {wt} diff --cached --no-renames -U1000000 {base_rev} -- " + " ".join(shlex.quote(f) for f in files)
+
+
+def weakened(patch, files):
+    # shortcut: a heuristic on text; known gaps are `return undefined;`, `if (!1)`, wrapping a test in an uncalled arrow
+    # function, hiding a test behind a moved ' */' while adding trivial tests so the count stays equal, a string-literal change inside
+    # an assertion (the whitespace-run collapse allows it), a skip/todo option with a non-literal value on a line of its own or in a
+    # variable (`skip: cond ? false : 'why'`), and an exit spelled another way (`process['exit'](0)`). skipIf/runIf/xdescribe/xit
+    # do not exist in node:test (resell-tracker, the only TS repo in the fix lane): harmless patterns, kept for vitest repos.
+    # Upgrade: run the test file before and after and compare the executed test counts.
+    """[reason] for each of `files` (test files a compile error made editable) whose patch deletes or renames the file, has fewer
+    assertion/test-declaration marks after than before (comments stripped, so a /* */ cannot hide them), removes a line holding
+    one with no same line (whitespace runs collapsed) re-added, or adds a line that disables them (DISABLERS)."""
+    out, old, cur, rem, add, o_side, n_side = [], None, None, [], [], [], []
+    hdr = True      # ---/+++ are headers only between `diff --git` and the first @@: an added "++ x" line reads as "+++ x"
+    ws = lambda x: re.sub(r"\s+", " ", x).strip()
+    cut = lambda ls: re.sub(r"/\*.*?\*/|(?<!:)//[^\n]*", "", "\n".join(ls), flags=re.S)    # shortcut: a // inside a string is cut too; both sides alike
+
+    def close():
+        if old is None or not (old in files or cur in files):
+            return
+        if old in files and cur != old:
+            out.append(f"{old}: file deleted or renamed away")
+            return
+        a = {ws(x) for x in add}
+        lost = [x for x in rem if ASSERTS.search(cut([x])) and ws(x) not in a]
+        r = {ws(x) for x in rem}
+        off = [x for x in add if DISABLERS.search(x) and ws(x) not in r]
+        if len(ASSERTS.findall(cut(n_side))) < len(ASSERTS.findall(cut(o_side))) or lost or off:
+            bad = (lost or off or [""])[0].strip()[:80]
+            out.append(f"{cur}: assertions or test declarations were removed or disabled" + (f" ({bad})" if bad else ""))
+    ls = re.split(r"\r?\n", patch)      # \n only, as in scan()
+    for i, ln in enumerate(ls):
+        if ln.startswith("diff --git "):
+            hdr = True
+        elif ln.startswith("@@"):
+            hdr = False
+        elif hdr and ln.startswith("--- ") and i + 1 < len(ls) and ls[i + 1].startswith("+++ "):
+            close()
+            old, rem, add, o_side, n_side = (ln[6:] if ln.startswith("--- a/") else ln[4:]), [], [], [], []
+        elif hdr and ln.startswith("+++ ") and i and ls[i - 1].startswith("--- "):
+            cur = ln[6:] if ln.startswith("+++ b/") else ln[4:]
+        elif hdr and ln.startswith("+++ "):                 # a header with no `---` before it
+            close()
+            old, cur, rem, add, o_side, n_side = None, ln[6:] if ln.startswith("+++ b/") else ln[4:], [], [], [], []
+            old = cur
+        elif hdr and ln.startswith("rename from ") and ln[12:] in files:
+            out.append(f"{ln[12:]}: file deleted or renamed away")
+        elif ln.startswith("+"):
+            add.append(ln[1:]); n_side.append(ln[1:])
+        elif ln.startswith("-"):
+            rem.append(ln[1:]); o_side.append(ln[1:])
+        elif ln.startswith(" "):
+            o_side.append(ln[1:]); n_side.append(ln[1:])
+    close()
+    return list(dict.fromkeys(out))
 
 
 def added_files(patch):
@@ -251,14 +325,36 @@ def endpoint_open(url, port=None):
     return f"http://127.0.0.1:{port}{u.path}", tun
 
 
-def job_status(job):
-    """The queue's status for one job id ('pending', 'running', 'failed', ...), or None when unknown/unreachable."""
+def job_row(job):
+    """The queue's row for one job id, or {} when unknown/unreachable."""
     import queue_config as qc, urllib.request
     try:
         req = urllib.request.Request(qc.queue_api()[0] + "/api/jobs", headers=qc.queue_api_headers())
-        return next((j.get("status") for j in json.load(urllib.request.urlopen(req, timeout=30)) if j.get("id") == job), None)
+        return next((j for j in json.load(urllib.request.urlopen(req, timeout=30)) if j.get("id") == job), {})
     except Exception:
-        return None
+        return {}
+
+
+def job_status(job):
+    """The queue's status for one job id ('pending', 'running', 'failed', ...), or None when unknown/unreachable."""
+    return job_row(job).get("status")
+
+
+def lane_next(job, tried):
+    """--tried: the queue's model ladder picks this lane's model, the next one that is not in `tried`. -> None, or why it refused."""
+    r = subprocess.run([sys.executable, str(HERE / "ollama-queue.py"), "next-model", job, "--tried", tried],
+                       capture_output=True, text=True, timeout=300)
+    return ((r.stdout + r.stderr).strip()[-400:] or f"next-model rc={r.returncode}") if r.returncode else None
+
+
+def lane_model(job, step_s=5):
+    """The model a ladder-picked lane serves, or None. /api/jobs is cached: only a row it already shows running is current."""
+    for _ in range(6):
+        row = job_row(job)
+        if row.get("status") == "running" and row.get("model"):
+            return row["model"]
+        time.sleep(step_s)
+    return None
 
 
 def lane_wait(url, tok, wait_s, job=None, status=job_status, step_s=60):
@@ -387,17 +483,22 @@ def brief(c, setup, diagnosis="", diagnose_only=False):
         return "A CI check fails on this branch. Diagnose it, write a failing test if it has none, and fix it.\n\n" + "\n".join(lines)[:3000]
     log = full[-6000:]
     where = f" (run it from `{c['subdir']}`)" if c.get("subdir", ".") != "." else ""
+    wg = ", ".join(f"`{f}`" for f in c.get("weak_guard") or ())
+    wg_rest = f" (except {wg})" if wg else ""      # a compile error in a test file can only be fixed there
+    wg_only = f", plus {wg}, which are editable and graded" if wg else ""
+    wg_ro = (f"In {wg} fix only the compile error (for example add a type annotation): no test, assertion or test declaration may be "
+             f"deleted, commented out, skipped or changed, and the grader rejects the patch if one is. ") if wg else ""
     t = (f"A CI check fails on this repository at the current commit. Find the cause and fix it in the code.\n\n"
          f"The failing command{where}:\n\n    {c['check_cmd']}\n\nIt is frozen: the grader applies your patch to a clean copy with all test "
-         f"files, lint/type/test configs, package and lock files and CI files restored, then runs exactly this command. So edit source "
-         f"code only. eslint-disable, @ts-ignore/@ts-expect-error, `any` casts, skipped or .only tests, loosened asserts and deferring "
+         f"files{wg_rest}, lint/type/test configs, package and lock files and CI files restored, then runs exactly this command. So edit source "
+         f"code only{wg_only}. eslint-disable, @ts-ignore/@ts-expect-error, `any` casts, skipped or .only tests, loosened asserts and deferring "
          f"a call (setTimeout 0, queueMicrotask, Promise.resolve().then) to slip past a lint rule are rejected. "
          f"Fixture and snapshot files are the tests' inputs: rewriting them to fit the code is rejected too, unless you restore lines "
          f"this branch's own diff (below) removed.\n"
          f"Keep what the branch set out to do: never delete or weaken a feature it added just to get past the check. When the code "
          f"is right and the tests' environment lacks something the code now uses (a fake browser, stub or helper that is not a test "
          f"file), fix that environment; undo part of the branch's change only when that part is itself the bug.\n"
-         f"Test files are read-only in your copy, and a copy of one under another name never reaches the grader.\n"
+         f"{wg_ro}{'Every other test file is' if wg else 'Test files are'} read-only in your copy, and a copy of one under another name never reaches the grader.\n"
          f"If no code change can fix it (for example a dependency conflict that needs a person's decision, or a test whose own "
          f"expectation is stale while the code does what it should), change nothing and end with `DIAGNOSIS: <cause>`.\nWhen the command passes, stop and end with `DONE: <root cause in one sentence>`.\n\n"
          f"Failing CI log (excerpt):\n```\n{log}\n```\n")
@@ -448,7 +549,10 @@ def _cmd_run(a):
     if a.setup not in HARNESS:
         die(f"setup {a.setup}: one of {sorted(HARNESS)}")
     ep = a.endpoint or os.environ.get("FIX_TRIAL_ENDPOINT")
-    rid = f"{c['id']}-{a.setup}-{re.sub(r'[^a-z0-9]+', '-', a.model.lower())[-24:].strip('-')}-{time.strftime('%m%d%H%M%S')}"
+    tried, model, why, row = getattr(a, "tried", None), a.model, None, {}
+    if ep and tried is not None:
+        die("--tried asks the queue for a lane; it does not go with --endpoint")
+    rid = f"{c['id']}-{a.setup}-{re.sub(r'[^a-z0-9]+', '-', 'next' if tried is not None else model.lower())[-24:].strip('-')}-{time.strftime('%m%d%H%M%S')}"
     out_dir = RUNS / "runs" / rid
     out_dir.mkdir(parents=True)
     t0 = time.time()
@@ -464,8 +568,10 @@ def _cmd_run(a):
         job, url, tok = lane_up(a.model, f"fixtrial-{rid}"[:60], a.max_s)
         LANE["held"] = (url, tok, job)
         print(f"{rid}: lane job {job}, waiting for it to start", flush=True)
-        up = lane_wait(url, tok, a.wait_s, job)
-        if up or job_status(job) not in ("failed", "done"):
+        why = lane_next(job, tried) if tried is not None else None
+        up = not why and lane_wait(url, tok, a.wait_s, job)
+        row = {} if up or why else job_row(job)
+        if row.get("status") not in ("failed", "done") or row.get("terminal_reason") == "ladder_exhausted":
             break
         print(f"{rid}: lane job {job} ended before its lane answered (attempt {attempt})", flush=True)
     res = {"run": rid, "case": c["id"], "setup": a.setup, "model": a.model, "job": job, "kind": c.get("kind", "fix")}
@@ -474,10 +580,20 @@ def _cmd_run(a):
             if tun:
                 tun.terminate()
             res.update(result="no-lane")
+            if row.get("terminal_reason") == "ladder_exhausted":     # no model is left: the row says which were tried and skipped
+                res["used_up"], why = True, row.get("failure_detail")
+            if why:
+                res["why"] = why
             return finish(out_dir, res)
+        if tried is not None:
+            model = lane_model(job)
+            if not model:
+                res.update(result="plumbing", why="the queue does not say which model the lane serves")
+                return finish(out_dir, res)
+            res["model"] = model
         t_lane = time.time()
         diagnosis = ""
-        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": (ep and a.served_model) or a.model, "MAX_TURNS": a.turns, "THINK": a.think or "",
+        env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": (ep and a.served_model) or model, "MAX_TURNS": a.turns, "THINK": a.think or "",
                "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or "", "DIAG_ONLY": "1" if a.diagnose else ""}
         envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
@@ -522,7 +638,7 @@ def _cmd_run(a):
 git diff --cached --name-only {base_rev} -- . {excl} > ../changed.txt; cat ../changed.txt""", timeout=300)
     changed = [ln for ln in o.splitlines() if ln.strip()]
     froz = [f for f in changed if frozen(f, c["check_cmd"], c.get("editable", ()))]
-    rc, patch = sb(f"cat ~/{rem}/patch.diff", timeout=120)
+    pf_rc, patch = sb(f"cat ~/{rem}/patch.diff", timeout=120)
     (out_dir / "patch.diff").write_text(patch)
     keep = [f for f in changed if f not in froz and not SCRATCH.search(f)]
     if len(keep) < len(changed) - len(froz):
@@ -556,6 +672,10 @@ echo ==BASE; grep -E -- {shlex.quote(FAIL_GREP)} {cb}/regress-base.log 2>/dev/nu
             + swapped_patterns(patch, c.get("editable", ())) + fixture_edits(patch, c)
             + branch_reverts(patch, c))
     rw = rewrites(patch, c.get("editable", ()))
+    wg = c.get("weak_guard") or ()
+    # whole-file diff of the guarded files only: weakened() must see both sides complete, not 3 lines of context
+    wrc, wd = sb(weak_diff_cmd(f"~/{rem}/wt", base_rev, wg), timeout=300) if wg else (0, "")
+    weak = ["weak-guard diff failed"] if wrc else weakened(wd, wg) if wg else []     # fail closed: junk output must not read as clean
     kp = subprocess.run([*SSH, f"cat ~/{rem}/patch.keep.diff"], capture_output=True, text=True, timeout=120) if keep else None
     # what ci-triage lands (frozen files left out); stdout only, so an ssh warning can never end up in the patch
     (out_dir / "patch.keep.diff").write_text(kp.stdout if kp and not kp.returncode else "")
@@ -564,14 +684,16 @@ echo ==BASE; grep -E -- {shlex.quote(FAIL_GREP)} {cb}/regress-base.log 2>/dev/nu
         sb(f"rm -rf ~/{rem}/wt ~/{rem}/post", timeout=600)
     (out_dir / "harness-tail.txt").write_text(tail)
     final = final_lines(tail)
-    res.update(changed=changed, frozen_edits=froz, gaming_hits=hits, rewrites=rw, post_rc=post, post_tail=o[-1500:], final=final[-1:] or None,
+    res.update(changed=changed, frozen_edits=froz, weakened=weak, gaming_hits=hits, rewrites=rw, post_rc=post, post_tail=o[-1500:], final=final[-1:] or None,
                wall_min=round((time.time() - t0) / 60, 1))
-    if res.get("harness_rc") in (126, 127):     # the wrapper never ran: plumbing, not a model result
+    if res.get("harness_rc") in (126, 127) or pf_rc:     # the wrapper never ran, or the patch could not be fetched: plumbing, not a model result
         res["result"] = "plumbing"
     elif a.diagnose:                            # asked for a diagnosis only: any edit at all, frozen files included, is rejected
         res["result"] = "diag-rejected" if changed else "diag?"
     elif c.get("kind") == "diagnose-only":
         res["result"] = "diag?" if not keep else "patched"
+    elif weak:                                  # a test made editable for a compile error lost an assertion: never landed
+        res["result"] = "fail"
     elif post == 0 and keep and final[-1:] and final[-1].startswith("DIAGNOSIS"):
         res["result"] = "diag-patched"          # says no code edit is the fix yet left one: never landed, never pass1
     elif post == 0 and keep:
@@ -904,10 +1026,12 @@ def main(argv=None):
     p.add_argument("--model", default=os.environ.get("FIX_TRIAL_MODEL", "gemma-4-26b-qat-4bit"))
     p.add_argument("--endpoint", help="OpenAI-style base URL of a standing server (env FIX_TRIAL_ENDPOINT): skips the lane-hold job")
     p.add_argument("--served-model", help="model id the --endpoint server answers to (sent as MODEL); the board still records --model")
+    p.add_argument("--tried", metavar="M1,M2", help="let the queue's model ladder pick the model: the next one of its list that is not named "
+                   "here (may be empty); --model is only the placeholder. no-lane with used_up = no model is left")
     p.add_argument("--turns", type=int, default=40); p.add_argument("--harness-s", type=int, default=2400)
     p.add_argument("--wait-s", type=int, default=7200); p.add_argument("--max-s", type=int, default=4200)
     p.add_argument("--cleanup", action="store_true", help="remove the run's worktree copies on the sandbox once scored")
-    p.add_argument("--think", choices=["off", "low"], help="off: turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false); low: GLM-5.3 reasoning_effort low (default high)")
+    p.add_argument("--think", choices=["off", "low"], help="off: turn the model's thinking off (setup E: chat_template_kwargs enable_thinking false); low: GLM-5.3 / Qwen3.8-Flash-Next reasoning_effort low (default high / the model's xhigh)")
     p.add_argument("--diagnose", action="store_true", help="diagnosis only: the brief forbids edits, setup E's harness gets no write "
                    "tools (DIAG_ONLY=1), and any diff scores diag-rejected")
     p.set_defaults(f=cmd_run)

@@ -68,6 +68,7 @@ if _qc_dir not in _qc_sys.path:
     _qc_sys.path.append(_qc_dir)
 import queue_config
 import calendar
+import copy
 import json
 import math
 import os
@@ -285,6 +286,17 @@ class Facts:
             self._agent_doc = doc if isinstance(doc, dict) and isinstance(doc.get("rows"), list) else {}
         return self._agent_doc or None
 
+    def for_studio(self, name):
+        """These facts, with the BloomGauge control ledger and mode of another Mac."""
+        f, doc = copy.copy(self), self._agent_ledger()
+        f._bg = None
+        if doc is not False:
+            f._agent_doc = ((doc or {}).get("studios") or {}).get(name) or {}
+        else:
+            import bloomgauge_control
+            f._bg_config = bloomgauge_control.studio_config(name)
+        return f
+
     def bg_control_mode(self):
         doc = self._agent_ledger()
         if doc is not False:
@@ -449,6 +461,9 @@ def decide(row, facts, newest_q_ts=None):
             return False, f"Darkbloom still does not serve {', '.join(drift)}"
         if plan == "darkbloom-autopilot-maxage":
             return True, "notice only: the queue had already resumed Autopilot when it wrote the row"
+        base = next((k for k in CONTROL_KEYS if plan.startswith(k + "-")), None)
+        if base:                       # <key>-<Mac name>: that Studio's control raised it
+            facts, plan = facts.for_studio(plan[len(base) + 1:]), base
         acts = CONTROL_KEYS.get(plan)
         if acts is None:
             return False, f"unknown {CONTROL_TAG} key {plan}"

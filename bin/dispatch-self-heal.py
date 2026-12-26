@@ -1537,6 +1537,17 @@ def _queue_resolve(jid):
     return r.returncode == 0
 
 
+def _queue_next_model(job):
+    """True when the queue put this row back for its next untried model (`next-model` refuses when none is left)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import escalation_ladder as el
+    if el.mode() != "live" or (job.get("ladder") or {}).get("used_up"):
+        return False
+    r = subprocess.run([sys.executable, str(QUEUE_PY), "next-model", str(job.get("id"))],
+                       capture_output=True, text=True, timeout=60)
+    return r.returncode == 0
+
+
 def _ev():
     """The verdict/config module (escalation_verdict.py, beside this file)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1767,6 +1778,8 @@ def respec_job(job, review_text, why, reslice=False, ledger_path=None, runs_dir=
         return "park:no recorded dispatch-auto argv for %s (cannot re-spec mechanically)" % lbl
     if auto_driver_live(run_label, job.get("bundle"), runs_dir, alive):
         return "skip:driver for %s is alive" % run_label
+    if launch is None:                 # before the rewrite below: a Sonnet call for a launch that never comes is wasted
+        return "skip:old auto driver retired (use mini-swe); respec not launched"
     _m = re.search(r"-rs(\d+)$", run_label)
     n = max(n_root, int(_m.group(1)) if _m else 0) + 1     # never reuse a label (= worktree)
     new_label = "%s-rs%d" % (re.sub(r"-rs\d+$", "", run_label), n)
@@ -1783,14 +1796,6 @@ def respec_job(job, review_text, why, reslice=False, ledger_path=None, runs_dir=
         except Exception:
             pass
     cmd = [sys.executable, str(AUTO_TOOL)] + respec_argv(argv2, new_label, notes, reslice)
-    if launch is None:
-        return "skip:old auto driver retired (use mini-swe); respec not launched"
-    if launch is None:
-        if os.environ.get("DISPATCH_VERIFY_SANDBOX") == "1":
-            return "skip:DISPATCH_VERIFY_SANDBOX=1 (no launch)"
-        if ledger_path is not None and Path(ledger_path).resolve() != Path(HEAL_LEDGER).resolve():
-            return "skip:non-production ledger %s (no launch)" % ledger_path
-        launch = _launch_detached
     ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now) if now else time.gmtime())
     log = Path(runs_dir or AUTO_RUNS) / "logs" / ("%s-%s.log" % (new_label, ts))
     cwd = argrec.get("cwd") if argrec.get("cwd") and Path(str(argrec["cwd"])).is_dir() else str(Path.home())
@@ -2944,7 +2949,7 @@ def ladder_hooks():
 
     def _respec(job, notes, why, reslice):
         return respec_job(job, notes, why, reslice=reslice)
-    return {"enqueue": _queue_enqueue, "resolve": _queue_resolve, "respec": _respec,
+    return {"enqueue": _queue_enqueue, "resolve": _queue_resolve, "respec": _respec, "next_model": _queue_next_model,
             "sonnet": pl.sonnet_call,
             "opus": pl.opus_call if os.environ.get("LADDER_OPUS", "off").lower() == "on" else None,
             "run_verify": _ladder_run_verify, "local_verdict": ladder_local_verdict,

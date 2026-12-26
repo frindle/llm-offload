@@ -18,7 +18,8 @@ class FakeClient:
         if self.down:
             raise Unavailable("BloomGauge is not running")
         if path == "/api/model-control":
-            return {"currentModel": "m1", "servingModels": ["m1", "m2"], "providerControl": {"status": "running"}}
+            return {"currentModel": "m1", "servingModels": ["m1", "m2"], "providerControl": {"status": "running"},
+                    "models": [{"id": m, "available": True, "canSwitch": True} for m in ("m1", "m2", "m3")]}
         if path == "/api/optimizer/control":
             auto = {"mode": "auto" if self.manager_on else "manual", "canEnable": self.can_enable}
             if self.blocker:

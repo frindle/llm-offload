@@ -40,6 +40,9 @@
             "cmd": "node scripts/run-unit-tests.mjs {files}",
             "files": "\\btest at (\\S+\\.test\\.[cm]?[jt]sx?):\\d+"
           },
+          "Books DB tests": {
+            "cmd": "npm run test:books-db"
+          },
           "eslint": {
             "cmd": "npx eslint --no-warn-ignored {files}",
             "files": "/_?work/[^/\\s]+/[^/\\s]+/((?!node_modules/)\\S+?\\.[cm]?[jt]sx?):\\d+",

@@ -27,6 +27,7 @@ from pathlib import Path
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+import bloom_window  # noqa: E402
 
 _STATE = {"thread": None, "last": 0.0, "idle_since": None, "next_poll": 0.0, "alert": None,
           "log_bad_since": None, "log_bad_n": 0, "log_alerted": False}
@@ -404,7 +405,8 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
     happen; the policy's failure backoff spaces the retry), any other write keeps the old lease
     (heartbeat refreshed); note_failure may raise the streak alert. An answered Manager-on keeps the
     lease until BloomGauge settles it (settle), unless the answer named no operation (or shadow): then
-    the lease is released at once. -> the decision dict or None."""
+    the lease is released at once. While an exo window is open on this Mac (bloom_window.window_open): nothing is
+    read or changed, only a real lease's heartbeat is refreshed. -> the decision dict or None."""
     if now is None:
         now = time.time()
     if ctl is None:
@@ -412,6 +414,15 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
     if policy is None:
         import bloomgauge_policy as policy
     cfg = dict(cfg or ctl.config())
+
+    # An exo window holds the Manager and Darkbloom on this Mac (bloom_window): change nothing, only keep a lease's
+    # heartbeat fresh so the stale-lease guard does not hand it back mid-window.
+    if bloom_window.window_open(now, cfg.get("window_home") or cfg["home"], studios=bool(cfg.get("studio"))):
+        _STATE["idle_since"] = None
+        real = ctl.lease_load(cfg["lease_path"])
+        if real is not None and not real.get("corrupt"):
+            ctl.lease_save(cfg["lease_path"], dict(real, heartbeat=now, daemon_pid=cfg.get("owner_pid", os.getpid())))
+        return None
 
     # Step 2: Pick effective mode and lease path
     real = ctl.lease_load(cfg["lease_path"])
@@ -433,6 +444,8 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
     # Step 4: Idle with no lease -> maybe turn a Manager that is off back on (else no reads)
     if work.get("busy") or lease is not None:
         _STATE["idle_since"] = None
+    elif cfg.get("studio"):
+        return None                # BloomGauge manages a Studio unless a job needs a model there: never touch its Manager
     else:
         return ownerless(now, cfg, client, policy, ctl, eff)
 
@@ -478,6 +491,8 @@ def tick(work, now=None, cfg=None, client=None, policy=None, ctl=None, ap=None):
                     new[k] = lease[k]
                 else:
                     new.pop(k, None)
+        elif dec.get("action") == "mgr_off" and getattr(client, "lost_answer", False) and isinstance(new, dict):
+            pass        # a Studio's Manager-off whose answer was lost may be done: keep the lease so the hand-back finds it
         else:
             new = lease
         note_failure(dec, bud, result, policy, ctl, cfg, eff, now)
@@ -497,7 +512,8 @@ def autopilot_step(work, now=None, cfg=None, ctl=None, ap=None, run=None):
     control may be off, it may not be running; nothing here calls it). work['busy'] (the queue holds the GPU):
     ctl.autopilot_hold pauses when enrolled and not paused already. Idle: after the same idle window the lease
     uses (cfg idle_s) ctl.autopilot_release resumes our pause, and retries every tick until it works; before the
-    window the pause's heartbeat is only refreshed. Never raises. -> the hold / release answer, or None."""
+    window the pause's heartbeat is only refreshed (as for the whole of an exo window: bloom_window.window_open).
+    Never raises. -> the hold / release answer, or None."""
     try:
         now = time.time() if now is None else now
         if ctl is None:
@@ -505,6 +521,9 @@ def autopilot_step(work, now=None, cfg=None, ctl=None, ap=None, run=None):
         cfg = dict(cfg or ctl.config())
         lp = cfg["ledger_path"]
         owner = cfg.get("owner_pid", os.getpid())
+        if bloom_window.window_open(now, cfg["home"]):   # an exo window holds Autopilot too: keep our pause beating
+            ctl.autopilot_touch(lp, now, owner)
+            return None
 
         def deliver(key, msg):
             _raise({"key": key, "msg": msg})

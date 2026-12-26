@@ -5,14 +5,15 @@ backup parser (order emails / store pages it could not parse; names, street addr
 tracker before it sends; it saves what comes back only as "pending review").
 
 Each job is ONE ordinary queue row (runner prompt-json-runner.py, host_pref "prompt"). The daemon runs it on a FREE
-lane only (_prompt_lanes in ollama-queue.py): Darkbloom local with the model it already has loaded (never a switch),
-else the Unraid Ollama model (PROMPT_JOB_MODEL), which also waits while Plex plays. No free lane = it waits. Never
+lane only (_prompt_lanes in ollama-queue.py): Darkbloom local with the model it already has loaded, else the Unraid
+Ollama model (PROMPT_JOB_MODEL), which also waits while Plex plays. No free lane = it waits. Never
 paid unless the app opted in: the runner finishes the row even when the model's answer is not JSON.
 
 Opt-in paid fallback (prompt_paid.py, 2026-12-02): an app the owner listed in PROMPT_PAID_APPS may add "fallback": "paid"
 ("sonnet" is an alias; the QUEUE picks the model, PROMPT_PAID_MODEL), plus optional "required": [keys] (the local answer
 must be a JSON object with all of them) and "escalate_if": {"key", "in": [values]} (the local answer counts as "can't
-decide" when answer[key] is one of them). When the local answer is unusable the runner makes ONE paid call within the
+decide" when answer[key] is one of them). When the local answer is unusable every other model a Mac serves or can switch
+to is asked first, for at most 30 min (PROMPT_LADDER_S in ollama-queue.py); then the runner makes ONE paid call within the
 daily/monthly caps; the result then says "escalated" and "escalation" (not_needed|used|capped|off|failed|not_allowed),
 lane "anthropic" when used. Privacy: only allow-listed apps may escalate, and the text then leaves the house, so the app
 strips names, addresses and emails before sending. Apps never hold an API key. "paid_now": true (needs fallback, same
@@ -306,6 +307,8 @@ def create(q, req, base=None, now=None):
             "api": "ollama", "verify": None, "runner": runner_path(), "runner_args": None, "num_ctx": NUM_CTX,
             "max_iters": 1, "temperature": 0.0, "chat_timeout": None, "status": "pending",
             "fit_checked": True, "prompt_app": req["app"],
+            # the queue may switch a Mac only for a caller that would otherwise pay (_prompt_climbs in ollama-queue.py)
+            "paid_fallback": req["paid"].get("fallback") == "paid" and not req["paid"].get("paid_now"),
             "enqueued_at": datetime.now(timezone.utc).isoformat(),
             "pid": None, "lane": None, "log_path": None, "exit_code": None,
         })

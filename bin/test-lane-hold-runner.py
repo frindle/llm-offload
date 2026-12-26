@@ -55,12 +55,12 @@ def req(port, path, tok, body=None, method=None):
         return e.code, b""
 
 
-def start(tmp, port, lane_port, token, **extra):
+def start(tmp, port, lane_port, token, model="gemma-4-26b-qat-4bit", **extra):
     task = tmp / f"task-{port}.json"
     task.write_text(json.dumps({"token_sha256": hashlib.sha256(token.encode()).hexdigest(), "port": port, **extra}))
     env = {**os.environ, "HOME": str(tmp), "DARKBLOOM_API_KEY": "lane-key", "DARKBLOOM_BASE_URL": f"http://127.0.0.1:{lane_port}/v1"}
     cwd = tmp / f"cwd-{port}"; cwd.mkdir()
-    p = subprocess.Popen([sys.executable, str(HERE / "lane-hold-runner.py"), "--model", "gemma-4-26b-qat-4bit",
+    p = subprocess.Popen([sys.executable, str(HERE / "lane-hold-runner.py"), "--model", model,
                           "--host", f"http://127.0.0.1:{lane_port}/v1", "--cwd", str(cwd), "--task-file", str(task)],
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for _ in range(100):
@@ -115,6 +115,12 @@ def main():
     req(port3, "/release", tok, {})
     out3, _ = p3.communicate(timeout=20)
     check("alive line while the harness uses the lane", "lane-hold: alive requests=1" in out3, out3)
+
+    port4 = free_port()                                  # a model of the Unraid Ollama lane keeps its own tag
+    p4, _ = start(tmp, port4, lp, tok, model="some-coder:30b")
+    req(port4, "/v1/chat/completions", tok, {"messages": []})
+    req(port4, "/release", tok, {}); p4.communicate(timeout=20)
+    check("an Ollama tag is sent as it is, without the Darkbloom key", seen[-1][3]["model"] == "some-coder:30b" and seen[-1][2] is None, seen[-1])
     lane.shutdown()
     print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing")
     return 1 if FAILS else 0

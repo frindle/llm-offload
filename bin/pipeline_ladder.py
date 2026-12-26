@@ -480,13 +480,25 @@ def continuation_task(job, adj, review_text, esc_dir):
     return str(p)
 
 
+def _next_model(job, hooks, ledger_path, now):
+    """The wait word when the queue gave this row its next untried model (or cannot be asked), None when no model is left."""
+    try:
+        if not (hooks.get("next_model") and hooks["next_model"](job)):
+            return None
+    except Exception as e:     # noqa: BLE001 -- not known: ask again next pass, never spend Claude on it
+        return "wait:model ladder cannot be asked (%s)" % type(e).__name__
+    _log(ledger_path, job, "next-model", "back on the queue's model ladder", now)
+    return "wait:model ladder: its next model runs before Claude"
+
+
 def process_job(job, jobs, hooks, ledger_path=None, now=None, review_text="", cfg=None):
     """Walk ONE needs_opus row down the ladder. Returns one word-string:
     'protected:..' | 'wait:..' | 'retired:..' | 'closed:..' | 'heal-continuation:ID' |
     'respec:..' | 'ladder-exit:REASON ..'. All side effects go through `hooks`:
       enqueue(argv)->(id,out)  resolve(jid)->bool  respec(job,review,why,reslice)->str
       sonnet(prompt)->str  opus(prompt)->str  run_verify(job)->(rc,tail)  alive(path)->bool
-      local_verdict(job,review)->(verdict|None, grounded: bool, findings)  esc_dir"""
+      local_verdict(job,review)->(verdict|None, grounded: bool, findings)  esc_dir
+      next_model(job)->bool: the row went back to the queue for its next untried model"""
     ledger_path = ledger_path or HEAL_LEDGER
     now = time.time() if now is None else now
     cfg = cfg or {}
@@ -517,6 +529,9 @@ def process_job(job, jobs, hooks, ledger_path=None, now=None, review_text="", cf
                "fix_notes": "", "tier": "local"}
     # ---- tier 2: Sonnet for everything tier 1 could not ground
     if verdict is None:
+        nxt = _next_model(job, hooks, ledger_path, now)
+        if nxt:
+            return nxt
         if int(rec.get("sonnet_calls") or 0) >= SONNET_MAX_PER_JOB:
             return exit_job(job, "ungrounded-diagnosis",
                             "local reviewer and %d Sonnet adjudications produced no grounded finding"
@@ -596,7 +611,10 @@ def process_job(job, jobs, hooks, ledger_path=None, now=None, review_text="", cf
             return "heal-continuation:%s (tier %s verdict %s, %d grounded finding(s))" % (new_id, source, verdict, len(findings))
         return "wait:continuation enqueue failed: %s" % " ".join(str(out).split())[-120:]
 
-    # budget spent (or nothing runnable): re-spec once per family, else the named exit
+    # budget spent (or nothing runnable): the next model, then re-spec once per family, else the named exit
+    nxt = _next_model(job, hooks, ledger_path, now)
+    if nxt:
+        return nxt
     if _count_family(lad, fam, "respec") < RESPEC_MAX_PER_FAMILY and hooks.get("respec"):
         notes = "ladder verdict %s (%s): %s" % (verdict, source, (adj or {}).get("why", ""))
         try:

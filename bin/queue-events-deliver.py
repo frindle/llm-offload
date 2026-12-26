@@ -23,7 +23,11 @@ higher of its own and its process's cursor, and the read-advance runs under a sh
 best-effort lock (<dir>/queue-events.lock) so a hook firing while the watcher delivers cannot
 show one event twice. A hook call from inside a subagent (hook input carries agent_id)
 delivers nothing and advances nothing: the events stay for the main session.
-Env: QEL_DIR, QEL_STATE_PATH, QEL_LOG_DIR, QEL_STATUS_CMD (fallback only), QEW_IDLE_EXIT_S,
+Session inbox: new lines of ESC_SESSION_INBOX (default ~/.ollama-dispatch/escalations/session-inbox.jsonl,
+written by the CI escalator) are shown once, to the first main session whose hook (or watcher) runs after
+they were written. The global byte-offset cursor <dir>/queue-events.esc-inbox.offset advances under the
+cursor lock, only past complete lines. Only fixed, sanitized fields are printed, never the row text.
+Env: ESC_SESSION_INBOX, QEL_DIR, QEL_STATE_PATH, QEL_LOG_DIR, QEL_STATUS_CMD (fallback only), QEW_IDLE_EXIT_S,
 QEW_POLL_S, QEW_LOCK_WAIT_S.
 """
 import os as _qc_os, sys as _qc_sys
@@ -382,6 +386,83 @@ def deliver(events, sid, me, bridge):
     return lines, new_session, shown
 
 
+ESC_OUTCOMES = {"pushed", "nodiff", "failed", "blocked", "skipped", "off"}
+# every detail string the writers (local-fix-escalator) emit; anything else prints as "other"
+ESC_DETAILS = {"pushed", "no change", "timed out", "diff scan hit", "branch moved", "worktree setup failed", "rung off",
+               "draft PR opened", "issue text scan hit", "paid attempt timed out", "paid attempt produced no change",
+               "diff held back by the private-info scan", "no checkout configured", "repo not verifiably public",
+               "needs a decision", "pr or run unreadable", "pr closed", "fork", "pr moved", "pr already had a paid try",
+               "log unavailable", "private-info scan could not run", "log scan hit", "protected path", "money or auth path", "origin mismatch",
+               "bot pr", "head is a protected branch", "claude-api exit 75 (workspace spend limit)",
+               "claude-api exit 3 (cap or locked Keychain)", "claude-api exit 65 (model refused)"}
+ESC_HEADER = "CI/FIX ESCALATIONS for this session"
+ESC_TODO = ("outcome pushed = review the API rung's commit before the PR merges; other outcomes = the paid rung did not "
+            "fix it, so fix it in this session or record the outcome.")
+
+
+def _clean(v, n):
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(v if v is not None else "")).strip()[:n]
+
+
+def _num(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def esc_line(e):
+    repo = e.get("repo")
+    repo = repo if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", repo) else "?"
+    if e.get("kind") == "ci-night-queued":     # informational: fixed wording, validated fields only
+        pr = _num(e.get("pr"))
+        return (f"{repo} PR {pr if pr is not None and pr >= 0 else '?'}: local fix failed; GLM try queued for the night "
+                f"window. Push a fix to skip it.")
+    pr, issue = _num(e.get("pr")), _num(e.get("issue"))
+    ref = f"PR #{pr}" if pr is not None else (f"issue #{issue}" if issue is not None else "-")
+    out = e.get("outcome") if e.get("outcome") in ESC_OUTCOMES else "unknown"
+    ln = f"{repo} {ref} {out}: {e['detail'] if e.get('detail') in ESC_DETAILS else 'other'}"
+    if _clean(e.get("sha"), 40):
+        ln += f" sha={re.sub(r'[^0-9A-Za-z]', '', _clean(e.get('sha'), 40))}"
+    run = e.get("run")
+    if str(e.get("key") or "").startswith("ci-triage-") and isinstance(run, str) and re.fullmatch(r"[\w.-]{1,40}", run):
+        ln += f" outcome-cmd=`ci-triage outcome {run} --by claude --result fixed|requeued|not-a-bug|infra`"
+    return ln
+
+
+def esc_block():
+    """(lines, commit): the not-yet-shown session-inbox escalations (header, one per item, instruction) or [],
+    and the callable that advances the cursor; call it only after the lines were output."""
+    path = os.environ.get("ESC_SESSION_INBOX") or os.path.expanduser("~/.ollama-dispatch/escalations/session-inbox.jsonl")
+    items = []
+    with cursor_lock():
+        try:
+            off = orig = rd_int(P("queue-events.esc-inbox.offset")) or 0
+            size = os.stat(path).st_size
+            if size < off:
+                off = 0                # rotated or truncated
+            if size == off:
+                return [], None
+            with open(path, "rb") as f:
+                f.seek(off)
+                data = f.read(size - off)
+        except OSError:
+            return [], None
+        nl = data.rfind(b"\n")
+        if nl < 0:
+            return [], None            # torn last line: wait for its newline
+
+    def commit():
+        with cursor_lock():       # compare-and-set: another session that committed first wins, never a late backwards move
+            if (rd_int(P("queue-events.esc-inbox.offset")) or 0) == orig:
+                wr(P("queue-events.esc-inbox.offset"), str(off + nl + 1))
+    for ln in data[:nl].decode("utf-8", "replace").splitlines():
+        try:
+            e = json.loads(ln)
+            if isinstance(e, dict):
+                items.append(esc_line(e))
+        except Exception:              # bad JSON, RecursionError on deep nesting, ...
+            continue
+    return ([ESC_HEADER, *items, ESC_TODO] if items else []), commit
+
+
 def failed_rows():
     try:
         d = json.load(open(P("queue-events.failed.json")))
@@ -427,9 +508,20 @@ def hook():
                     os.unlink(p)
         except OSError:
             pass
-    if lines:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": ev_name,
-                                                 "additionalContext": HEADER + "\n" + "\n".join(lines)}}))
+    ctx = (HEADER + "\n" + "\n".join(lines)) if lines else ""
+    try:
+        esc, commit = esc_block()
+    except Exception:                  # never break the queue-event delivery
+        esc, commit = [], None
+    if esc:
+        ctx += ("\n\n" if ctx else "") + "\n".join(esc)
+    if ctx:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": ev_name, "additionalContext": ctx}}), flush=True)
+    if commit:
+        try:
+            commit()                   # only after the output went out
+        except Exception:
+            pass
 
 
 def _sidecar_launcher(jid):
@@ -482,6 +574,14 @@ def watch():
             lines, _, _ = deliver(evs, sid, me, bridge)
             for ln in lines:
                 print("queue " + ln, flush=True)
+        try:
+            esc, commit = esc_block()
+            for ln in esc:
+                print("queue " + ln, flush=True)
+            if commit:
+                commit()
+        except Exception:
+            pass
         now = time.time()
         if now - last_check >= max(poll, 10):
             last_check = now

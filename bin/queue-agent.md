@@ -198,6 +198,17 @@ The queue in the container cannot ssh to the Studios, so the lease is decided he
   pair-only jobs with note `cluster-agent`. Normal jobs are never touched, and if the agent never answered nothing is held.
   Without `QUEUE_AGENT_URL` the old file-based behaviour is unchanged.
 
+## Model ladder: prompt jobs
+A failed ordinary job tries every model BloomGauge allows (served ones first, then each other one by a switch) before it
+leaves for Claude or paid credits. The ladder switches Ingen only for a model no Studio can take, and only while a Studio's
+control (`bloomgauge-studio.mode`) is `on`; in `off` and `shadow` it uses served models only. A prompt job (an app is waiting) whose caller asked for the paid fallback does the same,
+on Ingen and on the Studios that may take private work, for at most `PROMPT_LADDER_S` (30 min) from its first unusable
+answer. Then, or as soon as no model is left, its next launch makes only the paid call (`--hold-paid skip`) and needs no Mac.
+A call that already runs at the 30 min mark finishes first. The same hourly limits hold: a Mac at its limit is not asked.
+`PROMPT_JOB_MODELS`, when set, still limits which models a prompt job may use. A caller that did not ask for the paid
+fallback, and `paid_now`, are unchanged: no climb, no switch. With the Mac router off only the served models are tried, with
+`PROMPT_NEXT_WAIT_S` for a busy Mac.
+
 ## What this service does not do
 
 No Darkbloom proxy, no key, no launchctl. It reads files, runs `darkbloom status` (read-only, with a timeout), runs
@@ -216,6 +227,12 @@ the container has no desktop). The lease is saved with `daemon_pid` null: this s
 stale-lease guard (`bloomgauge_lease_guard.py`, Mac launchd) goes by the heartbeat alone, which stops when the
 container stops posting. At most one queue may run the step: a Mac queue kept as a backup stays stopped while the
 container is primary (control 'off' is not enough there: with a lease present, 'off' still hands the Manager back).
+
+The same step also covers the two Studios, over ssh (`bloom_pair.RemoteBloom`), each on its own thread. The reply's `macs`
+holds each Mac's allowed list with its age. A Studio is switched only for a `studios: {name: {model, why}}` want in the
+POST. Its mode is env `QUEUE_BG_STUDIO_CONTROL` over `~/.ollama-dispatch/bloomgauge-studio.mode` (off | shadow | on, default
+shadow: decide and record only); its state and ledger are in `~/.ollama-dispatch/bloomgauge-<name>/`. The kill switch and
+an open cluster window apply to all three Macs, and the lease guard hands back a lease on any of them.
 
 ### Container readers (A2/A3)
 With `QUEUE_AGENT_URL` set the queue reads: provider.log and sandbox-slots.log via `/v1/hold` (`view`, clock reset on receipt);

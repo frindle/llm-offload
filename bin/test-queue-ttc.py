@@ -403,7 +403,8 @@ if G("profile"):
          safe(mp.build_request_fields, M, "author", "openai", think=True, turn_kind="tool_mechanical", arm="hybrid")["chat_template_kwargs"]["enable_thinking"]),
         (False, True))
     chk("reasoning_effort is never sent", "reasoning_effort" in safe(mp.build_request_fields, M, "author", "openai", turn_kind="oneshot", arm="always_on"), False)
-    chk("escalation models come from config", safe(mp.escalation_models, "author")[:1], [M])
+    chk("escalation models: one ordered list from config, the same for every role",
+        (safe(mp.escalation_models, "author")[:1], safe(mp.escalation_models, "author") == safe(mp.escalation_models, "coding"), len(safe(mp.escalation_models, "author")) >= 12), (["gemma-4-26b"], True, True))
     if mp.cards_root().joinpath("models").is_dir() or not os.environ.get("GITHUB_ACTIONS"):   # the vendored model cards are untracked: absent in CI
         chk("check_profiles stays clean", safe(mp.check_profiles, A.profiles_yaml), [])
     else:
@@ -411,7 +412,7 @@ if G("profile"):
     chk("an unknown arm / unprofiled escalation model is a check_profiles problem",
         len(safe(mp.check_policy, {"roles": {"author": "thinking_coding"}, "models": {},
                                    "thinking_policy": {"roles": {"author": "nope"}},
-                                   "escalation": {"roles": {"author": {"models": ["ghost"]}}}})), 2)
+                                   "escalation": {"models": ["ghost"]}})), 2)
     os.environ["MODEL_THINKING_ARM"] = "always_off"
     chk("MODEL_THINKING_ARM env selects the arm for ab_roles", safe(mp.thinking_policy, "coding", "oneshot"), False)
     os.environ.pop("MODEL_THINKING_ARM")

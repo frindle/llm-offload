@@ -7,12 +7,15 @@ X=""; [ "$THINK" = off ] && X=", chat_template_kwargs: {enable_thinking: false}"
 # GLM-5.3 and MiMo-V2 model cards (generation_config.json) sample at 1.0 / 0.95; exo's defaults are 0.7 / 1.0 when unsent
 case "${MODEL,,}" in   # queue ids are lower case
   *glm-5.3*) X="$X, temperature: 1.0, top_p: 0.95" ;;
+  *qwen3.8-flash-next*) [ "$THINK" = off ] || X="$X, temperature: 1.0, top_p: 0.95" ;;   # exo fills in its card's top_k 20, and its thinking-off values
   *mimo-v2*) X="$X, temperature: 0.6" ;;   # the exo REAP25 3-bit quant: its card's --temp 0.6; at 1.0 it broke 3/8 long-prompt tool calls (12-21)
 esac
 # GLM-5.3's template thinks at "max" (~2,750 tokens on a trivial prompt, ~80 s a turn) unless the body has a top-level
 # reasoning_effort (low|high) or enable_thinking; exo ignores chat_template_kwargs
 case "${MODEL,,}" in *mimo-v2*) [ "$THINK" = off ] && X="$X, extra_body: {enable_thinking: false}" ;; esac   # MiMo has no effort level, only on/off
 case "${MODEL,,}" in *glm-5.3*) case "$THINK" in off) X="$X, extra_body: {enable_thinking: false}" ;; low) X="$X, extra_body: {reasoning_effort: low}" ;; *) X="$X, extra_body: {reasoning_effort: high}" ;; esac ;; esac
+# Qwen3.8's template takes xhigh (its default, what the card recommends for agent work), medium or low
+case "${MODEL,,}" in *qwen3.8-flash-next*) case "$THINK" in off) X="$X, extra_body: {enable_thinking: false}" ;; low) X="$X, extra_body: {reasoning_effort: low}" ;; esac ;; esac
 cat > "$OUT/litellm.yaml" <<YAML
 model_list:
   - model_name: "*"

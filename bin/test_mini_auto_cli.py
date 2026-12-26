@@ -338,6 +338,13 @@ def t_land():
     chk("show: result line, target, test, diff stat and packet paths",
         rc == 0 and "PASS mode=auto target=calc.py:bulk_total" in out and "target ['calc.py'] fn bulk_total" in out
         and "calc.py" in out and "REVIEW-AUTO.md:" in out, out + err)
+    chk("show: no ladder line for a job the ladder did not walk", "ladder used up" not in out, out)
+    done = Path(e["OFFLOAD_QUEUE_LOGS"]) / "j1.done.json"
+    done.write_text(json.dumps(dict(json.loads(done.read_text()), ladder={"used_up": True, "why": "every model was tried or skipped",
+        "tried": [{"model": "a", "mac": "local"}], "skipped": [{"model": "b", "reason": "sorna: not allowed there"}]})))
+    rc, out, err = auto(e, "show", "j1")
+    chk("show: a used-up ladder says what was tried and skipped, without a Mac's name",
+        rc == 0 and out.splitlines()[0].startswith("job j1 ") and out.splitlines()[1] == "ladder used up: models tried: a; skipped: b (not allowed there)", out + err)
 
 
 def t_land_update():

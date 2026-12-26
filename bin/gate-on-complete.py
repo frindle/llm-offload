@@ -517,6 +517,26 @@ def plan_model_ladder(current_model: str, models_tried, ladder, served=None,
     return None
 
 
+def next_ladder_rung(job_id: str, cur_model: str, prev_tried: list) -> dict | None:
+    """The next model for a job whose model exhausted its self-fix budget, or None when every model was used.
+    `ttc set ladder live`: the one list for every role (model_profiles.yaml escalation.models), host None: the requeued row
+    goes on the queue's model ladder (--ladder), which picks the Mac and the best untried model. Else the older local list."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import escalation_ladder as el
+        if el.mode() == "live":
+            import model_profile
+            rec = _job_field(job_id, "ladder") or {}
+            left = [] if rec.get("used_up") else el.untried(model_profile.escalation_models("coding"), rec,
+                                                            list(prev_tried or []) + [cur_model])
+            return {"model": left[0], "host": None} if left else None
+    except Exception as e:  # noqa: BLE001 -- no list to read: the older one still stands before Claude
+        print(f"[gate] model ladder unreadable ({type(e).__name__}); using the older fallback list", file=sys.stderr)
+    ladder = load_model_ladder()
+    return plan_model_ladder(cur_model, prev_tried, ladder, served=served_model,
+                             current_host=str(_job_field(job_id, "host_pref") or "studio"))
+
+
 def _signoff_record(job_id: str) -> dict:
     """The signoff.json entry for a job, read THROUGH signoff.py.
 
@@ -3845,6 +3865,8 @@ def autofix_build_requeue(job_id: str, payload: dict, out_dir: Path,
         argv += ["--bundle", str(_bundle)]
     if host:
         argv += ["--host", str(host)]
+    elif override_model:
+        argv += ["--ladder"]
     if verify:
         argv += ["--verify", str(verify)]
     if isinstance(num_ctx, int):
@@ -4000,10 +4022,7 @@ def autofix_consider(job_id: str, payload: dict, gate_json: Path,
             # TIER 1: retry the SAME sealed task+verify with the NEXT ladder rung --
             # UNLESS the same finding-set already recurred under a different model, in
             # which case a bigger model cannot help and we force the park (nxt=None).
-            ladder = load_model_ladder()
-            nxt = (None if _grader_suspect_model
-                   else plan_model_ladder(cur_model, prev_tried, ladder, served=served_model,
-                                          current_host=str(_job_field(job_id, "host_pref") or "studio")))
+            nxt = None if _grader_suspect_model else next_ladder_rung(job_id, cur_model, prev_tried)
             if nxt:
                 dec["action"] = "requeue"
                 payload["auto_fix_action"] = "requeue"
@@ -4013,7 +4032,7 @@ def autofix_consider(job_id: str, payload: dict, gate_json: Path,
                 payload["auto_fix_fallback_host"] = nxt["host"]
                 payload["auto_fix_reasons"] = (
                     [f"{_exhaust_reason}; falling back to next ladder model "
-                     f"{nxt['model']}@{nxt['host']} (same task+verify, full gate)"]
+                     f"{nxt['model']}@{nxt['host'] or 'any Mac'} (same task+verify, full gate)"]
                     + payload["auto_fix_reasons"])[:6]
                 argv, _fb = autofix_build_requeue(
                     job_id, payload, out_dir, next_round, root, dec,
@@ -4060,8 +4079,8 @@ def autofix_consider(job_id: str, payload: dict, gate_json: Path,
                        f"needs_opus"] + payload["auto_fix_reasons"])[:6]
         elif dec["action"] == "requeue":
             # TIER 0 (unchanged): same-model self-fix requeue under the cap.
-            argv, _fb = autofix_build_requeue(job_id, payload, out_dir,
-                                              next_round, root, dec)
+            argv, _fb = autofix_build_requeue(job_id, payload, out_dir, next_round, root, dec,
+                                              models_tried=prev_tried)
             payload["auto_fix_next_round"] = next_round
             payload["auto_fix_cmd_preview"] = argv
         # TIER 2 escalate command (both a judgment-class direct escalate AND a

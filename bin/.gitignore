@@ -23,6 +23,7 @@
 !mini-lane
 !lane-bakeoff
 !mini-issue-poller
+!local-fix-escalator
 !runner-submit
 !mini-scorecard
 !mini-testdraft
@@ -100,3 +101,4 @@ cashback-unwrap/
 !queue-image/github-workflow-tests.yml
 !queue-image/ci-test-baseline.json
 !mlx-dist
+!logsum

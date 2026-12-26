@@ -279,8 +279,9 @@ def _is_gpu_exclusive_job(job):
 # A row prompt_jobs.py made for an app (POST /api/prompt-jobs): host_pref "prompt" AND the prompt runner. It runs on
 # whichever FREE lane in PROMPT_JOB_LANES comes first: "darkbloom" = the local Darkbloom lane with the model it has
 # LOADED right now (no load, no switch; nothing loaded or a hold/not-ready = skip that lane), then the named Ollama
-# hosts with the row's own model (Plex yield applies as usual). Nothing free = it waits; it never goes paid, has no
-# fit pass, never counts toward the QUEUE-IDLE page and never feeds the Darkbloom drift alert.
+# hosts with the row's own model (Plex yield applies as usual). Nothing free = it waits; it has no fit pass, never counts
+# toward the QUEUE-IDLE page and never feeds the Darkbloom drift alert. Only a job whose caller asked for the paid
+# fallback ("paid_fallback" on the row) may have a Mac switched for it, see PROMPT_LADDER_S.
 PROMPT_HOST_PREF = "prompt"
 PROMPT_RUNNER_NAME = "prompt-json-runner.py"
 PROMPT_JOB_LANES = tuple(x.strip() for x in os.environ.get("PROMPT_JOB_LANES", "darkbloom,unraid").split(",")
@@ -304,9 +305,39 @@ def _prompt_model_ok(name, own=None):
     return own is None or n == o
 
 
+PROMPT_NEXT_MODEL_EXIT = 75     # prompt-json-runner.py --hold-paid: no usable answer, another served model is next
+PROMPT_NEXT_WAIT_S = 120        # Mac router off: how long a prompt waits for a busy Mac's model before the paid call
+# Total time a prompt job may climb the model ladder before the paid call, from its first unusable answer (or from when no
+# lane had a model for it). The one app that asks for the paid fallback polls every 5 min and gives up after 48 h, so 30 min
+# never costs it the answer. One switch takes about 5 min and a Studio gets 2 model picks an hour, so 30 min covers every
+# switch both Studios may make for it; longer would only wait for the next hour's allowance or behind a long job.
+PROMPT_LADDER_S = 1800.0
+
+
+def _prompt_tried(job):
+    """(models that gave no usable answer, lane URLs that gave none at all, time of the last attempt) from the runner's
+    <cwd>/tried.json. Nothing tried unless the model ladder is live."""
+    if ttc_mode("ladder") == "live":
+        try:
+            p = Path(str(job.get("cwd"))) / "tried.json"
+            rows = json.loads(p.read_text())["models"]
+            return ({_ladder_mod().mkey(x["model"]) for x in rows if x["error"] != "E_LANE"},
+                    {x["host"].rstrip("/") for x in rows if x["error"] == "E_LANE"}, p.stat().st_mtime)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return set(), set(), 0.0
+
+
 def _is_prompt_job(job):
     return (isinstance(job, dict) and job.get("host_pref") == PROMPT_HOST_PREF
             and os.path.basename(str(job.get("runner") or "")) == PROMPT_RUNNER_NAME)
+
+
+def _prompt_climbs(job):
+    """True while the model ladder finds this prompt job's next model: its caller asked for the paid fallback and that call
+    is not due yet. shortcut: with the Mac router off only served models are tried, as before; turn MAC_ROUTER on."""
+    return bool(_is_prompt_job(job) and job.get("paid_fallback") and not (job.get("ladder") or {}).get("used_up")
+                and ttc_mode("ladder") == "live" and _mr_enabled())
 
 
 def gpu_job_result_path(job):
@@ -4921,6 +4952,8 @@ def lane_infra_occupied(row, jobs, key, pk, db_only=False, occupant_wait=None):
 
 def _infra_wait_live(j, now=None):
     """The row's current infra wait (recorded by the launch loop, re-checked now), or None."""
+    if _ladder_held(j):
+        return _ladder_wait_note(j)
     n = _INFRA_SEEN.get(j.get("id"))
     return infra_wait_recheck(j, n, now) if n else None
 
@@ -5294,6 +5327,8 @@ def dependency_decision(job, jobs_by_id):
     prune_finished_jobs now stamps `after_satisfied` on every downstream of a job it
     drops, and that stamp is read here: a satisfied-then-pruned upstream is
     SATISFIED, not gone."""
+    if _ladder_held(job):
+        return ("wait", "its next model (model ladder)")
     after = job.get("after")
     if not after:
         return ("launch", "no dependency")
@@ -5652,6 +5687,10 @@ def _finish_force_stopped(state, job, gated_jobs, recovered=False, reason=None, 
                "preempt_kind", "force_stop"):
         job[_k] = None
     if recovered:
+        lad = _ladder_failed(job, state) if reason else None     # a spent budget is the model's failure: its next model first
+        if lad:
+            print(lad)
+            return
         for _k in ("wall_cap", "bench_stalled", "pid", "lane"):
             job[_k] = None
     if gated_jobs is not None:
@@ -5750,7 +5789,7 @@ def _unresolved_gate_jobs(jobs):
     the queue -- this is the deadlock guard (a missing or failed regate never
     hangs it, because it is simply not in this list)."""
     return [j for j in jobs if _is_gate_job(j)
-            and j.get("status") in GATE_UNRESOLVED_STATUSES]
+            and j.get("status") in GATE_UNRESOLVED_STATUSES and not _ladder_held(j)]
 
 
 def _is_fresh_authoring_job(job):
@@ -7555,8 +7594,19 @@ _BLOOM_LANE_PREFS = ("auto", "studio", "studio-db", "darkbloom")
 def _off_lane(j):
     """True when a live row is pinned to a lane Darkbloom does not serve (Unraid, CPU) and was not fit-rerouted off an
     auto / Studio pref: it can never reach this Mac's Darkbloom lane. The one rule the bundle hold and _gpu_busy share."""
-    return (_mr_bench_off_local(j) and (j.get("status") != "running" or _running_off_this_gpu(j))) or all(p not in (None, "") and p not in _BLOOM_LANE_PREFS
+    return ((_mr_bench_off_local(j) or _never_on_ingen(j)) and (j.get("status") != "running" or _running_off_this_gpu(j))) or all(p not in (None, "") and p not in _BLOOM_LANE_PREFS
                                          for p in (j.get("host_pref"), j.get("fit_rerouted_from", "unraid")))
+
+
+def _never_on_ingen(j):
+    """True when BloomGauge on Ingen says its RAM can never hold this row's model: the row is no work for Ingen's lane and
+    its model never Ingen's control target (the Mac router sends it to a Studio). Never raises."""
+    try:
+        never = _bg_never_book().get("local")
+        return bool(never and j.get("model")) and \
+            _bg_key(_darkbloom_model(j["model"]) or j["model"]) in {_bg_key(x) for x in never}
+    except Exception:
+        return False
 
 
 def _running_off_this_gpu(j):
@@ -7582,10 +7632,11 @@ def bloom_lane_work(jobs):
     for j in byid.values():
         st = j.get("status")
         if j.get("user_hold") or j.get("fit_hold") or _is_gpu_exclusive_job(j) \
-                or (_mr_bench_off_local(j) and st != "running"):       # a bench row already running on Ingen still is work
+                or ((_mr_bench_off_local(j) or _never_on_ingen(j)) and st != "running"):    # a row already running on Ingen still is work
             continue
         hp = j.get("host_pref")
-        if hp not in (None, "") and hp not in _BLOOM_LANE_PREFS:
+        _lp = (j.get("ladder") or {}).get("placed") or {}      # a prompt job the ladder has Ingen switch for is lane work too
+        if hp not in (None, "") and hp not in _BLOOM_LANE_PREFS and not (_lp.get("switch") and _lp.get("mac") == "local"):
             continue
         jid = str(j.get("id"))[:12]
         if st == "running":
@@ -7650,7 +7701,7 @@ def bloom_queue_work_remaining(state, pk, now=None, hooks=None, runs_dir=None, c
     except OSError:
         pass
     keys = {pk(j) for j in jobs if j.get("status") in _LIVE_ROW_STATES
-            and not j.get("user_hold") and not j.get("fit_hold")}
+            and not j.get("user_hold") and not j.get("fit_hold") and not _ladder_held(j)}
     keys |= set((state.get("_bundle_parked") or {}).keys())
     keys |= set((state.get("_bundle_next") or {}).keys())
     for rec in (state.get("_bundle_commit"), state.get("_focus_wait")):
@@ -7665,7 +7716,7 @@ def bloom_queue_work_remaining(state, pk, now=None, hooks=None, runs_dir=None, c
     _next = state.get("_bundle_next") or {}
     for k in list(keys):
         rows = [j for j in jobs if j.get("status") in _LIVE_ROW_STATES and not j.get("user_hold")
-                and not j.get("fit_hold") and str(pk(j)) == str(k)]
+                and not j.get("fit_hold") and not _ladder_held(j) and str(pk(j)) == str(k)]
         if rows and k not in _next and not settling.get(k) and all(_off_lane(j) for j in rows):
             keys.discard(k)
     for k in sorted(map(str, keys)):
@@ -7732,7 +7783,7 @@ def _gpu_busy(state, busy, now=None):
             def _off(j):
                 if j.get("status") == "running":
                     return _running_off_this_gpu(j)
-                return j.get("status") == "pending" and not _is_prompt_job(j) and _off_lane(j)
+                return j.get("status") == "pending" and not _is_prompt_job(j) and (_ladder_held(j) or _off_lane(j))
             return not (live and all(_off(j) for j in live))
         byid = {str(j.get("id"))[:12]: j for j in (state.get("jobs") or []) if isinstance(j, dict)}
         for jid, why in lw:
@@ -7747,9 +7798,41 @@ def _gpu_busy(state, busy, now=None):
 # Mac's loopback, so the Mac status service (queue-agent.py POST /v1/bloomgauge-tick) runs it. This side sends the work
 # at most every BG_REMOTE_EVERY_S from a thread (the tick never waits on the network) and writes the alerts the service
 # hands back (each once: ack = the highest alert seq seen within the service's epoch).
-_BG_REMOTE = {"thread": None, "last": None, "ack": 0, "epoch": None, "fails": 0}
+_BG_REMOTE = {"thread": None, "last": None, "ack": 0, "epoch": None, "fails": 0, "macs": {}, "up_at": time.time()}
 BG_REMOTE_EVERY_S = 10.0
 BG_REMOTE_TIMEOUT_S = 10.0
+
+
+# {mac: {model id: why}}: what each Mac's RAM can never hold, by its own BloomGauge. On disk, so a queue restart does not try
+# those models there until the first list arrives; a Mac's entry (also an empty one) means its list was received once.
+BG_NEVER_PATH = queue_config.state_dir() / "mac-router-never-fits.json"
+_BG_NEVER = {"book": None}
+
+
+def _bg_never_book(path=None):
+    if _BG_NEVER["book"] is None:
+        try:
+            raw = json.loads(Path(path or BG_NEVER_PATH).read_text())
+            _BG_NEVER["book"] = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            _BG_NEVER["book"] = {}
+    return _BG_NEVER["book"]
+
+
+def _bg_never_note(macs, path=None):
+    """Keep each received list's never-fits models (BloomGauge's newest answer replaces the older one)."""
+    book = _bg_never_book(path)
+    new = dict(book)
+    for n, e in macs.items():
+        if not isinstance(e.get("allowed"), list):
+            continue
+        ref = e.get("refused") if isinstance(e.get("refused"), dict) else {}
+        never = {str(x): str(ref.get(x) or "too big for its RAM") for x in (e.get("never") or [])}
+        if e["allowed"]:       # nothing allowed: BloomGauge had no hardware reading, so it says nothing yet: keep what is known
+            new[n] = never       # (an empty first list must not count as "seen": Ingen would lose its no-list guard)
+    if new != book:
+        _BG_NEVER["book"] = new
+        write_wait_state(new, path or BG_NEVER_PATH)
 
 
 def _bloomgauge_remote_round(work, post=None):
@@ -7773,6 +7856,14 @@ def _bloomgauge_remote_round(work, post=None):
     mode = doc.get("mode")
     if mode in ("off", "shadow", "on"):
         _BG_MODE.update(at=time.time(), mode=mode)
+    macs = doc.get("macs")
+    if isinstance(macs, dict):         # each Mac's BloomGauge list of allowed models; rx = when it was READ there
+        t = time.time()
+        for n, e in macs.items():
+            age = e.get("age_s") if isinstance(e, dict) else None
+            if isinstance(n, str) and isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 0:
+                _BG_REMOTE["macs"][n] = dict(e, rx=t - age)
+        _bg_never_note(_BG_REMOTE["macs"])
     epoch = doc.get("epoch")
     if isinstance(epoch, str) and epoch != _BG_REMOTE["epoch"]:
         _BG_REMOTE.update(epoch=epoch, ack=0)        # the service restarted: its alert numbers start again
@@ -7804,7 +7895,8 @@ def _bloomgauge_hook_remote(state, pk, now, post=None):
     last = _BG_REMOTE["last"]
     if last is not None and 0 <= now - last < BG_REMOTE_EVERY_S:
         return None
-    work = _bloomgauge_work(state, pk, now)
+    wants = _bg_wants(now)
+    work = dict(_bloomgauge_work(state, pk, now), **({"studios": wants} if wants else {}))
     _BG_REMOTE["last"] = now
 
     def _worker():
@@ -9804,7 +9896,8 @@ def _apply_progress_continuation(job, now=None, jobs=None):
                            "job_id": job.get("id"), "label": job.get("label"), "class": ttc_job_class(job),
                            "decision": _el.decide(dec, job.get("active_s") or 0.0, cap_s, admission=_adm,
                                                   rungs_done=["resume"] if job.get("continuations") else (),
-                                                  sampling_mode=ttc_mode("nsample"))},
+                                                  sampling_mode=ttc_mode("nsample"),
+                                                  untried_model=_ladder_next_untried(job))},
                           path=Path(TTC_AUDIT_PATH).with_name("escalation-ladder.jsonl"))
         except Exception:
             pass
@@ -9957,6 +10050,8 @@ def nsample_should_sample(job, cfg):
         return "not failed"
     if job.get("nsample_of") or job.get("nsample_group"):
         return "already a sample / already sampled"
+    if (job.get("ladder") or {}).get("tried"):
+        return "the model ladder has it"
     if job.get("failure_class") not in NSAMPLE_CLASSES:
         return f"failure class {job.get('failure_class')!r} is not model-side (R0: compute cannot fix it)"
     if not job.get("verify"):
@@ -10025,21 +10120,28 @@ def _nsample_write_task(job, sid, brief, task_dir=None):
 
 
 def nsample_escalation_model(job, mp=None):
-    """The model for the ONE escalation attempt: the first model under model_profiles.yaml
-    `escalation:` for the job's role that is not the model that just failed, else None.
-    Read through model_profile (config, not hardcoded)."""
+    """The model for the ONE escalation attempt: the first model of model_profiles.yaml `escalation.roles.<role>.models` (the
+    pair the ladder does not replace) that is not the model that just failed, else None. Read through model_profile."""
     try:
         if mp is None:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import model_profile as mp
         role = job.get("role") or ("author" if _is_authoring_job(job) else "coding")
         failed = str(job.get("model") or "").lower()
-        for m in mp.escalation_models(role):
+        for m in mp.nsample_models(role):
             if str(m).lower() != failed:
                 return m
     except Exception:
         pass
     return None
+
+
+# what one attempt leaves on a row: a fresh attempt (a sample, the ladder's next model) starts without it
+_ATTEMPT_FIELDS = (
+    "pid", "lane", "log_path", "exit_code", "terminal_reason", "failure_class", "failure_detail", "error",
+    "resume_transcript", "pause_reason", "pause_meta", "launched_at", "launched_epoch", "active_s", "continuation_allowance",
+    "continuations", "continuation_active", "continuation_extra_iterations", "continuation_refused", "continuation_shadow",
+    "stale_base", "rerun", "continued_by", "superseded", "superseded_by", "gated", "next_step")
 
 
 def nsample_make_siblings(job, cfg, spent_s=0.0, seeds=None, facts=None, task_dir=None):
@@ -10054,13 +10156,7 @@ def nsample_make_siblings(job, cfg, spent_s=0.0, seeds=None, facts=None, task_di
     for i in range(n):
         s = copy.deepcopy(job)
         sid = uuid.uuid4().hex[:12]
-        for k in ("pid", "lane", "log_path", "exit_code", "terminal_reason", "failure_class",
-                  "failure_detail", "error", "resume_transcript", "pause_reason", "pause_meta",
-                  "launched_at", "launched_epoch", "active_s", "continuation_allowance", "continuations",
-                  "continuation_active", "continuation_extra_iterations", "continuation_refused",
-                  "continuation_shadow", "stale_base", "rerun", "continued_by", "superseded",
-                  "superseded_by", "gated", "launch_baseline", "baseline_at", "nsample",
-                  "after", "after_satisfied", "next_step"):
+        for k in _ATTEMPT_FIELDS + ("launch_baseline", "baseline_at", "nsample", "after", "after_satisfied", "ladder"):
             s.pop(k, None)
         t = cfg["temperatures"][i % len(cfg["temperatures"])]
         s.update({
@@ -10235,6 +10331,7 @@ def nsample_tick(state, cfg_data=None, mode=None, facts_of=None, esc_of=None):
                                 "members": [], "why": "GPU-spend cap leaves no room for a sample"}
                 lines.append(f"[queue] N-SAMPLE: {j['id']} ({j.get('label')}) failed but the "
                              f"GPU-spend cap ({cfg['gpu_cap_s']:.0f}s) leaves no room -- not sampled")
+                lines += [x for x in [_ladder_failed(j, state)] if x]
                 continue
             for s in sibs:
                 s[BUNDLE_FIELD] = j.get(BUNDLE_FIELD) or bundle
@@ -10285,7 +10382,8 @@ def nsample_tick(state, cfg_data=None, mode=None, facts_of=None, esc_of=None):
                                   "sigs": [m.get("nsample_sig") for m in members],
                                   "orig_sig": rec.get("sig"), "why": d["why"]}})
             if d["escalate"]:
-                em = (esc_of or nsample_escalation_model)(orig or members[0])
+                em = None if orig is not None and ttc_mode("ladder") == "live" else \
+                    (esc_of or nsample_escalation_model)(orig or members[0])     # the ladder tries them all, not one
                 if not em:
                     d = {**d, "state": "respec", "rule": "R6", "escalate": False,
                          "why": d["why"] + "; no escalation model configured (model_profiles.yaml escalation:)"}
@@ -10315,6 +10413,8 @@ def nsample_tick(state, cfg_data=None, mode=None, facts_of=None, esc_of=None):
                     w["nsample"] = {"group": g, "state": "won", "of": (orig or {}).get("id"), **fin}
             lines.append(f"[queue] N-SAMPLE {d['state'].upper()} ({d['rule']}): group {g} -- {d['why']}"
                          + (f"; removed {len(d['cancel'])} unrun sample(s)" if d["cancel"] else ""))
+            if orig is not None and d["state"] != "won":
+                lines += [x for x in [_ladder_failed(orig, state, tried=[m for m in members if m.get("status") == "failed"])] if x]
     except Exception as e:
         lines.append(f"[queue] N-SAMPLE tick error {type(e).__name__}: {e}")
     return lines
@@ -10351,10 +10451,10 @@ def cmd_nsample(args):
 
 
 def cmd_ttc(args):
-    """ollama-queue.py ttc set continuation|nsample off|shadow|live  |  ttc status  |  ttc audit [-n N]"""
+    """ollama-queue.py ttc set continuation|nsample|ladder off|shadow|live  |  ttc status  |  ttc audit [-n N]"""
     if args.action == "set":
-        if args.kind not in ("continuation", "nsample") or args.value not in TTC_MODES:
-            print("usage: ttc set continuation|nsample off|shadow|live", file=sys.stderr)
+        if args.kind not in ("continuation", "nsample", "ladder") or args.value not in TTC_MODES:
+            print("usage: ttc set continuation|nsample|ladder off|shadow|live", file=sys.stderr)
             return 2
         try:
             d = json.loads(TTC_MODE_PATH.read_text())
@@ -10377,12 +10477,475 @@ def cmd_ttc(args):
         print("\n".join(rows) if rows else "no decisions logged yet")
         return 0
     print(json.dumps({"continuation": ttc_mode("continuation"), "nsample": ttc_mode("nsample"),
-                      "policy_version": TTC_POLICY_VERSION, "audit": str(TTC_AUDIT_PATH),
+                      "ladder": ttc_mode("ladder"), "policy_version": TTC_POLICY_VERSION, "audit": str(TTC_AUDIT_PATH),
                       "max_rounds": continuation_max_rounds()}, indent=2))
     return 0
 
 
 # ===================== END PROGRESS CONTINUATION / N-SAMPLE ===================
+
+
+# ===================== MODEL LADDER (2026-12-23) ===============================
+# Every model is tried before Claude or paid credits. A row whose attempt failed on its merits stays ONE row: it goes back
+# to pending with ladder.hold set, _ladder_tick picks its next model (escalation_ladder.next_model: a model a Mac serves
+# now, then Unraid, then the rest of model_profiles.yaml's escalation.models by a BloomGauge switch), and it ends as failed
+# only when that list is used up. So nothing downstream (gate, self-heal, pollers, a person) sees a failure before then.
+# A held row takes no lane and blocks nothing (_ladder_held). The record lives on the row, so it survives a restart:
+#   ladder = {hold, tried [{model, mac, at, class, log}], unfit [{model, reason}], switches [[mac, model]], infra [[mac, model]],
+#             undrained [mac], wait_since, placed {mac, model, switch, gone_at} | None, want {mac, mk, model} | None,
+#             last (the failure to give back), skipped, used_up, why}
+# A SWITCH is a Mac router reservation with "switch": True (mr_reserve_tick): the Mac drains, _bg_wants asks its BloomGauge
+# control for the model, and every row that wants that model joins. Mode: `ttc set ladder off|shadow|live` (shadow: audit only).
+# An app's prompt job (_prompt_climb) uses the same steps for its switches, has PROMPT_LADDER_S for all of them, and ends in
+# its runner's paid step instead of failed.
+LADDER_GONE_S = 120.0            # a row placed on a Mac that stopped serving its model is placed again after this
+LADDER_LOCAL_LOAD_S = 1800.0     # ... for Ingen's own switch, which its BloomGauge control makes when the row heads the lane
+LADDER_LOAD_S = 900.0            # a Studio that has not loaded the model this long after it was asked: that switch failed
+LADDER_SHADOW_S = 150.0          # a want for a Mac in shadow is shown this long
+LADDER_RUNNERS = ("mini-swe-runner.py", "docsum_run.py", "error-digest-runner.py")    # runners whose --model is the job's model
+_LADDER = {"shadow": {}, "unlisted": set()}
+
+
+def _ladder_mod():
+    import escalation_ladder
+    return escalation_ladder
+
+
+def _ladder_profiles():
+    """(the ordered list, {key: context window}) from model_profiles.yaml; ([], {}) when it cannot be read."""
+    try:
+        import model_profile as mp
+        data, el = mp.load_profiles(), _ladder_mod()
+        order = list(mp.escalation_models("coding", data))
+        ctx = {el.mkey(m): (mp._find_entry(data, m)[1] or {}).get("ctx_native") for m in order}
+        return order, {k: int(v) for k, v in ctx.items() if v}
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] model ladder: the list cannot be read ({type(e).__name__})", file=sys.stderr)
+        return [], {}
+
+
+def _ladder_held(job):
+    """True for a pending row that waits for its next model: it takes no lane and is nobody's reason to wait."""
+    return isinstance(job, dict) and job.get("status") == "pending" and bool((job.get("ladder") or {}).get("hold"))
+
+
+def _ladder_wait_note(job):
+    why = str((job.get("ladder") or {}).get("why") or "waiting for its next model")
+    return wait_note("ladder-wait", f"model ladder: {why}", f"waiting for its next model ({why})",
+                     {"kind": "infra", "detail": why})
+
+
+def _ladder_scope(job):
+    """None when the ladder may give this row another model, else why its model is not the ladder's to change."""
+    label = str(job.get("label") or "")
+    runner = os.path.basename(str(job.get("runner") or ""))
+    if runner and runner not in LADDER_RUNNERS:
+        return f"{runner} jobs name their own model"
+    if job.get("scored_arm") or label.startswith(_BENCH_LABELS) or _is_bakeoff_job(job) or _gate_source_id(job) in _BENCH_IDS:
+        return "a benchmark row measures its own model"
+    if _is_esc_review_job(job):
+        return "an escalation review row"
+    if str(job.get("host_pref") or "").startswith("http"):
+        return "pinned to one endpoint"
+    if bundle_is_retired(job_group_key(job)) or bundle_is_retired(job.get(BUNDLE_FIELD)):
+        return "its bundle is retired"
+    return None
+
+
+def _ladder_where(job):
+    """The Mac (or "unraid" / "cluster") the last attempt ran on."""
+    lane = str(job.get("lane") or "")
+    mac = "local" if lane in (DARKBLOOM_LANE, DARKBLOOM_HOST_NAME) else _ql().peer_for_lane(lane) if lane else None
+    return mac or ((job.get("ladder") or {}).get("placed") or {}).get("mac") or lane or None
+
+
+def _ladder_attempt(job, log=None):
+    mac = _ladder_where(job)
+    on_mac = mac == "local" or mac in _xl_enabled()
+    return {"model": _darkbloom_model(job.get("model")) if on_mac else job.get("model"), "mac": mac, "at": time.time(),
+            "class": job.get("terminal_reason") or job.get("failure_class"), "log": log or job.get("log_path"),
+            "active_s": job.get("active_s")}
+
+
+def _nsample_takes(job):
+    """True while N-sample owns this failed row: it is about to be sampled, or its group is still open."""
+    if ttc_mode("nsample") != "live":
+        return False
+    if (job.get("nsample") or {}).get("state") == "open":
+        return True
+    data = nsample_load()
+    cfg = nsample_cfg(job_group_key(job), data=data) or nsample_cfg(job.get(BUNDLE_FIELD), data=data)
+    return nsample_should_sample(job, cfg) is None
+
+
+def _ladder_failed(job, state, now=None, tried=()):
+    """A row just failed: when that is for the ladder, put it back as a held pending row that waits for its next model.
+    tried: failed sibling rows (an N-sample group) whose models count too. -> a log line, or None when the row stays failed
+    (a harness, spec or operator fault; an infrastructure fault before any ladder step, which the queue already retries;
+    the ladder off, in shadow or used up). Never raises."""
+    try:
+        el, mode = _ladder_mod(), ttc_mode("ladder")
+        lad = job.get("ladder") if isinstance(job.get("ladder"), dict) else None
+        if mode == "off" or job.get("status") != "failed" or job.get("nsample_of") or (lad or {}).get("used_up"):
+            return None
+        verdict, now = el.attempt_verdict(job), time.time() if now is None else now
+        if verdict is None or (verdict == "infra" and not lad):
+            if lad and mode == "live":        # a fault no other model can fix ends the climb; its class says whose fault
+                lad.update(hold=False, want=None, used_up=True, why="the last attempt ended on a fault no other model can fix")
+                job["failure_detail"] = f"{job.get('failure_detail') or job.get('error') or ''} | {el.summary(job)}".strip(" |")
+            return None
+        scope = _ladder_scope(job)
+        if scope:
+            if mode == "live":
+                job["ladder"] = {"used_up": True, "why": scope}
+            return None
+        if _nsample_takes(job):
+            return None
+        rec = {"tried": [dict(t) for t in (lad or {}).get("tried") or ()], "unfit": list((lad or {}).get("unfit") or ()),
+               "switches": [list(x) for x in (lad or {}).get("switches") or ()],
+               "infra": [list(x) for x in (lad or {}).get("infra") or ()], "wait_since": now}
+        if lad is None:
+            rec["tried"] += [{"model": m, "mac": None, "at": now, "class": "earlier job"} for m in job.get("models_tried") or ()
+                             if el.mkey(m) != el.mkey(job.get("model"))]
+        att = _ladder_attempt(job)
+        if verdict == "tried":
+            if mode == "live" and att["log"] and Path(att["log"]).is_file():
+                copy_ = f"{att['log']}.m{len(rec['tried']) + 1}"
+                try:
+                    shutil.copy2(att["log"], copy_)
+                    att["log"] = copy_
+                except OSError:
+                    pass
+            rec["tried"].append(att)
+        elif verdict == "size":
+            rec["unfit"].append({"model": att["model"], "reason": "does not fit (%s)" % (job.get("terminal_reason") or "size")})
+        else:
+            rec["infra"].append([att["mac"], att["model"]])      # the lane failed, the model was not tried: not a switch that failed
+        rec["tried"] += [_ladder_attempt(s) for s in tried]
+        if mode != "live":
+            order, ctx = _ladder_profiles()
+            nm = el.next_model(order, _ladder_macs(job, now, state), rec, now, private=_ql().is_private_row(job),
+                               num_ctx=job.get("num_ctx"), ctx=ctx, deny=job.get("deny_models") or (),
+                               studios_on=_ladder_studios_on())
+            ttc_audit({"kind": "ladder", "rule": "all-models", "mode": mode, "applied": False, "action": nm["do"],
+                       "why": nm["why"], "job_id": job.get("id"), "label": job.get("label"), "class": ttc_job_class(job),
+                       "inputs": {"verdict": verdict, "model": att["model"], "mac": att["mac"], "next": nm["model"],
+                                  "next_mac": nm["mac"], "skipped": nm["skipped"]}})
+            return None
+        rec["orig"] = (lad or {}).get("orig") or {"host_pref": job.get("host_pref"), "task_file": job.get("task_file")}
+        rec["last"] = {k: job[k] for k in _ATTEMPT_FIELDS + ("needs_split", "model") if job.get(k) is not None and k not in ("pid", "next_step", "gated")}
+        if verdict == "tried":
+            rec["last"]["log_path"] = att["log"]
+        if not job.get("runner") and (_is_authoring_job(job) or job.get("task_kind") == "coding") and verdict == "tried":
+            brief = build_retry_brief(job_failure_facts(job, files=_nsample_touched_files(job)), len(rec["tried"]))
+            job["task_file"] = _nsample_write_task(dict(job, task_file=rec["orig"]["task_file"]),
+                                                   f"{job['id']}-m{len(rec['tried'])}", brief)
+        for k in _ATTEMPT_FIELDS + ("needs_split", "fit_checked", "mac_router", "mac_router_last", "mac_router_pin_logged"):
+            job.pop(k, None)
+        job.update(status="pending", pid=None, lane=None, log_path=None, exit_code=None, live_log_path=None,
+                   models_tried=list(dict.fromkeys(t["model"] for t in rec["tried"] if t.get("model"))),
+                   ladder=dict(rec, hold=True, placed=None, want=None, why="choosing its next model"))
+        return (f"[queue] MODEL LADDER: {job['id']} ({job.get('label')}) {att['model']} on {att['mac'] or '?'}: {verdict} "
+                f"[{att['class']}] -- next model, before Claude or paid credits")
+    except Exception as e:  # noqa: BLE001 -- never take the reap down: the row stays failed, as before
+        print(f"[queue] model ladder error {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
+def _ladder_end(job, why, skipped=(), used_up=True):
+    """Give the row back as the failure it was, with the hand-off line (what was tried, what was skipped and why)."""
+    lad = job["ladder"]
+    orig, last = lad.get("orig") or {}, lad.pop("last", None)
+    job.update({k: v for k, v in orig.items() if v is not None})
+    job.update(last or {"failure_class": "model", "terminal_reason": "ladder_exhausted"})
+    lad.update(hold=False, want=None, placed=None, used_up=bool(used_up), why=why,
+               skipped=[{"model": s["model"], "reason": s["reason"]} for s in skipped])
+    job["status"], job["pid"], job["lane"] = ESCALATION_STATUS if orig.get("escalation") else "failed", None, None
+    if used_up:
+        job["failure_detail"] = f"{job.get('failure_detail') or job.get('error') or why} | {_ladder_mod().summary(job)}"
+        if orig.get("escalation"):         # next_model_job took it out of its park: back there, with the models it used
+            job["escalation"] = dict(orig["escalation"], reason=f"{orig['escalation'].get('reason') or ''} | {_ladder_mod().summary(job)}")
+
+
+def _ladder_macs(job, now, state):
+    """The router's Macs for the ladder. shortcut: with the Mac router off only Ingen is seen and nothing is switched;
+    turn MAC_ROUTER on for the Studios."""
+    if _mr_enabled():
+        return [x for x in _mr_macs(job, now, state) if x["lane"] not in (job.get("avoid_lanes") or ())]
+    return [{"name": "local", "lane": DARKBLOOM_LANE, "fresh": True, "takes_private": True, "loaded": _darkbloom_loaded_ids()}]
+
+
+def _ladder_studios_on():
+    """Whether a Studio's BloomGauge control is on, by its last word: a Studio that is away still leaves Ingen to be asked."""
+    return any((_BG_REMOTE["macs"].get(n) or {}).get("mode") == "on" for n in _xl_enabled())
+
+
+def _ladder_unraid(order, w):
+    """The Ollama tags of the list that the Unraid lane is up for, has, and can hold."""
+    small = _small_host_name(w)
+    if small not in _hosts_table(w) or _mr_lane_stalled_or_gone(small):
+        return []
+    return [m for m in order if ":" in m and _model_size_cached(w, m)
+            and _apply_fit_routing({"host_pref": small, "model": m}, w)[0] == small]
+
+
+def _ladder_reserved(jobs, resv):
+    """{mac: {mk, switch, jobs}} with the number of held rows that already wait for each reserved Mac's model."""
+    want = [((j.get("ladder") or {}).get("want") or {}) for j in jobs if _ladder_held(j)]
+    return {m: {"mk": r["mk"], "switch": bool(r.get("switch")),
+                "jobs": sum(1 for x in want if (x.get("mac"), x.get("mk")) == (m, r["mk"]))} for m, r in resv.items()}
+
+
+def _ladder_next_untried(job):
+    """The first model of the list this row has not used yet, or None (the continuation audit's second_model rung)."""
+    if _ladder_scope(job):
+        return None
+    return next(iter(_ladder_mod().untried(_ladder_profiles()[0], job.get("ladder"),
+                                           list(job.get("models_tried") or ()) + [job.get("model")])), None)
+
+
+def _ladder_start(job, asked=False):
+    """Let the ladder pick a new row's model: a chain's next round takes the next one that is not in its models_tried.
+    asked: the row's owner asked for it by name (`next-model --tried`), so the scope rule does not apply."""
+    if ttc_mode("ladder") == "live" and (asked or _ladder_scope(job) is None):
+        job["ladder"] = {"hold": True, "wait_since": time.time(), "why": "choosing its next model", "unfit": [], "switches": [],
+                         "tried": [{"model": m, "mac": None, "at": time.time(), "class": "earlier job"}
+                                   for m in job.get("models_tried") or ()]}
+
+
+def _prompt_pay(job, why, skipped=()):
+    """End a prompt job's climb: its next launch makes only the paid call (_prompt_hold_paid)."""
+    lad = job["ladder"]
+    lad.update(hold=False, want=None, placed=None, used_up=True, paid_next=True, why=why,
+               skipped=[{"model": s["model"], "reason": s["reason"]} for s in skipped])
+    return (f"[queue] MODEL LADDER: {job['id']} ({job.get('label')}) the paid call is next: {why} -- tried: "
+            f"{', '.join(t['model'] for t in lad['tried']) or 'none'}")
+
+
+def _prompt_climb(job, w, now):
+    """Keep the ladder record of a pending prompt job (_prompt_climbs). It runs on any lane that serves a model it has not
+    had; only when none does is it held for a switch. -> a log line or None."""
+    if not _prompt_climbs(job):
+        if _ladder_held(job):                  # the Mac router was switched off
+            job["ladder"].update(hold=False, want=None)
+        return None
+    lad, (tried, dead, _) = job.get("ladder") or {}, _prompt_tried(job)
+    if lad and now - lad["wait_since"] >= PROMPT_LADDER_S:
+        return _prompt_pay(job, f"no usable answer within {PROMPT_LADDER_S / 60:.0f} min")
+    served = bool(_prompt_open(job, [u for u in _prompt_lanes(w) if not plex_gpu_wait(_lane_name(u))]))
+    if served and not (tried or dead or lad.get("placed") or lad.get("want")):
+        job.pop("ladder", None)                # its first model: it waits for that lane, as ever
+        return None
+    lad = job.setdefault("ladder", {"hold": False, "wait_since": now, "unfit": [], "switches": []})
+    lad["tried"] = [{"model": k, "mac": None, "class": "no usable answer"} for k in sorted(tried)]
+    if not (lad.get("placed") or lad.get("want")):
+        # nothing tried yet: a Mac that restarts its server is no reason for a switch
+        lad["hold"] = not served and (bool(tried or dead) or now - lad["wait_since"] >= LADDER_GONE_S)
+    return None
+
+
+def _prompt_macs(job, macs, w):
+    """The Macs of `macs` that a prompt job may use: a prompt lane that answered its last call."""
+    dead = _prompt_tried(job)[1]
+    names = {"local" if u == _darkbloom_url() else (_extra_lane_route(u) or {}).get("peer")
+             for u in _prompt_lanes(w) if u.rstrip("/") not in dead}
+    return [x for x in macs if x["name"] in names]
+
+
+def _ladder_place(job, mac, lane, model, switch=False):
+    lad = job["ladder"]
+    lad.update(hold=False, want=None, why=None, placed={"mac": mac, "model": model, "switch": bool(switch)})
+    if _is_prompt_job(job):                    # it stays a prompt job; its own model is still the one for an Ollama lane
+        job.setdefault("prompt_own_model", job.get("model"))
+        job.setdefault("prompt_own_ctx", job.get("num_ctx") or 6144)
+        job["model"] = model
+        return
+    job.update(model=model, host_pref=lane)
+    for k in ("fit_checked", "mac_router", "mac_router_pin_logged"):
+        job.pop(k, None)
+
+
+def _ladder_tick(state, w=None, now=None, alert=None):
+    """Once per daemon tick with the state lock held, before mr_reserve_tick: give every held row its next model, ask for a
+    switch, or end it when the list is used up. -> (log lines, rows that ended). Never raises."""
+    lines, ended = [], []
+    try:
+        jobs = (state or {}).get("jobs") or []
+        now, live = time.time() if now is None else now, ttc_mode("ladder") == "live"
+        if live and w is not None:
+            lines += [x for x in [_prompt_climb(j, w, now) for j in jobs
+                                  if j.get("status") == "pending" and _is_prompt_job(j) and not j.get("user_hold")] if x]
+        rows = [j for j in jobs if j.get("status") == "pending" and isinstance(j.get("ladder"), dict)
+                and not j["ladder"].get("used_up") and not j.get("user_hold")]
+        if not rows:
+            return lines, ended
+        if not live:                           # switched off: every held row goes back to what it was
+            for j in [r for r in rows if _ladder_held(r)]:
+                if j["ladder"].get("last"):
+                    _ladder_end(j, "the model ladder was switched off", used_up=False)
+                    ended.append(j)
+                else:
+                    j["ladder"].update(hold=False, want=None)
+                lines.append(f"[queue] MODEL LADDER: {j['id']} ({j.get('label')}) given back: the ladder is not live")
+            return lines, ended
+        el, ql, router = _ladder_mod(), _ql(), _mr_enabled()
+        if router:
+            _mr_restore(state, now)            # a reservation from before a restart is still a row's switch
+        order, ctx = _ladder_profiles()
+        unraid = _ladder_unraid(order, w) if w is not None else []
+        cluster = {m: bool(_cluster_route(m)) and not _cluster_held(m) for m in order if cluster_pair_only(m)}
+        byid = {j.get("id"): j for j in jobs}
+        for j in rows:
+            lad = j["ladder"]
+            macs, prompt = _ladder_macs(j, now, state), _is_prompt_job(j)
+            if prompt:
+                macs = _prompt_macs(j, macs, w)
+            byname = {m["name"]: m for m in macs}
+
+            def serves(mac, model):
+                if mac == "unraid":
+                    return el.mkey(model) in {el.mkey(x) for x in unraid}
+                if mac == "cluster":
+                    return any(v for k, v in cluster.items() if el.mkey(k) == el.mkey(model))
+                m = byname.get(mac) or {}
+                return bool(m.get("fresh")) and el.mkey(model) in {el.mkey(x) for x in m.get("loaded") or ()}
+
+            def model_id(mac, model):          # the Mac's own spelling of the model
+                return ((byname.get(mac) or {}).get("allowed") or {}).get(el.mkey(model)) or model
+
+            if not lad.get("hold"):            # placed and not started: is the model still there?
+                p = lad.get("placed")
+                if not p or serves(p["mac"], p["model"]):
+                    (p or {}).pop("gone_at", None)
+                    continue
+                p.setdefault("gone_at", now)
+                if now - p["gone_at"] < (LADDER_LOCAL_LOAD_S if p["mac"] == "local" and p.get("switch") else LADDER_GONE_S):
+                    continue
+                if p.get("switch"):
+                    lad.setdefault("switches", []).append([p["mac"], p["model"]])
+                lad.update(hold=True, placed=None, why=f"{p['mac']} stopped serving {p['model']}")
+                if not prompt:                 # its waits start now, not when it was placed (PROMPT_LADDER_S never restarts)
+                    lad.update(wait_since=now, undrained=[])
+                lines.append(f"[queue] MODEL LADDER: {j['id']} ({j.get('label')}) {lad['why']} before the job started; choosing again")
+            if dependency_decision({k: v for k, v in j.items() if k != "ladder"}, byid)[0] != "launch":
+                continue                       # its chain dependency comes first
+            want = lad.get("want")
+            if want:
+                if serves(want["mac"], want["model"]):
+                    _ladder_place(j, want["mac"], byname[want["mac"]]["lane"], model_id(want["mac"], want["model"]), switch=True)
+                    lines.append(f"[queue] MODEL LADDER: {j['id']} ({j.get('label')}) -> {j['model']} on {want['mac']} (switched)")
+                    continue
+                r = _MR["resv"].get(want["mac"]) or {}
+                if r.get("switch") and r.get("mk") == want["mk"]:
+                    continue
+                lad["want"] = None             # that switch ended without it: choose again
+            deny = j.get("deny_models") or ()
+            if prompt:                         # PROMPT_JOB_MODELS, by the Macs' own spelling
+                deny = [x for x in order if not any(_prompt_model_ok(model_id(n, x)) for n in byname)]
+            ask = dict(rec=lad, now=now, private=ql.is_private_row(j),
+                       num_ctx=j.get("prompt_own_ctx") or j.get("num_ctx") or j.get("est_prompt_tokens"),
+                       ctx=ctx, deny=deny, unraid=unraid, cluster=cluster,
+                       reserved=_ladder_reserved(jobs, dict(_MR["resv"])), studios_on=_ladder_studios_on())
+            nm = el.next_model(order, macs, **ask)
+            for s in nm["skipped"]:
+                if s.get("unlisted") and s["model"] not in _LADDER["unlisted"]:
+                    _LADDER["unlisted"].add(s["model"])
+                    (alert or _control_alert)("model-ladder-unlisted", f"BloomGauge allows {s['model']}, which model_profiles.yaml "
+                                              "escalation.models does not have: the ladder cannot try it. Add its profile from its card.",
+                                              now=now, tag=INFRA_ALERT_TAG)
+            if any(m.get("switch") == "shadow" for m in macs) and nm["do"] != "run":     # what a Studio in shadow would be asked
+                sh = el.next_model(order, [dict(m, switch="on") if m.get("switch") == "shadow" else m for m in macs],
+                                   **dict(ask, studios_on=True))
+                if sh["do"] == "switch" and (byname.get(sh["mac"]) or {}).get("switch") == "shadow":
+                    _LADDER["shadow"][sh["mac"]] = {"model": model_id(sh["mac"], sh["model"]), "until": now + LADDER_SHADOW_S}
+            who = f"[queue] MODEL LADDER: {j['id']} ({j.get('label')})"
+            if nm["do"] == "wait":
+                lad["why"] = nm["why"]
+            elif nm["do"] == "used_up" and prompt:
+                if any(_prompt_tried(j)[:2]):
+                    lines.append(_prompt_pay(j, nm["why"], nm["skipped"]))
+                else:                          # nothing was even tried: a Mac may come back before PROMPT_LADDER_S
+                    lad["why"] = "no Mac serves a model or can switch to one"
+            elif nm["do"] == "used_up":
+                _ladder_end(j, nm["why"], nm["skipped"])
+                ended.append(j)
+                lines.append(f"{who} every model is used up -- {el.summary(j)}")
+            elif nm["do"] == "switch" and nm["mac"] != "local":
+                mk = _bg_key(nm["model"])
+                with _MR_LOCK:
+                    r = _MR["resv"].setdefault(nm["mac"], {"model": nm["model"], "mk": mk, "at": now, "fired_at": None,
+                                                           "why": "model ladder"})
+                    r.update(switch=True, bg_id=model_id(nm["mac"], nm["model"]))
+                lad.update(want={"mac": nm["mac"], "mk": mk, "model": nm["model"]},
+                           why=f"{nm['mac']} is asked to switch to {nm['model']}")
+                lines.append(f"{who} waits for {nm['model']} on {nm['mac']} ({nm['why']})")
+            else:
+                mac, lane = nm["mac"], nm["lane"] or {"unraid": _small_host_name(w) if w is not None else None}.get(nm["mac"], "auto")
+                _ladder_place(j, mac, lane, model_id(mac, nm["model"]), switch=nm["do"] == "switch")
+                lines.append(f"{who} -> {j['model']} on {mac} ({nm['why']})")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"[queue] MODEL LADDER tick error {type(e).__name__}: {e}")
+    return lines, ended
+
+
+def _ladder_resv_end(mac, r, now, jobs, running, loaded, info):
+    """Whether a switch reservation of `mac` ends now: None, "done" (nobody waits for it), "gone" (BloomGauge or its control
+    there no longer offers the switch), "undrained" (a job there did not end for WAIT_CAP_S, so it was never asked for), "failed"
+    (not loaded LADDER_LOAD_S after it was asked for) or "cap" (loaded, but no job of it started for RESERVE_CAP_S). Only the
+    last two are that (Mac, model) used up. It never ends under a running job of its model."""
+    mk, el = r["mk"], _ladder_mod()
+    if running:
+        r["loaded_at"] = now
+        return None
+    if now < float(r.get("grace_until") or 0):
+        return None
+    if not any((_ladder_held(j) and (j["ladder"].get("want") or {}).get("mac") == mac and j["ladder"]["want"].get("mk") == mk)
+               or (j.get("status") == "pending" and ((j.get("ladder") or {}).get("placed") or {}).get("mac") == mac
+                   and el.mkey(j["ladder"]["placed"]["model"]) == mk) for j in jobs):
+        return "done"
+    if loaded:
+        r.setdefault("loaded_at", now)
+        return "cap" if now - r["loaded_at"] >= _mr_mod().RESERVE_CAP_S else None
+    if r.get("want_at") and now - float(r["want_at"]) >= LADDER_LOAD_S:
+        return "failed"
+    if not r.get("want_at") and now - float(r.get("at") or now) >= el.WAIT_CAP_S:
+        return "undrained"
+    if info.get("allowed") is None:
+        return "gone" if not r.get("want_at") and now - float(r.get("at") or now) >= el.UNKNOWN_WAIT_S else None
+    if info.get("switch") != "on" or mk not in info["allowed"] or (info.get("blocked") and not r.get("want_at")):
+        return "gone"
+    return None
+
+
+def _ladder_resv_ended(mac, r, code, jobs):
+    """Every row of an ended switch chooses again; a switch that was asked for and did not work is not asked for twice."""
+    el = _ladder_mod()
+    for j in jobs:
+        lad = j.get("ladder") if j.get("status") == "pending" and isinstance(j.get("ladder"), dict) else {}
+        want, placed = lad.get("want") or {}, lad.get("placed") or {}
+        if (want.get("mac"), want.get("mk")) == (mac, r["mk"]) or \
+                (placed.get("mac") == mac and el.mkey(placed.get("model")) == r["mk"]):
+            if code in ("failed", "cap"):
+                lad.setdefault("switches", []).append([mac, r["model"]])
+            elif code == "undrained" and float(lad.get("wait_since") or 0) <= float(r["at"]) + 60:  # a later joiner may ask again
+                lad.setdefault("undrained", []).append(mac)
+            lad.update(hold=True, want=None, placed=None, why=f"the switch of {mac} to {r['model']} ended")
+
+
+def _bg_wants(now):
+    """{Studio: {"model", "why"} | None}: the one model each Studio's BloomGauge control should serve for the ladder, sent
+    with every exchange. "shadow": what it would be asked, for a Studio whose control only watches."""
+    out = {n: None for n in _xl_enabled()}
+    for mac, r in dict(_MR["resv"]).items():
+        if mac in out and r.get("switch") and r.get("want_at"):
+            out[mac] = {"model": r.get("bg_id") or r["model"], "why": "model ladder"}
+    for mac, s in list(_LADDER["shadow"].items()):
+        if mac in out and out[mac] is None and now < s["until"]:
+            out[mac] = {"model": s["model"], "why": "model ladder (shadow)", "shadow": True}
+    return out
+
+
+# ===================== END MODEL LADDER ========================================
 
 
 _TERMINAL_FAILED_STATUSES = ("failed", "done_unconverged", "blocked", "error")
@@ -10458,7 +11021,8 @@ def _persist_job_completion(job):
             "terminal_reason", "failure_class", "failure_detail", "cancel_cause",
             # TTC audit (2026-10-09): continuation rounds + N-sample group, and the GPU seconds
             # the per-task cap's median is computed from
-            "runner_verdict", "needs_review", "needs_review_gates", "continuations", "nsample", "nsample_of", "nsample_group", "active_s", "thinking_arm")}
+            "runner_verdict", "needs_review", "needs_review_gates", "continuations", "nsample", "nsample_of", "nsample_group", "active_s", "thinking_arm",
+            "ladder")}
         rec["persisted_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         # needs_info (mini-swe NEEDS.md asks): the ask count lives in the answers sidecar
         # next to the job-local spec; the scorecard reads it from here. A job cancelled
@@ -11072,9 +11636,9 @@ def _xl_base(name, idx):
     return (_xl_env("URL", name) or _d or _ql().base_url(_ql().forward_port(idx))).rstrip("/")
 
 
-def _xl_model(name):
+def _xl_model(name, tried=()):
     o = _XL["obs"].get(name) or {}
-    return prompt_db_model(list(o.get("loaded") or o.get("status", {}).get("warm") or []))
+    return prompt_db_model(list(o.get("loaded") or o.get("status", {}).get("warm") or []), tried)
 
 
 def _extra_lane_route(url):
@@ -11399,6 +11963,8 @@ def _xl_approve_model(job, lane_url):
             return None
     elif not _prompt_model_ok(r["model"]):
         return None
+    elif _prompt_tried(job)[0]:
+        return _xl_model(r["peer"], _prompt_tried(job)[0])      # that Mac may serve one it has not had beside one it had
     return r["model"]
 
 
@@ -11556,9 +12122,20 @@ def _xl_forward(name, idx, cfg, host, rport):
     atexit.register(lambda pp=p: pp.poll() is None and pp.terminate())
 
 
-def _xl_probe(name, idx, cfg, now, run=None):
+def _xl_answers(base, key, timeout=5):
+    """True when a peer's Darkbloom answers /v1/models at the address its jobs would use."""
+    try:
+        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer " + str(key or "")})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _xl_probe(name, idx, cfg, now, run=None, answers=None):
     """One probe of a peer's Darkbloom over ssh (script on stdin). Stores the observation; never raises."""
     ql = _ql()
+    answers = answers or (_xl_answers if run is None else (lambda base, key: True))      # an injected run is a fake Mac
     run = run or (lambda argv, script: subprocess.run(argv, input=script, capture_output=True, text=True, timeout=25))
     obs = {"at": now, "ok": False}
     try:
@@ -11601,6 +12178,9 @@ def _xl_probe(name, idx, cfg, now, run=None):
             break
         if not obs["ok"]:
             obs["why"] = "ssh probe failed"
+        elif not answers(_xl_base(name, idx), _xl_env("KEY", name) or obs.get("api_key")):
+            # ssh works but jobs can't get through: a key without tunnel rights resets every request (2026-12-23)
+            obs.update(ok=False, why="Darkbloom did not answer at the lane's address")
     except Exception as e:  # noqa: BLE001
         obs["why"] = type(e).__name__
     st = obs.get("status") or {}
@@ -11963,6 +12543,43 @@ def _mr_lane_stalled_or_gone(lane):
     return bool(h.get("down")) and h.get("kind") in ("stalled", "unreachable")
 
 
+BG_LIST_FRESH_S = 180.0         # a Mac's list from BloomGauge counts this long after it was read there (three reads)
+
+
+def _bg_key(model):
+    """The router's key for a BloomGauge model id: the ladder's own key (escalation_ladder.mkey), so gemma-4-26b-8bit and the
+    profile's gemma-4-26b are one model."""
+    try:
+        import model_profile as _mp
+        return _mr_mod().model_key(_mp.canonical_key(model))
+    except Exception:
+        return _mr_mod().model_key(model)
+
+
+def _bg_whys(d):
+    """{model: why} under _bg_key AND the plain id: the router looks a job's model up as the job spells it."""
+    return {k: str(v) for m, v in (d or {}).items() for k in (_bg_key(m), _mr_mod().model_key(m))}
+
+
+def _mr_catalog(name, now):
+    """What BloomGauge on Mac `name` last said about its models: {"allowed": {key: id}|None, "refused_why": {key: why},
+    "can_switch": set, "switch": the control's mode there|None, "blocked": why no switch can start there
+    now, "never": {key: why}, "list_seen", "list_at": its last list, else "up_at", this process's start}. allowed is None
+    (unknown) and nothing is refused while there is no list younger than BG_LIST_FRESH_S; never and list_seen outlive that and
+    a restart (_bg_never_note)."""
+    book = _bg_never_book()
+    out = {"allowed": None, "refused_why": {}, "can_switch": set(), "switch": None, "blocked": None,
+           "never": _bg_whys(book.get(name)), "list_seen": name in book, "up_at": _BG_REMOTE["up_at"]}
+    e = _BG_REMOTE["macs"].get(name)
+    out["list_at"] = max(_BG_REMOTE["up_at"], float((e if isinstance(e, dict) else {}).get("rx") or 0))
+    # -60: the reply may land on its own thread while a tick that took its `now` earlier still runs
+    if not isinstance(e, dict) or not isinstance(e.get("allowed"), list) or not -60 <= now - float(e.get("rx") or 0) <= BG_LIST_FRESH_S:
+        return out
+    ref = e.get("refused") if isinstance(e.get("refused"), dict) else {}
+    return dict(out, allowed={_bg_key(x): x for x in e["allowed"]}, refused_why=_bg_whys(ref),
+                can_switch={_bg_key(x) for x in (e.get("can_switch") or [])}, switch=e.get("mode"), blocked=e.get("blocked"))
+
+
 def _mr_macs(job, now, state=None):
     """The Macs in routing order with their cache-only facts: Ingen (the local lane; never for a bench row, see
     _mr_bench_off_local), then EXTRA_DARKBLOOM_LANES in order."""
@@ -11978,7 +12595,7 @@ def _mr_macs(job, now, state=None):
                     # requests in flight on Ingen (paid fleet or other): rank-only, a loaded Ingen yields to a free loaded Mac but never waits
                     "unfinished": int((o.get("status") or {}).get("unfinished") or 0) if fresh else 0,
                     "loaded": {str(x).lower() for x in (o.get("loaded") or [])} if fresh else None,
-                    "excluded": set()})
+                    "excluded": set(), **_mr_catalog("local", now)})
     for n in _xl_enabled():
         o = _XL["obs"].get(n) or {}
         fresh = bool(o.get("ok")) and 0 <= now - o.get("at", 0) <= LANE_OBS_MAX_AGE_S \
@@ -11989,7 +12606,8 @@ def _mr_macs(job, now, state=None):
                     "busy": _mr_busy(n, ql.lane_for_peer(n), o, state, now) if fresh else None,
                     "takes_private": (peers.get(n) or {}).get("private_ok") is True,
                     "loaded": {str(x).lower() for x in ld} if fresh else None,
-                    "excluded": {mr.model_key(x) for x in (o.get("excluded") or []) if isinstance(x, str)} if fresh else set()})
+                    "excluded": {mr.model_key(x) for x in (o.get("excluded") or []) if isinstance(x, str)} if fresh else set(),
+                    **_mr_catalog(n, now)})
     return out
 
 
@@ -12013,6 +12631,9 @@ def mr_loaded_export(now=None, path=None, macs=None):
         for x in macs:
             r = rows[x["name"]] = {"fresh": bool(x.get("fresh")), "loaded": sorted(x.get("loaded") or []),
                                    "budget_gb": x.get("budget_gb")}
+            if x.get("list_seen"):          # only once BloomGauge's list was received: the export keeps its old shape until then
+                r.update(allowed=None if x.get("allowed") is None else sorted(x["allowed"]),      # null: no fresh list, unknown
+                         lane=x.get("lane"), switch=x.get("switch") or "unknown")
             why = _ql().down_reason((_XL["health"] or {}).get(x.get("lane")))
             if why:
                 r["down"] = why        # a stalled lane is not a silent Mac: the page shows this instead of "not reporting"
@@ -12350,7 +12971,8 @@ def _mr_restore(state, now):
                         # no probe and no launch-loop look yet after a restart: grace before "stale" / "done" may end it
                         _MR["resv"][str(mac)] = {"model": r["model"], "mk": r["mk"], "at": float(r.get("at") or now),
                                                  "fired_at": r.get("fired_at"), "why": r.get("why"),
-                                                 "grace_until": now + MR_SEEN_FRESH_S}
+                                                 "grace_until": now + MR_SEEN_FRESH_S,
+                                                 **{k: r[k] for k in ("switch", "bg_id", "want_at", "loaded_at") if r.get(k)}}
                 except (TypeError, ValueError):
                     pass
             for k, v in (ps.get("rest") or {}).items():
@@ -12521,10 +13143,21 @@ def mr_reserve_tick(state, now=None, post=None, threaded=True, alert=None, path=
         for mac, r in resv.items():
             mk = r["mk"]
             ron = run_on.get(mk) or {}
+            if r.get("switch"):            # the model ladder's (see _ladder_resv_end)
+                x_ = byname.get(mac) or {}
+                code_ = _ladder_resv_end(mac, r, now, jobs, bool(ron.get(mac)), bool(x_.get("fresh")) and mk in (x_.get("loaded") or ()), x_)
+                if code_:
+                    with _MR_LOCK:
+                        if _MR["resv"].get(mac) is r:
+                            _MR["resv"].pop(mac, None)
+                    _ladder_resv_ended(mac, r, code_, jobs)
+                    changed = True
+                    print(f"[queue] model ladder: {mac} is no longer kept for {r['model']} ({code_})")
+                continue
             end = mr.reserve_end(r, now, _mr_resv_rows(mac, (demand.get(mk) or {}).get("rows") or []), bool(ron.get(mac)),
                                  any(v for k, v in ron.items() if k != mac), ready(mac, mk),
                                  bool((byname.get(mac) or {}).get("fresh")),
-                                 mr.model_key(mk) in (byname.get(mac) or {}).get("excluded", ()))
+                                 any(mk in ((byname.get(mac) or {}).get(k) or ()) for k in ("excluded", "never", "refused_why")))
             if end:
                 with _MR_LOCK:
                     if _MR["resv"].get(mac) is r:
@@ -12583,6 +13216,11 @@ def mr_reserve_tick(state, now=None, post=None, threaded=True, alert=None, path=
             drained = not ours_on.get(mac) and not others and mac not in pin_busy
             t = tries.get((mac, mk)) or {}
             loading = t.get("state") == "loading" and not mr.loading_expired(t, now)
+            if r.get("switch"):            # BloomGauge picks it there: _bg_wants carries the wish once the Mac has drained
+                if drained and not r.get("want_at") and mk not in ((byname.get(mac) or {}).get("loaded") or ()):
+                    r["want_at"] = now
+                    print(f"[queue] model ladder: {mac} has drained; asking its BloomGauge control for {r['model']}")
+                continue
             if mr.forced_try_due(r, now, drained, ready(mac, mk), loading):
                 r["fired_at"] = now
                 print(f"[queue] mac-router: {mac} has drained; asking it to load {r['model']} for the batch")
@@ -15392,6 +16030,9 @@ def cmd_enqueue(args):
             "exit_code": None,
             "live_log_path": None,
         }
+        # --ladder: a chain's next round takes whatever untried model comes next (the daemon places it, _ladder_tick)
+        if getattr(args, "ladder", False):
+            _ladder_start(job)
         # Stamp the overflow REASON only on the jobs the policy actually considered
         # (research/diagnosis), so every other row stays clean. On a research job this
         # answers "why is/isn't this on Unraid?" from the record, without re-deriving.
@@ -16649,7 +17290,8 @@ def _build_cmd(job, host_url, lane_model=None):
         elif _cl:
             _rm = _cl["model"]
         elif _is_darkbloom_host(host_url):
-            _rm = (prompt_db_model() or _darkbloom_model(job["model"])) if _is_prompt_job(job) \
+            _rm = (prompt_db_model(tried=_prompt_tried(job)[0])
+                   or _darkbloom_model(job.get("prompt_own_model") or job["model"])) if _is_prompt_job(job) \
                 else _darkbloom_model(job["model"])
         return ["python3", runner,
                 "--model", _rm, "--host", host_url,
@@ -17056,10 +17698,12 @@ def _darkbloom_loaded_ids():
     return [str(x) for x in (ids or []) if x]
 
 
-def prompt_db_model(loaded=None):
+def prompt_db_model(loaded=None, tried=()):
     """The Darkbloom model a prompt job uses: the default when it is loaded, else the first loaded one, else None
-    (then the Darkbloom lane is skipped: a prompt job never makes Darkbloom load or switch a model)."""
+    (then the Darkbloom lane is skipped: a prompt job never makes Darkbloom load or switch a model). One the job already
+    tried comes last."""
     loaded = [m for m in (_darkbloom_loaded_ids() if loaded is None else loaded) if _prompt_model_ok(m)]
+    loaded = [m for m in loaded if tried and _ladder_mod().mkey(m) not in tried] or loaded
     if not loaded:
         return None
     for m in loaded:
@@ -17133,6 +17777,43 @@ def _prompt_lanes(w):
     return out
 
 
+def _prompt_open(job, lanes, also=()):
+    """[(lane URL, model)] of the lanes that serve a model this prompt job has not had (`also`: models it is having now)."""
+    tried, dead, _ = _prompt_tried(job)
+    mk = _ladder_mod().mkey
+    tried, out = tried | {mk(m) for m in also}, []
+    for u in lanes:
+        xr = _extra_lane_route(u)
+        if xr:
+            m = None if xr.get("resident") else _xl_model(xr["peer"], tried)
+        elif _darkbloom_url() is not None and u == _darkbloom_url():
+            m = prompt_db_model(tried=tried)
+        else:
+            m = (prompt_ollama_model(u, job.get("prompt_own_model") or job.get("model"),
+                                     int(job.get("prompt_own_ctx") or job.get("num_ctx") or 6144)) or (None,))[0]
+        if m and mk(m) not in tried and u.rstrip("/") not in dead:
+            out.append((u, m))
+    return out
+
+
+def _prompt_hold_paid(job, w, cmd):
+    """Extra runner flags for a prompt job: no paid call yet while another model (or another Mac) may still answer."""
+    if _is_prompt_job(job) and (job.get("ladder") or {}).get("paid_next"):
+        return ["--hold-paid", "skip"]
+    if not _is_prompt_job(job) or ttc_mode("ladder") != "live":
+        return []
+    host, model = (cmd[cmd.index(k) + 1] for k in ("--host", "--model"))
+    tried, dead, _ = _prompt_tried(job)
+    if _ladder_mod().mkey(model) in tried or host.rstrip("/") in dead:
+        return []                              # it waited PROMPT_NEXT_WAIT_S for a busy Mac: the paid call now
+    if _prompt_climbs(job):
+        return ["--hold-paid", "all"]          # _ladder_tick says when the paid call is due
+    lanes = _prompt_lanes(w)
+    if _prompt_open(job, lanes, also=(model,)):
+        return ["--hold-paid", "all"]
+    return ["--hold-paid", "lane"] if any(u != host for u, _ in _prompt_open(job, lanes)) else []
+
+
 def prompt_db_lane_wait(now=None):
     """None when a prompt job may start on the Darkbloom lane now, else the skip reason (then it tries its next lane)."""
     dbm = prompt_db_model()
@@ -17193,7 +17874,12 @@ def _candidate_lanes(job, w):
         _u = _host_url_for(w, pref)
         return [_u] if _u else []
     if _is_prompt_job(job):
-        return _prompt_lanes(w)
+        lanes, (tried, dead, at) = _prompt_lanes(w), _prompt_tried(job)
+        if (tried or dead) and _prompt_climbs(job):
+            return [u for u, _ in _prompt_open(job, lanes)]
+        if (tried or dead) and time.time() - at < PROMPT_NEXT_WAIT_S:
+            return [u for u, _ in _prompt_open(job, lanes)] or lanes
+        return lanes
     # CLUSTER LEASE (cluster-control.mode on only): a model that needs both Studios holds until the pair serves
     # it, then runs on the pair's API. Mode off/shadow: this branch never fires.
     if job.get("model") and (_cluster_held(job.get("model")) or _cluster_route(job.get("model"))):
@@ -19090,6 +19776,13 @@ def escalate_job(job_id, reason, category="other", next_command=None,
                 f"first, then escalate the parked/finished job")
         if st == ESCALATION_STATUS:
             raise QueueActionError(f"{job_id} is already escalated (needs_opus)")
+        lad = _ladder_failed(job, state) if st == "failed" else None
+        if lad:                            # every model before Claude: the row waits for its next one instead of parking
+            lock.save(state)
+            print(lad)
+            return {"escalated": None, "model_ladder": job_id, "category": category, "blocked_downstream": []}
+        if job.get("ladder"):
+            reason = f"{reason.strip()} | {_ladder_mod().summary(job)}"
         # Snapshot the recovery pointers that exist on this job (omit missing ones) so
         # the escalation record is self-contained for a later Opus pass.
         snapshot = {k: job.get(k) for k in (
@@ -19119,6 +19812,65 @@ def escalate_job(job_id, reason, category="other", next_command=None,
     print(f"[queue]   parked for a draining Opus/operator pass -- see: "
           f"python3 ~/bin/ollama-queue.py needs-opus")
     return {"escalated": job_id, "category": category, "blocked_downstream": newly_blocked}
+
+
+def next_model_job(job_id, tried=None):
+    """`next-model`: put a failed row, or one parked for Claude after a failure, back on the model ladder. Whoever is about to
+    spend Claude or paid credits on a row asks this first. Refuses (QueueActionError says why) when no model is left for it.
+    The rows its park blocked wait again; when the list is used up it goes back to the park it came from.
+    tried (a list, may be empty): for a lane-hold row that has not failed. Its model was a placeholder: the ladder gives it the
+    next model of the list that is not in `tried`."""
+    with _Locked() as lock:
+        state = lock.load()
+        job = _resolve_job_id(state, job_id)
+        was, esc = job.get("status"), job.get("escalation") or {}
+        if tried is not None:
+            if os.path.basename(str(job.get("runner") or "")) != "lane-hold-runner.py" or was not in ("pending", "running"):
+                raise QueueActionError(f"{job['id']} is {was}: --tried is for a lane-hold row that has not ended")
+            if ttc_mode("ladder") != "live":
+                raise QueueActionError(f"{job['id']}: the model ladder is not live")
+            if was == "running":               # it started before this call, on its placeholder
+                if job.get("model") in _ladder_mod().untried([job.get("model")], None, tried):
+                    print(f"[queue] MODEL LADDER: {job['id']} already runs on {job.get('model')}, which was not tried")
+                    return {"model_ladder": job["id"], "unblocked": []}
+                raise QueueActionError(f"{job['id']} already runs on {job.get('model')}, which was tried")
+            job["models_tried"] = list(tried)
+            _ladder_start(job, asked=True)
+            lock.save(state)
+            print(f"[queue] MODEL LADDER: {job['id']} waits for the next model it has not tried")
+            return {"model_ladder": job["id"], "unblocked": []}
+        if was != "failed" and not (was == ESCALATION_STATUS and esc.get("prev_status") == "failed"):
+            raise QueueActionError(f"{job['id']} is {was}: only a failed row climbs the model ladder")
+        if not _ladder_next_untried(job):
+            raise QueueActionError(f"{job['id']}: no model is left for it ({_ladder_scope(job) or _ladder_mod().summary(job)})")
+        job["status"] = "failed"
+        line = _ladder_failed(job, state)
+        if not line:
+            job["status"] = was
+            raise QueueActionError(f"{job['id']}: not a failure another model can fix, or the ladder is not live "
+                                   f"[class={job.get('failure_class')}, reason={job.get('terminal_reason')}]")
+        if was == ESCALATION_STATUS:
+            job["ladder"]["orig"]["escalation"] = job.pop("escalation")
+        ids, freed = {job["id"]}, []
+        while True:                        # the reverse of _cascade_blocked
+            more = [j for j in state["jobs"] if j.get("status") == "blocked" and j.get("after") in ids and j["id"] not in ids
+                    and str(j.get("error") or "").startswith("blocked: upstream ")]
+            if not more:
+                break
+            for j in more:
+                j.update(status="pending", error=None)
+                ids.add(j["id"])
+                freed.append(j["id"])
+        lock.save(state)
+    print(line)
+    return {"model_ladder": job["id"], "unblocked": freed}
+
+
+def cmd_next_model(args):
+    try:
+        next_model_job(args.job_id, None if args.tried is None else [m for m in args.tried.split(",") if m.strip()])
+    except QueueActionError as e:
+        sys.exit(f"[queue] {e}")
 
 
 def _gate_output_excerpt(gate_output, limit=4000):
@@ -19998,6 +20750,11 @@ def cmd_run(args):
                     job["error"] = job["failure_detail"]
                     print(f"[queue] {job['id']} ({job['label']}) FAILED on {_lane_name(lane_url)}: "
                           f"{job['failure_detail']} (exit {ret})")
+                elif ret == PROMPT_NEXT_MODEL_EXIT and _is_prompt_job(job):
+                    job.update(status="pending", lane=None, exit_code=None)
+                    (job.get("ladder") or {}).pop("placed", None)      # that attempt was made
+                    print(f"[queue] {job['id']} ({job['label']}): no usable answer on {_lane_name(lane_url)}, "
+                          f"its next served model runs before the paid call")
                 elif ret == w.EXIT_CODE_PAUSED:
                     # Worker's graceful-pause exit (external SIGTERM from a promote, or the
                     # model's own review gate): resumable, NOT a failure. The transcript path
@@ -20106,6 +20863,10 @@ def cmd_run(args):
                 _cont_msg = None if _force_settled else _apply_progress_continuation(job, jobs=state["jobs"])
                 if _cont_msg:
                     print(_cont_msg)
+                # MODEL LADDER: what is still failed here goes back to wait for its next model (shadow until `ttc set ladder live`)
+                _lad_msg = None if _force_settled else _ladder_failed(job, state)
+                if _lad_msg:
+                    print(_lad_msg)
                 # Advisory auto-gate on any terminal (non-resumable) job. COLLECTED here,
                 # FIRED after lock.save() below: firing inline would race the daemon --
                 # the gate reads ollama-queue-state.json off disk, which still holds the
@@ -20218,6 +20979,14 @@ def cmd_run(args):
                 for _nl in _ns_lines:
                     print(_nl)
                 changed = True
+            # MODEL LADDER: next model, switch request or end for every held row (before mr_reserve_tick)
+            _lad_lines, _lad_ended = _ladder_tick(state, w)
+            for _nl in _lad_lines:
+                print(_nl)
+            for _lj in _lad_ended:
+                gated_jobs.append(_lj)
+                _declare_terminal_next_step(state, _lj)
+            changed = changed or bool(_lad_lines)
 
             # Lanes occupied by ANY running job in shared state (not just ours) --
             # belt-and-braces on top of the daemon lock, so a lane is never
@@ -20291,7 +21060,7 @@ def cmd_run(args):
                 print(f"[queue] lane health error {type(_lhe).__name__}: {_lhe}", file=sys.stderr)
             _gp_tick = new_overlap_tick()   # one speed-state load / log-tail read per running job for the whole loop
             for _gj in state["jobs"]:
-                if _gj.get("status") != "pending" or not _is_gate_job(_gj):
+                if _gj.get("status") != "pending" or not _is_gate_job(_gj) or _ladder_held(_gj):
                     continue
                 _victim = _gate_preempt_victim(_gj, state["jobs"], w)
                 if _victim is None:
@@ -20528,7 +21297,7 @@ def cmd_run(args):
             except Exception:
                 _fair = {}
             _order = [_oj for _oj in pending_launch_order(state["jobs"], state.get("pinned_group"), _fair)
-                      if not _is_gpu_exclusive_job(_oj)]
+                      if not _ladder_held(_oj) if not _is_gpu_exclusive_job(_oj)]
             if queue_config.draining():       # fallback drain: launch nothing new; running jobs finish (see queue_standby)
                 _order = []
             _top_pending = _pk(_order[0]) if _order else None
@@ -20958,6 +21727,9 @@ def cmd_run(args):
                 # Chain gate: hold until the `after` dep is done; block (and cascade)
                 # if it can never satisfy. Runs BEFORE lane/slot logic so a waiting
                 # chain step never claims a lane.
+                if _ladder_held(job):          # it waits for its next model: no lane, no bundle, nothing behind it waits
+                    _job_wait[job["id"]] = _ladder_wait_note(job)
+                    continue
                 _dep_action, _dep_reason = dependency_decision(job, _jobs_by_id)
                 if _dep_action == "wait":
                     _job_wait[job["id"]] = wait_note(
@@ -21007,6 +21779,9 @@ def cmd_run(args):
                         note_drain_need(job, mr_wait_lanes(_mr_note), state["jobs"], _slot_cfg, _sm_tick, router_named=True)   # the Mac the plan names, plus those refusing/busy
                         continue
                     if job.get("status") == "failed":            # no Mac can ever hold the model: the router failed it
+                        _lad_msg = _ladder_failed(job, state)
+                        if _lad_msg:
+                            print(_lad_msg)
                         continue
                     if _commit_narrow:      # never a committed lane, whatever the router returned (its error path keeps the Mac lanes)
                         _lanes_try = [u for u in _lanes_try if _lane_name(u) not in _commit_lanes]
@@ -21068,7 +21843,11 @@ def cmd_run(args):
                         print(f"[queue] {job['id']} ({job['label']}) NOT LAUNCHED -- {_sz_why}")
                         continue
                 _lanes_try = lanes_idle_first(job, _lanes_try, state["jobs"], _slot_cfg)   # a free lane beats an overlap
+                _pay_only = _is_prompt_job(job) and bool((job.get("ladder") or {}).get("paid_next"))
                 for lane_url in _lanes_try:
+                    if _pay_only:              # only the paid call is left: it needs no Mac, so none has to be up or free
+                        chosen, _approved_model = lane_url, job["model"]
+                        break
                     name = _lane_name(lane_url)
                     # LANE DOWN (stalled / no model / unreachable): no new work; the row stays pending (infra wait).
                     _ldw = lane_down_wait(name)
@@ -21271,7 +22050,7 @@ def cmd_run(args):
                 # an unplannable lane is an INFRA WAIT here (never a launch failure); SHADOW logs it and launches as before.
                 _att_id = uuid.uuid4().hex[:10]
                 _lplan = None
-                if _plan_rt is not None:
+                if _plan_rt is not None and not _pay_only:
                     try:
                         _lplan = _plan_rt.plan_for_launch(job, chosen, _PLAN_SNAP[0], _att_id)
                     except Exception as _pe:
@@ -21383,6 +22162,7 @@ def cmd_run(args):
                     else:
                         apply_launch_baseline(job, measure_baseline(job["cwd"]))
                     cmd = _build_cmd(job, chosen, _approved_model)  # raises OSError if task file vanished since enqueue
+                    cmd += _prompt_hold_paid(job, w, cmd)
                     if _lplan is not None:
                         # SHADOW: log every plan-vs-legacy-argv difference (the legacy argv still launches); ENFORCE: the
                         # plan decides it. Adds --plan/--plan-sha and (LANE_PLAN_KEY_FD=1) --key-fd + the pipe fd to pass.
@@ -25958,6 +26738,9 @@ def main():
                    help="Comma-separated model ladder rungs this auto-fix chain has already "
                         "burned (internal); stamped by gate-on-complete.py's model-fallback so "
                         "the ladder never re-runs a model and the escalation reason can list them.")
+    e.add_argument("--ladder", action="store_true",
+                   help="Let the model ladder pick this row's model: the next one not in --models-tried, on any Mac "
+                        "(needs `ttc set ladder live`; --model is used as given otherwise).")
     e.set_defaults(func=cmd_enqueue)
 
     eg = sub.add_parser("enqueue-gpu",
@@ -26153,7 +26936,7 @@ def main():
     ns.add_argument("--models", default="", help="comma list of models to rotate through (default: the job's)")
     ns.set_defaults(func=cmd_nsample)
 
-    tt = sub.add_parser("ttc", help="test-time-compute policy: set continuation|nsample off|shadow|live, status, audit")
+    tt = sub.add_parser("ttc", help="test-time-compute policy: set continuation|nsample|ladder off|shadow|live, status, audit")
     tt.add_argument("action", choices=["set", "status", "audit"])
     tt.add_argument("kind", nargs="?")
     tt.add_argument("value", nargs="?")
@@ -26257,6 +27040,13 @@ def main():
     es.add_argument("--coordinator-model", dest="coordinator_model", default=None,
                     help="Override the auto-discovered coordinator model recorded on the job.")
     es.set_defaults(func=cmd_escalate)
+
+    nx = sub.add_parser("next-model", help="Put a failed (or parked-for-Claude) row back on the model ladder: its next untried "
+                        "model runs before Claude or paid credits. Exits 1 with the reason when no model is left.")
+    nx.add_argument("job_id")
+    nx.add_argument("--tried", metavar="M1,M2", help="For a lane-hold row that has not ended: let the ladder choose its model, "
+                    "leaving these out (may be empty). fix-trial run --tried uses it.")
+    nx.set_defaults(func=cmd_next_model)
 
     rb = sub.add_parser("retag-bundles",
                         help="One-shot janitor: stamp the real bundle on needs_opus / esc-review rows that "

@@ -164,12 +164,30 @@ def _excluded_keys(mac):
 
 
 def can_ever_hold(mac, model, needs=None, env=None, now=None):
-    """(ok, reason). A Mac can never hold M when M's known size exceeds the Mac's Darkbloom budget. Unknown size: yes."""
+    """(ok, reason). A Mac can never hold M when BloomGauge there says its RAM is too small (mac["never"] {model_key:
+    reason}), or when M's known size exceeds the Mac's Darkbloom budget. Every other BloomGauge refusal can clear: see
+    not_now."""
+    why = (mac.get("never") or {}).get(model_key(model))
+    if why is not None:
+        return False, "BloomGauge on %s: %s" % (mac.get("name"), why)
     need = model_gb(model, needs, env, mac.get("name"), now)
     bud = mac.get("budget_gb")
     if need is not None and bud is not None and need > bud:
         return False, "never fits: needs %.1f GB, its Darkbloom budget is about %.0f GB" % (need, bud)
     return True, None
+
+
+def not_now(mac, model, needs=None, env=None, now=None):
+    """PURE. Why M must not be loaded on this Mac now although it could hold it, else None: BloomGauge there refuses it for
+    a reason that can clear (mac["refused_why"] {model_key: reason}), or, on Ingen, BloomGauge never gave its list
+    (mac["list_seen"] False) and M's size is unknown, so nothing says it fits."""
+    why = (mac.get("refused_why") or {}).get(model_key(model))
+    if why is not None:
+        return "BloomGauge on %s: %s" % (mac.get("name"), why)
+    if mac.get("name") == "local" and mac.get("list_seen") is False \
+            and model_gb(model, needs, env, "local", now) is None:
+        return "no BloomGauge list from this Mac yet and the model's size is unknown"
+    return None
 
 
 def parse_refusal(status, body):
@@ -294,7 +312,7 @@ def reserve_pick(model, macs, now, taken=(), forced_ref=None, refusals=None, nee
             continue
         if private and not m.get("takes_private", False):
             continue
-        if not can_ever_hold(m, model, needs, env, now)[0] or mk in _excluded_keys(m):
+        if not can_ever_hold(m, model, needs, env, now)[0] or mk in _excluded_keys(m) or not_now(m, model, needs, env, now):
             continue
         if float((forced_ref or {}).get((n, mk)) or 0) > now:
             continue
@@ -308,12 +326,12 @@ def reserve_end(resv, now, rows, running_here, running_elsewhere, ready_here, fr
     """PURE. (code, why) when reservation resv ({"at", ...}) of a Mac for M's batch ends now, else None. code "cap" means
     M then rests RESERVE_REST_S. rows: pending rows of M; running_here / running_elsewhere: M jobs running on that Mac /
     on another Mac; ready_here: M is resident there or a try loaded it lately; fresh: that Mac has a fresh probe;
-    excluded: Darkbloom's placement exclusions now refuse M there. A reservation restored after a restart carries
+    excluded: Darkbloom's placement exclusions or BloomGauge now refuse M there. A reservation restored after a restart carries
     "grace_until": until then "no fresh probe" and "the batch is done" do not end it (nothing has been probed or looked at
     yet)."""
     grace = now < float(resv.get("grace_until") or 0)
     if excluded:
-        return "excluded", "Darkbloom excludes the model on that Mac"
+        return "excluded", "Darkbloom or BloomGauge refuses the model on that Mac"
     if not fresh and not grace:
         return "stale", "no fresh probe of that Mac"
     if not rows and not running_here and not grace:
@@ -402,10 +420,15 @@ def plan(model, macs, now, refusals=None, tries=None, needs=None, private=False,
             continue
         may_take.append(m)
         ok, why = can_ever_hold(m, model, needs, env, now)
+        if ok:
+            why = not_now(m, model, needs, env, now)
+            if why:
+                ok = False
+                held.append(m)              # it can clear: the job waits, it is not failed
         if not ok:
             skipped[n] = why
             if pin and n == pin:
-                pin_over = "pinned to %s but it %s" % (n, why)
+                pin_over = "pinned to %s but not usable there: %s" % (n, why)
             continue
         usable.append(m)
 

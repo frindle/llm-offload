@@ -393,6 +393,20 @@ def test_one_client_two_addresses():
     chk("one client, two addresses: file requests from both addresses are counted", ev["requests"] == 2, ev)
 
 
+def test_e2e_harness_left_out():
+    real, harness, lines, clients, t = "CLIENT-Y", "e2e-play-0a1b", [], [], T0
+    for i in range(12):                              # both stall the same way; only the viewer's spell counts
+        for cid, ip, th in ((real, LAN, "70%d" % i), (harness, LAN2, "80%d" % i)):
+            state = "buffering" if 4 <= i <= 8 else "playing"
+            ns, ln = tl_line(t, ip, state, 100 if state == "buffering" else 60 + i * 10)
+            lines.append((ns, ln.replace("[1234]", "[%s]" % th)))
+            clients += client_lines(t, th, cid, th)
+        t += 10
+    by, _ = P.timeline_events(FakeLoki(timeline=lines, clients=clients), T0 - 60, T0 + 600)
+    chk("e2e harness: a client id starting e2e is left out, the viewer stays",
+        list(by) == [real] and all(e["client"] == real for e in by[real]), {k: len(v) for k, v in by.items()})
+
+
 def test_client_side_hidden():
     t = T0 + 3600
     tl = session_with_stalls(LAN2, t, 4, 20)
@@ -473,7 +487,7 @@ def test_wiring():
     chk("cli: unknown command -> rc 2", P.main(["plex_playback.py", "nope"]) == 2)
 
 
-for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_one_client_two_addresses, test_client_side_hidden, test_verdict_transcode_with_requests, test_render, test_wiring):
+for f in (test_parse, test_waits, test_spells, test_day, test_names_and_tunnel, test_one_client_two_addresses, test_e2e_harness_left_out, test_client_side_hidden, test_verdict_transcode_with_requests, test_render, test_wiring):
     try:
         f()
     except Exception as e:  # noqa: BLE001

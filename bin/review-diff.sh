@@ -9,14 +9,16 @@
 #   review-diff.sh --pr 42 --post      # ... then wait, and post ONE summary comment + a 'local-review' status
 #                                      # (run it in a checkout of the PR's repo; GH_REPO overrides the repo)
 #
-# Env: MODEL (default qwen3-coder-30b-ctx64k:latest), HOST (default: the runner's own default lane), REVIEW_WAIT
+# Env: MODEL (default qwen3-coder-30b-ctx64k:latest), HOST (default: darkbloom, the queue's Darkbloom lane), REVIEW_WAIT
 # (seconds --post waits for the review, default 3600).
 #
 # Claude review before GitHub remains the gate -- this is triage that runs first
 # and costs nothing, not a replacement for it (standing policy, Review-Bench-v5).
 set -uo pipefail
 MODEL="${MODEL:-qwen3-coder-30b-ctx64k:latest}"
-HOST="${HOST:-$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import darkbloom_chat as d; print(d.default_host())' "$HOME/bin")}"
+# The lane keyword, not Ingen's URL: the queue (in the container) maps it to its Darkbloom lane, primes the model and
+# counts the row for the BloomGauge control. A loopback URL from local.json meant the container itself (2026-12-23).
+HOST="${HOST:-darkbloom}"
 POST=0
 [ "${*: -1}" = "--post" ] && { POST=1; set -- "${@:1:$#-1}"; }
 OUT="${OUT:-$(mktemp -d /tmp/review-XXXXXX)}"

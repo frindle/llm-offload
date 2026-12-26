@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- mac-ci.py: our private repos' macOS GitHub jobs, one at a time in a throwaway VM on this Mac. Before installing, fill in
+     MAC_CI_REPOS (comma-separated owner/repo, private repos only) and run: mkdir -p ~/.mac-ci && python3 ~/bin/mac-ci.py - -build-base
+     (without the space in the option; a comment may not hold two dashes in a row). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.mac-ci</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>/Users/user/bin/mac-ci.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/Users/user/.darkbloom/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>MAC_CI_REPOS</key><string></string></dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><false/>
+  <key>ProcessType</key><string>Background</string>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Users/user/.mac-ci/mac-ci.log</string>
+  <key>StandardErrorPath</key><string>/Users/user/.mac-ci/mac-ci.log</string>
+</dict>
+</plist>

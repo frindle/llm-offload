@@ -73,6 +73,40 @@ class Routes(unittest.TestCase):
         self.assertIn("no fresh probe", m.extra_lane_launch_wait("http://127.0.0.1:18100", now=1000 + 10 ** 5))
         self.assertEqual(m._route_lane("http://127.0.0.1:18100")["model"], "model-a")
 
+    def test_peer_whose_tunnel_is_dead_gets_no_jobs(self):
+        m._xl_forward, old = (lambda *a: None), m._xl_forward
+        try:
+            cfg, seen = m._ql().load_peers(PEERS)["alpha"], []
+            m._xl_probe("alpha", 0, cfg, 1000, run=lambda a, s: R(PROBE), answers=lambda base, key: seen.append((base, key)))
+            self.assertEqual(seen, [("http://127.0.0.1:18100", "k-test")])
+            self.assertIn("no fresh probe", m.extra_lane_launch_wait("http://127.0.0.1:18100", now=1005))
+            m._xl_probe("alpha", 0, cfg, 1030, run=lambda a, s: R(PROBE), answers=lambda base, key: True)
+            self.assertIsNone(m.extra_lane_launch_wait("http://127.0.0.1:18100", now=1035))
+        finally:
+            m._xl_forward = old
+
+    def test_xl_answers_only_on_200(self):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.headers.get("Authorization") == "Bearer k-test" else 401)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % srv.server_port
+        try:
+            self.assertTrue(m._xl_answers(base, "k-test"))
+            self.assertFalse(m._xl_answers(base, "wrong"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertFalse(m._xl_answers(base, "k-test", timeout=1))
+
     def test_busy_or_cold_remote_waits(self):
         m._xl_forward, old = (lambda *a: None), m._xl_forward
         try:

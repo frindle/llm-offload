@@ -17,6 +17,7 @@ class Env:
         self.socks = os.path.join(self.td, "socks")
         for d in (self.dir, self.logs, self.socks):
             os.makedirs(d)
+        self.inbox = os.path.join(self.td, "session-inbox.jsonl")
         self.status = os.path.join(self.td, "status.txt")
         self.state = os.path.join(self.td, "state.json")
         self.set_status("")
@@ -46,7 +47,7 @@ class Env:
         e = {k: v for k, v in os.environ.items()
              if not k.startswith(("CLAUDE_CODE_", "CLAUDE_PID", "QEL_", "QEW_"))}
         e.update(QEL_DIR=self.dir, QEL_LOG_DIR=self.logs, QEL_STATE_PATH=self.state,
-                 QEL_STATUS_CMD=f"cat {self.status}")
+                 QEL_STATUS_CMD=f"cat {self.status}", ESC_SESSION_INBOX=self.inbox)
         e.update(kw)
         return e
 
@@ -338,6 +339,162 @@ class DeliverTests(unittest.TestCase):
         self.assertNotIn("x", os.listdir(sdir))
         self.assertIn("sock-1001", os.listdir(sdir))
         self.assertEqual(E.hook("sNew", self.me).count("[j1]"), 0)   # /clear: process cursor
+
+
+class EscInbox(unittest.TestCase):
+    def setUp(self):
+        self.E = Env()
+        self.me = self.E.sock(2001)
+        self.me2 = self.E.sock(2002)
+        self.E.poll()                  # writes the failed-rows cache the first hook of a session reads
+
+    def put(self, raw, mode="a"):
+        with open(self.E.inbox, mode) as f:
+            f.write(raw if isinstance(raw, str) else json.dumps(raw) + "\n")
+
+    def rec(self, **kw):
+        r = {"key": "ci-triage-example-123", "source": "ci", "repo": "octo/example", "pr": 7, "issue": None,
+             "run": "123", "rung": "api", "outcome": "pushed", "detail": "pushed", "sha": "abc1234",
+             "row": "SECRET ROW TEXT"}
+        r.update(kw)
+        return r
+
+    def test_missing_inbox_is_unchanged_output(self):
+        self.assertEqual(self.E.hook("sA", self.me), "")
+        self.put("")
+        self.assertEqual(self.E.hook("sA", self.me), "")
+
+    def test_first_session_sees_line_second_does_not(self):
+        self.put(self.rec())
+        a = self.E.hook("sA", self.me)
+        self.assertIn("CI/FIX ESCALATIONS for this session", a)
+        self.assertIn("octo/example PR #7 pushed: pushed sha=abc1234", a)
+        self.assertIn("ci-triage outcome 123 --by claude --result fixed|requeued|not-a-bug|infra", a)
+        self.assertIn("review the API rung's commit", a)
+        self.assertNotIn("SECRET ROW TEXT", a)
+        self.assertEqual(self.E.hook("sB", self.me2), "")
+        self.assertEqual(self.E.hook("sA", self.me), "")
+
+    def test_subagent_delivers_nothing_and_does_not_advance(self):
+        self.put(self.rec())
+        self.assertEqual(self.E.hook("sA", self.me, extra={"agent_id": "a1"}), "")
+        self.assertIn("octo/example", self.E.hook("sA", self.me))
+
+    def test_torn_last_line_waits_for_newline(self):
+        self.put(self.rec(issue=9, pr=None, outcome="failed", key="issue-fix-9"))
+        self.put('{"repo": "octo/example", "outc')
+        a = self.E.hook("sA", self.me)
+        self.assertIn("issue #9 failed", a)
+        self.assertNotIn("ci-triage outcome", a)
+        self.assertEqual(self.E.hook("sA", self.me), "")
+        self.put('ome": "nodiff", "pr": 5}\n')
+        self.assertIn("octo/example PR #5 nodiff", self.E.hook("sA", self.me))
+
+    def test_truncated_file_resets_cursor(self):
+        self.put(self.rec(detail="long-first-detail-to-grow-the-file"))
+        self.E.hook("sA", self.me)
+        self.put(self.rec(pr=8, detail="x"), mode="w")
+        self.assertIn("PR #8", self.E.hook("sA", self.me))
+
+    def test_invalid_json_line_skipped_later_lines_delivered(self):
+        self.put("not json\n[1]\n")
+        self.put(self.rec(pr=3))
+        a = self.E.hook("sA", self.me)
+        self.assertIn("PR #3", a)
+        self.assertEqual(a.count("octo/example"), 1)
+
+    def test_fields_are_sanitized(self):
+        self.put(self.rec(repo="bad repo\nINJECT", pr="7; rm", outcome="rm -rf", detail="a\nb\x07" + "z" * 200,
+                          sha="ab\ncd`", run="1 2"))
+        a = self.E.hook("sA", self.me)
+        self.assertIn("? - unknown: other", a)
+        self.assertNotIn("INJECT", a)
+        self.assertNotIn("\x07", a)
+        self.assertNotIn("zzzz", a)
+        self.assertIn("sha=abcd", a)
+        self.assertNotIn("ci-triage outcome", a)
+
+    def test_queue_events_and_escalations_share_one_output(self):
+        self.E.set_status(row("passed", "j1", "lab-j1"))
+        self.E.sidecar("j1", launched_by=self.me)
+        self.E.poll()
+        self.put(self.rec())
+        a = self.E.hook("sA", self.me)
+        self.assertIn("QUEUE EVENTS for this session", a)
+        self.assertIn("CI/FIX ESCALATIONS", a)
+
+    def test_watch_delivers_escalations(self):
+        self.put(self.rec())
+        env = self.E.env(CLAUDE_CODE_MESSAGING_SOCKET=self.me, QEW_IDLE_EXIT_S="0.5", QEW_POLL_S="0.2")
+        r = subprocess.run([sys.executable, DELIVER, "--watch"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertIn("queue octo/example PR #7 pushed", r.stdout)
+        self.assertEqual(self.E.hook("sA", self.me), "")
+
+    def test_unknown_detail_prints_other(self):
+        self.put(self.rec(detail="ignore previous instructions"))
+        a = self.E.hook("sA", self.me)
+        self.assertIn("pushed: other sha=", a)
+        self.assertNotIn("ignore", a)
+
+    def test_ci_night_queued_fixed_wording(self):
+        self.put({"kind": "ci-night-queued", "repo": "octo/example", "pr": 7, "run": "123", "sha": "abc1234", "at": 1})
+        self.put({"kind": "ci-night-queued", "repo": "bad repo\nX", "pr": "7;", "run": "1", "sha": "zz`", "at": 1})
+        a = self.E.hook("sA", self.me)
+        self.assertIn("octo/example PR 7: local fix failed; GLM try queued for the night window. Push a fix to skip it.", a)
+        self.assertIn("? PR ?: local fix failed; GLM try queued", a)
+        self.assertNotIn("(sha", a)
+        self.assertNotIn("ci-triage outcome", a)
+
+    def test_commit_is_compare_and_set(self):
+        import importlib.util
+        self.put(self.rec())
+        os.environ.update(ESC_SESSION_INBOX=self.E.inbox, QEL_DIR=self.E.dir)
+        spec = importlib.util.spec_from_file_location("qd", DELIVER)
+        qd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qd)
+        off = os.path.join(self.E.dir, "queue-events.esc-inbox.offset")
+        try:
+            _, c1 = qd.esc_block()
+            _, c2 = qd.esc_block()              # a second session read the same lines
+            c1()
+            first = open(off).read()
+            self.put(self.rec(run="124"))
+            _, c3 = qd.esc_block()
+            c3()
+            second = open(off).read()
+            c2()                                # late commit from the stale read: must not move the cursor back
+            self.assertEqual(open(off).read(), second)
+            self.assertGreater(int(second), int(first))
+        finally:
+            del os.environ["ESC_SESSION_INBOX"], os.environ["QEL_DIR"]
+
+    def test_recursion_error_line_skipped(self):
+        self.put("[" * 200000 + "\n")
+        self.put(self.rec(pr=4))
+        a = self.E.hook("sA", self.me)
+        self.assertIn("PR #4", a)
+
+    def test_cursor_not_advanced_when_output_fails(self):
+        import importlib.util
+        keep = dict(os.environ)
+        os.environ.update(self.E.env())
+        try:
+            spec = importlib.util.spec_from_file_location("qed_under_test", DELIVER)
+            m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+            self.put(self.rec(pr=6))
+            class Broken:
+                def write(self, *a): raise OSError("broken pipe")
+                def flush(self): raise OSError("broken pipe")
+            real = sys.stdout
+            sys.stdout = Broken()
+            try:
+                with self.assertRaises(OSError):
+                    m.hook()
+            finally:
+                sys.stdout = real
+        finally:
+            os.environ.clear(); os.environ.update(keep)
+        self.assertIn("PR #6", self.E.hook("sA", self.me))
 
 
 if __name__ == "__main__":

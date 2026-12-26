@@ -25,6 +25,7 @@ class Fake(object):
         self.calls = []
         self.sh_calls = []
         self.alerts = []
+        self.notes = []
         self.abs_mini = False
         self.after = []     # runs of the pushed sha
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
@@ -72,6 +73,9 @@ class Fake(object):
 
     def alert(self, key, msg):
         self.alerts.append((key, msg))
+
+    def note(self, key, msg):
+        self.notes.append((key, msg))
 
     def run(self, rid, concl="failure", branch="feat", sha=SHA):
         return {"id": rid, "conclusion": concl, "head_branch": branch, "head_sha": sha, "name": "ci",
@@ -430,10 +434,10 @@ def lane_cfg(tmp_path, **kw):
     return cfg(tmp_path, checkouts={}, fix_lane=fl, local_models=["m1", "m2", "m3"], local_attempts=3, **kw)
 
 
-def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None):
+def lane_result(c, run_name, result, patch="--- a/lib/a.ts\n+++ b/lib/a.ts\n", final=None, **kw):
     d = os.path.join(c["fix_lane"]["runs"], "runs", run_name)
     os.makedirs(d)
-    json.dump({"run": run_name, "result": result, "lane_min": 3.0, "final": final}, open(os.path.join(d, "result.json"), "w"))
+    json.dump(dict({"run": run_name, "result": result, "lane_min": 3.0, "final": final}, **kw), open(os.path.join(d, "result.json"), "w"))
     open(os.path.join(d, "patch.keep.diff"), "w").write(patch)
     return d
 
@@ -666,21 +670,26 @@ def test_ci_failing_on_a_pushed_fix_is_escalated_not_refixed(tmp_path):
     assert len(f.alerts) == 1 and "fix ci-triage pushed" in f.alerts[0][1] and not f.spawns
 
 
-def night_cfg(tmp_path, model="glm", **kw):
+SHIPPED = json.load(open(os.path.join(HERE, "queue-image", "ci-triage.json")))
+M1, M2 = SHIPPED["local_models"]
+GLM = SHIPPED["fix_lane"]["night_model"]
+
+
+def night_cfg(tmp_path, model=GLM, **kw):
+    """The shipped model rotation, attempts and night model (agree is the code's default 2), so these tests move with that file."""
     c = lane_cfg(tmp_path, **kw)
-    c["local_models"], c["local_attempts"] = ["m1", "m2"], 2
-    if model:
-        c["fix_lane"]["night_model"] = model
+    c["local_models"], c["local_attempts"] = list(SHIPPED["local_models"]), SHIPPED["local_attempts"]
+    c["fix_lane"]["night_model"] = model
     return c
 
 
 def night_tri(f, c):
-    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=lambda s: None, spawn=f.spawn, pair_only=lambda m: m == "glm")
+    return ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW, out=lambda s: None, spawn=f.spawn, pair_only=lambda m: m == GLM, note=f.note)
 
 
-def night_start(tmp_path, model="glm", first="fail", first_final=None):
-    """Case started and try 1 (m1) finished with `first`. With agree 2 a FAIL leaves too few tries to ever agree: the normal
-    rotation is over there; a pass1 gets m2 as its second opinion."""
+def night_start(tmp_path, model=GLM, first="fail", first_final=None):
+    """Case started and try 1 (the first model) finished with `first`. After a plain FAIL the second model's try fails too, so
+    the night try follows (a DIAGNOSIS or a missing night model ends it after try 1; after a pass1 the test drives try 2)."""
     f = Fake()
     setup(f, f.run(1), UNITLOG)
     f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
@@ -689,6 +698,10 @@ def night_start(tmp_path, model="glm", first="fail", first_final=None):
     lane_result(c, "ci-a-1-E-m1-1", first, patch=FIX_A if first == "pass1" else "", final=first_final)
     try_done(c, 1)
     night_tri(f, c).run()
+    if first == "fail" and model and not first_final:
+        lane_result(c, "ci-a-1-E-m2-2", "fail")
+        try_done(c, 2)
+        night_tri(f, c).run()
     return f, c
 
 
@@ -699,14 +712,89 @@ FIX_B = FIX_A.replace("a.ts", "b.ts")
 def test_night_try_follows_the_failed_normal_tries_with_the_night_model(tmp_path):
     f, c = night_start(tmp_path)
     run = f.spawns[-1][0][2]
-    assert "E --model glm --cleanup --wait-s %d --harness-s 1800; echo" % (ct.PAIR_WAIT_MIN * 60) in run
+    assert "E --model %s --cleanup --wait-s %d --harness-s 1800; echo" % (GLM, ct.PAIR_WAIT_MIN * 60) in run
     assert " prep " not in run and "--think" not in run and not f.alerts
     r = state(c)["o/a#1:1"]
-    assert r["night"] is True and r["models"] == ["m1", "glm"] and r["action"] == "fixing (E)"
-    lane_result(c, "ci-a-1-E-glm-2", "fail")           # a night FAIL escalates exactly as before: no second night try
+    assert r["night"] is True and r["models"] == [M1, M2, GLM] and r["action"] == "fixing (E)"
+    lane_result(c, "ci-a-1-E-glm-3", "fail")           # a night FAIL escalates exactly as before: no second night try
+    try_done(c, 3)
+    night_tri(f, c).run()
+    assert len(f.alerts) == 1 and "failed 3 fix-lane tries (models %s, %s, %s), last result fail" % (M1, M2, GLM) in f.alerts[0][1] and len(f.spawns) == 4
+
+
+def test_first_try_failing_runs_the_second_model_before_the_night_rung(tmp_path):
+    """Shipped config (agree 2, 2 attempts, 2 models, night model): after try 1 fails, try 2 is the other model, not the night try."""
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path)
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail")
+    try_done(c, 1)
+    night_tri(f, c).run()
+    r = state(c)["o/a#1:1"]
+    assert "--model " + M2 + " " in f.spawns[-1][0][2] and r["models"] == [M1, M2] and not r.get("night") and not f.alerts and not f.notes
+
+
+def test_pass_then_fail_goes_to_the_night_rung_not_back_to_the_first_model(tmp_path):
+    f, c = night_start(tmp_path, first="pass1")
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
     try_done(c, 2)
     night_tri(f, c).run()
-    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, glm), last result fail" in f.alerts[0][1] and len(f.spawns) == 3
+    assert state(c)["o/a#1:1"]["models"] == [M1, M2, GLM] and "--model " + GLM + " " in f.spawns[-1][0][2] and not f.alerts
+
+
+def test_a_model_never_agrees_with_itself(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path, model="")     # a third attempt rotates back to the first model
+    c["local_attempts"] = 3
+    night_tri(f, c).run()
+    for n, res, m in ((1, "pass1", "m1"), (2, "fail", "m2"), (3, "pass1", "m1")):
+        lane_result(c, "ci-a-1-E-%s-%d" % (m, n), res, patch=FIX_A if res == "pass1" else "")
+        try_done(c, n)
+        night_tri(f, c).run()
+    assert state(c)["o/a#1:1"]["models"] == [M1, M2, M1] and not any("apply" in s for s in f.sh_calls)
+    assert len(f.alerts) == 1 and "never agreed" in f.alerts[0][1]
+
+
+def test_night_start_writes_one_quiet_notice_and_no_alert(tmp_path):
+    f, c = night_start(tmp_path)
+    night_tri(f, c).run()                               # a second pass: rec["night"] guards re-entry
+    assert not f.alerts and len(f.notes) == 1
+    assert f.notes[0][0].startswith("ci-night-") and "o/a PR #7 run 1 sha " + SHA in f.notes[0][1]
+
+
+def test_real_note_row_is_closed_and_read_by_escalator(tmp_path, monkeypatch):
+    idx = tmp_path / "ESCALATIONS.md"
+    monkeypatch.setitem(ct.DEFAULTS, "index_path", str(idx))
+    ct.real_note("ci-night-a-1", "o/a PR #7 run 1 sha " + SHA)
+    line = idx.read_text()
+    assert line.startswith("- [x] `ci-night-a-1` **CI NIGHT** Q - ")   # closed: janitor/watchers never treat it as open
+    l = importlib.machinery.SourceFileLoader("lfe_night", os.path.join(HERE, "local-fix-escalator"))
+    lfe = importlib.util.module_from_spec(importlib.util.spec_from_loader("lfe_night", l))
+    l.exec_module(lfe)
+    assert lfe.NIGHT_ROW.match(line.rstrip("\n")).groups()[1:] == ("o/a", "7", "1", SHA)
+
+
+def test_night_spawn_failure_writes_no_note(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path)
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m1-1", "fail")
+    try_done(c, 1)
+    night_tri(f, c).run()                      # the second model's try
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    try_done(c, 2)
+    f.spawn = lambda argv, env, log: (_ for _ in ()).throw(OSError("no spawn"))
+    try:
+        night_tri(f, c).run()
+    except OSError:
+        pass
+    assert not f.notes
 
 
 def test_night_try_not_after_a_diagnosis_or_without_a_night_model(tmp_path):
@@ -727,7 +815,7 @@ def test_night_pass_alone_escalates_naming_its_patch_as_the_candidate(tmp_path):
     try_done(c, 3)
     night_tri(f, c).run()
     assert not any("apply" in s for s in f.sh_calls) and len(f.alerts) == 1
-    assert "glm: lib/b.ts" in f.alerts[0][1] and "night model's pass is a ready candidate" in f.alerts[0][1]
+    assert GLM + ": lib/b.ts" in f.alerts[0][1] and "night model's pass is a ready candidate" in f.alerts[0][1]
     assert "patch " + d + "/patch.keep.diff" in f.alerts[0][1]
 
 
@@ -755,13 +843,16 @@ def test_night_try_relaunched_after_a_restart_keeps_the_night_model(tmp_path):
     lane_result(c, "ci-a-1-E-m1-1", "fail")
     try_done(c, 1)
     night_tri(f, c).run()
-    assert "--model glm" in f.spawns[-1][0][2]
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    try_done(c, 2)
+    night_tri(f, c).run()
+    assert "--model " + GLM + " " in f.spawns[-1][0][2]
     for p in procs:
         p.kill(); p.wait()
     night_tri(f, c).run()                # no rc, process gone: relaunched once, still the night model, no prep
     run = f.spawns[-1][0][2]
-    assert len(f.spawns) == 3 and "--model glm" in run and "--harness-s 1800" in run and " prep " not in run and not f.alerts
-    assert state(c)["o/a#1:1"]["models"] == ["m1", "glm"] and state(c)["o/a#1:1"]["tries"] == 2
+    assert len(f.spawns) == 4 and "--model " + GLM + " " in run and "--harness-s 1800" in run and " prep " not in run and not f.alerts
+    assert state(c)["o/a#1:1"]["models"] == [M1, M2, GLM] and state(c)["o/a#1:1"]["tries"] == 3
     for p in procs:
         p.kill(); p.wait()
 
@@ -777,13 +868,16 @@ def test_earlier_relaunch_does_not_use_up_the_night_tries_relaunch(tmp_path):
     night_tri(f, c).run()
     lane_result(c, "ci-a-1-E-m1-1", "fail")
     try_done(c, 1)
-    night_tri(f, c).run()                # night try (try 2) spawned
-    st = json.load(open(c["state_path"])); st["runs"]["o/a#1:1"]["relaunched"] = 1     # try 1 was relaunched earlier
+    night_tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m2-2", "fail")
+    try_done(c, 2)
+    night_tri(f, c).run()                # night try (try 3) spawned
+    st = json.load(open(c["state_path"])); st["runs"]["o/a#1:1"]["relaunched"] = 2     # try 2 was relaunched earlier
     json.dump(st, open(c["state_path"], "w"))
     for p in procs:
         p.kill(); p.wait()
     night_tri(f, c).run()
-    assert len(f.spawns) == 3 and "--model glm" in f.spawns[-1][0][2] and not f.alerts
+    assert len(f.spawns) == 4 and "--model " + GLM + " " in f.spawns[-1][0][2] and not f.alerts
     for p in procs:
         p.kill(); p.wait()
 
@@ -938,3 +1032,170 @@ def test_autoclose_concurrent_append_preserved(tmp_path):
     t.autoclose()
     l = idx.read_text().splitlines()
     assert l[0].startswith("- [x] ") and l[1].startswith("- [ ] `other`")
+
+
+TSLOG = "TypeScript\tType check\t2026Z lib/books/b.db.test.ts(9,11): error TS7022: 'r' implicitly has type 'any'.\n"
+
+
+def test_ts_error_in_a_test_file_makes_exactly_that_file_editable_with_a_guard(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), TSLOG + "TypeScript\tType check\t2026Z lib/c.test.ts(1,1): error TS2554: Expected 1 arguments, but got 2.\n")
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    tri(f, lane_cfg(tmp_path)).run()
+    case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
+    assert case["editable"] == ["lib/books/b.db.test.ts", "lib/c.test.ts"] == case["weak_guard"]
+
+
+def test_ts_error_in_a_config_file_never_opens_it(tmp_path):
+    f = Fake()
+    cfgs = "".join("TypeScript\tType check\t2026Z %s(1,1): error TS2322: bad.\n" % n for n in ("tsconfig.json", "vitest.config.ts", "package.json", "web/tsconfig.app.json"))
+    setup(f, f.run(1), TSLOG + cfgs)
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    tri(f, lane_cfg(tmp_path)).run()
+    case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
+    assert case["editable"] == ["lib/books/b.db.test.ts"] == case["weak_guard"]
+
+
+def test_ts_error_in_source_or_misspelled_test_opens_nothing(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), "TypeScript\tType check\t2026Z lib/a.ts(1,1): error TS2322: bad.\n")
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    tri(f, lane_cfg(tmp_path)).run()
+    case = json.load(open(str(tmp_path / "runs" / "ci-cases" / "ci-a-1.json")))[0]
+    assert case["editable"] == [] and case["weak_guard"] == []
+    f = Fake()                           # a misspelling in a frozen test still short-circuits to escalation
+    setup(f, f.run(2), "TypeScript\tType check\t2026Z lib/t.test.ts(1,1): error TS2820: Type is not assignable. Did you mean 'X'?\n")
+    f.jobs = [{"steps": [{"name": "Type check", "conclusion": "failure"}]}]
+    tri(f, lane_cfg(tmp_path, state_path=str(tmp_path / "s2.json"))).run()
+    assert not f.spawns and len(f.alerts) == 1
+
+
+def test_shipped_config_keeps_two_attempts_and_covers_books_db():
+    sh = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "queue-image", "ci-triage.json")))
+    assert sh["local_attempts"] == 2 and len(sh["local_models"]) == 2 and sh["fix_lane"]["night_model"]   # the rotation tests above run on these
+    assert sh["fix_lane"]["repos"]["frindle/resell-tracker"]["steps"]["Books DB tests"] == {"cmd": "npm run test:books-db"}
+
+
+# ---- the model ladder is live: every model of its list before Claude (owner rule 12-23) ----
+ORDER = ["big", "m2", "m1", "small"]
+
+
+def walk_start(tmp_path, order=ORDER, night=None, prior=None, **kw):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = lane_cfg(tmp_path, **kw)
+    c["local_attempts"] = 1                       # must not end a walk
+    c["fix_lane"]["night_model"] = night
+    if prior:
+        json.dump({"runs": {"o/a#0:1": dict({"action": "fixed (local), pushed", "pushed_sha": SHA, "ci_after": "failure"}, **prior)}, "fix": {}},
+                  open(c["state_path"], "w"))
+    tick = lambda m=0: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                                 pair_only=lambda x: x == "big", note=f.note, ladder=lambda: list(order)).run()
+    def step(result, model=None, **res):
+        """Try N ended with `result`, on the model the queue picked; one more tick. -> the last command started"""
+        n = state(c)["o/a#1:1"]["tries"]
+        lane_result(c, "ci-a-1-E-next-%d" % n, result, **dict({"model": model} if model else {}, **res))
+        try_done(c, n)
+        tick()
+        return f.spawns[-1][0]
+    tick()
+    return f, c, tick, step
+
+
+def test_ladder_walks_every_model_then_says_what_was_tried_and_skipped(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    first = f.spawns[0][0][2]
+    assert "--model m2 " in first and "--tried '' --wait-s %d" % (ct.PAIR_WAIT_MIN * 60) in first      # never a pair-only placeholder
+    assert "--tried m1 " in step("fail", "m1")[2]                 # the queue took m1 first (it was loaded): that one is used, not m2
+    assert "--tried m1,big " in step("pass1-suspect", "big")[2] and not f.alerts
+    step("no-lane", used_up=True, why="models tried: m1, big; skipped: m2 (context too small), small (not allowed)")
+    why = f.alerts[0][1]
+    assert len(f.alerts) == 1 and "failed 2 fix-lane tries (models m1, big), last result pass1-suspect" in why
+    assert "model ladder used up: models tried: m1, big; skipped: m2 (context too small)" in why
+    assert state(c)["o/a#1:1"]["used"] == ["m1", "big"] and f.spawns[-1][0][-2:] == ["drop", "ci-a-1"]
+
+
+def test_ladder_stops_when_the_list_is_used_and_at_a_diagnosis(tmp_path):
+    f, c, tick, step = walk_start(tmp_path, order=["m1", "m2"])
+    step("fail", "m1")
+    assert not f.alerts and step("fail", "m2")[-2:] == ["drop", "ci-a-1"]
+    assert "failed 2 fix-lane tries (models m1, m2)" in f.alerts[0][1]
+    (tmp_path / "d").mkdir()
+    f, c, tick, step = walk_start(tmp_path / "d")
+    assert step("fail", "m1", final=["DIAGNOSIS: the test is stale"])[-2:] == ["drop", "ci-a-1"] and len(f.alerts) == 1
+
+
+def test_ladder_two_models_that_agree_land(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    step("pass1", "m1", patch=FIX_A)
+    assert not any("push" in s for s in f.sh_calls) and not f.alerts
+    step("pass1", "small", patch=FIX_A)
+    assert state(c)["o/a#1:1"]["action"] == "fixed (local), pushed" and any("push" in s for s in f.sh_calls) and not f.alerts
+
+
+def test_ladder_a_lane_fault_uses_no_model_and_two_in_a_row_end_as_a_fault(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    assert "--tried '' " in step("no-lane")[2] and state(c)["o/a#1:1"]["models"] == ["m2"]             # again, nothing used
+    assert "--tried m1 " in step("fail", "m1")[2]                                                     # a real try clears the count
+    assert "--tried m1 " in step("plumbing", why="the queue does not say which model the lane serves")[2] and not f.alerts
+    step("no-lane")
+    assert len(f.alerts) == 1 and "not a model's failure; models tried: m1 " in f.alerts[0][1]
+    assert [r["verdict"] for r in rows(c) if r["type"] == "attempt"] == ["harness-error", "FAIL", "harness-error", "harness-error"]
+
+
+def test_ladder_try_may_wait_for_its_model(tmp_path):
+    f, c, tick, step = walk_start(tmp_path)
+    tmo = c["fix_lane"].get("timeout_min", 240)
+    tick(tmo + 60)
+    assert not f.alerts
+    tick(tmo + ct.PAIR_WAIT_MIN + 1)
+    assert "did not finish" in f.alerts[0][1]
+
+
+def test_ladder_goes_on_after_ci_fails_on_our_pushed_fix(tmp_path):
+    f, c, tick, step = walk_start(tmp_path, prior={"used": ["m1", "m2"]})
+    assert "--tried m1,m2 " in f.spawns[0][0][2] and not f.alerts
+    (tmp_path / "d").mkdir()
+    f, c, tick, step = walk_start(tmp_path / "d", prior={"models": list(ORDER)})       # a row from before the ladder names them too
+    assert not f.spawns and "fix ci-triage pushed: no second local attempt (models tried: big, m2, m1, small)" in f.alerts[0][1]
+
+
+def test_ladder_keeps_the_night_rung_but_not_for_a_model_already_used(tmp_path):
+    f, c, tick, step = walk_start(tmp_path, order=["m1"], night="big")
+    assert "--model big " in step("fail", "m1")[2] and "--tried" not in f.spawns[-1][0][2] and state(c)["o/a#1:1"]["night"] is True
+    assert step("fail")[-2:] == ["drop", "ci-a-1"] and "(models m1, big)" in f.alerts[0][1]
+    (tmp_path / "d").mkdir()
+    f, c, tick, step = walk_start(tmp_path / "d", order=["big"], night="big")
+    assert step("fail", "big")[-2:] == ["drop", "ci-a-1"] and len(f.alerts) == 1
+
+
+def test_ladder_mini_auto_job_with_a_used_up_list_is_not_submitted_again(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, local_models=["m1", "m2"], local_attempts=3)
+    tick = lambda m=0: ct.Triage(c, gh=f.gh, sh=f.sh, alert=f.alert, now=NOW + timedelta(minutes=m), out=lambda s: None, spawn=f.spawn,
+                                 pair_only=lambda x: False, ladder=lambda: list(ORDER)).run()
+    tick()
+    f.sh_out["mini-auto show"] = (1, "")                              # the job climbs in the queue: no verdict yet
+    tick(c["local_timeout_min"] * len(ORDER))
+    assert not f.alerts and len(news(f)) == 1
+    f.sh_out["mini-auto show"] = (0, "job j1 lbl FAIL x\nladder used up: models tried: m1, big; skipped: small (not allowed)\n")
+    tick()
+    assert len(news(f)) == 1 and "ladder used up: models tried: m1, big; skipped: small (not allowed)" in f.alerts[0][1]
+
+
+def test_ladder_list_is_read_only_while_the_mode_is_live(monkeypatch):
+    import model_profile
+    monkeypatch.setenv("QUEUE_TTC_LADDER_MODE", "shadow")
+    assert ct.real_ladder() == []
+    monkeypatch.setenv("QUEUE_TTC_LADDER_MODE", "live")
+    assert ct.real_ladder() == list(model_profile.escalation_models("author")) != []
+    monkeypatch.setattr(model_profile, "escalation_models", lambda role: 1 / 0)
+    assert ct.real_ladder() == []
+
+
+def test_default_local_attempts_matches_the_shipped_json():
+    import json
+    shipped = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "queue-image", "ci-triage.json")))
+    assert ct.DEFAULTS["local_attempts"] == 2 == shipped["local_attempts"]

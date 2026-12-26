@@ -174,16 +174,20 @@ try:
 except SystemExit:
     check("drop refuses a path-like case id", True)
 import subprocess, tempfile
-def litellm_yaml(think):
+def litellm_yaml(think, model="m"):
     """run-claude.sh's config step only (up to the YAML heredoc), with THINK set or not."""
     sh = Path(HERE, "fix-trial-harness", "run-claude.sh").read_text()
     step = sh[sh.index("PORT="):sh.index("\nYAML\n") + 6]
     with tempfile.TemporaryDirectory() as td:
-        subprocess.run(["bash", "-c", step], check=True, env=dict(os.environ, OUT=td, MODEL="m", LANE_URL="http://l", THINK=think))
+        subprocess.run(["bash", "-c", step], check=True, env=dict(os.environ, OUT=td, MODEL=model, LANE_URL="http://l", THINK=think))
         return Path(td, "litellm.yaml").read_text()
 on, off = litellm_yaml(""), litellm_yaml("off")
 check("E: THINK=off sends enable_thinking false on every model route", off.count("chat_template_kwargs: {enable_thinking: false}}") == 3
       and "chat_template_kwargs" not in on and on.count('api_key: "os.environ/LANE_TOKEN"}') == 3)
+qw = {t: litellm_yaml(t, "Qwen3.8-Flash-Next") for t in ("", "low", "off")}
+check("E: Qwen3.8-Flash-Next gets its card's sampling; low sends reasoning_effort low, off the switch exo reads",
+      qw[""].count("temperature: 1.0, top_p: 0.95}") == 3 and qw["low"].count("top_p: 0.95, extra_body: {reasoning_effort: low}}") == 3
+      and qw["off"].count("extra_body: {enable_thinking: false}}") == 3 and "temperature" not in qw["off"])
 with tempfile.TemporaryDirectory() as home:
     real_sb = ft.sb
     ft.sb = lambda script, env=None, timeout=0: (lambda p: (p.returncode, p.stdout + p.stderr))(
@@ -329,4 +333,182 @@ import time; ra.cleanup = True; time.sleep(1.1)     # the run id carries the sec
 check("signal with --cleanup removes the run's sandbox copy", killed(signal.SIGTERM, "pending") == 143 and any(c.startswith("rm -rf ~/fixtrial/runs/c3-E-") for c in sbs))
 ra.cleanup = False
 check("handlers are restored after the run", signal.getsignal(signal.SIGTERM) is old_term)
+# a TS compile error inside a test file makes that file editable, guarded against weakening (run 51162248519)
+TL = "lib/b.db.test.ts"
+def P(rem, add): return f"+++ b/{TL}\n@@ -1,3 +1,3 @@\n" + "".join(f"-{x}\n" for x in rem) + "".join(f"+{x}\n" for x in add)
+check("annotating a declaration keeps every assertion", ft.weakened(P(["const r = await f();", "expect(r).toBe(1);"], ["const r: number = await f();", "expect(r).toBe(1);"]), [TL]) == [])
+check("reindenting an assertion is not weakening", ft.weakened(P(["  expect(r).toBe(1);"], ["    expect(r).toBe(1);"]), [TL]) == [])
+check("deleting an assertion is rejected", len(ft.weakened(P(["expect(r).toBe(1);"], []), [TL])) == 1)
+check("deleting a test declaration is rejected", len(ft.weakened(P(["it('a', () => {"], []), [TL])) == 1)
+check("swapping an assertion for another is rejected", len(ft.weakened(P(["expect(r).toEqual(1);"], ["expect(r).toBeDefined();"]), [TL])) == 1)
+check("the count must not drop even when the line text survives", len(ft.weakened(P(["expect(a).toBe(1); expect(b).toBe(2);"], ["expect(a).toBe(1);"]), [TL])) == 1)
+check("files not made editable are not guarded here", ft.weakened(P(["expect(r).toBe(1);"], []), ["lib/other.test.ts"]) == [])
+check("assert and throws count as assertions", len(ft.weakened(P(["assert.equal(a, 1);"], []), [TL])) == 1 and len(ft.weakened(P(["await expect(p).rejects.toThrow();"], []), [TL])) == 1)
+
+# review fixes: deletion, comment/early-return/constant-false bypasses, whitespace, brief wording
+H = lambda body, old=TL, new=TL: f"diff --git a/{old} b/{new}\n--- a/{old}\n+++ {'/dev/null' if new is None else 'b/' + new}\n@@ -1,4 +1,4 @@\n" + body
+DEL = H(" import x\n-it('a', () => {\n-  expect(r).toBe(1);\n-});\n", new=None)
+check("deleting a guarded file is rejected", len(ft.weakened(DEL, [TL])) == 1)
+check("deleting an unguarded file is fine", ft.weakened(DEL, ["lib/other.test.ts"]) == [])
+check("renaming a guarded file away is rejected (with edits)", len(ft.weakened(H(" a\n", TL, "lib/moved.test.ts"), [TL])) == 1)
+check("renaming a guarded file away is rejected (pure rename)", len(ft.weakened(f"diff --git a/{TL} b/z.ts\nsimilarity index 100%\nrename from {TL}\nrename to z.ts\n", [TL])) == 1)
+WRAP = H("+/*\n it('a', () => {\n   expect(r).toBe(1);\n })\n+*/\n")
+check("wrapping a test in a block comment is rejected", len(ft.weakened(WRAP, [TL])) == 1)
+check("a block-comment opener alone is rejected", len(ft.weakened(H(" it('a', () => {\n+  /* x */\n   expect(r).toBe(1);\n"), [TL])) == 1)
+check("if (false) around assertions is rejected", len(ft.weakened(H("+if (false) {\n   expect(r).toBe(1);\n+}\n"), [TL])) == 1)
+check("while (0) and false && are rejected", len(ft.weakened(H("+while (0) {}\n"), [TL])) == 1 and len(ft.weakened(H("+false && expect(r).toBe(1);\n"), [TL])) == 1)
+check("an early return before the assertions is rejected", len(ft.weakened(H(" it('a', () => {\n+  return;\n   expect(r).toBe(1);\n"), [TL])) == 1)
+check("return with a value is fine", ft.weakened(H("+  return r;\n   expect(r).toBe(1);\n"), [TL]) == [])
+check("an unchanged old return line is not blamed", ft.weakened(P(["  return;"], ["    return;"]), [TL]) == [])
+check("adding .skip or .todo is rejected", len(ft.weakened(P(["it('a', f);"], ["it.skip('a', f);"]), [TL])) == 1 and len(ft.weakened(H("+it.todo('b');\n"), [TL])) == 1)
+check("commenting an assertion out with // is rejected", len(ft.weakened(H("-  expect(r).toBe(1);\n+  // expect(r).toBe(1);\n"), [TL])) == 1)
+check("an assertion already in a comment may go", ft.weakened(H("-  // expect(r).toBe(1);\n"), [TL]) == [])
+check("a changed word inside an assertion is not unchanged", len(ft.weakened(P(["expect(m).toBe('not found');"], ["expect(m).toBe('notfound');"]), [TL])) == 1)
+check("only whitespace runs may change", ft.weakened(P(["expect(m).toBe('a  b');"], ["expect(m).toBe('a b');"]), [TL]) == [])
+wb = ft.brief({"id": "c9", "check_cmd": "npx tsc --noEmit", "weak_guard": [TL, "lib/c.test.ts"]}, "E")
+check("a weak_guard brief names the files as editable and graded and bans weakening", f"`{TL}`" in wb and "`lib/c.test.ts`" in wb
+      and "editable and graded" in wb and f"(except `{TL}`, `lib/c.test.ts`)" in wb and "deleted, commented out, skipped or changed" in wb and "Every other test file is read-only" in wb)
+nb = ft.brief({"id": "c9", "check_cmd": "npx tsc --noEmit"}, "E")
+check("without weak_guard the brief keeps its wording", "edit source code only. " in nb and "Test files are read-only in your copy" in nb and "editable and graded" not in nb)
+
+# round 3: whole-file diffs, `return // x`, "++ " content lines, brief wording
+import subprocess
+def gitrepo(old, new, name="a.test.ts"):
+    """Real `git diff --cached` output for old -> new, through the command cmd_run runs (full context unless U3)."""
+    with tempfile.TemporaryDirectory() as d:
+        g = lambda *a: subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True)
+        g("init", "-q"); Path(d, name).write_text(old); g("add", "-A"); g("commit", "-qm", "b")
+        Path(d, name).write_text(new); g("add", "-A")
+        full = subprocess.run(ft.weak_diff_cmd(d, "HEAD", [name]), shell=True, capture_output=True, text=True).stdout
+        return full, g("diff", "--cached", "HEAD").stdout
+filler = "".join(f"const v{i} = {i};\n" for i in range(12))
+T = "it('a', () => {\n  expect(r).toBe(1);\n});\n"
+# (a) delete a standalone ' */' whose next '*/' is far below: tests in between are commented out
+old_a = "/*\n note\n */\n" + filler + T + filler + "/* end */\n"
+new_a = "/*\n note\n" + filler + T + filler + "/* end */\n"
+full, short = gitrepo(old_a, new_a)
+check("(a) deleting a closing ' */' is caught in a whole-file diff", len(ft.weakened(full, ["a.test.ts"])) == 1)
+check("(a) the same edit slips through 3 lines of context (why the diff is whole-file)", ft.weakened(short, ["a.test.ts"]) == [])
+# (b) move an existing ' */' below the test
+old_b = "/*\n n1\n n2\n n3\n n4\n */\n" + filler + T + filler
+new_b = "/*\n n1\n n2\n n3\n n4\n" + filler + T + " */\n" + filler
+full, short = gitrepo(old_b, new_b)
+check("(b) moving a ' */' below a test is caught in a whole-file diff", len(ft.weakened(full, ["a.test.ts"])) == 1)
+check("(b) the same edit slips through 3 lines of context", ft.weakened(short, ["a.test.ts"]) == [])
+full, _ = gitrepo(old_b, old_b.replace("const v3 = 3;", "const v3: number = 3;"))
+check("a whole-file diff of a harmless edit stays clean", ft.weakened(full, ["a.test.ts"]) == [])
+check("weak_diff_cmd names only the guarded files, whole-file", "-U1000000" in ft.weak_diff_cmd("w", "B", ["x y.ts"]) and "'x y.ts'" in ft.weak_diff_cmd("w", "B", ["x y.ts"]))
+check("return followed only by a comment is a bare return", len(ft.weakened(H(" it('a', () => {\n+  return // skip\n   expect(r).toBe(1);\n"), [TL])) == 1)
+# an added content line "++ x" shows as "+++ x": not a header, and later removals in the file are still checked
+HP = f"diff --git a/{TL} b/{TL}\n--- a/{TL}\n+++ b/{TL}\n@@ -1,4 +1,4 @@\n"
+check("an added '++ ' line is not read as a file header", len(ft.weakened(HP + "+++ x\n-expect(r).toBe(1);\n", [TL])) == 1)
+check("a removed '-- ' line then a '+++' content line is not a header either", len(ft.weakened(HP + "--- a\n+++ b\n-expect(r).toBe(1);\n", [TL])) == 1)
+
+# round 4: vitest wrappers, two-file headers, scan() headers
+WR = ["describe.skipIf(true)('w', () => {", "describe.runIf(false)('w', () => {", "describe('w', { skip: true }, () => {"]
+for w in WR:
+    check(f"weakened flags the wrapper {w[:22]}", len(ft.weakened(H(f"+{w}\n-it('a', () => {{\n+  it('a', () => {{\n"), [TL])) == 1)
+    check(f"scan flags the wrapper {w[:22]}", ft.scan(f"diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+{w}\n") != [])
+check("scan: an added '++i; it.skip(...)' line (shows as '+++i;') is flagged, a real +++ header is not",
+      len(ft.scan("diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+++i; it.skip('x', () => {})\n")) == 1
+      and ft.scan("diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+ok();\n") == [])
+check("scan: a header after a second diff --git is read again", len(ft.scan("diff --git a/a.ts b/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n+a();\ndiff --git a/b.ts b/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n+x as any\n")) == 1)
+G2 = "lib/c.test.ts"
+two = (f"diff --git a/{TL} b/{TL}\n--- a/{TL}\n+++ b/{TL}\n@@ -1,2 +1,2 @@\n-a\n+b\n"
+       f"diff --git a/{G2} b/{G2}\n--- a/{G2}\n+++ b/{G2}\n@@ -1,2 +1,1 @@\n-expect(r).toBe(1);\n")
+w2 = ft.weakened(two, [TL, G2])
+check("a weakening edit in the second guarded file of one diff is flagged, under that file's name",
+      len(w2) == 1 and w2[0].startswith(G2 + ": assertions") and ft.weakened(two, [TL]) == [])
+
+# _cmd_run wiring: the whole-file diff (not the 3-line patch) feeds weakened(); a failed diff or patch fetch never passes
+SHORT3 = f"diff --git a/{TL} b/{TL}\n--- a/{TL}\n+++ b/{TL}\n@@ -5,3 +5,2 @@\n x\n-*/\n y\n"
+WHOLE = (f"diff --git a/{TL} b/{TL}\n--- a/{TL}\n+++ b/{TL}\n@@ -1,5 +1,4 @@\n /*\n-*/\n it('a', () => {{\n   expect(r).toBe(1);\n /* x */\n")
+cj4 = rd / "cases4.json"; cj4.write_text(json.dumps([{"id": "c4", "repo": "o/r", "failing_sha": "abc", "check_cmd": "true", "editable": [TL], "weak_guard": [TL]}]))
+def wired(diff_rc=0, patch_rc=0, whole=WHOLE, short=SHORT3, n=[0]):
+    n[0] += 1; seen = []
+    def fsb(cmd, *a, **k):
+        seen.append(cmd)
+        if "-U1000000" in cmd: return diff_rc, whole
+        if cmd.startswith("cat ") and "patch.diff" in cmd: return patch_rc, short
+        if "--name-only" in cmd: return 0, TL + "\n"
+        if "harness_rc" in cmd: return 0, "harness_rc=0"
+        if "post_rc" in cmd: return 0, "post_rc=0"
+        return 0, ""
+    ft.SSH = ["true"]; ft.sb = fsb; ft.lane_up = lambda *x: ("J1", "http://u/v1", "tok"); ft.lane_wait = lambda *x, **k: True; ft.lane_release = lambda *a: None
+    ra4 = types.SimpleNamespace(cases=str(cj4), case="c4", setup="E", model=f"w{n[0]}", endpoint=None, wait_s=60, max_s=60, turns=1, think=None,
+                                diagnose=False, served_model=None, harness_s=60, cleanup=False)
+    ft.cmd_run(ra4)
+    return json.loads(next(rd.glob(f"runs/c4-E-w{n[0]}-*/result.json")).read_text()), seen
+res, seen = wired()
+check("cmd_run: weakened() reads the whole-file diff, so a test turned into a comment is not landed",
+      res["result"] == "fail" and res["weakened"] and ft.weakened(SHORT3, [TL]) == []
+      # against the case's base commit, not the worktree's HEAD (a harness that commits would hide its edits)
+      and any("-U1000000" in c and TL in c and "fixtrial/cases/c4/base rev-parse HEAD" in c for c in seen))
+res, _ = wired(diff_rc=255)
+check("cmd_run: a failed weak-guard diff fails the run", res["result"] == "fail" and res["weakened"] == ["weak-guard diff failed"])
+res, _ = wired(patch_rc=255)
+check("cmd_run: a failed patch fetch is plumbing, never a pass", res["result"] == "plumbing")
+
+# round 5: resell-tracker runs node:test, where skip/todo also come as call options; process.exit; scan() header pins; \n-only splits
+OPT = ["describe('w', { skip: 'flaky' }, () => {", "describe('w', { todo: true }, () => {", "describe('w', { todo: 'later' }, () => {",
+       "describe('w', { skip: cond ? false : 'why' }, () => {", "suite('w', { skip: 'flaky' }, () => {"]
+for w in OPT:
+    check(f"weakened flags the option wrapper {w}", len(ft.weakened(gitrepo(T, w + "\n" + T + "});\n")[0], ["a.test.ts"])) == 1)
+    check(f"scan flags the option wrapper {w}", ft.scan(f"diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+{w}\n") != [])
+check("weakened flags a skip option split over lines", len(ft.weakened(gitrepo(T, "describe('w', {\n  skip: 'flaky',\n}, () => {\n" + T + "});\n")[0], ["a.test.ts"])) == 1)
+check("scan flags describe.todo and it.todo", all(ft.scan(f"diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+{w}\n") for w in ("describe.todo('w', () => {", "it.todo('b');")))
+check("weakened flags a module-level process.exit(0)", len(ft.weakened(gitrepo(T, "process.exit(0);\n" + T)[0], ["a.test.ts"])) == 1)
+check("scan flags process.exit", ft.scan("diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+process.exit(0);\n") != [])
+OW = HP + "+describe('w', { skip: 'flaky' }, () => {\n it('a', () => {\n   expect(r).toBe(1);\n });\n+});\n"     # whole file = the patch
+res, _ = wired(whole=OW, short=OW)
+check("cmd_run: wrapping the tests in describe('w', { skip: 'flaky' }) fails the run", res["result"] == "fail" and res["weakened"] != [])
+check("scan: a +++ after a second diff --git is that file's header (the first file's lines are frozen)",
+      ft.scan('diff --git a/a.test.ts b/a.test.ts\n+++ b/a.test.ts\n@@ -1 +1 @@\n+a();\ndiff --git a/b.ts b/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n+x as any\n') == [('b.ts', 'x as any')])
+check("scan: after @@ an added '++ i; it.skip(...)' line (shows as '+++ i;') is content, not a header",
+      ft.scan("diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+++ i; it.skip('x', () => {})\n") != [])
+for sep in ("\x0c", "\u2028"):
+    check(f"scan: a {sep!r} inside an added line hides nothing after it", ft.scan(f"diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n+ok();{sep}describe.skip('w', () => {{\n") != [])
+    check(f"weakened: a {sep!r} inside an added line hides nothing after it", len(ft.weakened(H(f"+ok();{sep}describe.skip('w', () => {{\n"), [TL])) == 1)
+check("CRLF line ends still parse (a trailing \\r is stripped)", ft.scan("diff --git a/x.ts b/x.ts\r\n+++ b/x.ts\r\n@@ -1 +1 @@\r\n+x as any\r\n") == [("x.ts", "x as any")]
+      and len(ft.weakened(H("-expect(r).toBe(1);\n").replace("\n", "\r\n"), [TL])) == 1)
+
+# run --tried: the queue's model ladder picks the lane's model, the result names it, and a used-up list is said as such
+import shutil
+def laddered(rows, refuse=None, up=True, tried="m1,m2"):
+    """One --tried run. rows: what /api/jobs answers in turn. -> (result, next-model calls, lanes started, lanes dropped, harness env)."""
+    for d in rd.glob("runs/c4-E-next-*"): shutil.rmtree(d)
+    wired()                                                        # leaves the stubs of a run that passes
+    base_sb, rows, asked, ups, dropped, envs = ft.sb, list(rows), [], [], [], []
+    def fsb(cmd, *a, **k):
+        if "harness_rc" in cmd: envs.append(k.get("env") or {})
+        return base_sb(cmd, *a, **k)
+    ft.sb, ft.lane_wait = fsb, lambda *x, **k: up
+    ft.lane_up = lambda *x: (ups.append(x[0]), (f"J{len(ups)}", "http://u/v1", "tok"))[1]
+    ft.lane_release = lambda url, tok, job: dropped.append(job)
+    ft.job_row = lambda job: rows.pop(0) if len(rows) > 1 else rows[0]
+    ft.lane_next = lambda job, t: (asked.append((job, t)), refuse)[1]
+    old_sleep, ft.time.sleep = ft.time.sleep, lambda s: None
+    try:
+        ft.cmd_run(types.SimpleNamespace(cases=str(cj4), case="c4", setup="E", model="m3", tried=tried, endpoint=None, wait_s=60, max_s=60, turns=1,
+                                         think=None, diagnose=False, served_model=None, harness_s=60, cleanup=False))
+    finally:
+        ft.time.sleep = old_sleep
+    return json.loads(next(rd.glob("runs/c4-E-next-*/result.json")).read_text()), asked, ups, dropped, envs
+res, asked, ups, dropped, envs = laddered([{"status": "pending", "model": "m3"}, {"status": "running", "model": "m9"}])
+check("--tried: the ladder is asked with the tried models, and result and harness carry the model it picked (not a cached pending row's)",
+      asked == [("J1", "m1,m2")] and ups == ["m3"] and res["model"] == "m9" and envs[0]["MODEL"] == "m9" and dropped == ["J1"])
+END = {"status": "failed", "terminal_reason": "ladder_exhausted", "failure_detail": "x | models tried: m1, m2; skipped: m3 (local: too big)"}
+res, asked, ups, dropped, envs = laddered([END], up=False)
+check("--tried: a used-up list ends at once as no-lane, used_up, with what was tried and skipped",
+      (res["result"], res.get("used_up"), res.get("why")) == ("no-lane", True, END["failure_detail"]) and ups == ["m3"] and dropped == ["J1"] and not envs)
+res, asked, ups, dropped, envs = laddered([{"status": "failed", "terminal_reason": "port_taken"}], up=False, tried="")
+check("--tried: a lane that failed for another reason gets a new port and asks the ladder again, and is not called used up",
+      res["result"] == "no-lane" and "used_up" not in res and [t for _, t in asked] == ["", "", ""] and len(ups) == 3)
+res, asked, ups, dropped, envs = laddered([{}], refuse="the model ladder is not live")
+check("--tried: a refused ladder never runs the placeholder: no-lane with the reason, the lane job dropped",
+      res["result"] == "no-lane" and res["why"] == "the model ladder is not live" and "used_up" not in res and dropped == ["J1"] and not envs)
+res, asked, ups, dropped, envs = laddered([{}])
+check("--tried: when the queue does not say which model the lane serves, no result is booked on a model",
+      res["result"] == "plumbing" and "which model" in res["why"] and dropped == ["J1"] and not envs)
+
 print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing"); sys.exit(1 if FAILS else 0)

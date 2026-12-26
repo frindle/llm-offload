@@ -40,9 +40,11 @@ def parse_probe(txt):
 
 def restore_actions(pre, ours, live):
     """What to run to bring a Studio from `live` back to `pre`. Never starts what was off, never resumes a
-    sandbox we did not pause, never touches the BloomGauge Manager."""
+    sandbox we did not pause. The BloomGauge Manager (live['manager'], from probe(n, mgr=True)) goes back on only where
+    the window turned it off (ours['mgr']), and only once nothing else is left to restore: Darkbloom running and not
+    stuck, because a Manager-on over a stopped provider starts it. Never turns on a Manager that was off before."""
     a = []
-    if pre["provider"] and not live["provider"]:
+    if (pre["provider"] or ours.get("mgr")) and not live["provider"]:   # the Manager we turned off would have restarted it
         a.append("start")
     elif pre["provider"] and live.get("stuck") and not pre.get("stuck"):
         a.append("restart")
@@ -50,7 +52,28 @@ def restore_actions(pre, ours, live):
         a.append("ap_resume")
     if ours.get("sb") and live["sandbox"] == "paused":
         a.append("sb_resume")
+    if not a and mgr_pending(ours, live) and live["provider"] and not live.get("stuck") and not live.get("mgr_busy"):
+        a.append("mgr_on")
     return a
+
+
+def mgr_why(live, tried):
+    """Why the Manager the window turned off is not back on, for the log."""
+    if not live:
+        return "Mac not reachable"
+    if not live["provider"] or live.get("stuck"):
+        return "Darkbloom is %s, so no Manager-on is sent" % ("stuck" if live["provider"] else "not running")
+    if live.get("manager") is None:
+        return "BloomGauge Manager unreadable"
+    if live.get("mgr_busy"):
+        return "BloomGauge Manager-on operation still pending"
+    return ("BloomGauge Manager still reads off after the on request" if tried.get("mgr_on#")
+            else "not asked: an earlier restore step is still open")
+
+
+def mgr_pending(ours, live):
+    """True while the Manager the window turned off does not read on yet."""
+    return bool(ours.get("mgr")) and live.get("manager") is not True
 
 
 def restore_cmd(act):
@@ -166,25 +189,82 @@ def run(n, script, t=120):
         return 124, "", "timeout after %ss" % t
 
 
-def probe(n):
+def probe(n, mgr=False):
+    """mgr: also read the BloomGauge Manager (live['manager']: True / False, None when it cannot be read)."""
     rc, out, err = run(n, "echo '##D'; %s status 2>&1 | grep -E '^(Daemon|Not serving):'\necho '##A'; %s autopilot status 2>&1 | head -4\n"
                           "echo '##S'; %s status 2>&1 | grep -E '^ *State:'\n" % (DB, DB, SB), 90)
     if rc != 0:
         raise RuntimeError("%s unreachable: %s" % (n, err.strip()[-100:]))
-    return parse_probe(out)
+    live = parse_probe(out)
+    if mgr:
+        r = manager(n, "read")
+        # BloomGauge reads a Manager-on as on while its operation is pending, and a blocked one reads Manual again:
+        # back only once settled (same rule as bloomgauge_policy.OP_SETTLED)
+        live["mgr_busy"] = bool(r.get("manager_on") and r.get("op_status") not in (None, "active", "blocked", "cancelled"))
+        live["manager"] = None if r.get("manager_on") is None else bool(r["manager_on"]) and not live["mgr_busy"]
+    return live
 
 
 def manager(n, want):
     try:
-        import bloom_pair as bp   # lazy: reuse its BloomGauge Manager helper (never used with want="on")
+        import bloom_pair as bp   # lazy: reuse its BloomGauge Manager helper
     except ImportError:
         return {"ok": False, "refused": "no_helper"}
-    assert want in ("read", "off")
+    assert want in ("read", "on", "off")
     rc, out, err = run(n, "python3 - <<'PYEOF'\n" + (bp.BLOOM_PY % {"want": json.dumps(want)}) + "\nPYEOF\n", 90)
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        r = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"ok": False, "refused": "bad_answer"}
+    if n and want != "read" and r.get("changed"):       # the hourly budget the pair and the queue's control read
+        with bp.Lock() as lk:
+            if lk.held:
+                s = bp.state_load()
+                bp.manager_note({"name": n}, s)
+                bp.state_save(s)
+    return r
+
+
+def set_manager(n, want):
+    """Manager want ('off') on Mac n, then read back until it shows. The change is also written to the queue's control
+    ledger for that Mac (bloom_window.ledger_change), so the queue's policy does not take it for the owner's. -> bool."""
+    import bloom_window as bw
+    r = bw.ledger_change(want, lambda: manager(n, want), mac=n)
+    for i in range(6):
+        if r.get("ok") and manager(n, "read").get("manager_on") == (want == "on"):
+            return True
+        if not r.get("ok"):
+            break
+        time.sleep(5)
+    return False
+
+
+def precheck_managers(macs):
+    """Before anything is stopped: read the BloomGauge Manager on every Mac in macs. -> the reasons to refuse ([] = go
+    on): a Manager that is on but cannot be turned off here (agent access off), or one that cannot be read at all.
+    BloomGauge not running = nothing to turn off there."""
+    bad = []
+    for n in macs:
+        m = manager(n, "read")
+        if m.get("refused") == "bloomgauge_down":
+            continue
+        if not m.get("ok"):
+            bad.append("%s: cannot read the BloomGauge Manager (%s)" % (n or "ingen", m.get("refused")))
+        elif m.get("manager_on") and not m.get("agent_access"):
+            bad.append("%s: BloomGauge Manager is on and agent access is off, so it cannot be turned off" % (n or "ingen"))
+    return bad
+
+
+def restore_run(n, act):
+    """-> (rc, output) of one restore action on Mac n. The Manager-on goes through manager() (also into that
+    Mac's control ledger), the rest through restore_cmd."""
+    if act == "mgr_on":
+        import bloom_window as bw
+        r = bw.ledger_change("on", lambda: manager(n, "on"), mac=n)
+        return (0 if r.get("ok") else 1), json.dumps(r)
+    cmd, tmo = restore_cmd(act)
+    rc, out, _ = run(n, cmd + "\n", tmo)
+    return rc, out
 
 
 # ------------------------------------------------------------------ setup / stage
@@ -269,11 +349,15 @@ def alive(pid):
 def handoff(n, rec):
     pre = probe(n)
     m = manager(n, "read")
+    if not m.get("ok") and m.get("refused") != "bloomgauge_down":
+        raise RuntimeError("%s: cannot read the BloomGauge Manager (%s)" % (n, m.get("refused")))
     pre["manager"] = m.get("manager_on")
     rec[n] = {"pre": pre, "ours": {}}
     save(ST)
     if m.get("manager_on"):
-        if not manager(n, "off").get("ok"):
+        rec[n]["ours"]["mgr"] = True   # set first: a half-done change must still be restored
+        save(ST)
+        if not set_manager(n, "off"):
             raise RuntimeError("%s: could not turn the BloomGauge Manager off" % n)
     if not pre["ap_paused"]:
         rc, out, _ = run(n, "%s autopilot pause 2>&1\n" % DB)
@@ -344,6 +428,9 @@ def cmd_up(a):
         _, src, _ = run(STUDIOS[0], "cat ~/mlx-dist/.venv/lib/python3.12/site-packages/mlx_lm/models/%s.py 2>/dev/null\n" % mt)
         if not supports(src, mode):
             raise RuntimeError("mlx-lm class %r has no %s support" % (mt, "shard" if mode == "tensor" else "pipeline"))
+        bad = precheck_managers(STUDIOS)
+        if bad:
+            raise RuntimeError("refused, nothing stopped: " + "; ".join(bad))
         ST["backend"] = backend
         save(ST)
         for n in STUDIOS:   # the Darkbloom-off window starts here
@@ -436,24 +523,25 @@ def cmd_down(a, quiet=False):
             pass
     res, mins = {}, {}
     for n, rec in (st.get("studios") or {}).items():
-        pre, ours, ok, tried = rec["pre"], rec["ours"], False, {}
+        pre, ours, ok, tried, live = rec["pre"], rec["ours"], False, {}, None
         for i in range(14):
             try:
-                live = probe(n)
+                live = probe(n, mgr=bool(ours.get("mgr")))
             except RuntimeError:
                 time.sleep(15)
                 continue
             acts = restore_actions(pre, ours, live)
-            if not acts:
+            if not acts and not mgr_pending(ours, live):
                 ok = True
                 break
             for act in acts:   # each action at most twice, six polls apart, so slow-settling state is not re-poked
                 if tried.get(act, -99) <= i - 6 and tried.get(act + "#", 0) < 2:
                     tried[act], tried[act + "#"] = i, tried.get(act + "#", 0) + 1
-                    cmd, tmo = restore_cmd(act)
-                    rc, out, _ = run(n, cmd + "\n", tmo)
+                    rc, out = restore_run(n, act)
                     log("%s %s rc=%s %s" % (n, act, rc, out.strip()[-120:]))
             time.sleep(15)
+        if not ok and mgr_pending(ours, live or {}):
+            log("%s: BloomGauge Manager not back on (%s)" % (n, mgr_why(live, tried)))
         res[n] = ok
         if rec.get("t_off"):
             mins[n] = round((time.time() - rec["t_off"]) / 60, 1)
@@ -540,6 +628,13 @@ def self_test():
     assert restore_actions(pre, {"sb": True}, {**pre, "sandbox": "running"}) == [] and matches(pre, pre) and not matches(pre, off)
     assert restore_actions({**pre, "provider": False}, {}, off) == ["ap_resume"]   # provider was off: never started
     assert restore_actions({**pre, "ap_paused": True}, {}, off) == ["start"]       # autopilot was paused before: stays
+    mg = {**pre, "manager": False}
+    assert restore_actions(pre, {"mgr": True}, mg) == ["mgr_on"] and restore_actions(pre, {}, mg) == []   # off before: stays off
+    assert restore_actions(pre, {"mgr": True}, {**mg, "provider": False}) == ["start"]         # Darkbloom first
+    assert restore_actions(pre, {"mgr": True}, {**mg, "stuck": True}) == ["restart"]
+    # provider down at the open while the Manager was on: the Manager would have restarted it, so start it (then mgr_on)
+    assert restore_actions({**pre, "provider": False}, {"mgr": True}, {**mg, "provider": False}) == ["start"] and mgr_pending({"mgr": True}, mg)
+    assert restore_actions(pre, {"mgr": True}, {**mg, "manager": True}) == [] and not mgr_pending({"mgr": True}, {**mg, "manager": True})
     c = {"sorna": [("en4", "192.0.2.2"), ("en6", "198.51.100.1")], "nublar": [("en3", "169.254.1.1"), ("en6", "198.51.100.2")]}
     link = pick_link(c, {"sorna": "192.0.2.2", "nublar": "192.0.2.3"})
     assert link == {"sorna": ("en6", "198.51.100.1"), "nublar": ("en6", "198.51.100.2")}

@@ -640,6 +640,83 @@ class BloomTickTests(unittest.TestCase):
                     os.environ[k] = v
 
 
+class MCRows:
+    """GET /api/model-control as BloomGauge answers it: one row per model."""
+    ANS = {"models": [{"id": "big-a", "available": True, "canSwitch": True},
+                      {"id": "big-b", "available": False, "reason": "Exceeds this Mac's memory eligibility"},
+                      {"id": "old-c", "available": True, "retired": True},
+                      {"id": "slow-d", "available": True, "canSwitch": False}]}
+
+    def get(self, path, params=None):
+        assert path == "/api/model-control"
+        return self.ANS
+
+
+class BloomCatalogTests(unittest.TestCase):
+    def test_policy_catalog_rows(self):
+        pol = qa._load_module("bgp", "bloomgauge_policy.py", "bloomgauge_policy")
+        cat = pol.catalog(MCRows.ANS)
+        self.assertEqual(cat["allowed"], ["big-a", "slow-d"])
+        self.assertEqual(cat["can_switch"], ["big-a"])
+        self.assertEqual(cat["refused"], {"big-b": "Exceeds this Mac's memory eligibility", "old-c": "retired"})
+        self.assertEqual(cat["never"], ["big-b"])                    # "retired" can clear, too little RAM cannot
+        self.assertIsNone(pol.catalog({"nothing": 1}))
+        self.assertIsNone(pol.catalog(None))
+
+    def test_reply_carries_each_macs_list_and_old_body_still_works(self):
+        bt = qa.BloomTick(bgt=FakeBgt(), ctl=FakeCtl(), notify=lambda *a: "desktop", clock=lambda: 500.0)
+        bt.refresh_catalog("local", lambda: MCRows(), "on", 500.0)
+        bt.cat_busy["local"].join(5)
+        ans, bad = bt.handle(dict(BloomTickTests.W))          # a body with no `studios` key (an older queue)
+        self.assertIsNone(bad)
+        loc = ans["macs"]["local"]
+        self.assertEqual((loc["allowed"], loc["can_switch"], loc["mode"]), (["big-a", "slow-d"], ["big-a"], "on"))
+        self.assertIn("big-b", loc["refused"])
+
+    def test_catalog_is_read_off_the_request_thread_and_throttled(self):
+        bt = qa.BloomTick(bgt=FakeBgt(), ctl=FakeCtl(), notify=lambda *a: "desktop", clock=lambda: 500.0)
+        gate = threading.Event()
+
+        def slow():
+            gate.wait(5)
+            return MCRows()
+        self.assertTrue(bt.refresh_catalog("sorna", slow, "shadow", 500.0))
+        self.assertFalse(bt.refresh_catalog("sorna", slow, "shadow", 501.0))     # still running
+        t0 = time.time()
+        ans, _ = bt.handle(dict(BloomTickTests.W))                              # does not wait for the hung read
+        self.assertLess(time.time() - t0, 2)
+        self.assertNotIn("sorna", ans["macs"])
+        gate.set()
+        bt.cat_busy["sorna"].join(5)
+        self.assertFalse(bt.refresh_catalog("sorna", slow, "shadow", 510.0))     # within BG_CATALOG_EVERY_S
+        self.assertTrue(bt.refresh_catalog("sorna", slow, "shadow", 500.0 + qa.BG_CATALOG_EVERY_S + 1))
+
+    def test_a_failing_read_leaves_no_list(self):
+        bt = qa.BloomTick(bgt=FakeBgt(), ctl=FakeCtl(), notify=lambda *a: "desktop", clock=lambda: 500.0)
+
+        def boom():
+            raise OSError("down")
+        bt.refresh_catalog("nublar", boom, "on", 500.0)
+        bt.cat_busy["nublar"].join(5)
+        self.assertEqual(bt.macs({}), {})
+
+    def test_failed_reads_leave_the_list_ageing_while_the_agent_keeps_answering(self):
+        t = [500.0]
+        bt = qa.BloomTick(bgt=FakeBgt(), ctl=FakeCtl(), notify=lambda *a: "desktop", clock=lambda: t[0])
+        bt.refresh_catalog("local", lambda: MCRows(), "on", t[0])
+        bt.cat_busy["local"].join(5)
+        self.assertEqual(bt.macs({})["local"]["age_s"], 0.0)
+
+        def boom():
+            raise OSError("down")
+        for _ in range(5):
+            t[0] += 3600
+            bt.refresh_catalog("local", boom, "on", t[0])
+            bt.cat_busy["local"].join(5)
+        e = bt.status("on", True, False)["macs"]["local"]
+        self.assertEqual((e["age_s"], e["allowed"], e["never"]), (18000.0, ["big-a", "slow-d"], ["big-b"]))
+
+
 class BloomTickHttpTests(unittest.TestCase):
     def setUp(self):
         self.bgt = FakeBgt()
