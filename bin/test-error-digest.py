@@ -1984,7 +1984,7 @@ def test_rules_dec23():
         ("(one-off containers)", "ERROR : x: Attempt 3/3 failed with 1 errors", "rclone gave up"),
         ("dispatch-cpu-runner", "ERROR ci_image_build_failed: image build did not finish", "could not build or stop"),
         ("ev-dashboard-ev-dashboard-1", "[gas-price] EIA fetch failed: Error: EIA 403", "EIA refuses"),
-        ("scrypted", "[Cam] Video codec is not h264. If there are errors", "not H.264"),
+        ("scrypted", "[Cam] Video codec is not h264. If there are errors", "keeps restarting in Scrypted"),
         ("scrypted", "[Cam] rebroadcast error Error: timeout waiting for data, killing parser session", "rebroadcast timed out"),
         ("scrypted", "[Cam] ERROR connect EHOSTUNREACH 192.0.2.9:554", "camera was offline"),
         ("scrypted", "[Cam] Connection to tcp://192.0.2.5:554?x failed: Connection refused", "camera was offline"),
@@ -2003,8 +2003,9 @@ def test_rules_dec23():
     rt = route("(one-off containers)", "ERROR : x: Attempt 1/3 failed with 1 errors")
     chk("rclone: only the last attempt (3/3) is a give-up, a failed first attempt is not", not any("rclone" in w for _, w in rt), rt)
     rt = route("scrypted", "[Cam] rebroadcast error Error: timeout waiting for data, killing parser session")
-    chk("rebroadcast timeouts alone go to Claude, never ask the owner to change the codec",
-        [r for r, _ in rt] == ["claude"] and not any("H.264" in w for _, w in rt), rt)
+    rt += route("scrypted", "[Cam] Video codec is not h264. If there are errors")
+    chk("rebroadcast timeouts and the codec notice go to Claude, never ask the owner to change the codec",
+        [r for r, _ in rt] == ["claude", "claude"] and not any("H.264" in w for _, w in rt), rt)
     unrelated = [("tiering", "INFO all good"), ("bazarr", "ERROR something else broke"), ("scrypted", "ERROR a plain failure"),
                  ("dispatch-cpu-runner", "ERROR some other failure"), ("media-metrics", "ERROR disk full"),
                  ("logstack", 'level=error msg="push failed"')]
