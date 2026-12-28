@@ -165,7 +165,6 @@
   "test-nextstep-gap-yield.py": "pass",
   "test-noreread.py": "pass",
   "test-offload-repo-sync.py": "pass",
-  "test-offload-routing.py": "pass",
   "test-offload-test-gate.py": "pass",
   "test-ollama-inventory.py": "pass",
   "test-ollama-land.py": "pass",

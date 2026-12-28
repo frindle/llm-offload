@@ -1769,6 +1769,13 @@ def test_resolved_and_status():
         [i["title"] for i in v["needs"]] == [other["what"]] and ("Resolved since", item["what"]) in v["since"]
         and "* Resolved since: " + item["what"] in t and "[new]" in t and t.count(item["what"]) == 1
         and "Resolved since" in ED.notify_html(rec), t)
+    jk = dict(item, what="An indexer login failed in Jackett", containers=["binhex-jackett", "sonarr"])
+    hit = "12-27 14:36:05 Info Torznab search in TorrentLeech => Found 100 releases"
+    eq("(a) ... a fresh Jackett search after the last login failure resolves it",
+       ED.resolved_items(_Lk([(t0 + 10 * 10**9, hit + " [915ms]")]), [jk], ar), [jk["what"]])
+    eq("(a) ... a cached or empty search does not",
+       ED.resolved_items(_Lk([(t0 + 10 * 10**9, hit + " (from cache) [0ms]"),
+                              (t0 + 11 * 10**9, hit.replace("100", "0") + " [700ms]")]), [jk], ar), [])
     # (b) Loki raises: kept
     eq("(b) a Loki error keeps the item", ED.resolved_items(_Lk(err=True), [item], ar), [])
     # (c) routine lines of an app are shown, once, in both parts

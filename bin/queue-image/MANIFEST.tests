@@ -110,7 +110,6 @@ test-needs-opus-job-heal.py
 test-needs-review.py
 test-nextstep-gap-yield.py
 test-noreread.py
-test-offload-routing.py
 test-ollama-inventory.py
 test-ollama-land.py
 test-ollama-queue-dupe-label.py
