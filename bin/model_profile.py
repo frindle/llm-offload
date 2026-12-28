@@ -16,7 +16,7 @@ Public API
                        "think": bool}   (think only when the profile/override sets it)
   resolve_alias(model, lane=None) -> (model, aliased_from_or_None)   logged once
   check_profiles(path=None) -> [problems]   drift/citation check (used by canary)
-  python3 model_profile.py --show MODEL [ROLE] | --check | --rehash
+  python3 model_profile.py --show MODEL [ROLE] | --check | --rehash | --route KIND
 
 `overrides` (explicit CLI/caller values) replace profile values only when not None.
 Unknown models get the YAML `fallback` profile with a LOUD warning (once per model).
@@ -455,11 +455,47 @@ def check_sampling(data):
     return out
 
 
-def escalation_models(role, data=None):
-    """The one ordered list of models a failed job tries before Claude or paid credits (YAML `escalation.models`,
-    the same for every role; [] when none is configured)."""
+def kind_route(kind, data=None):
+    """YAML `escalation.kinds.<kind>`: how one kind of work is routed ({} for a kind with no entry)."""
     data = data or load_profiles()
-    return [str(m) for m in ((data.get("escalation") or {}).get("models") or []) if m]
+    return dict(((data.get("escalation") or {}).get("kinds") or {}).get(str(kind or "")) or {})
+
+
+def kind_of_runner(runner, data=None):
+    """The kind of work a queue runner's jobs are (`escalation.kinds.<kind>.runners`), or None."""
+    data = data or load_profiles()
+    for kind, e in ((data.get("escalation") or {}).get("kinds") or {}).items():
+        if runner and runner in ((e or {}).get("runners") or []):
+            return kind
+    return None
+
+
+def kind_order(order, kind, data=None):
+    """`order` with the models `kind` names first, in the kind's own order (only those `order` holds). Unchanged for a kind
+    with no entry. Denied models stay in: kind_deny lists them, so a caller can say why one was skipped."""
+    data = data or load_profiles()
+    key = lambda m: canonical_key(m, data)  # noqa: E731
+    have = {key(m): m for m in order}
+    first = [have[key(m)] for m in kind_route(kind, data).get("models") or [] if key(m) in have]
+    taken = {key(m) for m in first}
+    return first + [m for m in order if key(m) not in taken]
+
+
+def kind_deny(kind, data=None):
+    """The models never used for `kind` (YAML `deny`)."""
+    return [str(m) for m in kind_route(kind, data).get("deny") or []]
+
+
+def escalation_models(role, data=None, kind=None):
+    """The ordered list of models a failed job tries before Claude or paid credits (YAML `escalation.models`, the same for
+    every role; [] when none is configured). With `kind`, the list for that kind of work: its own models first, its
+    denied ones left out, and [] for a kind no local model takes."""
+    data = data or load_profiles()
+    order = [str(m) for m in ((data.get("escalation") or {}).get("models") or []) if m]
+    if kind_route(kind, data).get("local") is False:
+        return []
+    deny = {canonical_key(m, data) for m in kind_deny(kind, data)}
+    return [m for m in kind_order(order, kind, data) if canonical_key(m, data) not in deny]
 
 
 def nsample_models(role, data=None):
@@ -501,6 +537,24 @@ def check_policy(data):
     for m in escalation_models(None, data):
         if _find_entry(data, m)[1] is None:
             out.append(f"escalation.models: {m!r} has no profile entry (add one citing its card)")
+    listed, runners = {canonical_key(m, data) for m in escalation_models(None, data)}, {}
+    for kind, e in ((data.get("escalation") or {}).get("kinds") or {}).items():
+        if not isinstance(e, dict):
+            out.append(f"escalation.kinds.{kind}: not a mapping")
+            continue
+        for k in ("check", "evidence"):
+            if not str(e.get(k) or "").strip():
+                out.append(f"escalation.kinds.{kind}: no `{k}` (a route needs its measurement and its check)")
+        for m in list(e.get("models") or []) + list(e.get("deny") or []):
+            if canonical_key(m, data) not in listed:
+                out.append(f"escalation.kinds.{kind}: {m!r} is not in escalation.models")
+        if {canonical_key(m, data) for m in e.get("models") or []} & {canonical_key(m, data) for m in e.get("deny") or []}:
+            out.append(f"escalation.kinds.{kind}: a model is under both `models` and `deny`")
+        if e.get("local") is False and (e.get("models") or e.get("runners")):
+            out.append(f"escalation.kinds.{kind}: `local: false` with models or runners")
+        for r in e.get("runners") or []:
+            if runners.setdefault(r, kind) != kind:
+                out.append(f"escalation.kinds.{kind}: runner {r!r} is also under {runners[r]!r}")
     return out
 
 
@@ -731,6 +785,12 @@ def _main(argv):
                           "openai": build_request_fields(argv[1], role, "openai"),
                           "ollama": build_request_fields(argv[1], role, "ollama")},
                          indent=2, default=str))
+        return 0
+    if argv[0] == "--route" and len(argv) == 2:
+        e = kind_route(argv[1])
+        print(json.dumps({"kind": argv[1], "listed": bool(e), "local": e.get("local") is not False,
+                          "models": escalation_models(None, kind=argv[1]), "deny": e.get("deny") or [],
+                          "check": e.get("check"), "evidence": e.get("evidence")}, indent=2))
         return 0
     print(__doc__)
     return 2

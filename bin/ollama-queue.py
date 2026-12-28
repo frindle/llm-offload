@@ -10524,6 +10524,18 @@ def _ladder_profiles():
         return [], {}
 
 
+def _ladder_kind(job, order):
+    """(order, deny) as the job's kind of work wants them (model_profiles.yaml `escalation.kinds`, found by the job's runner):
+    the kind's measured models first, and the models never used for it. (order, []) for a job of no listed kind."""
+    try:
+        import model_profile as mp
+        kind = mp.kind_of_runner(os.path.basename(str((job or {}).get("runner") or "")))
+        return mp.kind_order(order, kind), mp.kind_deny(kind)
+    except Exception as e:  # noqa: BLE001
+        print(f"[queue] model ladder: the kinds table cannot be read ({type(e).__name__})", file=sys.stderr)
+        return list(order), []
+
+
 def _ladder_held(job):
     """True for a pending row that waits for its next model: it takes no lane and is nobody's reason to wait."""
     return isinstance(job, dict) and job.get("status") == "pending" and bool((job.get("ladder") or {}).get("hold"))
@@ -10624,8 +10636,9 @@ def _ladder_failed(job, state, now=None, tried=()):
         rec["tried"] += [_ladder_attempt(s) for s in tried]
         if mode != "live":
             order, ctx = _ladder_profiles()
+            order, kdeny = _ladder_kind(job, order)
             nm = el.next_model(order, _ladder_macs(job, now, state), rec, now, private=_ql().is_private_row(job),
-                               num_ctx=job.get("num_ctx"), ctx=ctx, deny=job.get("deny_models") or (),
+                               num_ctx=job.get("num_ctx"), ctx=ctx, deny=list(job.get("deny_models") or ()) + kdeny,
                                studios_on=_ladder_studios_on())
             ttc_audit({"kind": "ladder", "rule": "all-models", "mode": mode, "applied": False, "action": nm["do"],
                        "why": nm["why"], "job_id": job.get("id"), "label": job.get("label"), "class": ttc_job_class(job),
@@ -10700,8 +10713,9 @@ def _ladder_next_untried(job):
     """The first model of the list this row has not used yet, or None (the continuation audit's second_model rung)."""
     if _ladder_scope(job):
         return None
-    return next(iter(_ladder_mod().untried(_ladder_profiles()[0], job.get("ladder"),
-                                           list(job.get("models_tried") or ()) + [job.get("model")])), None)
+    order, kdeny = _ladder_kind(job, _ladder_profiles()[0])
+    return next(iter(_ladder_mod().untried(order, job.get("ladder"),
+                                           list(job.get("models_tried") or ()) + [job.get("model")] + kdeny)), None)
 
 
 def _ladder_start(job, asked=False):
@@ -10839,14 +10853,15 @@ def _ladder_tick(state, w=None, now=None, alert=None):
                 if r.get("switch") and r.get("mk") == want["mk"]:
                     continue
                 lad["want"] = None             # that switch ended without it: choose again
-            deny = j.get("deny_models") or ()
+            jorder, kdeny = _ladder_kind(j, order)
+            deny = list(j.get("deny_models") or ()) + kdeny
             if prompt:                         # PROMPT_JOB_MODELS, by the Macs' own spelling
-                deny = [x for x in order if not any(_prompt_model_ok(model_id(n, x)) for n in byname)]
+                deny = [x for x in order if not any(_prompt_model_ok(model_id(n, x)) for n in byname)] + kdeny
             ask = dict(rec=lad, now=now, private=ql.is_private_row(j),
                        num_ctx=j.get("prompt_own_ctx") or j.get("num_ctx") or j.get("est_prompt_tokens"),
                        ctx=ctx, deny=deny, unraid=unraid, cluster=cluster,
                        reserved=_ladder_reserved(jobs, dict(_MR["resv"])), studios_on=_ladder_studios_on())
-            nm = el.next_model(order, macs, **ask)
+            nm = el.next_model(jorder, macs, **ask)
             for s in nm["skipped"]:
                 if s.get("unlisted") and s["model"] not in _LADDER["unlisted"]:
                     _LADDER["unlisted"].add(s["model"])
@@ -10854,7 +10869,7 @@ def _ladder_tick(state, w=None, now=None, alert=None):
                                               "escalation.models does not have: the ladder cannot try it. Add its profile from its card.",
                                               now=now, tag=INFRA_ALERT_TAG)
             if any(m.get("switch") == "shadow" for m in macs) and nm["do"] != "run":     # what a Studio in shadow would be asked
-                sh = el.next_model(order, [dict(m, switch="on") if m.get("switch") == "shadow" else m for m in macs],
+                sh = el.next_model(jorder, [dict(m, switch="on") if m.get("switch") == "shadow" else m for m in macs],
                                    **dict(ask, studios_on=True))
                 if sh["do"] == "switch" and (byname.get(sh["mac"]) or {}).get("switch") == "shadow":
                     _LADDER["shadow"][sh["mac"]] = {"model": model_id(sh["mac"], sh["model"]), "until": now + LADDER_SHADOW_S}

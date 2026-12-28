@@ -1190,7 +1190,7 @@ def test_ladder_list_is_read_only_while_the_mode_is_live(monkeypatch):
     monkeypatch.setenv("QUEUE_TTC_LADDER_MODE", "shadow")
     assert ct.real_ladder() == []
     monkeypatch.setenv("QUEUE_TTC_LADDER_MODE", "live")
-    assert ct.real_ladder() == list(model_profile.escalation_models("author")) != []
+    assert ct.real_ladder() == list(model_profile.escalation_models("author", kind="code_fix")) != []
     monkeypatch.setattr(model_profile, "escalation_models", lambda role: 1 / 0)
     assert ct.real_ladder() == []
 
