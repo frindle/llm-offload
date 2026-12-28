@@ -73,6 +73,38 @@ class Base(T.WiringBase):
                                  path=Path(T.TMP) / "ladder-pins.json")
 
 
+class KindOfWork(Base):
+    """model_profiles.yaml escalation.kinds, found by the row's runner: here a made-up kind over the made-up models."""
+
+    def setUp(self):
+        super().setUp()
+        import copy
+        import model_profile as mp
+        fake = copy.deepcopy(mp.load_profiles())
+        fake["escalation"]["kinds"] = {"fix": {"runners": ["mini-swe-runner.py"], "models": ["mid"], "deny": ["best"]}}
+        p = mock.patch.object(mp, "load_profiles", lambda *a, **k: fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_rows_runner_gives_its_kinds_order_and_deny_list(self):
+        self.assertEqual(m._ladder_kind({"runner": "/r/mini-swe-runner.py"}, ORDER), (["mid", "best", "huge", "small"], ["best"]))
+        self.assertEqual(m._ladder_kind({"runner": "/r/docsum_run.py"}, ORDER), (ORDER, []))
+        self.assertEqual(m._ladder_kind({}, ORDER), (ORDER, []))
+
+    def test_a_row_of_that_kind_passes_the_served_model_its_kind_denies(self):
+        self.loaded(alpha=["best"], beta=["mid"])
+        fix, other = self.failed("fix", runner="/r/mini-swe-runner.py"), self.failed("other")
+        for j in (fix, other):
+            m._ladder_failed(j, {"jobs": [fix, other]})
+        self.tick(fix, other)
+        self.assertEqual((other["model"], other["host_pref"]), ("best", "studio-db-alpha"))     # the list as it is
+        self.assertEqual((fix["model"], fix["host_pref"]), ("mid", "studio-db-beta"))
+        self.ran(fix)
+        self.tick(fix)
+        self.assertEqual(fix["ladder"]["want"]["model"], "huge")                                # never best, by a switch either
+        self.assertIsNone(m._ladder_next_untried(dict(fix, models_tried=["small", "mid", "huge"], ladder={})))
+
+
 class Climb(Base):
     def test_a_list_that_arrives_while_a_tick_runs_is_not_an_unknown_one(self):
         self.assertIsNotNone(m._mr_catalog("alpha", time.time() - 1)["allowed"])

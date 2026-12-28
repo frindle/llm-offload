@@ -150,12 +150,13 @@ def real_pair_only(model):
 
 
 def real_ladder():
-    """The queue's model list while its model ladder is live, else [] (local_models and local_attempts decide, as before)."""
+    """The queue's model list for a code fix while its model ladder is live (model_profiles.yaml escalation.kinds.code_fix), else []
+    (local_models and local_attempts decide, as before)."""
     if el.mode() != "live":
         return []
     try:
         import model_profile
-        return list(model_profile.escalation_models("author"))
+        return list(model_profile.escalation_models("author", kind="code_fix"))
     except Exception as e:
         print("model ladder list unreadable (%s): local_models decide" % type(e).__name__, file=sys.stderr)
         return []

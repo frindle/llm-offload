@@ -205,6 +205,47 @@ def test_the_shipped_list_is_one_order_for_every_role_and_every_model_has_a_prof
     assert any("ghost" in p for p in mp.check_policy(data))
 
 
+def test_a_kind_of_work_puts_its_measured_models_first_and_never_uses_its_denied_ones():
+    import model_profile as mp
+    data = copy.deepcopy(mp.load_profiles())
+    order, kinds = mp.escalation_models("coding", data), data["escalation"]["kinds"]
+    fix, first, deny = mp.escalation_models("coding", data, kind="code_fix"), kinds["code_fix"]["models"], kinds["code_fix"]["deny"]
+    assert deny and fix[:len(first)] == first and not set(fix) & set(deny)
+    assert sorted(fix + deny) == sorted(order)                                   # nothing else is lost or added
+    assert mp.escalation_models("coding", data, kind="no-such-kind") == order    # a kind with no entry: the list as it is
+    assert mp.escalation_models("coding", data, kind="pr_review") == []          # no local model takes it: Claude
+    assert mp.kind_of_runner("mini-swe-runner.py", data) == mp.kind_of_runner("lane-hold-runner.py", data) == "code_fix"
+    assert mp.kind_of_runner("docsum_run.py", data) is None and mp.kind_of_runner("", data) is None
+    assert mp.kind_order(["best", "mid"], "code_fix", data) == ["best", "mid"]   # a list of other models passes through
+    assert mp.kind_order(["gpt-oss-20b", "gemma-4-26b-8bit", "Qwen3.5-9B"], "json_decision", data) == \
+        ["gemma-4-26b-8bit", "Qwen3.5-9B", "gpt-oss-20b"]                        # BloomGauge's id is the entry it names
+    # Ingen is asked first and serves a model with no fix to its name: the kind's deny list sends the job past it
+    macs = [mac("local", deny, allowed=deny), mac("sorna", first[:1], allowed=first)]
+    for x in macs:
+        x["allowed"], x["can_switch"] = {el.mkey(i): i for i in x["allowed"]}, set()
+    d = el.next_model(order, macs, {}, 1000.0)
+    assert (d["do"], d["model"], d["mac"]) == ("run", deny[0], "local")
+    d = el.next_model(mp.kind_order(order, "code_fix", data), macs, {}, 1000.0, deny=mp.kind_deny("code_fix", data))
+    assert (d["do"], d["model"], d["mac"]) == ("run", first[0], "sorna")
+    assert {"model": deny[0], "reason": "on the task's deny list"} in d["skipped"]
+
+
+def test_a_kinds_entry_is_checked_against_the_list_and_needs_its_measurement():
+    import model_profile as mp
+    data = copy.deepcopy(mp.load_profiles())
+    assert mp.check_policy(data) == []
+    bad = lambda **kw: mp.check_policy(dict(data, escalation=dict(data["escalation"], kinds={"k": dict(  # noqa: E731
+        {"models": ["gpt-oss-20b"], "check": "c", "evidence": "e"}, **kw)})))
+    assert bad() == []
+    assert any("'ghost' is not in escalation.models" in p for p in bad(deny=["ghost"]))
+    assert any("both `models` and `deny`" in p for p in bad(models=["gemma-4-26b"], deny=["gemma-4-26b-8bit"]))   # one model, two spellings
+    assert any("k: not a mapping" in p for p in mp.check_policy(dict(data, escalation=dict(data["escalation"], kinds={"k": "x"}))))
+    assert any("no `evidence`" in p for p in bad(evidence=" ")) and any("no `check`" in p for p in bad(check=None))
+    assert any("`local: false` with models" in p for p in bad(local=False))
+    two = dict(data, escalation=dict(data["escalation"], kinds={k: {"runners": ["r.py"], "check": "c", "evidence": "e"} for k in "ab"}))
+    assert any("runner 'r.py' is also under 'a'" in p for p in mp.check_policy(two))
+
+
 SHARED = ["gpt-oss-20b", "gemma-4-26b-qat-4bit", "gemma-4-26b-8bit", "nvidia-nemotron-3.5-lightning", "ternary-bonsai-2-27b",
           "qwen3.5-35b-a3b", "Qwen3.5-9B", "qwen3.6-35b-a3b-vl-mtp-mxfp8", "EigenLabs/Ternary-Bonsai-2-9B-MLX-2bit",
           "thinkingmachines/Inkling-2-Mini"]
