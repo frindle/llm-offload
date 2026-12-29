@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 RUNGS = ["haiku", "sonnet", "main", "review"]
 # USD per million tokens: input, 5m cache write, 1h cache write, cache read, output
 PRICE = {
+    "claude-fable-5-2": (8.00, 10.00, 16.00, 0.20, 40.00),
+    "claude-opus-5-6": (4.00, 5.00, 8.00, 0.20, 20.00),
     "claude-opus-5-5": (4.00, 5.00, 8.00, 0.20, 20.00),
     "claude-sonnet-5-5": (2.00, 2.50, 4.00, 0.10, 10.00),
     "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),

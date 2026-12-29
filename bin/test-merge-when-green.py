@@ -86,6 +86,12 @@ def test_merges_after_pending_turns_green_and_pins_the_sha():
     assert not any(x in m[0] for x in ("--delete-branch", "--admin", "--auto", "-d"))
 
 
+def test_a_pending_local_fix_claim_is_not_a_ci_check():
+    f = FakeGh([view()], [[{"name": "a", "bucket": "pass"}, {"name": "local-fix", "bucket": "pending"}]])
+    rc, out = go(f)
+    assert rc == 0 and len(f.merge_calls()) == 1
+
+
 def test_a_failed_check_never_merges():
     f = FakeGh([view()], [[{"name": "lint", "bucket": "fail"}, {"name": "b", "bucket": "pending"}]])
     rc, out = go(f)

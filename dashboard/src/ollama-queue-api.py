@@ -11216,6 +11216,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "runner": (str(Path(data["runner"]).expanduser().resolve()) if data.get("runner") else None),
                     "runner_args": [str(x) for x in runner_args][:64] if runner_args else None,  # only from an upload (queue_upload allowlist)
                     "num_ctx": int(data.get("num_ctx") or 65536),
+                    "est_prompt_tokens": int(data.get("est_prompt_tokens") or 0),   # SIZE ROUTING; 0 = unknown, never blocks
                     "max_iters": int(data.get("max_iters") or 20),
                     "temperature": float(data.get("temperature") or 0),
                     "chat_timeout": int(data["chat_timeout"]) if data.get("chat_timeout") else None,

@@ -13,6 +13,7 @@
   ],
   "checkouts": {},
   "dry_run": false,
+  "claim": true,
   "local_enabled": true,
   "scan_path": "/opt/queue/ci/scan-private-info.py",
   "state_path": "$QUEUE_STATE_DIR/ci-triage/state.json",

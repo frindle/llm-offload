@@ -36,7 +36,7 @@ _TREE_ID = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,15}$")
 _RUNNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _JOB_FIELDS = ("model", "label", "host", "task_kind", "verify", "manual_tools", "api", "num_ctx", "max_iters",
-               "temperature", "chat_timeout", "allow_duplicate_label")
+               "temperature", "chat_timeout", "allow_duplicate_label", "est_prompt_tokens")
 _SKIP_RESULT_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
 # Runner flags a package may ask for (mini-finish's remote check): flag -> takes a path value. Anything else is refused.
 RUNNER_FLAGS = {"--check-only": False, "--mutation": False, "--draft-check": False, "--validate-spec": False,

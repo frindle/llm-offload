@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""offload-cost [--rows FILE] [--since YYYY-MM-DD] -- did handing CI failures to local models cost less Claude than
+doing them directly?
+
+One number per CI failure: the Claude spend that followed it, in every session and helper agent, from the first call that names
+the failed run (or reads it in `gh pr checks`) to the next git push. Failures the local lane tried carry their hand-off, review
+and takeover cost too, so a lane that only adds work shows up as dearer. Read from the session logs afterwards: measuring
+spends no Claude turns. FILE is the output of offload-cost-rows.sh, run through runner-submit. API list prices are the yardstick (a subscription has no bill), so compare the two groups, not the sums.
+"""
+import argparse
+import glob
+import json
+import os
+import random
+import re
+import statistics
+import types
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROWS = os.path.expanduser("~/.ollama-dispatch/ci-lane-rows.txt")
+PUSH = re.compile(r"\bgit\b[^|;&]*\bpush\b")
+CHECKS = re.compile(r"gh pr (?:checks|view)")
+WINDOW_H = 24   # work that starts later than this after the failure is study of old runs, not the fix
+MIN_N = 10   # fewer tried failures than this is not a verdict
+
+ladder = types.ModuleType("ladder_log")
+ladder.__file__ = os.path.join(HERE, "ladder-log")
+exec(compile(open(ladder.__file__).read(), ladder.__file__, "exec"), ladder.__dict__)
+
+
+def read_calls(path, since):
+    """[{usd, cmds: [(command, output)]}] per assistant message, in order; plus the models without a price."""
+    calls, out, unpriced = {}, {}, set()
+    for line in open(path, errors="ignore"):
+        if '"usage"' not in line and '"tool_result"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("timestamp", "") < since:
+            continue
+        m = r.get("message") or {}
+        blocks = [b for b in m.get("content") or [] if isinstance(b, dict)] if isinstance(m.get("content"), list) else []
+        if r.get("type") == "assistant" and m.get("usage"):
+            c = calls.setdefault(m.get("id") or r.get("uuid"), {"ts": r["timestamp"], "usd": 0, "use": []})
+            usd = ladder.call_cost(m.get("model"), m["usage"])
+            if usd is None and m.get("model") != "<synthetic>":
+                unpriced.add(m.get("model"))
+            c["usd"] = usd or 0
+            c["use"] += [(b["id"], (b.get("input") or {}).get("command") or "") for b in blocks if b.get("type") == "tool_use"]
+        for b in blocks:
+            if b.get("type") == "tool_result":
+                t = b.get("content")
+                out[b.get("tool_use_id")] = t if isinstance(t, str) else " ".join(
+                    x.get("text", "") for x in t or [] if isinstance(x, dict))
+    return [{"ts": c["ts"], "usd": c["usd"], "cmds": [(cmd, out.get(i, "")) for i, cmd in c["use"]]} for c in calls.values()], unpriced
+
+
+def read_rows(text):
+    """R|run|repo|pr|time seen|action|kind|local tries"""
+    return [dict(zip(("run", "repo", "pr", "ts", "action", "kind", "tries"), m.split("|")[1:]))
+            for m in re.findall(r"R\|\d+\|.*\|\d+", text)]
+
+
+def when(ts):
+    return datetime.fromisoformat(ts[:16]).replace(tzinfo=timezone.utc)
+
+
+def named(cmds, runs):
+    """Runs a call is about: named in the command, or listed as failed by gh pr checks. A `gh run list` output names
+    every recent run, so output alone never counts."""
+    hit = set()
+    for cmd, output in cmds:
+        hit |= set(re.findall(r"\b\d{10,12}\b", cmd)) & runs
+        if CHECKS.search(cmd):
+            for line in output.splitlines():
+                if "\tfail\t" in line:
+                    hit |= set(re.findall(r"/runs/(\d+)", line)) & runs
+    return hit
+
+
+def spend(calls, seen):
+    """{run: usd} for seen = {run: time the failure was seen}. An episode opens at the first call about a run and closes at the next push. Runs worked on together share
+    its cost. Without a push it ends at the last call about one of its runs."""
+    usd, cur = {}, None
+
+    def close(ep, cost):
+        for r in ep["runs"]:
+            usd[r] = usd.get(r, 0) + cost / len(ep["runs"])
+
+    for c in calls:
+        t = when(c["ts"])
+        hit = {r for r in named(c["cmds"], set(seen)) if -1 <= (t - seen[r]) / timedelta(hours=1) <= WINDOW_H}
+        if cur is None and hit:
+            cur = {"runs": set(), "usd": 0, "sure": 0}
+        if cur is None:
+            continue
+        cur["usd"] += c["usd"]
+        if hit:
+            cur["runs"] |= hit
+            cur["sure"] = cur["usd"]
+        if any(PUSH.search(cmd) for cmd, _ in c["cmds"]):
+            close(cur, cur["usd"])
+            cur = None
+    if cur:
+        close(cur, cur["sure"])
+    return usd
+
+
+def gap(local, direct, draws=4000):
+    """90% range of (typical direct cost - typical local-first cost), by resampling both groups."""
+    rnd, med = random.Random(1), statistics.median
+    d = sorted(med(rnd.choices(direct, k=len(direct))) - med(rnd.choices(local, k=len(local))) for _ in range(draws))
+    return d[int(draws * .05)], d[int(draws * .95)]
+
+
+def report(rows, usd):
+    local = [usd.get(r["run"], 0) for r in rows if int(r["tries"])]
+    repos = {r["repo"] for r in rows if int(r["tries"])}   # like with like: a Mac app's CI costs more to watch
+    direct = [usd.get(r["run"], 0) for r in rows if not int(r["tries"]) and r["repo"] in repos]
+    direct = [x for x in direct if x > 0]   # 0 = nobody worked on it (closed or superseded)
+    lines = [f"{name:16} n={len(v):3}  typical ${statistics.median(v):.2f}  mean ${statistics.mean(v):.2f}"
+             f"  needed no Claude: {sum(1 for x in v if x == 0)}"
+             for name, v in (("local first", local), ("Claude directly", direct)) if v]
+    if len(local) < MIN_N or len(direct) < MIN_N:
+        return "\n".join(lines + [f"verdict: TOO FEW to judge (needs {MIN_N} of each)"])
+    lo, hi = gap(local, direct)
+    return "\n".join(lines + [f"saved per failure: between ${lo:.2f} and ${hi:.2f} (90% range)", "verdict: " + (
+        "CHEAPER, keep it" if lo > 0 else "DEARER, turn it off" if hi < 0 else "NO PROVEN SAVING")])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--rows", default=ROWS)
+    ap.add_argument("--since", default="2026-12-14", help="the local fix lane went live on 2026-12-14")
+    a = ap.parse_args()
+    rows = [r for r in read_rows(open(a.rows).read()) if r["ts"] >= a.since]
+    seen, usd, unpriced = {r["run"]: when(r["ts"]) for r in rows}, {}, set()
+    cut = when(a.since + "T00:00").timestamp()
+    for f in glob.glob(os.path.join(ladder.projects_root(), "**", "*.jsonl"), recursive=True):
+        if os.path.getmtime(f) < cut:
+            continue
+        calls, u = read_calls(f, a.since)
+        if "/subagents/" in f and any("fix-trial" in cmd for c in calls for cmd, _ in c["cmds"]):
+            continue   # an agent building or testing the lane on old failures, not fixing one
+        unpriced |= u
+        for r, v in spend(calls, seen).items():
+            usd[r] = usd.get(r, 0) + v
+    print(report(rows, usd))
+    if unpriced:
+        print("NOT PRICED, so counted as $0 (add to PRICE in ladder-log):", ", ".join(sorted(map(str, unpriced))))
+
+
+if __name__ == "__main__":
+    main()
