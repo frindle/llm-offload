@@ -48,7 +48,19 @@ lg = Path(tempfile.mkdtemp()) / "ci.log"
 lg.write_text("##[group]Run npx tsc --noEmit\nlib/a.ts(3,1): error TS2322: bad\nok line\n##[error]Process completed with exit code 2.\n")
 ab = ft.brief({"id": "c2", "check_cmd": "npx tsc --noEmit", "log": str(lg)}, "A")
 check("A brief is ci-triage's description text, filtered like ci-triage", ab.startswith("A CI check fails on this branch. Diagnose it") and "TS2322" in ab and "ok line" not in ab and "Run npx tsc" not in ab)
-import json, types
+import json, tarfile, types
+# the lane job's size estimate survives the package: the queue uses it to skip a Mac that refuses long prompts
+import queue_config as _qc, queue_remote as _qr, queue_upload as _qu
+_old, _seen = (_qc.queue_api, _qc.queue_api_headers, _qr.upload), []
+def _up(base, headers, pkg):
+    with tarfile.open(pkg) as _t:
+        _seen.append(json.load(_t.extractfile("manifest.json"))["job"])
+    return {"id": "J0"}
+_qc.queue_api, _qc.queue_api_headers, _qr.upload = lambda: ("http://q", None), lambda: {}, _up
+ft.lane_up("m", "l", 60)
+_qc.queue_api, _qc.queue_api_headers, _qr.upload = _old
+check("lane_up: the queue is told how long the lane's prompts get", _seen[0].get("est_prompt_tokens") == ft.LANE_PROMPT_TOKENS > 16000
+      and "est_prompt_tokens" in _qu._JOB_FIELDS)
 rd = Path(tempfile.mkdtemp()); (rd / "runs" / "c2-B-m").mkdir(parents=True)
 (rd / "runs" / "c2-B-m" / "result.json").write_text(json.dumps({"run": "c2-B-m", "case": "c2", "setup": "B"}))
 cj = rd / "cases.json"; cj.write_text(json.dumps([{"id": "c2", "repo": "o/r", "failing_sha": "abc"}]))

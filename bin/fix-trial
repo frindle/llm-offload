@@ -298,6 +298,10 @@ timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../pre.log 2>&1; echo "pre_r
     return 0 if ok else 1
 
 
+# What one request of a try can reach (16k-39k measured 2026-12-28): keeps the lane off a Mac that refuses prompts this long.
+LANE_PROMPT_TOKENS = 40000
+
+
 def lane_up(model, label, max_s):
     """Upload a lane-hold job; returns (job_id, url, token). The token stays in this process."""
     import queue_config as qc, queue_remote as QR
@@ -305,7 +309,8 @@ def lane_up(model, label, max_s):
     with tempfile.TemporaryDirectory(prefix="lanehold-") as td:
         sp = Path(td) / "spec.json"
         sp.write_text(json.dumps({"token_sha256": hashlib.sha256(tok.encode()).hexdigest(), "port": port, "max_s": max_s, "idle_s": 900}))
-        QR.build_package(sp, {"host": "auto", "task_kind": "coding", "model": model, "label": label}, "lane-hold-runner.py", Path(td) / "p.tar")
+        QR.build_package(sp, {"host": "auto", "task_kind": "coding", "model": model, "label": label,
+                              "est_prompt_tokens": LANE_PROMPT_TOKENS}, "lane-hold-runner.py", Path(td) / "p.tar")
         res = QR.upload(qc.queue_api()[0], qc.queue_api_headers(), Path(td) / "p.tar")
     # in the queue container the API is loopback: the lane is reached on the container's own LAN address (compose .env QUEUE_IP)
     host = os.environ.get("FIX_TRIAL_LANE_HOST") or os.environ.get("QUEUE_IP") or urlparse(qc.queue_api()[0]).hostname

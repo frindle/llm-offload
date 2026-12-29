@@ -75,6 +75,7 @@ def step(repo, pr, sha, runner):
     rows = checks(repo, pr, runner)
     if rows is None:
         return ("wait", "checks unreadable")
+    rows = [r for r in rows if r.get("name") != "local-fix"]      # ci-triage's claim status is not a CI check
     if not rows:
         return ("wait", "no checks yet")
     bad = sorted({r.get("name", "?") for r in rows if r.get("bucket") in BAD})

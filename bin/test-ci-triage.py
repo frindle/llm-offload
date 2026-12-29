@@ -31,10 +31,20 @@ class Fake(object):
         self.sh_out = {}    # argv[0:2] joined -> (rc, out)
         self.jobs = []      # the jobs API's jobs for any run
         self.spawns = []    # (argv, env, log) of detached processes
+        self.posts = []     # claim status POSTs
+        self.post_err = None
+        self.post_errs = []     # raised by the next POSTs, one each
         self.api = {}       # "repos/o/a/pulls/7" etc -> dict | Exception (autoclose lookups)
 
     def gh(self, argv):
         self.calls.append(list(argv))
+        if argv[:3] == ["api", "-X", "POST"]:       # a commit status (the claim)
+            self.posts.append(argv)
+            if self.post_errs:
+                raise self.post_errs.pop(0)
+            if self.post_err:
+                raise self.post_err
+            return ""
         if argv[0] == "api" and argv[1] in self.api:
             v = self.api[argv[1]]
             if isinstance(v, Exception):
@@ -1199,3 +1209,293 @@ def test_default_local_attempts_matches_the_shipped_json():
     import json
     shipped = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "queue-image", "ci-triage.json")))
     assert ct.DEFAULTS["local_attempts"] == 2 == shipped["local_attempts"]
+
+
+def claim_cfg(tmp_path, **kw):
+    return lane_cfg(tmp_path, claim=True, **kw)
+
+
+def claim_start(tmp_path, f=None, **kw):
+    f = f or Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = claim_cfg(tmp_path, **kw)
+    tri(f, c).run()
+    return f, c
+
+
+def test_claim_pending_posted_when_a_lane_try_starts(tmp_path):
+    f, c = claim_start(tmp_path)
+    (p,) = f.posts
+    assert p[3] == "repos/o/a/statuses/" + SHA and "state=pending" in p and "context=local-fix" in p
+    assert "description=local model is fixing this (try 1); wait (ci-triage owner)" in p and len(f.spawns) == 1
+
+
+def test_claim_handoff_posted_as_success_on_escalation_without_a_local_try(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Books DB tests", "conclusion": "failure"}]}]
+    tri(f, claim_cfg(tmp_path)).run()
+    (p,) = f.posts
+    assert "state=success" in p and any(x.startswith("description=handed to Claude: no fix-lane check") for x in p) and not f.spawns
+
+
+def test_claim_success_posted_when_a_fix_lands(tmp_path):
+    f, c = claim_start(tmp_path)
+    f.posts.clear()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1")
+    try_done(c, 1)
+    tri(f, c).run()
+    lane_result(c, "ci-a-1-E-m2-2", "pass1")
+    try_done(c, 2)
+    tri(f, c).run()
+    p = f.posts[-1]      # the second try's pending claim comes first
+    assert "state=pending" in f.posts[0] and "state=success" in p and "description=local fix pushed as " + "c" * 7 in p and p[3].endswith("/" + SHA)
+
+
+def test_claim_off_or_dry_run_posts_nothing(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    tri(f, lane_cfg(tmp_path)).run()
+    assert not f.posts and len(f.spawns) == 1
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Books DB tests", "conclusion": "failure"}]}]
+    tri(f, claim_cfg(tmp_path, dry_run=True)).run()
+    assert not f.posts
+
+
+def test_claim_unreadable_does_not_stop_the_fix(tmp_path):
+    f = Fake()
+    f.post_err = ct.Unreadable("boom")
+    f, c = claim_start(tmp_path, f)
+    assert len(f.posts) == 2 and len(f.spawns) == 1 and state(c)["o/a#1:1"]["action"] == "fixing (E)"
+
+
+class OwnerGh(object):
+    def __init__(self, statuses=None, runs=None, repo="o/a", branch="feat"):
+        self.statuses, self.runs, self.calls, self.repo, self.branch = statuses or [], runs or [], [], repo, branch
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        self.cwd = os.getcwd()
+        if argv[:2] == ["pr", "view"]:
+            return json.dumps({"headRefOid": SHA, "number": 7, "url": "https://example.com/%s/pull/7" % self.repo})
+        if argv[:2] == ["run", "view"]:
+            return json.dumps({"headSha": SHA, "headBranch": self.branch, "url": "https://example.com/%s/actions/runs/1" % self.repo})
+        if "/statuses" in argv[1]:
+            return json.dumps(self.statuses)
+        return json.dumps({"workflow_runs": self.runs})
+
+
+def owner_run(args, g, tmp_path=None, lane=True, **kw):
+    import io
+    err, here = io.StringIO(), os.getcwd()
+    c = {"fix_lane": {"repos": {"o/a": {}}}} if lane else {}
+    try:
+        return ct.owner(args, gh=g, now=NOW, cfg=c, err=err, **kw), err.getvalue()
+    finally:
+        os.chdir(here)      # the hook path changes directory
+
+
+def status(state, mins, desc="d"):
+    t = (NOW - timedelta(minutes=mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"context": "local-fix", "state": state, "description": desc, "created_at": t}
+
+
+def test_owner_pending_blocks_unless_older_than_300_min():
+    rc, err = owner_run([], OwnerGh([status("pending", 5, "fixing"), status("failure", 90)]))
+    assert rc == 2 and err.startswith("lane: fixing (since ")
+    assert owner_run([], OwnerGh([status("pending", 301)]))[0] == 0
+
+
+def test_owner_finished_status_is_free_and_uses_repo_pr_args():
+    g = OwnerGh([status("success", 5, "handed to Claude: x")])
+    assert owner_run(["o/a", "7"], g)[0] == 0 and g.calls[0] == ["pr", "view", "7", "-R", "o/a", "--json", "headRefOid,url,number"]
+
+
+def test_owner_no_status_fresh_failed_run_waits_old_run_or_no_lane_is_free():
+    fresh = [{"status": "completed", "conclusion": "failure", "updated_at": (NOW - timedelta(minutes=4)).strftime("%Y-%m-%dT%H:%M:%SZ")}]
+    rc, err = owner_run([], OwnerGh(runs=fresh))
+    assert rc == 2 and err.startswith("wait: CI failed 4 min ago")
+    old = [dict(fresh[0], updated_at=(NOW - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))]
+    assert owner_run([], OwnerGh(runs=old))[0] == 0
+    assert owner_run([], OwnerGh(runs=fresh), lane=False)[0] == 0
+
+
+def test_owner_gh_error_fails_open():
+    def bad(argv):
+        raise ct.Unreadable("no pr")
+    assert owner_run([], bad)[0] == 0
+
+
+def test_owner_hook_ignores_non_push_and_takeover_without_gh_calls():
+    import io
+    for cmd in ("git status", "LOCAL_FIX_TAKEOVER=1 git push origin feat"):
+        g = OwnerGh([status("pending", 5)])
+        assert owner_run(["--hook"], g, stdin=io.StringIO(json.dumps({"tool_input": {"command": cmd}, "cwd": "/"})))[0] == 0
+        assert not g.calls
+
+
+def test_owner_hook_push_checks_and_adds_the_hint():
+    import io
+    g = OwnerGh([status("pending", 5)])
+    rc, err = owner_run(["--hook"], g, stdin=io.StringIO(json.dumps({"tool_input": {"command": "git push"}, "cwd": "/"})))
+    assert rc == 2 and "Do not read the log, diagnose or push." in err and "owner o/a 7 --wait" in err and "Urgent only: prefix the command with LOCAL_FIX_TAKEOVER=1." in err
+
+
+def hook_in(cmd):
+    import io
+    return io.StringIO(json.dumps({"tool_input": {"command": cmd}, "cwd": "/"}))
+
+
+def test_owner_hook_push_finds_the_repo_dir_even_with_a_space_in_the_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "a b"
+    d.mkdir()
+    for cmd in ('cd "%s" && git push' % d, "git -C '%s' push origin HEAD" % d):
+        os.chdir(str(tmp_path))
+        g = OwnerGh([status("pending", 5)])
+        assert owner_run(["--hook"], g, stdin=hook_in(cmd))[0] == 2
+        assert os.path.realpath(g.cwd) == os.path.realpath(str(d))
+    g = OwnerGh([status("pending", 5)])
+    assert owner_run(["--hook"], g, stdin=hook_in('cd "$W" && git push'))[0] == 0 and not g.calls
+
+
+def test_owner_hook_failed_log_read_of_a_pr_run_is_blocked_while_pending():
+    g = OwnerGh([status("pending", 5)])
+    rc, err = owner_run(["--hook"], g, stdin=hook_in("gh run view 123456789 --log-failed -R o/a"))
+    assert rc == 2 and g.calls[0] == ["run", "view", "123456789", "-R", "o/a", "--json", "headSha,headBranch,url"]
+    assert "owner o/a feat --wait" in err
+    g = OwnerGh([status("pending", 5)], branch="main")      # a run on the default branch is not the lane's
+    assert owner_run(["--hook"], g, stdin=hook_in("gh run view 123456789 --log-failed -R o/a"))[0] == 0 and len(g.calls) == 1
+
+
+def test_owner_hook_run_view_without_log_makes_no_gh_calls():
+    g = OwnerGh([status("pending", 5)])
+    assert owner_run(["--hook"], g, stdin=hook_in("gh run view 123456789 -R o/a"))[0] == 0 and not g.calls
+
+
+def test_owner_wait_polls_until_the_lane_lets_go(capsys):
+    g = OwnerGh([status("pending", 5)])
+    naps = []
+
+    def nap(n):
+        naps.append(n)
+        g.statuses = [status("success", 0, "local fix pushed as ccccccc")]
+    rc, err = owner_run(["o/a", "7", "--wait"], g, sleep=nap)
+    assert rc == 0 and naps == [60] and err == "" and capsys.readouterr().out == "free: local fix pushed as ccccccc\n"
+    assert owner_run(["o/a", "7", "--wait"], OwnerGh(), sleep=nap)[0] == 0
+    assert capsys.readouterr().out == "free: no local-fix claim on aaaaaaa\n"
+
+
+def test_owner_without_user_config_uses_the_shipped_lane_list(monkeypatch, capsys):
+    monkeypatch.setenv("CI_TRIAGE_CONFIG", "/nonexistent/ci-triage.json")
+    lane_repo = next(iter(SHIPPED["fix_lane"]["repos"]))
+    fresh = [{"status": "completed", "conclusion": "failure", "updated_at": (NOW - timedelta(minutes=4)).strftime("%Y-%m-%dT%H:%M:%SZ")}]
+    import io
+    err = io.StringIO()
+    assert ct.owner([], gh=OwnerGh(runs=fresh, repo=lane_repo), now=NOW, err=err) == 2 and err.getvalue().startswith("wait: CI failed")
+
+
+def test_claim_closes_the_status_when_the_head_moves(tmp_path):
+    f, c = claim_start(tmp_path)
+    f.posts.clear()
+    f.prs["o/a"] = {"feat": "b" * 40}
+    tri(f, c).run()
+    (p,) = f.posts
+    assert "state=success" in p and "description=head moved; local try stopped" in p and p[3].endswith("/" + SHA)
+    f = Fake()                                  # the mini-auto path
+    setup(f, f.run(1), PYLOG)
+    c = cfg(tmp_path, claim=True, state_path=str(tmp_path / "s2.json"))
+    tri(f, c).run()
+    assert "state=pending" in f.posts[-1] and state(c)["o/a#1:1"]["action"] == "fixing (local)"
+    f.posts.clear()
+    f.prs["o/a"] = {"feat": "b" * 40}
+    tri(f, c).run()
+    (p,) = f.posts
+    assert "state=success" in p and "description=head moved; local try stopped" in p
+
+
+def test_claim_second_try_posts_a_second_pending(tmp_path):
+    f, c = claim_start(tmp_path)
+    f.posts.clear()
+    lane_result(c, "ci-a-1-E-m1-1", "pass1")
+    try_done(c, 1)
+    tri(f, c).run()
+    (p,) = f.posts
+    assert "state=pending" in p and "description=local model is fixing this (try 2); wait (ci-triage owner)" in p
+
+
+def test_claim_night_try_posts_success_not_pending(tmp_path):
+    f = Fake()
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    c = night_cfg(tmp_path, claim=True)
+    night_tri(f, c).run()
+    for n, m in ((1, "m1"), (2, "m2")):
+        lane_result(c, "ci-a-1-E-%s-%d" % (m, n), "fail")
+        try_done(c, n)
+        night_tri(f, c).run()
+    assert state(c)["o/a#1:1"]["night"] is True
+    assert "state=success" in f.posts[-1] and "description=night try queued; free to fix or push first" in f.posts[-1]
+
+
+def test_claim_not_posted_when_the_spawn_raises(tmp_path):
+    f = Fake()
+    f.spawn = lambda *a: (_ for _ in ()).throw(RuntimeError("no spawn"))
+    setup(f, f.run(1), UNITLOG)
+    f.jobs = [{"steps": [{"name": "Unit tests", "conclusion": "failure"}]}]
+    try:
+        tri(f, claim_cfg(tmp_path)).run()
+    except RuntimeError:
+        pass
+    assert not f.posts
+
+
+def test_claim_retries_once_then_reports_and_goes_on(tmp_path):
+    f, lines = Fake(), []
+    f.post_errs = [ct.Unreadable("x")]
+    t = tri(f, claim_cfg(tmp_path), lines.append)
+    t.claim("o/a", {"sha": SHA}, "pending", "d")
+    assert len(f.posts) == 2 and not lines
+    f.post_errs = [ct.Unreadable("x"), ct.Unreadable("y")]
+    t.claim("o/a", {"sha": SHA}, "pending", "d")
+    assert len(f.posts) == 4 and lines == ["o/a: claim status not posted (gh failed twice)"]
+
+
+def test_push_dir_finds_real_pushes_only():
+    for cmd in ('git commit -m "retry push"', "git stash push", "git log --grep push", "git push --dry-run", "echo hi"):
+        assert ct.push_dir(cmd) is None, cmd
+    for cmd, where in (("git push", ""), ('cd "/a b" && git push origin HEAD', "/a b"), ("git -C '/a b' push", "/a b"),
+                       ("git -c a=b push", ""), ("git add . && git commit -m x && git push; echo -n ok", "")):
+        assert ct.push_dir(cmd) == where, cmd
+
+
+def test_owner_hook_commit_message_with_push_and_bad_quote_make_no_gh_calls():
+    g = OwnerGh([status("pending", 5)])
+    assert owner_run(["--hook"], g, stdin=hook_in('git commit -m "retry push"'))[0] == 0
+    assert owner_run(["--hook"], g, stdin=hook_in('git push "origin'))[0] == 0 and not g.calls
+
+
+def test_owner_hook_failed_log_read_of_a_push_event_run_is_checked():
+    rc, err = owner_run(["--hook"], OwnerGh([status("pending", 5)]), stdin=hook_in("gh run view 123456789 --log-failed -R o/a"))
+    assert rc == 2
+
+
+def test_owner_wait_survives_a_gh_error_then_ends_loudly_after_31():
+    class Flaky(OwnerGh):
+        def __init__(self, bad, **kw):
+            OwnerGh.__init__(self, **kw)
+            self.bad = bad
+
+        def __call__(self, argv):
+            if "/statuses" in argv[1] and self.bad > 0:
+                self.bad -= 1
+                raise ct.Unreadable("net")
+            return OwnerGh.__call__(self, argv)
+    rc, err = owner_run(["o/a", "7", "--wait"], Flaky(1, statuses=[status("success", 0, "done")]), sleep=lambda s: None)
+    assert rc == 0 and err == ""
+    rc, err = owner_run(["o/a", "7", "--wait"], Flaky(99), sleep=lambda s: None)
+    assert rc == 0 and "GitHub could not be read" in err

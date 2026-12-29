@@ -46,6 +46,8 @@ Evaluation data ($OFFLOAD_HOME/ci-triage-attempts.jsonl, no log text): one "atte
 verdict PASS|PASS-review|FAIL|timeout|submit-failed|scan-hit, wall_s, files_changed/diff_lines/pushed_sha when landed), an "escalation" row
 per escalation, a "ci_after" row once a pushed fix's CI is final (a PASS that CI then fails is a false pass), and an "outcome"
 row from `ci-triage outcome RUN --by claude --result fixed|requeued|not-a-bug|infra [--note T]`. `mini-scorecard report` sums them.
+Claim (config "claim", default off): the lane publishes who owns a failing sha as a commit status, context local-fix: pending while a
+local try runs, then success with the outcome in the description (never red: a rerun may turn the sha green). `ci-triage owner [REPO PR] [--hook|--wait]` reads it: exit 2 = the lane owns it; --hook (a PreToolUse hook) checks `git push` and `gh run view --log*`; --wait polls until the lane lets go.
 dry_run (default TRUE) only prints "WOULD ..." lines; it writes no state and changes nothing.
 Config: $CI_TRIAGE_CONFIG or ~/.config/ci-triage/config.json (see ci-triage-config.example.json).
 """
@@ -93,6 +95,7 @@ DEFAULTS = {
     "local_timeout_min": 90,
     "attempts_path": None,           # evaluation rows; default $OFFLOAD_HOME/ci-triage-attempts.jsonl
     "scan_path": None,               # private-info scan script; default <bin>/queue-image/..., in the container /opt/queue/ci/scan-private-info.py
+    "claim": False,                  # post the local-fix commit status on the failing sha (read by `ci-triage owner`)
     "fix_lane": None,                # {"repos": {"owner/repo": {"install", "subdir", "regress", "steps": {step: {"cmd", "files", "editable"}}}}, ...}
 }
 FIX_LANE = {"runs": "~/.ollama-dispatch/ci-fix", "clones": "~/.ollama-dispatch/ci-fix/repos", "ssh_config": "",
@@ -326,6 +329,17 @@ class Triage(object):
     def say(self, repo, run, msg):
         self.out("%s run %s: %s" % (repo, run["id"], msg))
 
+    def claim(self, repo, rec, state, desc):
+        if self.dry or not rec.get("sha") or not self.cfg.get("claim"):
+            return
+        for last in (False, True):     # never state=failure: it stays red on a sha whose CI later goes green by a rerun
+            try:
+                return self.gh(["api", "-X", "POST", "repos/%s/statuses/%s" % (repo, rec["sha"]), "-f", "state=" + state,
+                                "-f", "context=local-fix", "-f", "description=" + desc[:140]])
+            except Unreadable:
+                if last:
+                    self.out("%s: claim status not posted (gh failed twice)" % repo)     # a claim never blocks a fix
+
     def escalate(self, repo, run, rec, why):
         key = "ci-triage-%s-%s" % (slug(repo.split("/")[-1]), run["id"])
         msg = "%s PR #%s run %s (%s): for Claude to review, then fix or requeue: %s. Log: gh run view %s -R %s --log-failed" % (
@@ -336,6 +350,7 @@ class Triage(object):
         log_row(self.cfg, {"type": "escalation", "repo": repo, "run": str(run["id"]), "pr": rec.get("pr"), "sha": rec.get("sha"),
                            "failure_kind": rec.get("kind", "unknown"), "models": rec.get("models", []), "tries": rec.get("tries", 0)})
         self.save()
+        self.claim(repo, rec, "success", "handed to Claude: " + why)
         msg += ". After handling: ci-triage outcome %s --by claude --result fixed|requeued|not-a-bug|infra" % run["id"]
         self.alert(key, msg)
 
@@ -478,7 +493,7 @@ class Triage(object):
                         "regress_cmd": lane.get("regress"), "log": base + ".log"}], fh, indent=1)
         rec.update(co=co, cid=cid, check=check, tries=0, models=[])
         self.st["fix"][fixkey] = run["id"]
-        self.e_spawn(rec)
+        self.e_spawn(repo, rec)
 
     def untried(self, rec):
         """The models of the live ladder this failure has not had a real try of (never the placeholder of a running try)."""
@@ -495,7 +510,7 @@ class Triage(object):
         base = os.path.join(self.fx("runs"), "ci-cases", rec["cid"])
         return base, [sys.executable, os.path.join(HERE, "fix-trial"), "--cases", base + ".json"] + list(more)
 
-    def e_spawn(self, rec):
+    def e_spawn(self, repo, rec):
         """The next fix-lane try, detached: prep on the first try, then the run; <case>.try<N>.rc appears when it ends."""
         ms = self.models()
         night = rec.get("night")      # the night rung's one try (a relaunch keeps it)
@@ -512,6 +527,10 @@ class Triage(object):
         rec["pid"] = self.spawn(["sh", "-c", "%s; echo $? > %s" % (script, shlex.quote("%s.try%d.rc" % (base, rec["tries"])))], self.fix_env(), base + ".out")
         rec.update(action="fixing (E)", submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         rec["models"].append(model)
+        if rec.get("night"):      # held up to a day for its model: a live session may fix first (see e_last)
+            self.claim(repo, rec, "success", "night try queued; free to fix or push first")
+        else:                     # per try, after the spawn took: the reader times a claim out from the latest one
+            self.claim(repo, rec, "pending", "local model is fixing this (try %d); wait (ci-triage owner)" % rec["tries"])
 
     def hold_min(self, model, base):
         """Minutes a try may take: a pair-only model's job also waits, held, for its window, and a ladder's for its next model."""
@@ -552,6 +571,7 @@ class Triage(object):
         if not pr or pr["sha"] != rec["sha"]:
             self.e_kill(rec)
             rec["action"] = "stale (head moved during fix)"
+            self.claim(repo, rec, "success", "head moved; local try stopped")
             return self.e_end(repo, run, rec, "")
         base = self.e_case(rec)[0]
         if not os.path.exists("%s.try%d.rc" % (base, rec["tries"])):
@@ -564,7 +584,7 @@ class Triage(object):
                 self.cancel_lane(base)      # the killed try's lane job may still be queued: it would hold the pair-only slot
                 rec["relaunched"], rec["tries"] = rec["tries"], rec["tries"] - 1
                 rec["models"].pop()
-                return self.e_spawn(rec)
+                return self.e_spawn(repo, rec)
             tmo = self.hold_min(model, self.fx("timeout_min"))
             if (cifo.minutes_since(rec["submitted"], self.now) or 0) <= tmo:
                 return
@@ -583,7 +603,7 @@ class Triage(object):
             if not r.get("used_up"):
                 rec["faults"] = rec.get("faults", 0) + 1
                 if rec["faults"] < 2:
-                    return self.e_spawn(rec)
+                    return self.e_spawn(repo, rec)
                 return self.e_end(repo, run, rec, "fix lane fault twice in a row (%s: %s), not a model's failure; models tried: %s (log %s.out)" % (
                     r["result"], r.get("why") or "no detail", ", ".join(rec.get("used") or []) or "none", base))
             rec["ladder"] = r.get("why") or "no model is left"
@@ -625,7 +645,7 @@ class Triage(object):
         # to it (fix-trial c5: gemma named the stale test, nemotron then rewrote the code to match it and passed)
         # the ladder runs its last model too: a lone pass never lands, but Claude then has a candidate instead of an untried model
         if left > 0 and not said.startswith("DIAGNOSIS") and (walking or need <= 1 or len(passes) + left + (1 if self.fx("night_model") and not rec.get("night") else 0) >= need):
-            return self.e_spawn(rec)
+            return self.e_spawn(repo, rec)
         self.e_last(repo, run, rec, r.get("result"), said)
 
     def e_last(self, repo, run, rec, result, said):
@@ -634,7 +654,7 @@ class Triage(object):
         if self.fx("night_model") and not rec.get("night") and not said.startswith("DIAGNOSIS") and not (
                 self.order and el.mkey(self.fx("night_model")) in map(el.mkey, rec.get("used") or ())):
             rec["night"] = True
-            self.e_spawn(rec)
+            self.e_spawn(repo, rec)
             if not self.dry:      # informational only, after the spawn took: a live session can push a fix first (ci-triage then drops the GLM try as stale)
                 self.note("ci-night-%s-%s" % (slug(repo.split("/")[-1]), run["id"]), "%s PR #%s run %s sha %s" % (repo, rec.get("pr"), run["id"], rec.get("sha")))
             return
@@ -687,6 +707,7 @@ class Triage(object):
         rec.update(action="fixing (local)", job=m.group(1), tries=rec["tries"] + 1,
                    submitted=self.now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         rec["models"].append(model)
+        self.claim(repo, rec, "pending", "local model is fixing run %s (try %d); wait (ci-triage owner)" % (run["id"], rec["tries"]))
         return True
 
     def fix_fallback(self, repo, run, rec, fixkey, why):
@@ -710,6 +731,7 @@ class Triage(object):
             pr = prs_by_repo.get(repo, {}).get(rec["branch"])
             if not pr or pr["sha"] != rec["sha"]:
                 rec["action"] = "stale (head moved during fix)"
+                self.claim(repo, rec, "success", "head moved; local try stopped")
                 self.save()
                 continue
             _, out = self.sh([MINI_AUTO, "show", rec["job"]])
@@ -790,6 +812,7 @@ class Triage(object):
             if self.sh(g + ["push", "-q", "origin", "HEAD:%s" % rec["branch"]], env=git_auth_env())[0]:
                 return False, "push refused"
             rec["pushed_sha"] = self.sh(g + ["rev-parse", "HEAD"])[1].strip()
+            self.claim(repo, rec, "success", "local fix pushed as " + rec["pushed_sha"][:7])
             return True, ""
         finally:
             self.sh(["git", "-C", co, "worktree", "remove", "--force", wt])
@@ -899,9 +922,132 @@ def outcome(argv):
     return 0
 
 
+def push_dir(cmd):
+    """The folder a real `git push` in this shell command runs in ("" = the session's); None = it has none.
+    Tokens, not a regex: `git commit -m "fix push"`, `git stash push` and `git push --dry-run` are not pushes."""
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ""
+    toks, where = list(lex), ""
+    for i, t in enumerate(toks):
+        if t == "cd" and i + 1 < len(toks):
+            where = toks[i + 1]
+        if t != "git":
+            continue
+        j, at = i + 1, where
+        while j < len(toks) and toks[j].startswith("-"):      # git's own options; -C and -c take a value
+            if toks[j] == "-C" and j + 1 < len(toks):
+                at = toks[j + 1]
+            j += 2 if toks[j] in ("-C", "-c") else 1
+        rest = toks[j + 1:]
+        rest = rest[:next((k for k, x in enumerate(rest) if x[:1] in (";", "&", "|")), len(rest))]     # this command only
+        if toks[j:j + 1] == ["push"] and "--dry-run" not in rest and "-n" not in rest:
+            return at
+    return None
+
+
+def owner_resolve(args, cmd, gh, cfg):
+    """-> (repo, sha, label) of the PR (a push) or of the run (a failed-log read); None = not ours."""
+    if cmd is not None:
+        m = re.search(r"\bgh\s+run\s+view\b.*?\b(\d{6,})\b", cmd)
+        if not m:
+            return None
+        r = re.search(r"(?:-R|--repo)[\s=]+(\S+)", cmd)
+        info = json.loads(gh(["run", "view", m.group(1)] + (["-R", r.group(1).strip("'\"")] if r else []) + ["--json", "headSha,headBranch,url"]))
+        if info.get("headBranch") in (cfg.get("default_branches") or ("main", "master")):
+            return None
+        return "/".join(info["url"].split("/")[3:5]), info["headSha"], info.get("headBranch")
+    info = json.loads(gh(["pr", "view"] + (args[1:2] + ["-R", args[0]] if len(args) > 1 else []) + ["--json", "headRefOid,url,number"]))
+    return (args[0] if len(args) > 1 else "/".join(info["url"].split("/")[3:5])), info["headRefOid"], args[1] if len(args) > 1 else info.get("number")
+
+
+def owner_check(repo, sha, cfg, gh, now):
+    """-> (exit code, message, print it even when free)."""
+    sts = json.loads(gh(["api", "repos/%s/commits/%s/statuses?per_page=100" % (repo, sha)]))
+    s = next((x for x in sts if x.get("context") == "local-fix"), None)
+    if s and s.get("state") == "pending":
+        age = cifo.minutes_since(s.get("created_at"), now)
+        if age is None or age >= 300:        # a dead lane must not block forever
+            return 0, "free: stale lane claim (since %s)" % s.get("created_at"), True
+        return 2, "lane: %s (since %s)" % (s.get("description"), s.get("created_at")), True
+    if s:
+        return 0, "free: %s" % s.get("description"), True
+    if repo in ((cfg.get("fix_lane") or {}).get("repos") or {}):
+        runs = json.loads(gh(["api", "repos/%s/actions/runs?head_sha=%s&per_page=50" % (repo, sha)])).get("workflow_runs", [])
+        for r in runs:
+            age = cifo.minutes_since(r.get("updated_at"), now)
+            if r.get("status") == "completed" and r.get("conclusion") == "failure" and age is not None and age < 20:
+                return 2, "wait: CI failed %d min ago; the local fix lane triages it within 10 min" % age, True
+    return 0, "free: no local-fix claim on %s" % sha[:7], False
+
+
+def owner(argv, gh=cifo.real_gh, now=None, cfg=None, stdin=None, err=None, sleep=time.sleep):
+    """Read-only: 0 = free to push, 2 = the fix lane owns this PR's failure. Fails open on any error."""
+    err = err or sys.stderr
+    args = [a for a in argv if a not in ("--hook", "--wait")]
+    hook, wait, cmd = "--hook" in argv, "--wait" in argv, None
+    if hook:
+        try:
+            d = json.load(stdin or sys.stdin)
+            cmd = d["tool_input"]["command"]
+            if "LOCAL_FIX_TAKEOVER=1" in cmd:
+                return 0
+            at = push_dir(cmd)
+            if at is None:
+                if not re.search(r"\bgh\s+run\s+view\b.*--log", cmd):
+                    return 0
+            elif "$" in at:
+                return 0                 # a path held in a shell variable cannot be read here
+            else:
+                # shortcut: checks the current branch's PR only, not a push to another ref; parse the refspec if that is ever needed
+                os.chdir(d["cwd"])
+                os.chdir(os.path.expanduser(at) or ".")
+                cmd = None               # owner_resolve: None = the PR of this folder's branch
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            return 0
+    try:
+        if cfg is None:
+            try:
+                cfg = load_config()
+            except (OSError, ValueError):
+                try:      # a Mac without a user config: the shipped lane list
+                    cfg = load_config(os.path.join(HERE, "queue-image", "ci-triage.json"))
+                except (OSError, ValueError, KeyError):
+                    cfg = {}
+        target = owner_resolve(args, cmd, gh, cfg)
+        if not target:
+            return 0
+        fails = 0
+        while True:
+            try:
+                rc, msg, always = owner_check(target[0], target[1], cfg, gh, now or datetime.now(timezone.utc))
+                fails = 0
+            except Unreadable:
+                fails += 1
+                if not wait or fails > 30:
+                    raise
+                rc = 2      # a waiter outlives a GitHub hiccup: an early exit would read as "the lane handed over"
+            if rc != 2 or not wait:
+                break
+            sleep(60)
+    except (Unreadable, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        print("owner: GitHub could not be read; who owns this failure is NOT known", file=err)
+        return 0
+    if rc:
+        print(msg, file=err)
+        if hook:
+            print("The local fix lane owns this CI failure. Do not read the log, diagnose or push.\n"
+                  "Run in the background: python3 ~/bin/ci-triage owner %s %s --wait  (it exits when the lane has pushed a fix or handed the failure to you).\n"
+                  "Urgent only: prefix the command with LOCAL_FIX_TAKEOVER=1." % (target[0], target[2]), file=err)
+    elif always or wait:
+        print(msg)
+    return rc
+
+
 def main():
     if sys.argv[1:2] == ["outcome"]:
         return outcome(sys.argv[2:])
+    if sys.argv[1:2] == ["owner"]:
+        return owner(sys.argv[2:])
     use_poller_gh_token()
     try:
         cfg = load_config()
