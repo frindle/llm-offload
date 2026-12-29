@@ -1613,7 +1613,8 @@ def _linked(text, e):
 
 _STAT_RES = ((r"Darkbloom earned (\$[\d.,]+) in 24 h(?:: (.*))?", "Darkbloom earned, 24 h"),
              (r"Darkbloom generated (\S+) tokens in 24 h", "Tokens generated"),
-             (r"Network \(Unraid link\): ([\d.]+ GB) down, ([\d.]+ GB) up", "Network down"),
+             (r"Unraid network traffic, home network and internet together: ([\d.]+ GB) in, ([\d.]+ GB) out",
+              "Unraid traffic in, home network + internet"),
              (r"Plex: (\d+) new episodes, (\d+) new movies", "New Plex items"),
              (r"Darkbloom Sandbox: (\d+) runs?, (\$[\d.,]+)", "Sandbox runs"))
 
@@ -1628,7 +1629,7 @@ def _stat_tiles(lines):
             if m:
                 g = m.groups()
                 big, sub = (g[0], g[1] or "") if i in (0, 4) else (g[0], "") if i == 1 else (
-                    g[0], "%s up" % g[1]) if i == 2 else (str(int(g[0]) + int(g[1])), "%s episodes, %s movies" % g)
+                    g[0], "%s out" % g[1]) if i == 2 else (str(int(g[0]) + int(g[1])), "%s episodes, %s movies" % g)
                 tiles[i] = (big, label, sub)
                 break
         else:

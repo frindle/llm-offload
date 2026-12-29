@@ -77,7 +77,7 @@ def main():
     chk("parse_csv handles two tables with their own headers", [r["_value"] for r in rows] == ["1", "2"], rows)
     logs = []
     lines = S.build(fake_q(), logs.append)
-    want = ["Network (Unraid link): 2.5 GB down, 12.3 GB up",
+    want = ["Unraid network traffic, home network and internet together: 2.5 GB in, 12.3 GB out",
             "Plex: 8 new episodes, 2 new movies",
             "Darkbloom earned $5.15 in 24 h: Host A $3.50, Host B $1.65",
             "Darkbloom generated 2.5M tokens in 24 h",
