@@ -47,7 +47,7 @@ verdict PASS|PASS-review|FAIL|timeout|submit-failed|scan-hit, wall_s, files_chan
 per escalation, a "ci_after" row once a pushed fix's CI is final (a PASS that CI then fails is a false pass), and an "outcome"
 row from `ci-triage outcome RUN --by claude --result fixed|requeued|not-a-bug|infra [--note T]`. `mini-scorecard report` sums them.
 Claim (config "claim", default off): the lane publishes who owns a failing sha as a commit status, context local-fix: pending while a
-local try runs, then success with the outcome in the description (never red: a rerun may turn the sha green). `ci-triage owner [REPO PR] [--hook|--wait]` reads it: exit 2 = the lane owns it; --hook (a PreToolUse hook) checks `git push` and `gh run view --log*`; --wait polls until the lane lets go.
+local try runs, then success with the outcome in the description (never red: a rerun may turn the sha green). `ci-triage owner [OWNER/REPO PR] [--hook|--wait]` reads it: exit 2 = the lane owns it; --hook (a PreToolUse hook) checks `git push` and `gh run view --log*`; --wait polls until the lane lets go.
 dry_run (default TRUE) only prints "WOULD ..." lines; it writes no state and changes nothing.
 Config: $CI_TRIAGE_CONFIG or ~/.config/ci-triage/config.json (see ci-triage-config.example.json).
 """

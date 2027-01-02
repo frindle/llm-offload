@@ -27,7 +27,7 @@ MUTANTS = [
     ("bundle missing from the row",
      " &middot; bundle ' + escapeHtml(x.bundle) : ''}", "' : ''}"),
     ("tile does not render the lane rows",
-     "\n    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;", "`;"),
+     "\n    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning), jobs)}`;", "`;"),
     ("cpu lane data never captured",
      "    window.cpuLaneRunning = d.running || [];\n", ""),
     ("the row's lane id is not escaped",
@@ -69,7 +69,7 @@ def node(js):
 
 def run(src):
     html = html_of(src)
-    m = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
+    m = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", html, re.S)
     check("lane helpers present", bool(m), True)
     check("renderSummary uses them", html.count("laneNowHtml(laneNowRows(") == 1, True)
     check("CPU lane data is captured for the tile", "window.cpuLaneRunning = d.running" in html, True)
@@ -87,7 +87,7 @@ def run(src):
     acts = [{"kind": "gpu", "id": "a1", "label": "slice-x-s1", "display": "slice-x-s1", "model": "qwen3.6-35b", "host": "studio-db",
              "elapsed_s": 75, "group_key": "bundle-x"}]
     r = node(pre + "const rows=laneNowRows(" + json.dumps(jobs) + "," + json.dumps(acts) + ",[]);"
-             "console.log(JSON.stringify({rows, html: laneNowHtml(rows)}));")
+             "console.log(JSON.stringify({rows, html: laneNowHtml(rows, [])}));")
     rows = r.get("rows") or []
     check("three lanes always present, in order", [x["lane"] for x in rows], ["studio-db", "unraid", "cpu"])
     check("unraid and cpu idle, studio busy", [x["idle"] for x in rows], [False, True, True])
@@ -103,7 +103,7 @@ def run(src):
               "{id:'g2',status:'running',lane:'studio-db',label:'g',job_kind:'gpu_exclusive',model:'-',elapsed_s:1},"
               "{id:'g3',status:'running',lane:'studio-db',label:'g3',job_kind:'gpu_exclusive',phase:'warming',model:'-',elapsed_s:1}];"
               "const rows=laneNowRows(jobs,[],[{id:'c1234567',stage:'lint',runner:'r1',running_s:12,label:'cpu-stage'}]);"
-              "console.log(JSON.stringify({rows, html: laneNowHtml(rows)}));")
+              "console.log(JSON.stringify({rows, html: laneNowHtml(rows, [])}));")
     rows = r2.get("rows") or []
     check("unraid job lands in the unraid lane, studio idle-free", [(x["lane"], len(x["jobs"])) for x in rows], [("studio-db", 2), ("unraid", 1), ("cpu", 1)])
     check("warming LLM job: 'loading model'", rows[1]["jobs"][0]["line"] if rows else None, "loading model")
@@ -123,7 +123,7 @@ def run(src):
         for k in env:
             os.environ.pop(k, None)
     check("job cards name the Mac", "escapeHtml(laneLabel(j.lane || j.host_pref || ''))" in html2, True)
-    m2 = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html2, re.S)
+    m2 = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", html2, re.S)
     pre2 = pre.replace(m.group(0), m2.group(0))
     jobs = [{"id": "x1", "status": "running", "lane": "studio-db-alpha", "host_pref": "studio-db", "label": "on-alpha", "model": "m1"},
             {"id": "x2", "status": "running", "lane": "studio-db", "label": "on-main", "model": "m2"},
@@ -131,7 +131,7 @@ def run(src):
             {"id": "x4", "status": "pending", "lane": None, "host_pref": "studio-db", "label": "later"}]
     acts = [{"kind": "gpu", "id": "x1", "host": "studio-db-alpha", "model": "m1", "elapsed_s": 3}]
     r3 = node(pre2 + "const rows=laneNowRows(" + json.dumps(jobs) + "," + json.dumps(acts) + ",[]);"
-              "console.log(JSON.stringify({rows, html: laneNowHtml(rows), card: laneLabel('studio-db-beta')}));")
+              "console.log(JSON.stringify({rows, html: laneNowHtml(rows, []), card: laneLabel('studio-db-beta')}));")
     rows = r3.get("rows") or []
     check("a row per Mac: local, configured peers, then any other Mac with a job",
           [(x["lane"], x["name"], len(x["jobs"])) for x in rows],

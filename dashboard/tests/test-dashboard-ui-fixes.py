@@ -50,9 +50,9 @@ pre = ("const LANE_LABELS={'studio-db':'Ingen','studio-db-nublar':'Nublar','stud
        "hostsData:{darkbloom:{cause:'the provider is restarting'}}};" % json.dumps(exo)) + fn("laneLabel") + fn("exoNodeFor") + fn("hostFacts")
 r = node(pre + "console.log(JSON.stringify(['studio-db-nublar','studio-db','studio-db-sorna'].map(l => hostFacts({lane:l,idle:true,jobs:[]}))));")
 check("exo window: Mac cards show their cluster share", r, [
-    {"cls": "run", "bits": ["exo cluster: GLM-5.3-Flash", "18 of 45 layers", "running", "70.1 GB free", "Darkbloom off", "jobs 0"]},
-    {"cls": "warn", "bits": ["exo cluster: GLM-5.3-Flash", "9 of 45 layers", "warming up", "Darkbloom off", "jobs 0"]},
-    {"cls": "warn", "bits": ["exo cluster: not in the placement", "Darkbloom off", "jobs 0"]}])
+    {"cls": "run", "bits": ["cluster: GLM-5.3-Flash", "18 of 45 layers", "running", "70.1 GB free", "Darkbloom off for the cluster", "jobs 0"]},
+    {"cls": "warn", "bits": ["cluster: GLM-5.3-Flash", "9 of 45 layers", "warming up", "Darkbloom off for the cluster", "jobs 0"]},
+    {"cls": "warn", "bits": ["cluster problem: this Mac is not in it", "Darkbloom off for the cluster", "jobs 0"]}])
 # exo window as a Queue row: runner status is the busy signal (exo's task list is empty while it generates)
 def exo_row(statuses, error=None):
     x = {"model": "GLM-5.3-Flash", "nodes": [{"label": f"m{i}", "layers": [0, 5], "status": s} for i, s in enumerate(statuses)]}
@@ -63,6 +63,30 @@ check("exo row: generating reads running", exo_row(["Running", "Running"]), ["ru
 check("exo row: idle runners read idle", exo_row(["Ready", "Ready"])[0], "idle")
 check("exo row: a warming runner reads loading", exo_row(["Ready", "WarmingUp"])[0], "loading")
 check("exo row: an error reads failed", exo_row([], "model not placed")[0], "failed")
+r = node(fn("exoQueueRow") + "const r=exoQueueRow({model:'GLM',nodes:[],error:null,step:'waiting for work already running on Ingen',deadline:1});console.log(JSON.stringify([r.status,r.where,r.closes]));")
+check("exo row: a starting window says what it waits for, no closing time", r, ["starting", "waiting for work already running on Ingen", ""])
+st = json.dumps({"model": "GLM", "nodes": [], "error": None, "step": "waiting for work already running on Ingen", "left": ["Ingen"]})
+r = node(pre.replace(json.dumps(exo), st) + "console.log(JSON.stringify(['studio-db','studio-db-sorna'].map(l => hostFacts({lane:l,idle:true,jobs:[]}).bits)));")
+check("starting window: the Mac cards say which one is still busy", r, [["cluster starting", "finishing its own work first", "jobs 0"], ["cluster starting", "Darkbloom off for the cluster", "jobs 0"]])
+# one Cluster card stands in for the Mac cards; a Mac shows only while it has work of its own, and a cluster job shows once
+def cards(window, mine_ingen=()):
+    rows = [{"lane": l, "name": n, "idle": False, "jobs": []} for l, n in (("studio-db", "Ingen"), ("studio-db-sorna", "Sorna"), ("studio-db-nublar", "Nublar"), ("unraid", "Unraid"))]
+    job = {"id": "c1", "label": "glm-job", "model": "glm-5.3-flash", "host": "http://192.0.2.1:8801", "elapsed_s": 5, "line": "running"}
+    rows[0]["jobs"] = ([job] if window.get("nodes") else []) + list(mine_ingen)
+    jobs = [{"status": "pending", "model": "glm-5.3-flash"}] * 3 + [{"status": "pending", "model": "other"}]
+    block = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", H, re.S).group(0)
+    return node("global.window={clusterExo:%s};const escapeHtml=s=>String(s).replace(/</g,'&lt;');const formatElapsed=s=>s+'s';" % json.dumps(window)
+                + block + fn("exoQueueRow")
+                + "const h=laneNowHtml(%s,%s);console.log(JSON.stringify({hosts:[...h.matchAll(/data-host=\"([^\"]+)\"/g)].map(m=>m[1]),jobs:h.split('glm-job').length-1,own:h.includes('own-job'),waiting:h.includes('3 jobs waiting'),share:/Nublar 40%%/.test(h),step:h.includes('waiting for work')}));" % (json.dumps(rows), json.dumps(jobs)))
+c = cards(exo)
+check("cluster open: one Cluster card, no Mac cards", [h for h in c.get("hosts", [c]) if h != "unraid"], ["cluster"])
+check("cluster open: its job shows once, with jobs waiting and each Mac's share", [c.get(k) for k in ("waiting", "share")], [True, True])
+check("cluster open: the job is listed in one place only", c.get("jobs", 0) >= 1 and c.get("hosts", []).count("cluster") == 1, True)
+c = cards(json.loads(st), [{"id": "o1", "label": "own-job", "model": "qwen", "host": "studio-db", "elapsed_s": 9, "line": "running"}])
+check("cluster starting: a Mac still working keeps its card, and the card says what it waits for", [[h for h in c.get("hosts", [c]) if h != "unraid"], c.get("own"), c.get("step")], [["cluster", "studio-db"], True, True])
+r = node("const formatElapsed=s=>s+'s';" + fn("livelogNowText") + "const card={querySelector:c=>({textContent:c==='.lane-line'?'iter 3 of 24':'75s'})};"
+         "console.log(JSON.stringify([livelogNowText(card,12),livelogNowText(null,900),livelogNowText(null,null)]));")
+check("live log says what the job is doing now and how long the log has been quiet", r, ["iter 3 of 24 \u00b7 75s \u00b7 last log line 12s ago", "not running now \u00b7 last log line 900s ago", "not running now"])
 check("exo row: no window, no row", node(fn("exoQueueRow") + "console.log(JSON.stringify(exoQueueRow(null)));"), None)
 
 # 2. stamp: a held refresh (open menu) is not 'refresh failing'

@@ -108,7 +108,7 @@ def line_network(q):
              '|>difference(nonNegative:true)|>group(columns:["_field"])|>sum()')
     s = _sum_by(rows, "_field")
     if "rx_bytes" in s and "tx_bytes" in s:
-        return "Network (Unraid link): %s down, %s up" % (gb(s["rx_bytes"]), gb(s["tx_bytes"]))
+        return "Unraid network traffic, home network and internet together: %s in, %s out" % (gb(s["rx_bytes"]), gb(s["tx_bytes"]))
 
 
 def line_plex(q):

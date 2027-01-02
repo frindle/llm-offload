@@ -642,8 +642,12 @@ def test_headline_and_sections():
         "Darkbloom earned $4.20 in 24 h: Ingen $4.20", "Plex: 3 new episodes, 2 new movies"]}
     hs = ED.notify_html(dict(rec, extra=[st]))
     chk("stat tiles: a stat with data is a tile, a missing stat (tokens, network, sandbox) is left out, not 0",
-        ">$4.20<" in hs and ">5<" in hs and "Tokens generated" not in hs and "Network down" not in hs
+        ">$4.20<" in hs and ">5<" in hs and "Tokens generated" not in hs and "Unraid traffic" not in hs
         and "Sandbox runs" not in hs and ">0<" not in hs, hs[:2500])
+    st["lines"] = ["Unraid network traffic, home network and internet together: 2.5 GB in, 12.3 GB out"]
+    hs = ED.notify_html(dict(rec, extra=[st]))
+    chk("network tile says it counts the home network too, not only downloads",
+        ">2.5 GB<" in hs and "home network + internet" in hs and "12.3 GB out" in hs and "down" not in hs, hs[:2500])
     bl = {"app": "bloom", "title": "Darkbloom", "needs_you": False, "lines": [
         "Earned 2.4x a normal day", "Paid work 24 of 42 hours on: Ingen 6 of 18, Isla Nublar 18 of 24, Studio 0 of 0",
         "11.5M tokens, 3.1 kWh", "Check: m on Ingen earns under 2x its power (1.4x)"]}

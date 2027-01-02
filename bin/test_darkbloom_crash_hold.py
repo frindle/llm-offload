@@ -72,6 +72,12 @@ def test_one_crash_not_held(tmp_path):
     assert s["crashes"] == 1 and s["crash_loop"] is False
 
 
+def test_a_start_line_with_its_text_hidden_still_ends_the_loop(tmp_path):
+    hidden = "2026-12-01T02:10:00+0000 info darkbloom-provider: [HummingbirdCore] darkbloom-provider: detail withheld (HummingbirdCore/Server.swift:247)"
+    s = state(tmp_path, TWO + [hidden])                              # up 50 min since the last crash
+    assert s["up_s"] == 50 * 60 and s["crash_loop"] is False
+
+
 def test_two_crashes_held_and_note(tmp_path, monkeypatch):
     s = state(tmp_path, TWO)
     assert s["crashes"] == 2 and s["crash_loop"] is True and s["up_s"] is None

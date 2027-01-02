@@ -88,8 +88,9 @@ STEP_RE = re.compile(r"\A[A-Za-z][A-Za-z-]{0,23}\Z")
 MAX_POINTER_FILES = 6
 EXPECTED_DEFAULT = "The sample is handled correctly, and every input that already worked behaves the same."
 # Failures of the environment, not the code (extension reloaded mid-run, host or network down): never a fix issue.
+# "page-timeout" is our own code for "the page opened but never showed what we look for": a changed page, not the environment.
 ENV_RE = re.compile(r"extension context invalidated|receiving end does not exist|no tab with id|econnrefused|econnreset|enotfound|"
-                    r"fetch failed|network error|failed to fetch|timed? ?out|connection (?:refused|reset|closed)|host (?:is )?(?:down|unreachable)|"
+                    r"fetch failed|network error|failed to fetch|(?<!page-)timed? ?out|connection (?:refused|reset|closed)|host (?:is )?(?:down|unreachable)|"
                     r"\b50[234]\b|service unavailable", re.I)
 OTHER_OUTCOME = ("- other outcome: if the sample is mail another ingest path already handles (for example Amazon gift-card delivery mail), "
                  "or the failure came from the environment (a host off, an extension reloaded mid-run), do not change the parser. "

@@ -87,6 +87,11 @@ def _find_entry(data, model):
     return None, None
 
 
+def schema_in_prompt(model):
+    """True when the model's server ignores response_format (exo): the shape then has to be asked for in the prompt."""
+    return bool((_find_entry(load_profiles(), model)[1] or {}).get("schema_in_prompt"))
+
+
 def resolve_alias(model, lane=None, data=None):
     """Explicit, logged alias resolution. Returns (resolved_model, aliased_from).
     Aliases apply only on the lanes they declare (`lanes:`); with no lane given a lane-scoped alias does NOT apply."""

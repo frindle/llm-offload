@@ -109,7 +109,15 @@ chk("under the lock: agent not asked", "/v1/cluster-endpoint" not in calls, call
 _src = inspect.getsource(q.cmd_run)
 _loop_lock = _src.find("with _Locked() as lock:", _src.find("_plan_tick()"))   # the per-tick lock, not the startup one
 chk("daemon loop fetches the cluster answer before the lock", 0 <= _src.find("_cluster_ep()") < _loop_lock, (_src.find("_cluster_ep()"), _loop_lock))
+# the cluster is next: nothing new starts on the Macs, other lanes carry on
+mac = q._candidate_lanes(other, w)
+fresh(EP(next=True))
+chk("cluster next: a normal job for the Macs waits, one for Unraid does not", q._cluster_next(mac) and not q._cluster_next(["http://192.0.2.9:11434"]) and not q._cluster_next([]))
+fresh(EP())
+chk("cluster not next: nothing waits", not q._cluster_next(mac))
+chk("the launch loop asks it", "_cluster_next(_lanes_try)" in _src)
 # never answered at all: nothing known, nothing held
+ANS["v"] = None
 q._CL_EP.update(at=0.0, ans=None, ok=False)
 chk("agent never answered: nothing held", not q._cluster_held(M))
 os.environ["QUEUE_CLUSTER_CONTROL"] = "off"

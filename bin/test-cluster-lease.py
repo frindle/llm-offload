@@ -76,6 +76,20 @@ check("shadow: decides pair, spawns nothing", r["action"] == "pair" and not spaw
 check("shadow: logged", "SHADOW cluster lease: would pair" in Path(home, "bloom-pair.log").read_text())
 check("shadow: no lease written, nothing held", bp.lease_load() is None and not cl.held("nvidia-nemotron-3.5-super", "shadow"))
 
+# work already on the Macs finishes before the cluster takes their models; the endpoint closes the Macs to new work meanwhile
+busy = {**job("n", "qwen3.5-9b"), "status": "running", "lane": "studio-db"}
+r = cl.hook(jobs + [busy], T, mode="on", spawn=sp, ids=ids, pid=4242)
+check("on, a job running on a Mac: nothing spawned, no lease", not spawned and bp.lease_load() is None and r["action"] is None and "waiting for 1 job" in r["reason"], r)
+check("on, a job running on a Mac: endpoint says the cluster is next", cl.endpoint("on", now=T)["next"] is True)
+cl.request_write("pair", now=T)
+cl.hook([busy], T, mode="on", spawn=sp, ids=ids, pid=4242)
+check("the button's request waits too, it is not lost", not spawned and cl.request_path().exists())
+cl.request_path().unlink()
+cl.hook([busy], T, mode="on", spawn=sp, ids=ids, pid=4242)
+check("no cluster job waiting: the Macs are open again", cl.endpoint("on", now=T)["next"] is False)
+r = cl.hook(jobs + [{**busy, "lane": "unraid"}], T, mode="shadow", spawn=sp, ids=ids)
+check("shadow mode never closes the Macs", cl.endpoint("on", now=T)["next"] is False)
+
 # on: spawns bloom-mode big for the waiting model, normal job untouched
 r = cl.hook(jobs, T, mode="on", spawn=sp, ids=ids, pid=4242)
 check("on: spawns big --apply with the model", spawned and spawned[0][-4:] == ["big", "--apply", "--model", "nvidia/nvidia-nemotron-3.5-super"], spawned)
@@ -117,6 +131,12 @@ check("endpoint never carries the key", "K2" not in json.dumps(e) and "base_url"
 check("api_target from the live record only in mode on", cl.api_target("on") == ("127.0.0.1", 8800) and cl.api_target("shadow") is None)
 bp.api_clear()
 check("api_target none once the record is gone", cl.api_target("on") is None)
+# a window that is still starting says what it waits for; a dead start or a serving window does not
+_st = {"stage": "handoff", "up_pid": os.getpid(), "studios": {"sorna": {"t_off": 1}, "nublar": {"t_off": 1}}}
+check("start step: names the Mac still finishing its work", cl.exo_start_step(_st, {}) == ("waiting for work already running on Ingen", ["Ingen"]), cl.exo_start_step(_st, {}))
+check("start step: all drained reads loading", cl.exo_start_step(_st, {"t_off": 1}) == ("loading the model on all three Macs", []))
+check("start step: a dead start has none", cl.exo_start_step({**_st, "up_pid": 2 ** 30}, {}) == (None, []))
+check("start step: a serving window has none", cl.exo_start_step({**_st, "stage": "serving"}, {}) == (None, []))
 # window backend with two cluster models: a job for the model not loaded closes the window (then the next tick opens it for that model)
 wcfg = Path(home) / "win.json"
 wcfg.write_text(json.dumps({"backend": "exo-window", "exo_window": {"enabled": True, "models": {"glm-5.3-flash": "org/GLM", "mimo-v2.6-flash": "org/MiMo"}}}))

@@ -6,7 +6,10 @@ export REAL_HOME=${REAL_HOME:-$HOME}
 : "${WT:?}" "${OUT:?}"
 exec unshare -Urm bash -c '
 set -e
-mount --bind "$REAL_HOME" "$REAL_HOME" && mount -o remount,bind,ro "$REAL_HOME"
+# Mounts other sessions keep under home: the kernel refuses a bind that leaves them out, so take them along and cover each with an empty folder.
+mount --rbind "$REAL_HOME" "$REAL_HOME" && mount -o remount,bind,ro "$REAL_HOME"
+last=/
+while IFS= read -r m; do case "$m/" in "$last"*) [ "$last" = / ] || continue;; esac; mount -t tmpfs -o ro tmpfs "$m"; last="$m/"; done < <(awk -v h="$REAL_HOME/" "index(\$2, h) == 1 { print \$2 }" /proc/self/mounts | sort -u)
 for d in "$WT" "$OUT"; do mount --bind "$d" "$d" && mount -o remount,bind,rw "$d"; done
 # the frozen files (tests, check configs; paths relative to $WT, one per line) are read-only: an edit fails when tried
 if [ -n "$RO_LIST" ] && [ -f "$RO_LIST" ]; then

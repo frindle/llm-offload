@@ -48,7 +48,7 @@ def load(name, path):
 SCHEMA = {"type": "object", "properties": {"findings": {"type": "array"}}, "required": ["findings"]}
 
 
-def run_chat(dbk, **kw):
+def run_chat(dbk, model="qwen3.6-35b-a3b-vl-mtp-mxfp8", **kw):
     sent = []
 
     def fake_post(base, wire, timeout, sleep=None, urlopen=None):
@@ -58,7 +58,7 @@ def run_chat(dbk, **kw):
 
     dbk._post = fake_post
     dbk.base_url = lambda: "http://127.0.0.1:8000"
-    content, fin = dbk.chat("http://127.0.0.1:8000", "qwen3.6-35b-a3b-vl-mtp-mxfp8", "SYS", "USER",
+    content, fin = dbk.chat("http://127.0.0.1:8000", model, "SYS", "USER",
                             schema=SCHEMA, **kw)
     return sent, content
 
@@ -78,6 +78,10 @@ def main():
     check("(a) default: first rung is strict json_schema", (rf.get("type"), rf.get("json_schema", {}).get("strict")),
           ("json_schema", True))
     check("(a) default: no reasoning_effort", "reasoning_effort" in sent[0], False)
+
+    sent, _ = run_chat(dbk, model="pipenetwork/GLM-5.3-Flash-MLX-4bit")
+    check("(a) a cluster model (its server ignores response_format): asked for JSON in the prompt from the start",
+          (len(sent), "response_format" in sent[0], "JSON Schema" in sent[0]["messages"][0]["content"]), (1, False, True))
 
     sent, content = run_chat(dbk, schema_start="none")
     check("(b) none: one request", len(sent), 1)

@@ -110,8 +110,10 @@ class Reroute(unittest.TestCase):
         self.assertIn("estimate 90000", r["reason"])
         self.assertIn("largest cap 64000 on b", r["reason"])
 
-    def test_unknown_cap_lane_is_not_called_larger(self):
-        self.assertEqual(qs.reroute_decide(20000, "a", ["a", "c"], self.CAPS)["action"], "needs-split")
+    def test_lane_without_a_cap_takes_it_when_no_known_larger_one_fits(self):
+        self.assertEqual(qs.reroute_decide(20000, "a", ["a", "c"], self.CAPS), {"action": "reroute", "lane": "c"})
+        self.assertEqual(qs.reroute_decide(20000, "a", ["a", "c", "b"], self.CAPS)["lane"], "b", "a known larger lane comes first")
+        self.assertEqual(qs.reroute_decide(20000, "a", ["a", "c"], self.CAPS, already_rerouted=True)["action"], "needs-split")
 
     def test_once_only(self):
         r = qs.reroute_decide(20000, "a", ["a", "b"], self.CAPS, already_rerouted=True)

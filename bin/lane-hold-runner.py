@@ -11,10 +11,12 @@ While the job runs, an OpenAI-compatible endpoint listens on 0.0.0.0:<port>:
                                                lane's key added here (the harness never sees it), "model" set to this
                                                job's model, and the model card's sampling fields filled in where the
                                                request leaves them out
+  POST /note                                  -> one line of text from the harness ("check still fails") goes into the job log
   POST /release                               -> the job ends (exit 0) and the queue frees the lane
 Every request needs "Authorization: Bearer <token>" whose sha256 is token_sha256; anything else gets 401. The job also
 ends at max_s or after idle_s without a request. The harness picks the token, so it never passes through the queue.
-Writes run.json (counts only) into --cwd and prints only counts.
+Writes run.json (counts only) into --cwd. The log says what is happening: each request with its step (header X-Step), size
+and time, and the harness's notes; never a prompt or an answer.
 """
 import argparse, hashlib, hmac, json, os, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +56,13 @@ def main(argv=None):
     fill.pop("max_tokens", None)
     st = {"requests": 0, "errors": 0, "refused": 0, "prompt_tokens": 0, "completion_tokens": 0, "inflight": 0, "last": time.time()}
     lock, stop = threading.Lock(), threading.Event()
+    live = {}   # request number -> (start, step)
+
+    def say(text):
+        print(time.strftime("%H:%M:%S ") + "".join(c if c.isprintable() else " " for c in text)[:300], flush=True)
+
+    def took(s):
+        return f"{int(s) // 60} min {int(s) % 60} s" if s >= 60 else f"{s:.0f} s"
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"  # close-delimited bodies: a streamed answer is passed on as it arrives
@@ -79,11 +88,20 @@ def main(argv=None):
             req = urllib.request.Request(base + path, data=body, headers=hdr, method=method)
             with lock:
                 st["requests"] += 1; st["inflight"] += 1
+                n, t = st["requests"], time.time()
+            step = self.headers.get("X-Step") or "asking the model"
+            if method == "POST":
+                live[n] = (t, step)
+                say(f"request {n}: {step} (about {max(1, len(body or b'') // 4000)}k tokens to read)")
+            how = "stopped"
             try:
-                self._pass(method, req)
+                how = self._pass(method, req)
             finally:
+                live.pop(n, None)
                 with lock:
                     st["inflight"] -= 1; st["last"] = time.time()
+                if method == "POST":
+                    say(f"request {n}: {how} after {took(time.time() - t)}")
 
         def _pass(self, method, req):
             try:
@@ -96,7 +114,7 @@ def main(argv=None):
                 with lock:
                     st["errors"] += 1
                 self.send_response(502); self.end_headers()
-                return
+                return "the model did not answer"
             self.send_response(r.status if hasattr(r, "status") else r.code)
             self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
             self.end_headers()
@@ -111,7 +129,9 @@ def main(argv=None):
                     st["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
                     st["completion_tokens"] += int(u.get("completion_tokens") or 0)
             except (ValueError, AttributeError, TypeError):
-                pass
+                u = {}
+            code = r.status if hasattr(r, "status") else r.code
+            return f"refused (HTTP {code})" if code >= 400 else f"answered, {u['completion_tokens']} tokens written" if u.get("completion_tokens") else "answered"
 
         def do_GET(self):
             if not self._ok():
@@ -127,6 +147,10 @@ def main(argv=None):
             if self.path == "/release":
                 self.send_response(200); self.end_headers()
                 stop.set()
+                return
+            if self.path == "/note":
+                self.send_response(200); self.end_headers()
+                say(body.decode(errors="replace"))
                 return
             if self.path.rstrip("/") != "/v1/chat/completions":
                 self.send_response(404); self.end_headers()
@@ -150,7 +174,8 @@ def main(argv=None):
         if time.time() - beat_t >= beat_s:
             # a line only when the harness used the lane: the queue reads log writes as progress and stops a silent job at 15 min
             if st["requests"] != beat_n or st["inflight"]:
-                print(f"lane-hold: alive requests={st['requests']} inflight={st['inflight']}", flush=True)
+                now = [f"request {n}: {step}, still answering after {took(time.time() - t)}" for n, (t, step) in sorted(dict(live).items())]
+                say("; ".join(now) or f"between requests, {st['requests']} so far")
             beat_n, beat_t = st["requests"], time.time()
         if time.time() - t0 > max_s:
             why = "max_s"; break

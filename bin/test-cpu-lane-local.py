@@ -145,7 +145,7 @@ def main():
 
     # the page
     html = m.FRONTEND_HTML
-    mm_ = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
+    mm_ = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", html, re.S)
     check("lane helpers present", bool(mm_), True)
     check("CPU lane panel has a 'why local' block", 'id="cpuWhyLocal"' in html, True)
     check("refreshCpuLane captures local stages for the tile", "window.cpuLaneLocal = d.local_running" in html, True)

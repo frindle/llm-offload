@@ -16,6 +16,7 @@ Setups (harness wrappers run on the sandbox from ~/fixtrial/bin/run-<harness>.sh
   D  opensre diagnosis, then B with the diagnosis in the brief    E  Claude Code via LiteLLM on the held lane
   F  OpenHands CLI headless                                       G  aider
   H  agentless-lite: no agent loop; SAMPLES answers to one prompt (brief + named files), the frozen check keeps the first that passes
+  L  H after a locate step: the model first names the files that have to change, and those go into the prompt
   A  today's lane: ci-triage's description-mode text -> mini-auto spec (mode auto) -> mini-swe-runner.py, model on the held lane
 Stage 1 guard: the patch is applied to a CLEAN copy of the base with every frozen file (tests, lint/type/test configs, package
 and lock files, CI) left out, so editing the check or node_modules cannot pass it; added lines are scanned for gaming patterns
@@ -37,7 +38,7 @@ SB = os.environ.get("FIX_TRIAL_SANDBOX", "claude-sandbox")
 # the queue container reaches the sandbox with its own key and ssh config: FIX_TRIAL_SSH="ssh -F <config> -o BatchMode=yes <host>"
 SSH = shlex.split(os.environ.get("FIX_TRIAL_SSH") or "") or ["ssh", "-o", "BatchMode=yes", SB]
 CLONES = Path(os.environ.get("FIX_TRIAL_CLONES") or Path.home() / "Desktop/GitHub Projects.nosync")
-HARNESS = {"A": "auto", "B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider", "H": "agentless"}
+HARNESS = {"A": "auto", "B": "mini", "C": "mini", "D": "mini", "E": "claude", "F": "openhands", "G": "aider", "H": "agentless", "L": "agentless"}
 FROZEN = re.compile(r"(^|/)(tests?/|__tests__/|\.github/)|(\.test|\.spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$"
                     r"|(^|/)(\.eslintrc[^/]*|eslint\.config\.[^/]+|\.eslintignore|tsconfig[^/]*\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+"
                     r"|jest\.config\.[^/]+|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|setup\.cfg|pytest\.ini"
@@ -299,7 +300,7 @@ timeout 900 bash -c {shlex.quote(c['check_cmd'])} > ../pre.log 2>&1; echo "pre_r
 
 
 # What one request of a try can reach (16k-39k measured 2026-12-28): keeps the lane off a Mac that refuses prompts this long.
-LANE_PROMPT_TOKENS = 40000
+LANE_PROMPT_TOKENS = int(os.environ.get("FIX_TRIAL_PROMPT_TOKENS") or 0) or 40000
 
 
 def lane_up(model, label, max_s):
@@ -481,12 +482,26 @@ def pr_diff(c, cap=20000):
     return stat + "\n" + (d if len(d) <= cap else d[:cap] + "\n... (cut)\n") if d.strip() else ""
 
 
+CI_PREFIX = re.compile(r"^(?:[^\t\n]*\t[^\t\n]*\t)?\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?", re.M)
+FAIL_LINE = re.compile(r"\bnot ok \d|AssertionError|\berror TS\d|\u2716|^E  |\bFAILED\b|^\s*\d+:\d+\s+error\s|##\[error\](?!Process completed)")
+
+
+def failing_part(full, cap=6000):
+    """The lines of a CI log around its failures, first failure first. A log's end is often only the runner's clean-up, and then
+    the model never saw what failed (2 of 5 real CI cases, 2027-01-01)."""
+    lines = CI_PREFIX.sub("", full).splitlines()
+    keep = sorted({j for i, ln in enumerate(lines) if FAIL_LINE.search(ln) for j in range(max(0, i - 3), min(len(lines), i + 18))})
+    if not keep:
+        return full[-cap:]
+    return "\n".join(("...\n" if n and j != keep[n - 1] + 1 else "") + lines[j] for n, j in enumerate(keep))[:cap]
+
+
 def brief(c, setup, diagnosis="", diagnose_only=False):
     full = Path(os.path.expanduser(c["log"])).read_text(errors="replace") if c.get("log") else ""
     if setup == "A":    # ci-triage submit()'s own description-mode text, with its failing-line filter
         lines = [ln for ln in full.splitlines() if "FAILED" in ln or "rror" in ln or "assert" in ln]
         return "A CI check fails on this branch. Diagnose it, write a failing test if it has none, and fix it.\n\n" + "\n".join(lines)[:3000]
-    log = full[-6000:]
+    log = failing_part(full)
     where = f" (run it from `{c['subdir']}`)" if c.get("subdir", ".") != "." else ""
     wg = ", ".join(f"`{f}`" for f in c.get("weak_guard") or ())
     wg_rest = f" (except {wg})" if wg else ""      # a compile error in a test file can only be fixed there
@@ -510,7 +525,7 @@ def brief(c, setup, diagnosis="", diagnose_only=False):
     if pd := pr_diff(c):
         t += (f"\nWhat this branch changed (diff from where it left the default branch; the copy you work in has no git history). "
               f"The failure most likely comes from these changes, so read them first:\n```diff\n{pd}```\n")
-    if c.get("regress_cmd") and setup != "H":    # H runs it itself on every sample that passes
+    if c.get("regress_cmd") and setup not in ("H", "L"):    # H runs it itself on every sample that passes
         t += (f"\nThe grader also runs the wider suite{where}:\n\n    {c['regress_cmd']}\n\nRun it once before you edit (some tests may "
               f"already fail; note which) and again before DONE: your patch must not make any other test fail. If the failing command "
               f"cannot pass without breaking another test (two frozen tests want opposite things), undo your edits and end with "
@@ -599,7 +614,7 @@ def _cmd_run(a):
         t_lane = time.time()
         diagnosis = ""
         env = {"WT": f"$HOME/{rem}/wt", "LANE_URL": url, "LANE_TOKEN": tok, "MODEL": (ep and a.served_model) or model, "MAX_TURNS": a.turns, "THINK": a.think or "",
-               "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or "", "DIAG_ONLY": "1" if a.diagnose else ""}
+               "CHECK": c["check_cmd"], "REGRESS": c.get("regress_cmd") or "", "DIAG_ONLY": "1" if a.diagnose else "", "LOCATE": "1" if a.setup == "L" else ""}
         envs = "".join(f'export {k}="{v}"\n' for k, v in (("WT", f"$HOME/{rem}/wt"), ("OUT", f"$HOME/{rem}/out"), ("BRIEF", f"$HOME/{rem}/brief.md"),
                                                           ("RO_LIST", f"$HOME/{rem}/ro.txt")))
         rc, ls = sb(f"git -C ~/fixtrial/cases/{c['id']}/base ls-files", timeout=120)
@@ -630,6 +645,10 @@ def _cmd_run(a):
         except ValueError:
             res["stats"] = None
         res["lane_min"] = round((time.time() - t_lane) / 60, 1)
+        if (res["stats"] or {}).get("turns") == 0 and a.setup in ("H", "L"):      # the model was never asked: the harness broke, not the model
+            rc, o = sb(f"tail -c 300 ~/{rem}/out/harness.log", timeout=120)
+            res.update(result="plumbing", why=o.strip())
+            return finish(out_dir, res)
     finally:
         if ep:
             if tun:

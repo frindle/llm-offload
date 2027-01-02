@@ -3068,6 +3068,9 @@ def _bundle_commit_status_core(key, jobs, pk, plan=None, chain=None, settling=No
             why += f"; {len(plan['blocked'])} dependent slice(s) blocked behind it"
         if human_held:
             why += ("; " if why else "") + f"{len(human_held)} job(s) held/paused by a human"
+        # A hold somebody set on purpose is not a failure: no "needs the operator" alert (2027-01-01).
+        if not stuck and not any(j.get("fit_hold") for j in human_held):
+            return "waiting", why, False
         return "blocked", why, False
     if final_verdict and not plan.get("cancelled"):
         fid, fv = final_verdict
@@ -7283,7 +7286,8 @@ _DB_VIEW = {}
 _DB_SERVED = {"at": None, "ids": None}
 _DB_TRANS = {"down": None, "hold": None}
 _DB_START_MARK = "Checking for provider update..."
-_DB_UP_MARK = "Server started and listening"
+# Since 2026-12-08 the provider hides that line's text: "detail withheld (HummingbirdCore/Server.swift:247)", info level only here.
+_DB_UP_RX = re.compile(r"Server started and listening|\binfo darkbloom-provider: .*detail withheld \(HummingbirdCore/Server\.swift")
 _DB_UNAVAIL_MARK = "model_unavailable (modelNotLoaded"
 _DB_PREP_MARK = "darkbloom.request.prep"
 _DB_CACHE_RX = re.compile(r"Failed to read cache directory (?P<path>.+?): The file")
@@ -7305,7 +7309,7 @@ def darkbloom_down_cause_text(text, log_age_s=None):
     line says begin/held/renewed with no provider start banner after it and a log written within
     max(DB_HOLD_STALE_S, 3 leases) (log_age_s None = unknown = trust the lines) is live; else a
     cache-read failure after the last "Server started" line; else a start banner with no "Server
-    started" after it; else a provider_drain, or else a modelNotLoaded failure, newer than the last
+    started" and no served request after it; else a provider_drain, or else a modelNotLoaded failure, newer than the last
     start, the last served request and the last hold release (after a release the provider reloads
     the model in-process, no banner: seen 2026-11-02 22:10, screen locked, served 17 s later)."""
     last, hold_tr, lease, renewals, cache_path = {}, None, 60, 0, None
@@ -7335,7 +7339,7 @@ def darkbloom_down_cause_text(text, log_age_s=None):
             continue
         if s.startswith(_DB_START_MARK):
             last["start"] = i
-        elif _DB_UP_MARK in s:
+        elif _DB_UP_RX.search(s):
             last["up"] = i
         elif _DB_UNAVAIL_MARK in s:
             last["unavail"] = i
@@ -7352,7 +7356,7 @@ def darkbloom_down_cause_text(text, log_age_s=None):
         out.update(cause="sandbox-hold", hold=True)
     elif at("cache") > at("up"):
         out.update(cause="model-cache-unreadable", cache_path=cache_path)
-    elif at("start") > at("up"):
+    elif at("start") > max(at("up"), at("prep")):      # a served request proves it is up, whatever the log calls the start
         out["cause"] = "restarting"
     elif at("drain") > max(at("up"), at("start"), at("prep"), at("release")):
         out["cause"] = "draining"
@@ -7599,9 +7603,12 @@ def _off_lane(j):
 
 
 def _never_on_ingen(j):
-    """True when BloomGauge on Ingen says its RAM can never hold this row's model: the row is no work for Ingen's lane and
-    its model never Ingen's control target (the Mac router sends it to a Studio). Never raises."""
+    """True when BloomGauge on Ingen says its RAM can never hold this row's model, or only the Studio pair serves it: the row
+    is no work for Ingen's lane and its model never Ingen's control target. Rows waiting for the pair's night window once
+    held that target for two hours, so no Mac was switched to the model the rows behind them needed. Never raises."""
     try:
+        if j.get("model") and cluster_pair_only(_darkbloom_model(j["model"]) or j["model"]):
+            return True
         never = _bg_never_book().get("local")
         return bool(never and j.get("model")) and \
             _bg_key(_darkbloom_model(j["model"]) or j["model"]) in {_bg_key(x) for x in never}
@@ -8011,6 +8018,12 @@ def cluster_pair_only(model):
         return bool(cl is not None and cl.pair_only_model(model))
     except Exception:
         return False
+
+
+def _cluster_next(lanes):
+    """True when a job bound for these lanes must wait: the cluster is about to take the Macs and lets running work finish first."""
+    ep = _cluster_ep() if queue_config.agent_url() else None
+    return bool(ep and ep[1] and ep[0].get("next")) and any(_lane_name(u).startswith("studio-db") for u in lanes)
 
 
 def _cluster_wait_why():
@@ -18204,6 +18217,8 @@ def bench_stall_due(job, now=None, env=None):
     t0 = _parse_iso_ts(job.get("launched_at"))
     if not stall or t0 is None:
         return False
+    if cluster_pair_only(job.get("model")):
+        stall *= 3      # one answer from a cluster model can take 20 min (32k tokens at ~28 a second), with no step line meanwhile
     now = time.time() if now is None else now
     marks = _STEP_MARK_RE.findall(_log_tail(job.get("log_path") or job.get("live_log_path"), 262144))
     tok = marks[-1] if marks else None
@@ -21773,6 +21788,10 @@ def cmd_run(args):
                 _lanes_try = list(_candidate_lanes(job, w))
                 if not _lanes_try and job.get("model") and _cluster_held(job.get("model")):
                     _job_wait[job["id"]] = _cluster_wait_why()      # a pair-only job with no pair (or no agent): wait, never fail
+                    continue
+                if _cluster_next(_lanes_try):
+                    _job_wait[job["id"]] = wait_note("cluster-next", "the cluster is next on the Macs",
+                                                     "the Macs finish what they are running, then the cluster opens; nothing failed")
                     continue
                 _lanes_try, _rt_changed = _route_launch_lanes(job, state, _lanes_try)
                 changed = changed or _rt_changed

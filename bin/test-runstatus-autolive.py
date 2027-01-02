@@ -104,7 +104,7 @@ def main():
 
     # --- dashboard side: lane row, idle line, button, node-executed
     html = m.FRONTEND_HTML
-    mm = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
+    mm = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", html, re.S)
     mi = re.search(r"function idleWaitText\(.*?\n\}\n", html, re.S)
     check("lane + idle helpers present", bool(mm and mi), True)
     pre = ("const escapeHtml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');"

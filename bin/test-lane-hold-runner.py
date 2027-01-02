@@ -107,19 +107,23 @@ def main():
     p2, cwd2 = start(tmp, port2, lp, tok, idle_s=4, beat_s=1)
     out2, _ = p2.communicate(timeout=30)
     check("idle job ends by itself", json.loads((cwd2 / "run.json").read_text())["ended"] == "idle")
-    check("no alive line without requests (a silent harness still stalls)", "alive" not in out2, out2)
+    check("no progress line without requests (a silent harness still stalls)", "between requests" not in out2, out2)
 
     port3 = free_port()
     p3, _ = start(tmp, port3, lp, tok, beat_s=1)
     req(port3, "/v1/models", tok); time.sleep(3.5)
     req(port3, "/release", tok, {})
     out3, _ = p3.communicate(timeout=20)
-    check("alive line while the harness uses the lane", "lane-hold: alive requests=1" in out3, out3)
+    check("alive line while the harness uses the lane", "between requests, 1 so far" in out3, out3)
 
     port4 = free_port()                                  # a model of the Unraid Ollama lane keeps its own tag
     p4, _ = start(tmp, port4, lp, tok, model="some-coder:30b")
     req(port4, "/v1/chat/completions", tok, {"messages": []})
-    req(port4, "/release", tok, {}); p4.communicate(timeout=20)
+    req(port4, "/note", tok, {"x": "check still fails"})
+    req(port4, "/release", tok, {}); out4, _ = p4.communicate(timeout=20)
+    check("the log names the step, the answer and the note, never the prompt",
+          "request 1: asking the model" in out4 and "request 1: answered, 2 tokens written after" in out4 and "check still fails" in out4
+          and "messages" not in out4, out4)
     check("an Ollama tag is sent as it is, without the Darkbloom key", seen[-1][3]["model"] == "some-coder:30b" and seen[-1][2] is None, seen[-1])
     lane.shutdown()
     print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failing")

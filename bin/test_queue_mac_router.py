@@ -614,6 +614,15 @@ class BloomGaugeLists(WiringBase):
         self.reply(local=bg_list([], {self.Q4: self.WHY, self.OK: self.WHY}))    # no hardware reading: keeps what is known
         self.assertEqual(m._bg_never_book()["local"], {self.Q4: self.WHY})
 
+    def test_rows_that_wait_for_the_pair_do_not_hold_ingens_target(self):
+        m._BG_NEVER["book"] = {}
+        pair, other = dict(self.row(), id="p1", model="pair-model"), dict(self.row(), id="q2", model=self.OK)
+        for r in (pair, other):
+            r.update(status="pending", host_pref=None)
+        with mock.patch.object(m, "cluster_pair_only", lambda model: model == "pair-model"):
+            self.assertEqual([i for i, _w in m.bloom_lane_work([pair, other])], ["q2"])
+            self.assertEqual(m._bloomgauge_work({"jobs": [pair, other]}, lambda j: None, self.now)["target"], self.OK)
+
     def test_a_first_list_with_nothing_allowed_does_not_open_ingen_to_qwen4_once_it_is_stale(self):
         m._BG_NEVER["book"] = {}
         m._BG_REMOTE["macs"].clear()
