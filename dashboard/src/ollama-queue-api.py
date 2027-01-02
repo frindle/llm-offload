@@ -821,7 +821,9 @@ def _needs_attention_ids(rows, state_of=None, log_dir=None,
 # label that resolves to a row still in the payload; superseded = a LATER run of the same
 # slice is done (verdict not FAIL) or queued/running, or the queue's own
 # superseded_by chain ends in one. Anything else stays top-level.
-_ATTN_EXPERIMENT_PREFIXES = ("absamp-", "cr:", "fixtrial-")
+# Test runs of the models themselves: scored by the script that launched them, never a person's review.
+_TEST_RUN_PREFIXES = ("fixtrial-", "ci-diag-", "bakeoff-", "lane-bakeoff-")
+_ATTN_EXPERIMENT_PREFIXES = ("absamp-", "cr:") + _TEST_RUN_PREFIXES
 _ATTN_LIVE_STATUSES = ("running", "pending", "queued")
 _ATTN_CHILD_RES = (re.compile(r"^secondop-([0-9a-f]{12})$"),
                    re.compile(r"^esc-review-.*-job-([0-9a-f]{12})$"),
@@ -1731,6 +1733,9 @@ FRONTEND_HTML = r"""<!doctype html>
   .lane-now { margin-top: 8px; display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
   .host-card { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; min-width: 0; display: grid; gap: 4px; align-content: start; }
   .host-card .lane-card { border: 0; padding: 2px 0; }
+  .host-card.cluster { grid-column: 1 / -1; }
+  .cluster-share { display: flex; gap: 2px; font-size: .75rem; }
+  .cluster-share span { min-width: 0; padding: 2px 6px; background: var(--line); border-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .host-head { display: flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
   .hdot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--bar); }
   .hdot.run { background: var(--run); }
@@ -2069,6 +2074,7 @@ FRONTEND_HTML = r"""<!doctype html>
     <h3 id="livelogTitle" style="margin:0;"></h3>
     <button id="closeLivelog">close</button>
   </div>
+  <div id="livelogNow" role="status" style="padding:.5rem 1rem; font-weight:600;"></div>
   <pre id="livelogContent" style="flex:1; overflow:auto; margin:0; padding:1rem; white-space:pre-wrap; font-size:.8rem;"></pre>
 </div>
 
@@ -2437,6 +2443,12 @@ async function moveJob(id, beforeId) {
 
 let livelogInterval = null;
 
+// What the job is doing now, from its own row on this page, plus how long the log has been quiet.
+function livelogNowText(card, age) {
+  const bit = c => { const n = card && card.querySelector(c); return n ? n.textContent.trim() : ''; };
+  return [card ? bit('.lane-line') || 'running' : 'not running now', bit('.lane-meta'), age == null ? '' : 'last log line ' + formatElapsed(age) + ' ago'].filter(Boolean).join(' · ');
+}
+
 async function loadLivelog(id, url) {
   const res = await fetch(url || ('/api/jobs/' + id + '/livelog'));
   const el = document.getElementById('livelogContent');
@@ -2453,6 +2465,7 @@ async function loadLivelog(id, url) {
   // refresh, which is worse than not auto-scrolling at all.
   const wasNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
   const data = await res.json();
+  document.getElementById('livelogNow').textContent = livelogNowText(document.querySelector(`.lane-card[data-livelog="${CSS.escape(id)}"]`), data.age_s);
   el.textContent = data.content + (data.truncated ? '\n\n[older lines truncated]' : '');
   if (wasNearBottom) {
     el.scrollTop = el.scrollHeight;
@@ -2461,6 +2474,7 @@ async function loadLivelog(id, url) {
 
 function openLivelog(id, label, url) {
   document.getElementById('livelogTitle').textContent = label;
+  document.getElementById('livelogNow').textContent = '';
   document.getElementById('livelogBackdrop').style.display = 'block';
   document.getElementById('livelogModal').style.display = 'flex';
   loadLivelog(id, url).then(() => {
@@ -2641,7 +2655,8 @@ function failReason(j) {
 }
 // A row the QUEUE held behind a pending gate/regate releases by itself when the verdict
 // lands: it is waiting, not stuck, so it never needs a person (no Resume, no Needs attention).
-function isGateHeld(j) { return j.status === 'held' && /pending gate/.test(j.hold_reason || ''); }
+// Held until its own start: a wait for a gate, or a model test run (same prefixes as _TEST_RUN_PREFIXES) kept for its window.
+function isGateHeld(j) { return j.status === 'held' && (/pending gate/.test(j.hold_reason || '') || /^(fixtrial-|ci-diag-|bakeoff-|lane-bakeoff-)/.test(j.label || '')); }
 // A standalone (bundle-less) row that needs a person: failed, held, or blocked.
 // paused stays in the queue: it keeps its queue position and has its own Resume button.
 function jobAttentionKind(j) {
@@ -2735,16 +2750,9 @@ async function refreshCluster() {
   try {
     const c = await (await fetch('/api/cluster')).json();
     const x = c && c.exo;
-    window.clusterExo = x || null;   // the host cards show each Mac's share of the window on their next render
-    renderCpuQueue();                 // and the Queue panel its row, now
-    if (!c || (c.mode === 'off' && !x)) { bar.hidden = true; return; }
+    window.clusterExo = x || null;   // drawn as the Cluster card on the next render
+    if (!c || c.mode === 'off' || x) { bar.hidden = true; return; }
     bar.hidden = false;
-    document.getElementById('clusterLbl').textContent = x ? 'Cluster' : 'Studio pair';
-    if (x) {
-      const r = exoQueueRow(x);
-      document.getElementById('clusterTxt').textContent = [r.model, r.where, r.status].concat(r.closes ? ['closes ' + r.closes] : []).join(' \u00b7 ');
-      const xb = document.getElementById('clusterBtn'); xb.hidden = true; return;
-    }
     document.getElementById('clusterBtn').hidden = false;
     const paired = c.phase === 'big' || c.phase === 'huge';
     const busy = c.phase === 'switching' || !!c.request;
@@ -3023,11 +3031,13 @@ function hostFacts(r) {
     const x = w.clusterExo, n = exoNodeFor(r.lane, x);
     if (n) {
       const st = String(n.status || 'unknown').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
-      bits.push('exo cluster: ' + (x.model || 'model'), (n.layers[1] - n.layers[0]) + ' of ' + n.n_layers + ' layers', st);
+      bits.push('cluster: ' + (x.model || 'model'), (n.layers[1] - n.layers[0]) + ' of ' + n.n_layers + ' layers', st);
       if (n.ram_free_gb != null) bits.push(n.ram_free_gb + ' GB free');
       cls = /fail/.test(st) ? 'down' : (st === 'running' || st === 'ready') ? 'run' : 'warn';
-    } else { bits.push('exo cluster: ' + (x.error || 'not in the placement')); warn(); }
-    bits.push('Darkbloom off', 'jobs ' + r.jobs.length);
+    } else if (x.step) { bits.push('cluster starting'); warn(); }
+    else { bits.push('cluster problem: ' + (x.error || 'this Mac is not in it')); warn(); }
+    const own = (x.left || []).some(l => l.toLowerCase() === laneLabel(r.lane).toLowerCase());   // still finishing its own work
+    bits.push(own ? 'finishing its own work first' : 'Darkbloom off for the cluster', 'jobs ' + r.jobs.length);
   } else if (r.lane.startsWith('studio-db')) {
     const m = (hd.macs || {})[r.lane], dk = r.lane === 'studio-db' ? hd.darkbloom : null;
     if (dk && dk.hold) { bits.push('Darkbloom: sandbox hold'); warn(); }
@@ -3075,13 +3085,37 @@ function ocrCardHtml() {
   return `<div class="host-card" data-host="ocr"><div class="host-head"><span class="hdot ${stale ? 'warn' : reading.length ? 'run' : 'idle'}"></span><span class="lane-name">Card OCR</span></div>`
     + `<div class="host-facts">${escapeHtml(bits.join(' - '))}</div></div>`;
 }
-function laneNowHtml(rows) {
+// The cluster is one machine while it is open, so it gets one wide card: model, state, each Mac's share, its job, its queue.
+function clusterCardHtml(x, mine, waiting) {
+  const r = exoQueueRow(x);
+  if (!r) return '';
+  const dot = r.status === 'failed' ? 'down' : r.status === 'running' || r.status === 'idle' ? 'run' : 'warn';
+  const facts = [r.status, waiting ? waiting + ' job' + (waiting === 1 ? '' : 's') + ' waiting' : '', r.closes ? 'closes ' + r.closes : ''].filter(Boolean);
+  const share = (x.nodes || []).map(n => { const k = n.layers[1] - n.layers[0];
+    return `<span style="flex:${k}" title="${escapeHtml(k + ' of ' + n.n_layers + ' layers' + (n.ram_free_gb != null ? ', ' + n.ram_free_gb + ' GB free' : ''))}">${escapeHtml(n.label)} ${Math.round(100 * k / n.n_layers)}%</span>`; }).join('');
+  return `<div class="host-card cluster" data-host="cluster"><div class="host-head"><span class="hdot ${dot}"></span><span class="lane-name">Cluster</span>`
+    + `<b>${escapeHtml(r.model)}</b><span class="host-facts">${facts.map(escapeHtml).join(' &middot; ')}</span></div>`
+    + (share ? `<div class="cluster-share">${share}</div>` : `<div class="host-facts">${escapeHtml(r.where || r.error)}</div>`) + mine + '</div>';
+}
+function laneNowHtml(rows, jobs) {
+  const x = (typeof window !== 'undefined' && window.clusterExo) || null;
+  const onCluster = (r, j) => !!x && r.lane.startsWith('studio-db') && /^https?:/.test(j.host || '');   // the cluster's own address, not a Mac
+  const jobHtml = (r, x, name) => `<div class="lane-card run${x.local ? ' local' : ''}" data-lane="${escapeHtml(r.lane)}"${x.local || !x.id || r.lane === 'cpu' ? '' : ` data-livelog="${escapeHtml(x.id)}" data-livelog-label="${escapeHtml(x.label)}" data-livelog-url="${escapeHtml(x.log_url || '')}" style="cursor:pointer"`}>${name ? `<span class="lane-name">${escapeHtml(name)}</span>` : ''}`
+    + ` <b>${escapeHtml(x.label)}</b> <span class="lane-meta">${name ? `model ${escapeHtml(x.model)} &middot; host ${escapeHtml(x.host)} &middot; ` : ''}`
+    + `${formatElapsed(x.elapsed_s)}${x.bundle ? ' &middot; bundle ' + escapeHtml(x.bundle) : ''}</span>`
+    + ` <span class="lane-line">${escapeHtml(x.line)}</span></div>`;
+  let cluster = '';
+  if (x) {
+    const mine = rows.flatMap(r => r.jobs.filter(j => onCluster(r, j)).map(j => jobHtml(r, j, ''))).join('');
+    cluster = clusterCardHtml(x, mine, (jobs || []).filter(j => j.status === 'pending' && String(j.model || '').toLowerCase() === String(x.model || '').toLowerCase()).length);
+    // A Mac keeps its own card only while it still has work of its own. `auto` rides on the array.
+    const auto = rows.auto;
+    if (cluster) rows = rows.map(r => r.lane.startsWith('studio-db') ? {...r, jobs: r.jobs.filter(j => !onCluster(r, j))} : r).filter(r => !r.lane.startsWith('studio-db') || r.jobs.length);
+    rows.auto = auto;
+  }
   const inner = rows.map(r => {
     if (r.idle) return `<div class="lane-card idle" data-lane="${escapeHtml(r.lane)}"><span class="lane-name">${escapeHtml(r.name)}</span>: ${r.wait ? '<span class="lane-wait">' + escapeHtml(r.wait) + '</span>' : 'idle'}</div>`;
-    return r.jobs.map(x => `<div class="lane-card run${x.local ? ' local' : ''}" data-lane="${escapeHtml(r.lane)}"${x.local || !x.id || r.lane === 'cpu' ? '' : ` data-livelog="${escapeHtml(x.id)}" data-livelog-label="${escapeHtml(x.label)}" data-livelog-url="${escapeHtml(x.log_url || '')}" style="cursor:pointer"`}><span class="lane-name">${escapeHtml(r.name)}</span>`
-      + ` <b>${escapeHtml(x.label)}</b> <span class="lane-meta">model ${escapeHtml(x.model)} &middot; host ${escapeHtml(x.host)}`
-      + ` &middot; ${formatElapsed(x.elapsed_s)}${x.bundle ? ' &middot; bundle ' + escapeHtml(x.bundle) : ''}</span>`
-      + ` <span class="lane-line">${escapeHtml(x.line)}</span></div>`).join('');
+    return r.jobs.map(x => jobHtml(r, x, r.name)).join('');
   });
   // One card per host: status dot + facts line, then the host's own lane rows (they carry the host's name).
   const cards = rows.map((r, i) => {
@@ -3089,7 +3123,7 @@ function laneNowHtml(rows) {
     return `<div class="host-card" data-host="${escapeHtml(r.lane)}"><div class="host-head"><span class="hdot ${f.cls}"></span>`
       + `<span class="host-facts">${f.bits.map(escapeHtml).join(' &middot; ')}</span></div>${inner[i]}</div>`;
   });
-  return '<div class="lane-now">' + cards.join('') + ciCardHtml() + ocrCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
+  return '<div class="lane-now">' + cluster + cards.join('') + ciCardHtml() + ocrCardHtml() + ((rows.auto || []).map(autoRunHtml).join('')) + '</div>';
 }
 
 // a running tile opens that job's live log (the queue row's own handler, same openLivelog)
@@ -3162,19 +3196,15 @@ function cpuRunnerText(r) {
 // status IS the busy signal. null when no window is open.
 function exoQueueRow(x) {
   const ns = (x && x.nodes) || [];
-  if (!x || (!ns.length && !x.error)) return null;
+  if (!x || (!ns.length && !x.error && !x.step)) return null;
+  // Still starting: say what it waits for. The deadline is only a backstop until the Macs are free, so it is not shown.
+  if (x.step && !x.error && !ns.some(n => /fail/i.test(n.status))) return {status: 'starting', model: x.model || 'exo', error: '', where: x.step, closes: ''};
   const sts = ns.map(n => n.status);
   const status = x.error ? 'failed' : sts.some(v => /fail/i.test(v)) ? 'failed' : sts.includes('Running') ? 'running'
     : sts.every(v => v === 'Ready') ? 'idle' : 'loading';
   return {status, model: x.model || 'exo', error: x.error || '',
     where: ns.map(n => n.label + ' ' + (n.layers[1] - n.layers[0])).join(' \u00b7 ') + (ns.length ? ' layers' : ''),
     closes: x.deadline ? new Date(x.deadline * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}) : ''};
-}
-function exoQueueRowHtml(r) {
-  const chip = r.status === 'running' ? 'running' : r.status === 'failed' ? 'failed' : 'pending';
-  return `<td>GPU</td><td><b>exo cluster</b> ${escapeHtml(r.model)} <span class="cpu-where">on ${escapeHtml(r.where || r.error)}</span></td>`
-    + `<td class="st"><span class="chip status-${chip} ${chip}">${escapeHtml(r.status)}</span></td>`
-    + `<td class="when">${r.closes ? 'closes ' + escapeHtml(r.closes) : ''}</td><td class="acts"></td>`;
 }
 function cpuQueueRowHtml(r, nested) {
   const secs = r.secs == null ? '?' : Math.round(r.secs) + 's';
@@ -3410,7 +3440,6 @@ function renderCpuQueue(q) {
     }
   }
   // 2. the standalone table keeps only rows with no bundle group to live in.
-  const xr = exoQueueRow(window.clusterExo);
   const tbl = document.getElementById('cpuQueue');
   if (tbl) {
     const tb = tbl.querySelector('tbody');
@@ -3428,21 +3457,15 @@ function renderCpuQueue(q) {
       const hit = [...document.querySelectorAll('#jobs tbody tr')].find(t => t.textContent.includes(k));
       if (hit) { hit.scrollIntoView({block: 'center'}); hit.classList.add('flash'); setTimeout(() => hit.classList.remove('flash'), 1500); }
     }));
-    if (xr) {
-      const tr = document.createElement('tr');
-      tr.className = 'cpu-queue-row exo-queue-row';
-      tr.innerHTML = exoQueueRowHtml(xr);
-      tb.prepend(tr);
-    }
-    tbl.hidden = !plan.standalone.length && !xr;
+    tbl.hidden = !plan.standalone.length;
   }
   const n = cpuQueueCounts(d);
   const ac = document.getElementById('activeCount');
   if (ac) ac.textContent = `${q.bundles} bundle${q.bundles === 1 ? '' : 's'} · ${q.jobs} job${q.jobs === 1 ? '' : 's'}`
     + (n.total ? ` · ${n.total} CPU stage${n.total === 1 ? '' : 's'} (${n.running} running${n.pending ? ', ' + n.pending + ' pending' : ''})` : '')
-    + (ciQueuedCount(d) ? ` · ${ciQueuedCount(d)} CI waiting` : '') + (xr ? ` · exo cluster ${xr.status}` : '');
+    + (ciQueuedCount(d) ? ` · ${ciQueuedCount(d)} CI waiting` : '');
   const ae = document.getElementById('activeEmpty');
-  if (ae) ae.hidden = !!(q.bundles || q.jobs || n.total || xr);
+  if (ae) ae.hidden = !!(q.bundles || q.jobs || n.total);
   return n;
 }
 
@@ -3459,7 +3482,7 @@ function renderSummary(jobs, acts, attnStats, q) {
   now.innerHTML = `<div class="k"><span class="${live ? 'pulse' : 'idle-dot'}"></span>Hosts</div>
     ${live ? '' : `<div class="now-more" id="idleWait">${escapeHtml(idleWaitText(queueWait, jobs, bundleViews.active, bundleViews))}</div>`}
     ${other.length ? `<div class="now-more">Off-GPU, live now: ${other.map(fmtAct).join(' &middot; ')}</div>` : ''}
-    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;
+    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning), jobs)}`;
   const cnt = st => jobs.filter(j => j.status === st).length;
   const pend = cnt('pending'), paused = cnt('paused'), planned = cnt('planned');
   const cpuN = cpuQueueCounts(window.cpuLaneData);
@@ -5306,6 +5329,7 @@ document.querySelectorAll('details[id]:not(.menu):not(#finishedDetails)').forEac
 });
 async function openGateDetail(id, label) {
   document.getElementById('livelogTitle').textContent = `${label} -- gate detail`;
+  document.getElementById('livelogNow').textContent = '';
   document.getElementById('livelogBackdrop').style.display = 'block';
   document.getElementById('livelogModal').style.display = 'flex';
   const el = document.getElementById('livelogContent');
@@ -7310,7 +7334,7 @@ def _annotate_run_groups(rows, live_labels=None, auto_runs=None, acted=None):
                 # see the note above: show "superseded", not the alarming raw "SKIPPED"
                 r["verdict"] = "superseded"
                 continue
-        if ho._label_is_eval(lab) or re.match(r"^toolrel\d*-", lab):
+        if ho._label_is_eval(lab) or lab.startswith(_TEST_RUN_PREFIXES) or re.match(r"^toolrel\d*-", lab):
             r["group"] = "handled"
             r["handled_reason"] = "eval/bake-off/probe measurement arm (no deliverable)"
             continue
@@ -10902,7 +10926,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         tail = 512 * 1024  # a runaway transcript can be hundreds of MB: read only the end
         try:
             with open(path, "rb") as fh:
-                start = max(0, os.fstat(fh.fileno()).st_size - tail)
+                st = os.fstat(fh.fileno())
+                age = max(0, round(time.time() - st.st_mtime))
+                start = max(0, st.st_size - tail)
                 fh.seek(start)
                 text = fh.read().decode("utf-8", "replace")
         except OSError as e:
@@ -10914,7 +10940,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         truncated = bool(start) or len(lines) > 500
         if truncated:
             lines = lines[-500:]
-        self._json({"content": "\n".join(lines), "truncated": truncated})
+        self._json({"content": "\n".join(lines), "truncated": truncated, "age_s": age})
 
     def _gate_detail(self, job_id):
         """Serve the durable gate.json (verdict + issues[]) for one job, by id, from
@@ -12789,7 +12815,8 @@ console.log(JSON.stringify(planAlertSummary({failed: 3}, {failed: 1}, {failed: 3
     check("toolrel eval arms fold into the collapsed auto-handled section",
           [r["group"] for r in _annotate_run_groups([
               {"label": "toolrel2-9b-st03", "verdict": "PENDING"},
-              {"label": "toolrel3-9b-ns04", "verdict": "PENDING"}])], ["handled", "handled"])
+              {"label": "toolrel3-9b-ns04", "verdict": "PENDING"},
+              {"label": "ci-diag-gemma-facts-3", "verdict": "NO-GATE"}])], ["handled", "handled", "handled"])
     check("the slice caret is the only disclosure arrow; the running marker is a dot",
           ("slice-dot" in FRONTEND_HTML and "str.dataset.open = open ? '1' : '0'" in FRONTEND_HTML
            and ": sl.active ? '&#9654;'" not in FRONTEND_HTML), True)

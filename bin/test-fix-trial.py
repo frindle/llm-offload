@@ -43,6 +43,12 @@ b = ft.brief(c, "B")
 check("brief names the frozen command and where to run it", "npx vitest run src/a.test.ts" in b and "`web`" in b)
 check("plan brief adds the steps", "1. Run `npx vitest" in ft.brief(c, "C") and "1. Run" not in b)
 check("diagnosis goes into the brief", "the root is X" in ft.brief(c, "D", "the root is X"))
+# a real log's shape: the failure, then more than 6000 characters of the runner's own clean-up
+_row = "TypeScript\tUNKNOWN STEP\t2026-12-18T09:15:39.4731125Z "
+_log = _row + "ok 1 - fine\n" + _row + "not ok 2 - keeps the letter\n" + _row + "  expected: 'policy'\n" + (_row + "[command]/usr/bin/git config --local\n") * 200
+_cut = ft.failing_part(_log)
+check("a brief shows the failure and not the runner's clean-up after it", "not ok 2 - keeps the letter\n  expected: 'policy'" in _cut and "UNKNOWN STEP" not in _cut and len(_cut) < 1500)
+check("a log with no known failure line still gives its end", ft.failing_part("x\n" * 5000 + "npm error code ERESOLVE\n").endswith("npm error code ERESOLVE\n"))
 import tempfile
 lg = Path(tempfile.mkdtemp()) / "ci.log"
 lg.write_text("##[group]Run npx tsc --noEmit\nlib/a.ts(3,1): error TS2322: bad\nok line\n##[error]Process completed with exit code 2.\n")
@@ -283,6 +289,24 @@ with tempfile.TemporaryDirectory() as wt:
     subprocess.run(["git", "-C", wt, "init", "-q"]); subprocess.run(["git", "-C", wt, "add", "lib/a.ts", "lib/a.test.ts"])
     check("agentless: a named test brings in the source it covers, editable first",
           [f for f, _ in al.pick_files("node run.mjs lib/a.test.ts", {"lib/a.test.ts"})] == ["lib/a.ts", "lib/a.test.ts"])
+    Path(wt, "lib", "deep.ts").write_text("export const d = 1;\n"); subprocess.run(["git", "-C", wt, "add", "lib/deep.ts"])
+    al.CHECK, real_ask = "node run.mjs lib/a.test.ts", al.ask
+    al.ask = lambda p, t, *_: ('{"cause": "lib/a.ts calls it", "files": ["lib/deep.ts", "lib/a.test.ts", "no/such.ts"]}', "stop")
+    first, _ = al.locate("lib/a.test.ts fails", {"lib/a.test.ts"}); al.ask = real_ask
+    check("agentless: the locate step keeps only real, editable files from its list, and they come first in the prompt",
+          first == ["lib/deep.ts"] and [f for f, _ in al.pick_files("node run.mjs lib/a.test.ts", {"lib/a.test.ts"}, first)]
+          == ["lib/deep.ts", "lib/a.ts", "lib/a.test.ts"])
+    al.RETRY = 4000
+    big = "".join(f"export const v{i} = {i};\n" for i in range(1200)); Path(wt, "lib", "deep.ts").write_text(big)      # 26 KB: over FILE_CAP
+    shown = dict(al.pick_files("node run.mjs lib/a.test.ts", {"lib/a.test.ts"}, ["lib/deep.ts"]))
+    check("agentless: the file the locate step chose is shown whole when it fits", shown["lib/deep.ts"] == big and len(big) > al.FILE_CAP)
+    block = lambda old: f"lib/deep.ts\n<<<<<<< SEARCH\n{old}\n=======\nexport const v700 = 1;\n>>>>>>> REPLACE\n"  # noqa: E731
+    near = al.lesson(block("export const v700 = 7000;"), "SEARCH text not found in lib/deep.ts", "")
+    check("agentless: a try that misquoted the file is told what the file really says there", "export const v700 = 700;" in near and len(near) < al.RETRY)
+    fell = al.lesson(block("export const v700 = 700;"), "check still fails (rc 1)", "ok 1 - a\nnot ok 2 - wants 5\n  expected: 5\n" + "x\n" * 4000)
+    check("agentless: a try that failed the check is told its change and the failure, not the log's tail",
+          "+ export const v700 = 1;" in fell and "expected: 5" in fell and "ok 1 - a" not in fell.replace("not ok", "") and len(fell) < al.RETRY)
+    al.RETRY = 0
     check("agentless: regress keys drop the copy path", al.keys("FAILED /h/fixtrial/runs/r/wt/ingest/test_a.py::t\n") == {"ingest/test_a.py::t"})
     Path(wt, "base").write_text("ingest/test_a.py::old\n")
     al.REGRESS = "x"; al.run = lambda cmd: (1, "FAILED ingest/test_a.py::old\nFAILED ingest/test_a.py::new\n")

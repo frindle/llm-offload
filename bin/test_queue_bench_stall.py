@@ -39,6 +39,14 @@ def test_no_advance_for_stall_s_is_stopped_with_bench_stalled(tmp_path, monkeypa
     assert q.classify_failure("bench_stalled", "")[0] == "harness"
 
 
+def test_a_cluster_model_gets_three_times_as_long(tmp_path, monkeypatch):
+    j, _ = mk(tmp_path)
+    monkeypatch.setattr(q, "cluster_pair_only", lambda m: True)
+    assert q.bench_stall_due(j, now=T0, env={}) is False
+    assert q.bench_stall_due(j, now=T0 + 1799, env={}) is False
+    assert q.bench_stall_due(j, now=T0 + 1801, env={}) is True
+
+
 def test_stall_off_with_zero(tmp_path):
     j, _ = mk(tmp_path)
     q.bench_stall_due(j, now=T0, env={"BAKEOFF_STALL_S": "0"})

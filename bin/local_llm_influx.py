@@ -228,7 +228,10 @@ def _bump(state_dir, key):
 def _default_write(line):
     """-> (kind, detail). kind in ok|skip|fail. Imports bloom_influx lazily so a missing module only skips."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import bloom_influx as bi
+    try:
+        import bloom_influx as bi
+    except ImportError:
+        return "skip", "bloom_influx is not on this host"
     ctx = bi.Ctx()
     if not ctx.token():
         return "skip", "no InfluxDB token on this host"

@@ -474,6 +474,8 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
         ("relaxed", _relax_schema(schema), False),
         ("none", None, None),
     ]
+    if schema is not None and schema_start is None and _mp.schema_in_prompt(model):
+        schema_start = "none"
     if schema is not None and schema_start in ("relaxed", "none"):
         rungs = rungs[[r[0] for r in rungs].index(schema_start):]
     data, t0, used = None, time.time(), None

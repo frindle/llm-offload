@@ -268,6 +268,18 @@ def hook(jobs, now=None, mode=None, cfg=None, spawn=None, ids=None, pid=None, lo
                 bp.log("cluster lease: pair skipped", reason="autopilot: " + why_ap)
             _LAST["ap"] = akey
             return d
+    # Opening takes the Macs' models away, so other queue work there finishes first. "next" closes the Macs to new work
+    # meanwhile (endpoint), and stays on while the window starts: until Darkbloom stops, its lanes still look open.
+    others = [j for j in jobs if j.get("status") == "running" and not is_pair_only(j.get("model"), ids)
+              and str(j.get("lane") or j.get("host_pref") or "").startswith("studio-db")]
+    _LAST["next"] = mode == "on" and (act == "pair" or (alive and bool(_LAST.get("next"))))
+    if act == "pair" and mode == "on" and others:
+        if req:
+            request_write("pair", req.get("model"), now)   # the button's request waits too
+        why = "the cluster is next: waiting for %d job(s) already on the Macs" % len(others)
+        if d["reason"] != why:
+            d.update(action=None, reason=why)
+        return d
     if act and mode == "on":
         if act == "pair":
             model = (sorted(pend, key=lambda j: j.get("enqueued_at") or "")[0]).get("model")
@@ -322,7 +334,7 @@ def endpoint(mode=None, now=None):
     serves now, the pair-only model ids and, per id the pair serves, the request alias. Never the key, never a URL
     (the agent adds its relay base). Mode not on: no ids, nothing serving."""
     mode = mode or bp.control_mode()
-    out = {"mode": mode, "serving": False, "models": [], "routes": {}, "serves": None, "tail": False}
+    out = {"mode": mode, "serving": False, "models": [], "routes": {}, "serves": None, "tail": False, "next": bool(_LAST.get("next"))}
     if mode != "on":
         return out
     cfg, now = bp.load_config(), time.time() if now is None else now
@@ -399,6 +411,26 @@ def _exo_label(name):
     return n or "Ingen"   # the one Mac exo names plain "Mac Studio"
 
 
+def exo_start_step(st, ingen):
+    """(what a window that is still starting is doing, [Macs still finishing their own work]); (None, []) once it serves or its start died."""
+    if st.get("stage") != "handoff" or not _pid_alive(st.get("up_pid")):
+        return None, []
+    left = [n.capitalize() for n, r in [*(st.get("studios") or {}).items(), ("ingen", ingen)] if not (r or {}).get("t_off")]
+    if len(st.get("studios") or {}) < 2:
+        return "getting the three Macs ready", left
+    return ("waiting for work already running on %s" % ", ".join(left) if left else "loading the model on all three Macs"), left
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def exo_window(now=None):
     """The open exo cluster window for the dashboard, or None. Needs the state file (absent in the queue container,
     so free there); the exo /state fetch is cached ~10 s. No IPs, node ids or raw names ever leave here."""
@@ -413,14 +445,19 @@ def exo_window(now=None):
     if c["val"] is not None and now - c["at"] < 10 and c["key"] == (st.get("t0"), st.get("deadline")):
         return c["val"]
     out = {"model": str(st.get("model") or "").split("/")[-1].split("-MLX")[0], "t0": st.get("t0"), "deadline": st.get("deadline"),
-           "nodes": [], "busy": {}, "error": None}
+           "nodes": [], "busy": {}, "error": None, "step": None, "left": []}
+    try:
+        ingen = json.loads(EXO_STATE.with_name("exo-window-ingen.json").read_text())
+    except (OSError, ValueError):
+        ingen = {}
+    out["step"], out["left"] = exo_start_step(st, ingen)
     try:
         import urllib.request
         base = os.environ.get("EXO_API_URL", "http://127.0.0.1:52415").rstrip("/")
         with urllib.request.urlopen(base + "/state", timeout=2) as r:
             d = json.loads(r.read())
         if not d.get("instances"):  # exo up but between placements (e.g. reloading after a runner crash)
-            c.update(at=now, val=dict(out, error="model not placed"), key=(st.get("t0"), st.get("deadline")))
+            c.update(at=now, val=dict(out, error=None if out["step"] else "model not placed"), key=(st.get("t0"), st.get("deadline")))
             return c["val"]
         inst = next(iter(next(iter(d["instances"].values())).values()))  # {"MlxRingInstance": {...}}
         sa = inst["shardAssignments"]
@@ -438,7 +475,7 @@ def exo_window(now=None):
             if "Warmup" not in typ and isinstance(body, dict) and body.get("taskStatus") in ("Pending", "Running"):
                 out["busy"][typ] = out["busy"].get(typ, 0) + 1
     except Exception:
-        out.update(nodes=[], busy={}, error="exo api unreachable")
+        out.update(nodes=[], busy={}, error=None if out["step"] else "exo api unreachable")   # no API yet is normal while it starts
     c.update(at=now, val=out, key=(st.get("t0"), st.get("deadline")))
     return out
 

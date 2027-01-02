@@ -154,6 +154,8 @@ def test_decide():
     chk("code class over the count -> file on its lane", E.decide(r, cfg, st, TODAY) == ("file", "local"))
     chk("claude lane component", E.decide(report(component="books"), cfg, st, TODAY) == ("file", "claude"))
     chk("environmental error shape -> skip", E.decide(report(fields={"error_shape": "extension context invalidated"}), cfg, st, TODAY) == ("skip", "environmental"))
+    chk("page-timeout is a changed page -> counted", E.decide(report(fields={"code": "page-timeout"}), cfg, st, TODAY)[1] != "environmental")
+    chk("a plain timeout -> skip", E.decide(report(fields={"code": "request timeout"}), cfg, st, TODAY) == ("skip", "environmental"))
     chk("issue offers the handled-elsewhere outcome", "handles" in E.issue_text(r, {"files": ["a.ts"]})[1] and "other outcome" in E.issue_text(r, {"files": ["a.ts"]})[1])
     chk("below min count -> wait", E.decide(report(count=2), cfg, st, TODAY)[0] == "wait")
     for cls in E.HUMAN_CLASSES:

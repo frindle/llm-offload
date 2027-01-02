@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""local-fix: one small code fix by local models, kept only when two tries agree. Never Claude, never a paid call.
+
+  local-fix --check "node scripts/run-unit-tests.mjs lib/x.test.ts" [--suite CMD] [--log FILE] [--install CMD] [--ref SHA]
+
+Run it in the repo, in the background: 10 to 60 minutes. The commit must already hold a check that fails; that check is the whole
+meaning of "fixed", and the tries cannot edit tests. Two models work on their own copies on claude-sandbox at the same time and a third
+try breaks a tie. A patch is kept only when two passing tries change the same functions. On 39 saved rounds that gave 12 right,
+2 wrong and 25 handed back; taking one model's word gave 17 right and 7 wrong. So read the diff: nothing is applied or pushed.
+Exit 0 = a patch two tries agree on; 3 = not solved (each try's last line is printed, and whether a try never got a Mac); 1 = could not start.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN))
+OUT = Path(os.environ.get("LOCAL_FIX_RUNS") or Path.home() / ".ollama-dispatch/local-fix")
+QWEN, GEMMA = "qwen3.6-35b-a3b-vl-mtp-mxfp8", "gemma-4-26b-qat-4bit"
+
+
+def load(name):
+    spec = spec_from_loader(name.replace("-", "_"), SourceFileLoader(name.replace("-", "_"), str(BIN / name)))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def agreed(tries):
+    """tries: [(passed, functions changed, patch)] in order -> the first patch two passing tries agree on, or None."""
+    seen = []
+    for ok, funcs, patch in tries:
+        if ok and funcs:
+            first = next((p for f, p in seen if f == funcs), None)
+            if first:
+                return first
+            seen.append((funcs, patch))
+    return None
+
+
+def unsolved(done):
+    """Why there is no agreed patch. A try that never ran is not a try that disagreed: say so, and run it again."""
+    idle = [m.split("-")[0] for m, r, _ in done if r.get("result") in ("no-lane", "plumbing", "no run")]
+    return (f"NOT SOLVED: {len(idle)} of {len(done)} tries never ran ({', '.join(idle)}). Run it again when a Mac is free."
+            if idle else "NOT SOLVED: no two tries agree. Take it over.")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", required=True); ap.add_argument("--suite"); ap.add_argument("--log")
+    ap.add_argument("--install"); ap.add_argument("--ref", default="HEAD"); ap.add_argument("--subdir", default=".")
+    a = ap.parse_args(argv)
+    git = lambda *c: subprocess.run(["git", *c], capture_output=True, text=True)
+    sha = git("rev-parse", "--verify", a.ref + "^{commit}").stdout.strip()
+    repo = re.search(r"github\.com[:/]([^/]+/[^/\s]+?)(?:\.git)?$", git("remote", "get-url", "origin").stdout.strip())
+    if not sha or not repo:
+        print("local-fix: run it in a clone of a GitHub repo", file=sys.stderr)
+        return 1
+    if a.ref == "HEAD" and git("status", "--porcelain", "-uno").stdout.strip():
+        print("local-fix: commit first: the tries start from the commit, not from your open edits", file=sys.stderr)
+        return 1
+    os.environ["FIX_TRIAL_RUNS"] = str(OUT)
+    ft = load("fix-trial")
+    known = Path.home() / ".ollama-dispatch/fix-trial/cases.json"
+    same = [c for c in (json.loads(known.read_text()) if known.exists() else []) if c["repo"] == repo[1]]
+    install = a.install or (same[0]["install_cmd"] if same else "npm ci" if git("cat-file", "-e", sha + ":package-lock.json").returncode == 0 else "true")
+    cid = f"lf-{repo[1].split('/')[1]}-{sha[:7]}-{time.strftime('%m%d%H%M%S')}"
+    case = {"id": cid, "repo": repo[1], "failing_sha": sha, "subdir": a.subdir, "install_cmd": install, "check_cmd": a.check, "kind": "fix"}
+    case.update({k: v for k, v in (("log", a.log and str(Path(a.log).resolve())), ("regress_cmd", a.suite)) if v})
+    OUT.mkdir(parents=True, exist_ok=True)
+    cf = OUT / f"{cid}.json"
+    cf.write_text(json.dumps([case]))
+    ftc = [sys.executable, str(BIN / "fix-trial"), "--cases", str(cf)]
+    p = subprocess.run([*ftc, "prep", cid], capture_output=True, text=True)
+    if p.returncode:
+        print(f"local-fix: could not start: {(p.stdout + p.stderr).strip()[-600:]}", file=sys.stderr)
+        return 1
+
+    def show(f):
+        q = git("show", f"{sha}:{f}")
+        return None if q.returncode else q.stdout
+
+    def one(model):
+        before = time.time()
+        log = subprocess.run([*ftc, "run", cid, "E", "--model", model, "--cleanup"], capture_output=True, text=True)
+        rs = [x for x in (OUT / "runs").glob(f"{cid}-E-*/result.json") if x.stat().st_mtime >= before and json.loads(x.read_text()).get("model") == model]
+        if not rs:
+            return model, {"result": "no run", "final": [(log.stdout + log.stderr).strip()[-200:]]}, (False, None, None)
+        rp = max(rs, key=lambda x: x.stat().st_mtime)
+        r, kp = json.loads(rp.read_text()), rp.parent / "patch.keep.diff"
+        diff = kp.read_text() if kp.exists() else ""
+        return model, r, (bool(ft.prod_pass(r)), ft.changed_funcs(diff, show), kp)
+    with ThreadPoolExecutor(2) as ex:
+        done = list(ex.map(one, (QWEN, GEMMA)))
+    if not agreed([d[2] for d in done]) and any(d[2][0] for d in done):
+        done.append(one(QWEN))
+    patch = agreed([d[2] for d in done])
+    for model, r, (ok, funcs, _) in done:
+        last = (r.get("final") or [""])[-1]
+        print(f"{model.split('-')[0]}: {'passed' if ok else r.get('result')}, {r.get('lane_min') or 0:.0f} min. {last[:300]}")
+    subprocess.run([*ftc, "drop", cid], capture_output=True)
+    if not patch:
+        print(unsolved(done))
+        return 3
+    print(f"AGREED: {patch}\n{patch.read_text() if patch.stat().st_size < 6000 else 'long patch, read the file'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

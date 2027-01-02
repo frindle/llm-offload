@@ -78,7 +78,7 @@ def ingen_handoff(rec):
         rec["ours"]["mgr"] = True; INGEN.write_text(json.dumps(rec))   # before the off request: a half-done step is restored
         if not md.set_manager(None, "off"):
             raise RuntimeError("ingen: could not turn the BloomGauge Manager off")
-    if not pre["ap_paused"]:
+    if not pre["ap_paused"] and not pre.get("ap_off"):
         rc, out, _ = md.run(None, "%s autopilot pause 2>&1\n" % md.DB)
         if rc != 0:
             raise RuntimeError("ingen: autopilot pause failed: " + out[-80:])
@@ -88,14 +88,12 @@ def ingen_handoff(rec):
         rc, out, _ = md.run(None, "%s pause 2>&1\n" % md.SB)
         if rc != 0:
             raise RuntimeError("ingen: sandbox pause failed: " + out[-80:])
-    if pre["provider"]:
+
+
+def ingen_stop(rec, end=None):
+    if rec["pre"]["provider"]:
         rec["ours"]["stopped"] = True; INGEN.write_text(json.dumps(rec))
-        for _ in range(3):  # a timed-out stop leaves the provider draining: run it again
-            rc, out, _ = md.run(None, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % md.DB, 420)
-            if rc == 0 or "accepted request" not in out:
-                break
-        if rc != 0:
-            raise RuntimeError("ingen: darkbloom stop failed: " + out[-100:])
+        md.drain_darkbloom(None, end)
         rec["t_off"] = time.time(); INGEN.write_text(json.dumps(rec))
 
 
@@ -166,6 +164,11 @@ def check_split(expect):
         raise RuntimeError("layer split %s is not %s" % (json.dumps(got), json.dumps(expect)))
 
 
+def watch(deadline):
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "_watch", str(deadline)], stdin=subprocess.DEVNULL,
+                     stdout=open(LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+
+
 def cmd_up(a):
     global MODEL
     MODEL = a.model or MODEL
@@ -185,18 +188,28 @@ def cmd_up(a):
     bad = md.precheck_managers(("sorna", "nublar", None))
     if bad:
         sys.exit("refused, nothing stopped: " + "; ".join(bad))
-    t0 = time.time()
-    deadline = t0 + a.max_min * 60
-    md.ST = {"t0": t0, "deadline": deadline, "model": MODEL.split("/")[-1], "mode": "exo", "stage": "handoff", "log_at": 0, "studios": {}}
+    t0, end = time.time(), md.drain_end()
+    deadline = (end or t0 + 86400) + 1800   # a backstop while draining; the window's own clock starts once all is drained
+    md.ST = {"t0": t0, "deadline": deadline, "model": MODEL.split("/")[-1], "mode": "exo", "stage": "handoff", "log_at": 0,
+             "up_pid": os.getpid(), "studios": {}}
     md.save(md.ST)
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "_watch", str(deadline)], stdin=subprocess.DEVNULL,
-                     stdout=open(LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    watch(deadline)
     try:
+        ing = {"deadline": deadline}
         for n in md.STUDIOS:
             md.handoff(n, md.ST["studios"])
-        log("studios: Darkbloom off")
-        ingen_handoff({"deadline": deadline})
-        log("ingen: Darkbloom off")
+        ingen_handoff(ing)
+        md.drain_sandboxes(md.STUDIOS + [None], end)
+        for n in md.STUDIOS:
+            md.stop_serving(n, md.ST["studios"], end)
+        ingen_stop(ing, end)
+        log("drained in %.0fs: Sandbox and Darkbloom are off on all three" % (time.time() - t0))
+        t0 = time.time()
+        deadline = ing["deadline"] = t0 + a.max_min * 60
+        md.ST.update(t0=t0, deadline=deadline)
+        md.save(md.ST)
+        INGEN.write_text(json.dumps(ing))
+        watch(deadline)   # the first watcher ends by itself: its deadline is gone
         for n in ("sorna", "nublar"):
             if not exo(n, "start"):
                 raise RuntimeError("exo start failed on %s" % n)
@@ -306,6 +319,10 @@ def cmd_watch(a):
     while time.time() < float(a.deadline):
         if not mine(a.deadline):
             return 0   # window already closed, or a newer one is open
+        st = md.load() or {}
+        if st.get("stage") == "handoff" and not md.alive(st.get("up_pid")):
+            log("watch: the start died, closing the window")
+            return cmd_down(None)
         time.sleep(30)
     if not mine(a.deadline):
         return 0

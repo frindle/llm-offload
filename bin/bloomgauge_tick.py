@@ -51,7 +51,7 @@ METAL_FATAL = "Failed to create Metal shared event"
 CRASH_WINDOW_S = 6 * 3600.0
 CRASH_LOOP_MIN = 2
 CRASH_STABLE_S = 20 * 60.0   # a provider run up this long after its last crash is stable (crash_loop_state)
-_SERVER_UP = "Server started and listening"
+_SERVER_UP = re.compile(r"Server started and listening|\binfo darkbloom-provider: .*detail withheld \(HummingbirdCore/Server\.swift")   # ollama-queue.py _DB_UP_RX
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})\s")
 
 
@@ -104,7 +104,7 @@ def _metal_scan(path, now, window_s, tail):
                 last = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp()
             except ValueError:
                 continue
-            if crashes and _SERVER_UP in ln:
+            if crashes and _SERVER_UP.search(ln):
                 started = last
         elif METAL_FATAL in ln and last is not None and now - window_s <= last <= now + 60:
             crashes.append(last)

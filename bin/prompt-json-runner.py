@@ -142,13 +142,14 @@ def ollama_chat(base, model, num_ctx, system, user, want_json, max_tokens, timeo
             raise
 
 
-def darkbloom_chat(host, model, system, user, want_json, max_tokens, images=None):
+def darkbloom_chat(host, model, system, user, want_json, max_tokens, images=None, effort=None):
     import darkbloom_chat as dbk
     if images:     # OpenAI image parts: the model must be vision-capable
         user = [{"type": "text", "text": user}] + [
             {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (i["mime"], i["b64"])}} for i in images]
     content, _finish = dbk.chat(host, model, system, user, schema=({"type": "object"} if want_json else None),
-                                temperature=0, max_tokens=max_tokens, role="review")
+                                temperature=0, max_tokens=max_tokens, role="review",
+                                **({"reasoning_effort": effort} if effort in ("low", "medium", "high") else {}))
     st = dbk.stats()      # per-process totals (this runner is its own process)
     USAGE.update(pt=st["prompt_tokens"], ct=st["completion_tokens"], secs=st["seconds"], calls=st["calls"])
     return content or ""
@@ -344,7 +345,7 @@ def run(a, call=None, paid_opener=None, paid_alert=None):
 
         def call(sy, us):
             if db:
-                return darkbloom_chat(base, a.model, sy, us, want_json, max_tokens, images)
+                return darkbloom_chat(base, a.model, sy, us, want_json, max_tokens, images, task.get("reasoning_effort"))
             return ollama_chat(base, a.model, a.num_ctx, sy, us, want_json, max_tokens, images=images)
     sys_full = system + (JSON_HINT if want_json else "")
     user = text

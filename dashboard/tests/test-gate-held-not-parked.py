@@ -30,6 +30,8 @@ r(jobAttentionKind({status:'held', hold_reason:'pending gate'}));
 r(jobAttentionKind({status:'held', hold_reason:'held by operator'}));
 r(jobAttentionKind({status:'held'}));
 r(jobAttentionKind({status:'failed'}));
+r(jobAttentionKind({status:'held', hold_reason:'held by operator', label:'ci-diag-x-1'}));
+r(jobAttentionKind({status:'held', hold_reason:'held by operator', label:'fix-ci-diag-x'}));
 """
 out = subprocess.run(["node", "-e", js], capture_output=True, text=True)
 got = out.stdout.split()
@@ -38,6 +40,8 @@ check("gate-held standalone row -> null (waiting)", got[:1], ["null"])
 check("operator-held row -> parked", got[1:2], ["parked"])
 check("held w/o reason -> parked", got[2:3], ["parked"])
 check("failed row -> failed", got[3:4], ["failed"])
+check("a model test run kept for its window -> null (waiting)", got[4:5], ["null"])
+check("the prefix only counts at the start of the label", got[5:6], ["parked"])
 # bundle rollup: a gate-held row makes the bundle live (so it stays in Queue, not parked)
 check("bundle liveNow counts gate-held rows", "gateHeldN ||" in text and "|| gateHeldN ||" in text, True)
 print("FAILED" if FAILS else "ALL OK")

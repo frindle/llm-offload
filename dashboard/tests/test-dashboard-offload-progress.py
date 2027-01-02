@@ -159,7 +159,7 @@ def api_checks(m):
 
 def js_checks(m):
     html = m.FRONTEND_HTML
-    lanes = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
+    lanes = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", html, re.S)
     fe = re.search(r"function formatElapsed\(s\) \{.*?\n\}\n", html, re.S)
     check("lane helpers and formatElapsed present", bool(lanes and fe), True)
     if not (lanes and fe):

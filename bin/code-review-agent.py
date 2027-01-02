@@ -234,7 +234,7 @@ class Model:
             self.total_s += time.time() - _t0 - (_dbk.STATS.get("slot_wait_s", 0.0) - _w0)
             if _fin == "length":
                 self.truncated += 1
-                log(f"  [model] hit the {num_predict}-token cap -- output truncated")
+                log(f"  [model] ran out of room after {_dbk.STATS.get('completion_tokens', 0) - _c0} tokens -- output truncated")
             return content
         # OLLAMA: clamp num_predict to what is LEFT of the window after the prompt.
         # At the pregate tier (qwen3:14b, num_ctx 6144) a ~3k-token prompt plus the
@@ -1774,7 +1774,11 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                 log(f"  change {i}: resumed from checkpoint")
             else:
                 _t0 = getattr(model, "truncated", 0)  # test fakes and older clients carry no counter
+                log(f"  batch {i} of {len(groups)}: asking the model about {len(group)} change(s) in "
+                    f"{', '.join(sorted({h.path for h in group}))[:120]}")
+                _at = time.time()
                 out = model.chat_json(_sys, user, REVIEW_SCHEMA)
+                log(f"  batch {i} of {len(groups)}: answered after {time.time() - _at:.0f} s")
                 # A truncated answer is not checkpointed: on resume the truncation
                 # flag would be lost and the run could read PASS.
                 if out is not None and CHECKPOINT and getattr(model, "truncated", 0) == _t0:
@@ -1789,7 +1793,7 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
             # A multi-hunk batch is the longest answer the review asks for, so the
             # likeliest to come back truncated or mis-escaped. Re-ask one hunk at a
             # time before giving up on any of it; findings are merged.
-            log(f"  change {i}: unusable answer for {len(group)} hunks -- retrying per hunk")
+            log(f"  batch {i}: unusable answer for {len(group)} hunks -- retrying per hunk")
             merged, failed, _trunc_run = [], 0, 0
             for _hi, h in enumerate(group):
                 _ub = (f"FILE: {h.path}\nHUNK: {h.header}\n```diff\n{h.text()}\n```")
@@ -1802,6 +1806,7 @@ def stage_review(model: Model, hunks: list[Hunk], intent: str, context: str,
                           "against it:\n" + "\n".join(f"  - {r.strip()}" for r in _rm))
                          if _rm else "")
                       + "\n\nReport only defects this change introduces.")
+                log(f"  change {_hi + 1} of {len(group)}: asking again on its own ({h.path[:80]})")
                 try:
                     _o = model.chat_json(_sys, _u, REVIEW_SCHEMA)
                     _trunc_run = 0

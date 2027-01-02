@@ -487,6 +487,8 @@ models:
   "glm-5.3-flash":   # reasoning_effort (low|high|max, default max) not enable_thinking; not expressible in a profile
     card: models/zai-org_GLM-5.3-Flash.md
     card_sha256: "e6c5d41400e28f5a89418a0d15b09b9c113314a7553d40d7d4a8a72fcdb87d02"
+    names: ["pipenetwork/GLM-5.3-Flash-MLX-4bit"]   # the id the cluster serves it under
+    schema_in_prompt: true   # exo ignores response_format
     backend: darkbloom
     tool_call_format: native
     ctx_native: 262144
@@ -497,11 +499,13 @@ models:
       non_thinking:      # no off switch: max_tokens >= 16384
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
       review:
-        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
 
   "qwen3.8-flash-next":   # exo cluster queue id: mlx-community's 4-bit build; exo ignores chat_template_kwargs, so no thinking switch here
     card: models/Qwen_Qwen3.8-Flash-Next.md
     card_sha256: "5c151489c5de6ba51318e5e03d9ffb80622f118b37e7af550a6c174c5a9fe104"
+    names: ["mlx-community/Qwen3.8-Flash-Next-4bit"]   # the id the cluster serves it under
+    schema_in_prompt: true   # exo ignores response_format
     backend: exo
     tool_call_format: native
     ctx_native: 262144
@@ -532,6 +536,8 @@ models:
   "mimo-v2.6-flash":   # exo cluster queue id: the REAP25 3-bit quant, not the full model above
     card: models/tacodevs_MiMo-V2.6-Flash-RL-MLX-REAP25-mixed3bit-GPTQ-MTP.md
     card_sha256: "1473e497e158f5ea10baf26b31dc5902231534ca07d76ed41fe6d1c8e2fe1ff8"
+    names: ["tacodevs/MiMo-V2.6-Flash-RL-MLX-REAP25-mixed3bit-GPTQ-MTP"]   # the id the cluster serves it under
+    schema_in_prompt: true   # exo ignores response_format
     backend: exo
     tool_call_format: native
     ctx_native: 1048576

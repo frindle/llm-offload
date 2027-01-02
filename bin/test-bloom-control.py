@@ -1070,7 +1070,7 @@ def t_parked(bc, q):
     check("bundle whose only live row is fit-held is BLOCKED (parks, releases lanes), not working", st == "blocked", (st, why))
     jobs2 = [job(1, "held", bundle="E", user_hold=True)]
     st, why, _m = q.bundle_commit_status("E", jobs2, pk, {}, {})
-    check("user-held only -> blocked", st == "blocked", (st, why))
+    check("user-held only -> waiting (on purpose: releases the lanes, no alert)", st == "waiting", (st, why))
 
 
 @scenario("gauge-off")

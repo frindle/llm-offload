@@ -112,7 +112,7 @@ def admit(est, lanes, caps_by_lane, avoid=()):
 def reroute_decide(est, failed_lane, lanes, caps_by_lane, already_rerouted=False):
     """PURE. A run just ended prompt-too-long on `failed_lane`. -> {"action": "reroute", "lane": L} when a lane in `lanes`
     (those that serve the job's model) has a known cap strictly larger than the failed lane's and the job fits it,
-    and the job has not been rerouted before; else {"action": "needs-split", "reason": ...} naming the estimate and the
+    and the job has not been rerouted before, or else a lane with no cap on record; else {"action": "needs-split", "reason": ...} naming the estimate and the
     largest cap. Never the same lane; at most one reroute per job (never a loop). The failed lane's cap is the refusal's
     (learned), falling back to 0 when unknown, in which case any other lane with a known cap counts as larger."""
     failed_cap = caps_by_lane.get(failed_lane) or 0
@@ -124,6 +124,9 @@ def reroute_decide(est, failed_lane, lanes, caps_by_lane, already_rerouted=False
         for l in others:
             c = caps_by_lane.get(l) or 0
             if c and c > failed_cap and fits(est, c):
+                return {"action": "reroute", "lane": l}
+        for l in others:                        # no cap on record = no refusal seen there: the Studios have none
+            if failed_cap and not caps_by_lane.get(l):
                 return {"action": "reroute", "lane": l}
         why = "no larger-cap lane serves it" if not others or not any(caps_by_lane.get(l) for l in others) \
             else "no larger-cap lane fits it"

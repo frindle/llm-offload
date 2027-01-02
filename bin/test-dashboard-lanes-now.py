@@ -31,7 +31,7 @@ MUTANTS = [
     ("bundle missing from the row",
      " &middot; bundle ' + escapeHtml(x.bundle) : ''}", "' : ''}"),
     ("tile does not render the lane rows",
-     "\n    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning))}`;", "`;"),
+     "\n    ${laneNowHtml(laneNowRows(jobs, acts, window.cpuLaneRunning), jobs)}`;", "`;"),
     ("cpu lane data never captured",
      "    window.cpuLaneRunning = d.running || [];\n", ""),
 ]
@@ -61,7 +61,7 @@ def node(js):
 
 def run(src):
     html = html_of(src)
-    m = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows\) \{.*?\n\}\n", html, re.S)
+    m = re.search(r"const NOW_LANES = .*?function laneNowHtml\(rows, jobs\) \{.*?\n\}\n", html, re.S)
     check("lane helpers present", bool(m), True)
     # one host-card block serves both the idle and the running tile now (idle reason sits above it), so one call site
     check("renderSummary renders them (idle and running)", html.count("laneNowHtml(laneNowRows(") >= 1, True)

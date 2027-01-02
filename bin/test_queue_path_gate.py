@@ -125,6 +125,15 @@ def cause(*lines, age=None):
     return q.darkbloom_down_cause_text("\n".join(lines) + "\n", log_age_s=age)
 
 
+def test_a_start_line_with_its_text_hidden_is_still_a_start():
+    """Since 2026-12-08 the provider writes "detail withheld": Ingen read "restarting" for hours while it was serving."""
+    hidden = UP.split("Server started")[0] + "darkbloom-provider: detail withheld (HummingbirdCore/Server.swift:247)"
+    assert cause(START, hidden)["cause"] is None
+    assert cause(START, PREP)["cause"] is None                       # a served request proves it is up
+    assert cause(START, hidden.replace(" info ", " error "))["cause"] == "restarting"
+    assert cause(hidden, PREP, START)["cause"] == "restarting"
+
+
 def test_a_live_hold_counts_its_renewals():
     v = cause(START, UP, PREP, BEGIN, hold("held"), hold("renewed"), hold("renewed"), hold("renewed"))
     assert v == {"cause": "sandbox-hold", "hold": True, "lease_s": 60, "renewals": 3, "cache_path": None}

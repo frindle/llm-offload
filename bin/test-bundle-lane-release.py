@@ -60,7 +60,8 @@ def main():
     check("human-PAUSED-only + next-step -> waiting", S(paused, next_step=ns)[0], "waiting")
     check("fit_hold-only + next-step -> waiting", S([J(fit_hold=True)], next_step=ns)[0], "waiting")
     # unchanged cases
-    check("held-only with nothing else is still BLOCKED (loud park, unchanged)", S(held())[0], "blocked")
+    check("held on purpose with nothing else -> waiting (silent: a hold is not a failure)", S(held())[0], "waiting")
+    check("fit_hold with nothing else is still BLOCKED (loud park)", S([J(fit_hold=True)])[0], "blocked")
     check("held + a runnable pending row -> working", S(held() + [J()])[0], "working")
     check("held + a RUNNING row -> working", S(held() + [J(status="running")])[0], "working")
     check("gate-preempt pause is NOT human-held -> working",

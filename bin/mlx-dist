@@ -35,6 +35,7 @@ def parse_probe(txt):
             # a drain that timed out (or drained without a relaunch) leaves the daemon running but refusing all work
             "stuck": bool(re.search(r"(?m)^Not serving: (the last drain did not finish|drained;)", sec.get("D", ""))),
             "ap_paused": bool(re.search(r"(?im)^Autopilot\b[^\n]*:\s*paused|Live state:\s*paused", sec.get("A", ""))),
+            "ap_off": bool(re.search(r"(?im)^\s*Live state:\s*off", sec.get("A", ""))),   # off: nothing to pause (pause then fails)
             "sandbox": m.group(1) if m else None}
 
 
@@ -346,7 +347,56 @@ def alive(pid):
 
 
 # ------------------------------------------------------------------ up
+# "<Sandbox jobs running> <VMs running>"
+WORK = ("j=$(%s status --json 2>/dev/null | tr -d ' \\n' | grep -oE '\"jobs_running\":[0-9]+' | grep -oE '[0-9]+$'); "
+        "echo ${j:-0} $(pgrep -f com.apple.Virtualization.VirtualMachine | wc -l)\n" % SB)
+
+
+def drain_end(now=None):
+    """When a drain has to give up: too little of the lease's pair hours is left for the queue to start a job. None (no
+    clock) without pair hours, or when the window is opened by hand outside them."""
+    import cluster_lease as cl
+    now = time.time() if now is None else now
+    inside, secs = cl.pair_window((cl.bp.load_config().get("lease") or {}).get("pair_hours"), now)
+    return now + secs - cl.MIN_LEFT_S if inside and secs != float("inf") else None
+
+
+def check_end(end, what):
+    if end and time.time() >= end:
+        raise RuntimeError("still draining %s when the pair hours ran out" % what)
+
+
+def drain_sandboxes(macs, end=None, nap=30):
+    """Wait until every paused Sandbox has finished its jobs and no VM is left (one holds up to 32 GB: with a model share
+    on top that Mac runs out of memory). No time limit but the pair hours; Darkbloom goes on serving meanwhile."""
+    left, said = list(macs), None
+    while True:
+        seen = {n or "ingen": run(n, WORK) for n in left}
+        left = [n for n in left if seen[n or "ingen"][0] != 0 or seen[n or "ingen"][1].split() != ["0", "0"]]
+        if not left:
+            return
+        what = "the Sandbox on " + ", ".join(n or "ingen" for n in left)
+        if what != said:
+            log("draining " + what)
+            said = what
+        check_end(end, what)
+        time.sleep(nap)
+
+
+def drain_darkbloom(n, end=None):
+    """Stop Darkbloom once every accepted request is finished: a stop that timed out leaves it draining, so run it again."""
+    while True:
+        rc, out, _ = run(n, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % DB, 420)
+        if rc == 0:
+            return
+        if "accepted request" not in out:
+            raise RuntimeError("%s: darkbloom stop failed: %s" % (n or "ingen", out[-100:]))
+        log("draining Darkbloom on %s" % (n or "ingen"))
+        check_end(end, "Darkbloom on %s" % (n or "ingen"))
+
+
 def handoff(n, rec):
+    """First half: nothing new comes in (Manager off, Autopilot and Sandbox paused); Darkbloom still serves."""
     pre = probe(n)
     m = manager(n, "read")
     if not m.get("ok") and m.get("refused") != "bloomgauge_down":
@@ -359,7 +409,7 @@ def handoff(n, rec):
         save(ST)
         if not set_manager(n, "off"):
             raise RuntimeError("%s: could not turn the BloomGauge Manager off" % n)
-    if not pre["ap_paused"]:
+    if not pre["ap_paused"] and not pre.get("ap_off"):
         rc, out, _ = run(n, "%s autopilot pause 2>&1\n" % DB)
         if rc != 0:
             raise RuntimeError("%s: autopilot pause failed: %s" % (n, out[-80:]))
@@ -371,15 +421,14 @@ def handoff(n, rec):
         save(ST)
         if rc != 0:
             raise RuntimeError("%s: sandbox pause failed: %s" % (n, out[-80:]))
-    if pre["provider"]:
+
+
+def stop_serving(n, rec, end=None):
+    """Second half of the hand-off, once the Sandboxes are drained."""
+    if rec[n]["pre"]["provider"]:
         rec[n]["ours"]["stopped"] = True   # set first: a half-done stop must still be restored
         save(ST)
-        for _ in range(3):  # a timed-out stop leaves the provider draining: run it again until the long requests finish
-            rc, out, _ = run(n, "%s stop --solo --yes --timeout 300 </dev/null 2>&1\n" % DB, 420)
-            if rc == 0 or "accepted request" not in out:
-                break
-        if rc != 0:
-            raise RuntimeError("%s: darkbloom stop failed: %s" % (n, out[-100:]))
+        drain_darkbloom(n, end)
         rec[n]["t_off"] = time.time()
         save(ST)
 
@@ -435,6 +484,10 @@ def cmd_up(a):
         save(ST)
         for n in STUDIOS:   # the Darkbloom-off window starts here
             handoff(n, ST.setdefault("studios", {}))
+        end = drain_end()
+        drain_sandboxes(STUDIOS, end)
+        for n in STUDIOS:
+            stop_serving(n, ST["studios"], end)
         user = peer(STUDIOS[0])["user"]
         home = "/Users/" + user
         hfp = home + "/mlx-dist/hostfile.json"
@@ -505,7 +558,8 @@ def cmd_down(a, quiet=False):
     if not st:
         print(json.dumps({"ok": True, "state": "off"}) if a.json else "mlx-dist: already off")
         return 0
-    for pid in (st.get("watch_pid"), st.get("tunnel_pid"), st.get("pid"), st.get("agent_pid")):
+    for pid in (st.get("watch_pid"), st.get("tunnel_pid"), st.get("pid"), st.get("agent_pid"),
+                st.get("up_pid") if st.get("stage") == "handoff" else None):   # an exo window still draining: it must not stop Darkbloom after this
         if pid and pid != os.getpid() and alive(pid):
             try:
                 os.killpg(pid, signal.SIGTERM)
@@ -601,12 +655,32 @@ def cmd_status(a):
 
 # ------------------------------------------------------------------ self-test (run in claude-sandbox)
 def self_test():
-    live = {"provider": True, "stuck": False, "ap_paused": False, "sandbox": "paused"}
+    global run, log
+    real, real_log, log = run, log, lambda m: None
+    try:   # both Macs must read 0 jobs and 0 VMs; no answer counts as busy; only the end of the pair hours stops the wait
+        say = {"sorna": iter(["1 1\n", "1 0\n", "0 1\n", "0 0\n"]), None: iter(["0 0\n"])}
+        run = lambda n, s, t=120: (0, next(say[n]), "")
+        drain_sandboxes(["sorna", None], nap=0)
+        stops = iter([(1, "2 accepted request(s) remaining"), (1, "1 accepted request(s) remaining"), (0, "stopped")])
+        run = lambda n, s, t=120: (*next(stops), "")
+        drain_darkbloom("sorna")
+        for f, out in ((lambda: drain_sandboxes([None], end=1, nap=0), (255, "")), (lambda: drain_darkbloom(None, end=1), (1, "accepted request")),
+                       (lambda: drain_darkbloom(None), (1, "no such service"))):
+            run = lambda n, s, t=120: (*out, "")
+            try:
+                f()
+            except RuntimeError:
+                continue
+            raise AssertionError("went on with work running")
+    finally:
+        run, log = real, real_log
+    live = {"provider": True, "stuck": False, "ap_paused": False, "ap_off": False, "sandbox": "paused"}
+    assert parse_probe("##A\nAutopilot - Experimental: off\n  Live state: off\n  Selected: a\n##S\n")["ap_off"]   # 0.11.3: pause fails there
     assert parse_probe("##D\nDaemon: running (pid 1)\n##A\nAutopilot - Experimental: enrolled\n  Live state: waiting\n##S\n  State:      paused: x\n") == live
     p = parse_probe("##D\nDaemon: not running\n##A\nAutopilot - Experimental: paused\n##S\n")
-    assert p == {"provider": False, "stuck": False, "ap_paused": True, "sandbox": None}, p
+    assert p == {"provider": False, "stuck": False, "ap_paused": True, "ap_off": False, "sandbox": None}, p
     assert parse_probe("##D\n\n##A\nAutopilot - Experimental: enrolled\n  Live state: paused\n##S\n  State: running\n") == \
-        {"provider": False, "stuck": False, "ap_paused": True, "sandbox": "running"}
+        {"provider": False, "stuck": False, "ap_paused": True, "ap_off": False, "sandbox": "running"}
     # real 12-22 status lines after a timed-out stop: daemon up, refusing work
     wedged = parse_probe("##D\nDaemon: running (pid 53916, up 4h58m)\nNot serving: the last drain did not finish (1 unfinished "
                          "request(s)); new requests are refused. Run `darkbloom stop` or `darkbloom restart` to drain again\n##A\n##S\n")

@@ -873,7 +873,7 @@ def _try_noswitch_first(cfg, why):
 def _etime_s(pid):
     """Process age in seconds via `ps -o etime=` ([[dd-]hh:]mm:ss), or None."""
     try:
-        out = subprocess.run(["ps", "-o", "etime=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(int(pid))], capture_output=True, text=True, timeout=20).stdout.strip()
         if not out:
             return None
         days = 0

@@ -37,7 +37,7 @@ class Mac:
     def __init__(self, world, name, tmp_path, manager_on=True, agent_access=True, bg_up=True, provider=True):
         self.world, self.name, self.manager_on, self.agent_access = world, name or "ingen", manager_on, agent_access
         self.bg_up, self.provider, self.stuck, self.ap_paused = bg_up, provider, False, False
-        self.start_fails, self.posts = False, []
+        self.start_fails, self.posts, self.vms, self.requests = False, [], 0, 0
         self.on_outcomes, self.op, self.pending_reads = [], None, 0   # BloomGauge's Manager-on is an operation: see test_a_pending_manager_on
         self.key = tmp_path / ("key-" + self.name)
         self.key.write_text("fake-key")
@@ -124,6 +124,10 @@ class World:
         if "exo-run.sh" in script:
             ok = m.name not in self.exo_fail or "stop" in script
             return (0 if ok else 1), "exo", ""
+        if "VirtualMachine" in script:   # work left: one job less at each look
+            self.log.append((m.name, "work %d" % m.vms))
+            m.vms, n = max(0, m.vms - 1), m.vms
+            return 0, "%d %d\n" % (n, n), ""
         if "is_complete" in script:
             return 0, "True", ""
         if "pkill" in script:
@@ -132,6 +136,9 @@ class World:
 
     def _stop(self, m):
         def f():
+            if m.requests:
+                m.requests -= 1
+                return 1, "1 accepted request(s) remaining (deadline: 300s)", ""
             m.provider = False
             if m.manager_on and m.bg_up:
                 m.provider = True
@@ -198,6 +205,55 @@ def state_files(d):
 
 def all_on_and_serving(w):
     return all(m.manager_on and m.provider and not m.stuck and not m.ap_paused for m in w.macs.values())
+
+
+def test_everything_drains_before_any_darkbloom_stops(env, monkeypatch):
+    w = World(env)
+    w.macs["sorna"].vms, w.macs[None].vms = 60, 3   # 60 looks are 30 min: no time limit
+    w.macs["nublar"].requests = 9                   # 9 stops of 300 s with requests still running
+    ew = load_window(w, monkeypatch)
+    assert up(ew) == 0
+    last_job = max(i for i, (_, k) in enumerate(w.log) if k.startswith("work ") and k != "work 0")
+    stops = [i for i, (_, k) in enumerate(w.log) if k == "stop"]
+    assert len(stops) == 12 and min(stops) > last_job
+    st = json.loads((env / "mlx-dist-state.json").read_text())
+    assert 7700 < st["deadline"] - time.time() <= 7800      # the window's clock starts after the drain
+    assert json.loads((env / "exo-window-ingen.json").read_text())["deadline"] == st["deadline"]
+    assert down(ew) == 0 and all_on_and_serving(w) and not w.hazards and not state_files(env)
+
+
+def test_a_drain_ends_with_the_pair_hours_and_hands_everything_back(env, monkeypatch):
+    w = World(env)
+    w.macs["sorna"].vms = 99
+    ew = load_window(w, monkeypatch)
+    monkeypatch.setattr(ew.md, "drain_end", lambda: 1.0)
+    assert up(ew) == 1
+    assert not [1 for _, k in w.log if k == "stop"] and all_on_and_serving(w) and not w.hazards and not state_files(env)
+
+
+def test_drain_end_follows_the_pair_hours(env, monkeypatch):
+    import cluster_lease as cl
+    ew = load_window(World(env), monkeypatch)
+    cfg = env / "cluster.json"
+    monkeypatch.setenv("BPAIR_CONFIG", str(cfg))
+    at = lambda h: time.mktime((2027, 1, 2, h, 0, 0, 0, 0, -1))
+    cfg.write_text(json.dumps({"lease": {"pair_hours": "02:00-07:00"}}))
+    assert ew.md.drain_end(at(3)) == at(7) - cl.MIN_LEFT_S and ew.md.drain_end(at(12)) is None
+    cfg.write_text("{}")
+    assert ew.md.drain_end(at(3)) is None
+
+
+def test_the_watcher_closes_a_window_whose_start_died_while_draining(env, monkeypatch):
+    w = World(env)
+    ew = load_window(w, monkeypatch)
+    monkeypatch.setattr(ew.md, "drain_sandboxes", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))   # killed: no clean-up of its own
+    with pytest.raises(KeyboardInterrupt):
+        up(ew)
+    p = env / "mlx-dist-state.json"
+    st = json.loads(p.read_text())
+    p.write_text(json.dumps({**st, "up_pid": 2 ** 22 + 1}))
+    ew.cmd_watch(argparse.Namespace(deadline=str(st["deadline"])))
+    assert all_on_and_serving(w) and not w.hazards and not state_files(env)
 
 
 def test_open_and_close_with_all_three_managers_on(env, monkeypatch):
