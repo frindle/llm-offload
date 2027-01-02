@@ -195,6 +195,8 @@ class Model:
         if _mis:   # F1: fail loudly, never send a review down the wrong protocol
             raise RuntimeError(_mis)
         if _dbk.is_darkbloom(self.host):
+            if "once" in VARIANT:
+                system += DECIDE_ONCE
             _t0 = time.time()
             _p0 = _dbk.STATS.get("prompt_tokens", 0)
             _c0 = _dbk.STATS.get("completion_tokens", 0)
@@ -1460,7 +1462,10 @@ most diffs are fine. Do not invent something to say."""
 #   perfile  one review call per file instead of one per context-sized batch
 #   recall   REVIEW_SYS_RECALL: list every candidate with a failure scenario, read the added lines as running code
 #   newcode  VERIFY_NEWCODE: how to probe a finding about added code that has no old form to compare with
-REVIEW_VARIANTS = ("perfile", "recall", "newcode")
+#   once     DECIDE_ONCE on every question: GLM-5.3 at high effort re-opened settled changes until its token limit (2027-01-01)
+REVIEW_VARIANTS = ("perfile", "recall", "newcode", "once")
+DECIDE_ONCE = ("\n\nDecide each change once. If the code shown cannot prove a failure, it is not a finding: leave it out and "
+               "move on. Do not weigh the same change again.")
 VARIANT: frozenset = frozenset()   # set by main() from the task file
 
 

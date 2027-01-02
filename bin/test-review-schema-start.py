@@ -106,7 +106,7 @@ def main():
     seen = {}
 
     def fake_chat(host, model, system, user, schema=None, **kw):
-        seen.update(kw)
+        seen.update(kw, system=system)
         return '{"findings": []}', "stop"
 
     cra._dbk.chat = fake_chat
@@ -121,6 +121,11 @@ def main():
     m2.chat("SYS", "USER", schema=SCHEMA)
     check("(f) Model without the attributes passes None", (seen.get("schema_start"), seen.get("reasoning_effort")),
           (None, None))
+
+    for flag, want in (("once, nonsense", "SYS" + cra.DECIDE_ONCE), (None, "SYS")):
+        cra.VARIANT = cra.review_variant(flag)
+        m2.chat("SYS", "u")
+        check(f"(f) review_variant {flag!r} gives the right system prompt", seen.get("system"), want)
 
     text = agent_src.read_text()
     check("(g) task-file schema_start limited to relaxed/none",

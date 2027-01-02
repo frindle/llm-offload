@@ -17,7 +17,7 @@ spec.loader.exec_module(m)
 # selection: exact known names only
 assert m.review_variant("locate, recall,bogus") == {"recall"}
 assert m.review_variant("Locate") == m.review_variant(True) == m.review_variant(["locate"]) == m.review_variant(None) == frozenset()
-assert set(m.REVIEW_VARIANTS) == {"perfile", "recall", "newcode"}
+assert set(m.REVIEW_VARIANTS) == {"perfile", "recall", "newcode", "once"}
 assert "TEST or FIXTURE" in m.REVIEW_SYS_RECALL and m.REVIEW_SYS_RECALL != m.REVIEW_SYS
 
 DIFF = """diff --git a/app/alpha.py b/app/alpha.py
