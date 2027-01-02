@@ -221,6 +221,17 @@ def test_cluster_cut_off_asks_again_at_low_effort_with_the_same_room(fake):
     assert [(s["effort"], s["max_tokens"]) for s in fake["seen"]] == [("high", 16384), ("low", 16384)]
 
 
+def test_the_models_own_words_reach_the_log_behind_a_bar(capsys):
+    d = lambda **k: b"data: " + json.dumps({"choices": [{"delta": k}]}).encode()
+    lines = [d(reasoning_content="Wait,"), d(reasoning_content=" FAIL: no\nActually"), d(reasoning_content=" fine " + "w " * 90),
+             d(content='{"a":'), d(content="1}"), b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}', b"data: [DONE]"]
+    got = dbk._read_stream(lines)
+    out = capsys.readouterr().out.splitlines()
+    assert got["choices"][0]["message"]["content"] == '{"a":1}'          # thinking never leaks into the answer
+    assert out[:3] == ["  [model] thinking:", "  | Wait, FAIL: no", "  | Actually fine " + "w " * 89 + "w"]
+    assert out[-2:] == ["  [model] answer:", '  | {"a":1}']
+
+
 def test_cluster_stream_that_dies_midway_is_an_error_not_an_empty_answer(fake):
     with pytest.raises(RuntimeError, match="before the answer was complete"):
         run(fake, [(200, 'data: {"choices": [{"delta": {"content": "{"}}]}\n\n')], model=CLUSTER)

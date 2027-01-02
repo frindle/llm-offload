@@ -87,6 +87,10 @@ check("cluster starting: a Mac still working keeps its card, and the card says w
 r = node("const formatElapsed=s=>s+'s';" + fn("livelogNowText") + "const card={querySelector:c=>({textContent:c==='.lane-line'?'iter 3 of 24':'75s'})};"
          "console.log(JSON.stringify([livelogNowText(card,12),livelogNowText(null,900),livelogNowText(null,null)]));")
 check("live log says what the job is doing now and how long the log has been quiet", r, ["iter 3 of 24 \u00b7 75s \u00b7 last log line 12s ago", "not running now \u00b7 last log line 900s ago", "not running now"])
+r = node("const CSS={escape:s=>s};" + fn("livelogNext") + "const page=run=>({querySelector:s=>run.find(j=>s.includes('livelog=\"')?s.includes('\"'+j.id+'\"'):s.includes('\"'+j.lane+'\"'))||null});"
+         "const end={scrollHeight:900,scrollTop:400,clientHeight:500},up={scrollHeight:900,scrollTop:0,clientHeight:500},b=page([{id:'b',lane:'studio-db'}]);"
+         "console.log(JSON.stringify([livelogNext('b','studio-db',b,end),(livelogNext('a','studio-db',b,end)||{}).id,livelogNext('a','studio-db',b,up),livelogNext('a',undefined,b,end),livelogNext('a','cpu',b,end)]));")
+check("an open log window moves to the lane's next job, unless it still runs, the reader is scrolled up, or it is a history log", r, [None, "b", None, None, None])
 check("exo row: no window, no row", node(fn("exoQueueRow") + "console.log(JSON.stringify(exoQueueRow(null)));"), None)
 
 # 2. stamp: a held refresh (open menu) is not 'refresh failing'

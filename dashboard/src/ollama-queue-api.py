@@ -2472,7 +2472,19 @@ async function loadLivelog(id, url) {
   }
 }
 
-function openLivelog(id, label, url) {
+// The job this lane moved on to, once the one being shown has left its card. Null while it still runs, for a window
+// opened from a history row (no lane), and while the reader is scrolled up.
+function livelogNext(id, lane, root, el) {
+  if (!lane || root.querySelector(`.lane-card[data-livelog="${CSS.escape(id)}"]`)) return null;
+  if (el.scrollHeight - el.scrollTop - el.clientHeight >= 40) return null;
+  return root.querySelector(`.lane-card[data-livelog][data-lane="${CSS.escape(lane)}"]`);
+}
+
+function openLivelogCard(c) {
+  openLivelog(c.dataset.livelog, c.dataset.livelogLabel || c.dataset.livelog, c.dataset.livelogUrl || undefined, c.dataset.lane);
+}
+
+function openLivelog(id, label, url, lane) {
   document.getElementById('livelogTitle').textContent = label;
   document.getElementById('livelogNow').textContent = '';
   document.getElementById('livelogBackdrop').style.display = 'block';
@@ -2484,7 +2496,11 @@ function openLivelog(id, label, url) {
     el.scrollTop = el.scrollHeight;
   });
   if (livelogInterval) clearInterval(livelogInterval);
-  livelogInterval = setInterval(() => { if (!document.hidden) loadLivelog(id, url); }, 1500);
+  livelogInterval = setInterval(() => {
+    if (document.hidden) return;
+    const next = livelogNext(id, lane, document, document.getElementById('livelogContent'));
+    if (next) openLivelogCard(next); else loadLivelog(id, url);
+  }, 1500);
 }
 
 function closeLivelog() {
@@ -3130,7 +3146,7 @@ function laneNowHtml(rows, jobs) {
 document.addEventListener('click', e => {
   const c = e.target.closest ? e.target.closest('.lane-card[data-livelog]') : null;
   if (!c) return;
-  openLivelog(c.dataset.livelog, c.dataset.livelogLabel || c.dataset.livelog, c.dataset.livelogUrl || undefined);
+  openLivelogCard(c);
 });
 // CPU-LANE STAGES AS FIRST-CLASS QUEUE ROWS (operator 2026-10-10: "CPU stages should be in the queue ...
 // running like others"). DISPLAY ONLY, from the same /api/cpu-lane payload the CPU lane panel uses:

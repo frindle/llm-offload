@@ -338,9 +338,26 @@ def is_slot_busy(text):
 
 def _read_stream(resp, every=60.0, clock=time.time):
     """A streamed answer as the non-streamed response dict, with a log line a minute: a long thought used to look like a
-    dead job (2027-01-01, GLM: 18 silent minutes)."""
+    dead job (2027-01-01, GLM: 18 silent minutes). The model's own words go to the log too, each line behind "  | " so
+    nothing that reads the log takes them for the run's own lines."""
     text, usage, finish, n, t0 = "", {}, None, 0, clock()
-    last = t0
+    last, said, part = t0, "", ""
+
+    def say(new, kind):
+        nonlocal said, part
+        if kind != part:
+            if said.strip():
+                print("  | " + said, flush=True)
+            said, part = "", kind
+            print(f"  [model] {kind}:", flush=True)
+        *done, said = (said + new).split("\n")
+        if len(said) > 160 and " " in said:
+            head, said = said.rsplit(" ", 1)
+            done.append(head)
+        for s in done:
+            if s.strip():
+                print("  | " + s, flush=True)
+
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:") or line == "data: [DONE]":
@@ -349,12 +366,18 @@ def _read_stream(resp, every=60.0, clock=time.time):
         if d.get("error"):
             raise ConnectionError(f"stream ended with an error: {str(d['error'])[:200]}")
         choice = (d.get("choices") or [{}])[0]
-        text += (choice.get("delta") or {}).get("content") or ""
+        delta = choice.get("delta") or {}
+        text += delta.get("content") or ""
+        for key, kind in (("reasoning_content", "thinking"), ("content", "answer")):
+            if delta.get(key):
+                say(delta[key], kind)
         finish, usage, n = choice.get("finish_reason") or finish, d.get("usage") or usage, n + 1
         if clock() - last >= every:
             last = clock()
             print(f"  [model] still {'answering' if text else 'thinking'}: about {n} tokens after "
                   f"{(last - t0) / 60:.0f} min", flush=True)
+    if said.strip():
+        print("  | " + said, flush=True)
     if finish is None:
         raise ConnectionError("stream ended before the answer was complete")
     return {"choices": [{"message": {"content": text}, "finish_reason": finish}], "usage": usage}
