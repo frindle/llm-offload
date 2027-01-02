@@ -36,6 +36,7 @@ NOT_SHIPPED = {
     "darkbloom_autopilot.py": "ollama-queue.py imports it only when the queue runs on the Mac (no QUEUE_AGENT_URL); "
                               "in the container the enrolled answer comes from the Mac status service's lane-plan "
                               "facts, and the module drives darkbloom on the Mac, so it cannot run there",
+    "local-fix": "the word the page shows for a local fix result; the page never opens the ~/bin command of that name",
     "bloom_influx.py": "local_llm_influx.py imports it lazily and skips the Influx point when it is missing; it carries "
                        "the Influx host and the Macs' power accounting, which the image's private-info scan refuses",
 }
