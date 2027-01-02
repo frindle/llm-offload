@@ -498,8 +498,8 @@ models:
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: true, stop: []}
       non_thinking:      # no off switch: max_tokens >= 16384
         {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
-      review:
-        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 32768, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: []}
+      review:            # normal answers stay under 7k tokens (2027-01-01); an endless thought is cut and asked again at low
+        {temperature: 1.0, top_p: 0.95, top_k: null, min_p: null, presence_penalty: null, repetition_penalty: null, max_tokens: 16384, ctx: 65536, enable_thinking: null, preserve_thinking: null, preserve_reasoning: false, stop: [], truncation_effort: low}
 
   "qwen3.8-flash-next":   # exo cluster queue id: mlx-community's 4-bit build; exo ignores chat_template_kwargs, so no thinking switch here
     card: models/Qwen_Qwen3.8-Flash-Next.md

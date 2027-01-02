@@ -3520,13 +3520,15 @@ setInterval(() => { if (!document.hidden) stampUpdated(); }, 2000);
 // NEEDS ATTENTION: the one strip the owner must read. Chips for what needs him, else "All clear". Display only.
 function attentionChips() {
   const out = [], a = window._attnStats || {}, w = queueWait, hd = window.hostsData || {}, cpu = window.cpuLaneData || {};
+  // A Mac an open cluster holds is paused on purpose and its jobs take turns (the Cluster card shows it): no chip.
+  const inCluster = k => !!(window.clusterExo && exoNodeFor(k, window.clusterExo));
   const nA = (a.failed || 0) + (a.parked || 0) + (a.blocked || 0) + (a.stalled || 0);
   if (nA) out.push({t: nA + ' failed or stalled', href: '#stalledPanel', bad: true});
-  for (const [k, m] of Object.entries(hd.macs || {})) if (m && m.fresh === false) out.push({t: laneLabel(k) + (m.down ? ' paused' : ' not reporting'), href: '#sumNow', bad: true});
+  for (const [k, m] of Object.entries(hd.macs || {})) if (m && m.fresh === false && !inCluster(k)) out.push({t: laneLabel(k) + (m.down ? ' paused' : ' not reporting'), href: '#sumNow', bad: true});
   if (w && w.source === 'state') {
     for (const lane of (w.stuck || [])) {
       const ln = (w.lanes || {})[lane];
-      if (!ln || ln.state !== 'idle' || !ln.pending) continue;
+      if (!ln || ln.state !== 'idle' || !ln.pending || inCluster(lane)) continue;
       const r = ln.reason || {};
       out.push({t: `${laneLabel(lane)} stuck: ${laneChipReason(r.sentence)} (${ln.pending} pending)`, href: '#sumNow', bad: true,
         title: String(r.sentence || 'reason unknown') + ' -- POSSIBLE STUCK SEAM (same reason > ' + Math.round((w.stuck_after_s || 300) / 60) + ' min)'});

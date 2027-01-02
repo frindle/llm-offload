@@ -56,9 +56,9 @@ def fake(monkeypatch):
     srv.server_close()
 
 
-def run(fake, script, user="u" * 3000, **kw):
+def run(fake, script, user="u" * 3000, model=MODEL, **kw):
     fake["script"][:] = script
-    return dbk.chat("h", MODEL, "s", user, schema=SCHEMA, **kw)
+    return dbk.chat("h", model, "s", user, schema=SCHEMA, **kw)
 
 
 def test_budget_raised_x4_and_capped_by_ctx(fake):
@@ -201,3 +201,34 @@ def test_inkling_review_profile_sends_low_and_steps_to_none():
     assert f["reasoning_effort"] == "low" and f["max_tokens"] == 16384
     assert dbk._mp.get_profile("thinkingmachines/Inkling-2-Mini", "review")["truncation_effort"] == "none"
     assert "reasoning_effort" not in dbk._mp.build_request_fields("gemma-4-26b-qat-4bit", "review", "openai")
+
+
+CLUSTER = "glm-5.3-flash"
+
+
+def sse(content, finish="stop", n=3):
+    parts = [{"choices": [{"delta": {"reasoning_content": "hmm"}}]}] * n + [
+        {"choices": [{"delta": {"content": content}, "finish_reason": finish}], "usage": {"completion_tokens": n}}]
+    return (200, ": keep-alive\n\n" + "".join("data: " + json.dumps(p) + "\n\n" for p in parts) + "data: [DONE]\n\n")
+
+
+def test_cluster_answer_is_streamed_and_read_like_a_plain_one(fake):
+    assert run(fake, [sse(GOOD)], model=CLUSTER, reasoning_effort="high") == (GOOD, "stop")
+
+
+def test_cluster_cut_off_asks_again_at_low_effort_with_the_same_room(fake):
+    assert run(fake, [sse("", "length"), sse(GOOD)], model=CLUSTER, reasoning_effort="high") == (GOOD, "stop")
+    assert [(s["effort"], s["max_tokens"]) for s in fake["seen"]] == [("high", 16384), ("low", 16384)]
+
+
+def test_cluster_stream_that_dies_midway_is_an_error_not_an_empty_answer(fake):
+    with pytest.raises(RuntimeError, match="before the answer was complete"):
+        run(fake, [(200, 'data: {"choices": [{"delta": {"content": "{"}}]}\n\n')], model=CLUSTER)
+
+
+def test_long_thought_prints_a_line_a_minute(capsys):
+    now = iter(range(0, 10000, 31))
+    lines = [b'data: {"choices": [{"delta": {"reasoning_content": "x"}}]}\n'] * 6 + [
+        b'data: {"choices": [{"delta": {"content": "y"}, "finish_reason": "stop"}]}\n']
+    assert dbk._read_stream(lines, clock=lambda: next(now))["choices"][0]["message"]["content"] == "y"
+    assert "still thinking: about" in capsys.readouterr().out

@@ -336,6 +336,30 @@ def is_slot_busy(text):
     return bool(_SLOT_BUSY_RE.search(str(text or "")))
 
 
+def _read_stream(resp, every=60.0, clock=time.time):
+    """A streamed answer as the non-streamed response dict, with a log line a minute: a long thought used to look like a
+    dead job (2027-01-01, GLM: 18 silent minutes)."""
+    text, usage, finish, n, t0 = "", {}, None, 0, clock()
+    last = t0
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:") or line == "data: [DONE]":
+            continue
+        d = json.loads(line[5:])
+        if d.get("error"):
+            raise ConnectionError(f"stream ended with an error: {str(d['error'])[:200]}")
+        choice = (d.get("choices") or [{}])[0]
+        text += (choice.get("delta") or {}).get("content") or ""
+        finish, usage, n = choice.get("finish_reason") or finish, d.get("usage") or usage, n + 1
+        if clock() - last >= every:
+            last = clock()
+            print(f"  [model] still {'answering' if text else 'thinking'}: about {n} tokens after "
+                  f"{(last - t0) / 60:.0f} min", flush=True)
+    if finish is None:
+        raise ConnectionError("stream ended before the answer was complete")
+    return {"choices": [{"message": {"content": text}, "finish_reason": finish}], "usage": usage}
+
+
 def _post(base, wire, timeout, sleep=None, urlopen=None):
     """One chat request. Transient failures (429/5xx: shared slots at the cap, a provider
     restart) are re-sent after a short wait with the key re-read each time; a slot-busy
@@ -352,7 +376,7 @@ def _post(base, wire, timeout, sleep=None, urlopen=None):
                      "Authorization": "Bearer " + str(_record().get("api_key") or "")})
         try:
             with urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read())
+                return _read_stream(resp) if wire.get("stream") else json.loads(resp.read())
         except urllib.error.HTTPError as e:
             try:
                 body = e.read() or b""
@@ -452,7 +476,7 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
         "model": model,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
-        "stream": False,
+        "stream": _mp.schema_in_prompt(model),     # cluster models: streamed, so a long thought shows in the log
     }
     body.update(_mp.build_request_fields(
         model, role, "openai",
@@ -508,6 +532,18 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
         wire = {k: v for k, v in body.items() if k != "_json_contract"}
         try:
             data = _post(base, wire, timeout)
+            fb = _mp.get_profile(model, role).get("truncation_effort")
+            if (fb and not trunc_seen and body.get("reasoning_effort") != fb
+                    and (data.get("choices") or [{}])[0].get("finish_reason") == "length"):
+                # The cluster answers 200 where Darkbloom sends a 422. Same cure: ask again at the lower effort.
+                STATS["truncated"] = STATS.get("truncated", 0) + 1
+                STATS["completion_tokens"] += int((data.get("usage") or {}).get("completion_tokens") or 0)
+                body["reasoning_effort"] = fb
+                trunc_seen, trunc_budget = True, int(body.get("max_tokens") or 0)
+                rungs.insert(i + 1, rung)
+                print(f"[darkbloom_chat] cut off at {trunc_budget} tokens; asking again at reasoning_effort={fb!r}",
+                      flush=True)
+                continue
             if rung is not None:
                 used = name
                 STATS["schema_rungs"][name] = STATS["schema_rungs"].get(name, 0) + 1

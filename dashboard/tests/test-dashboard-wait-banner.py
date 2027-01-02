@@ -66,7 +66,7 @@ const strip = {innerHTML: '', classList: {toggle(){}}};
 globalThis.document = {getElementById: id => id === 'waitBanner' ? el : id === 'sumAttn' ? strip : null};
 globalThis.window = {};
 let queueWait = null, triageOpen = {open: 0}, bundleVerdicts = {rows: {}};
-const laneLabel = l => l;
+const laneLabel = l => l, LANE_LABELS = {'studio-db': '', 'studio-db-x': ''};
 const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let mode = 'ok', payload = null;
 globalThis.fetch = (url, opts) => {
@@ -116,6 +116,11 @@ const busy = now => ({source: 'state', now, stuck: [], lanes: {'studio-db': {sta
   queueWait = st; renderWaitBanner(st, []);
   out.stuck_chip = /achip bad/.test(strip.innerHTML) && /studio-db stuck: waiting on memory\/model load \(25 pending\)/.test(strip.innerHTML)
     && /title="darkbloom cannot load[^"]*POSSIBLE STUCK SEAM/.test(strip.innerHTML);
+  window.hostsData = {macs: {'studio-db': {fresh: false, down: true}, 'studio-db-x': {fresh: false, down: true}}};
+  window.clusterExo = {nodes: [{label: 'studio-db'}]}; renderWaitBanner(st, []);
+  out.cluster_quiet = !/studio-db (stuck|paused)/.test(strip.innerHTML) && /studio-db-x paused/.test(strip.innerHTML);
+  window.clusterExo = null; renderWaitBanner(st, []);
+  out.cluster_closed = /studio-db stuck/.test(strip.innerHTML) && /studio-db paused/.test(strip.innerHTML);
   console.log(JSON.stringify(out));
 })();
 """
@@ -123,7 +128,7 @@ const busy = now => ({source: 'state', now, stuck: [], lanes: {'studio-db': {sta
 
 def run(src):
     html = html_of(src)
-    names = ["renderWaitBanner", "renderWaitBannerUnavailable", "refreshWaitBanner", "unsatBannerLines", "fmtDur", "laneChipReason", "attentionChips", "renderAttentionStrip"]
+    names = ["renderWaitBanner", "renderWaitBannerUnavailable", "refreshWaitBanner", "unsatBannerLines", "fmtDur", "laneChipReason", "attentionChips", "exoNodeFor", "renderAttentionStrip"]
     parts = {n: grab(html, n) for n in names}
     for n, p in parts.items():
         check(f"{n} present", bool(p), True)
@@ -150,6 +155,8 @@ def run(src):
     check("a different model/reason stays its own line", o["big_single"], True)
     check("grouped line carries all job ids in its title", o["big_ids"], True)
     check("banner no longer carries the long lane sentence", o["big_banner_no_sentence"], True)
+    check("open cluster: its Macs get no paused or stuck chip, a Mac outside it still does", o["cluster_quiet"], True)
+    check("cluster closed: both chips are back", o["cluster_closed"], True)
     check("stuck lane: one red chip with plain wording, full sentence in the hover", o["stuck_chip"], True)
     check("a clean payload clears the strip", o["cleared"], True)
     for m in ("reject", "notok", "hang"):
