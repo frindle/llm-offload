@@ -22,7 +22,7 @@ check("not paired: nothing", g.decide(cfg, {"phase": "solo"}, None, T)[0] is Non
 check("healthy lease: nothing", g.decide(cfg, big, {"heartbeat": T - 10, "daemon_pid": 1}, T, dead)[0] is None)
 check("stale heartbeat + dead pid: solo", g.decide(cfg, big, {"heartbeat": T - 700, "daemon_pid": 1}, T, dead)[0] == "solo")
 check("stale heartbeat + live pid: wait", g.decide(cfg, big, {"heartbeat": T - 700, "daemon_pid": 1}, T, live)[0] is None)
-check("over the window: solo even if alive", g.decide(cfg, {"phase": "big", "since": T - 8000}, {"heartbeat": T, "daemon_pid": 1}, T, live)[0] == "solo")
+check("up for hours with a live queue: kept", g.decide(cfg, {"phase": "big", "since": T - 8000}, {"heartbeat": T, "daemon_pid": 1}, T, live)[0] is None)
 check("manual pair left alone", g.decide(cfg, {"phase": "big", "since": T - 99999}, None, T)[0] is None)
 cfg2 = dict(cfg, manual_max_window_s=3600)
 check("manual pair with a window: solo", g.decide(cfg2, {"phase": "big", "since": T - 5000}, None, T)[0] == "solo")

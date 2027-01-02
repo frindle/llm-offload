@@ -181,6 +181,7 @@ def load_window(world, monkeypatch):
             return {"instances": {"i1": 1}, "runners": ready}
         return {}
     monkeypatch.setattr(ew, "http", http)
+    monkeypatch.setattr(ew, "health", lambda: {n: [1, 40, 5, 0, 5000] for n in NAMES})
     monkeypatch.setattr(ew, "subprocess", types.SimpleNamespace(
         Popen=lambda *a, **k: None, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
     return ew
@@ -304,6 +305,27 @@ def test_watcher_at_the_deadline_closes_the_window_the_same_way(env, monkeypatch
     monkeypatch.setattr(time, "time", lambda: dl + 1)
     assert ew.cmd_watch(argparse.Namespace(deadline=str(dl))) == 0
     assert all_on_and_serving(w) and state_files(env) == [] and w.hazards == []
+
+
+def test_watcher_at_the_deadline_keeps_the_window_while_the_queue_is_alive(env, monkeypatch):
+    w = World(env)
+    ew = load_window(w, monkeypatch)
+    assert up(ew) == 0
+    dl = ew.md.load()["deadline"]
+    ew.md.save(dict(ew.md.load(), deadline=1.0))
+    ew.INGEN.write_text(json.dumps(dict(json.loads(ew.INGEN.read_text()), deadline=1.0)))
+    import bloom_pair
+    monkeypatch.setattr(bloom_pair, "lease_load", lambda: {"heartbeat": time.time() - 20})
+    watched = []
+    monkeypatch.setattr(ew, "watch", watched.append)
+    assert ew.cmd_watch(argparse.Namespace(deadline="1.0")) == 0
+    new = ew.md.load()["deadline"]
+    assert new > time.time() + 1700 and json.loads(ew.INGEN.read_text())["deadline"] == new and watched == [new]
+    monkeypatch.setattr(bloom_pair, "lease_load", lambda: {"heartbeat": time.time() - 900})   # the queue died: close it
+    ew.md.save(dict(ew.md.load(), deadline=2.0))
+    ew.INGEN.write_text(json.dumps(dict(json.loads(ew.INGEN.read_text()), deadline=2.0)))
+    assert ew.cmd_watch(argparse.Namespace(deadline="2.0")) == 0
+    assert ew.md.load() is None and dl > 2
 
 
 def test_an_old_windows_watcher_leaves_a_newer_window_open(env, monkeypatch):
@@ -680,3 +702,30 @@ def test_a_pending_manager_on_that_ends_active_is_one_request_and_gives_ingens_o
     rows = [r for r in ledger(C.config()["ledger_path"]) if r.get("action") == "mgr_on" and r.get("phase") == "result"]
     assert rows and rows[-1]["result"] == "ok" and rows[-1]["op_id"] == w.macs[None].op["id"]
     assert P._turn_on(ledger(C.config()["ledger_path"]))["op_id"] == w.macs[None].op["id"]
+
+
+def test_a_mac_in_trouble_closes_the_window_and_keeps_it_closed(env, monkeypatch):
+    w = World(env)
+    ew = load_window(w, monkeypatch)
+    up(ew)
+    dl = json.loads(ew.INGEN.read_text())["deadline"]
+    seen = iter([1, 2, 1, 2, 2, 2])   # one bad reading is not enough, three in a row are
+    monkeypatch.setattr(ew, "health", lambda: {"sorna": [next(seen), 9, 5, 0, 5000]})
+    assert ew.cmd_watch(argparse.Namespace(deadline=str(dl))) == 0
+    assert next(seen, None) is None and not state_files(env)
+    assert (env / "cluster-control.mode").read_text() == "shadow"
+    assert all_on_and_serving(w)
+
+
+def test_what_counts_as_trouble(env, monkeypatch):
+    ew = load_window(World(env), monkeypatch)
+    ok, base = [1, 60, 5, 0, 5000], {}
+    assert ew.trouble({"a": ok}, base, {}) is None
+    assert "restarted" in ew.trouble({"a": [1, 60, 9, 0, 5000]}, base, {})
+    assert "GPU" in ew.trouble({"a": [1, 60, 5, 1, 5000]}, base, {})
+    assert "level 4" in ew.trouble({"a": [4, 2, 5, 0, 5000]}, base, {})
+    assert "ports" in ew.trouble({"a": [1, 60, 5, 0, 20000]}, base, {})
+    bad = {}
+    assert [bool(ew.trouble({"a": None}, base, bad)) for _ in range(3)] == [False, False, True]
+    old = {"a": [1, 60, 5, 200, 5000]}   # a count from before exo started its new log
+    assert ew.trouble({"a": ok}, old, {}) is None and "GPU" in ew.trouble({"a": [1, 60, 5, 1, 5000]}, old, {})

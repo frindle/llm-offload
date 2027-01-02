@@ -50,7 +50,6 @@ DEFAULTS = {
         "min_jobs": 2,               # pair when this many pair-only jobs are waiting ...
         "oldest_wait_s": 1800,       # ... or the oldest has waited this long
         "idle_gap_s": 600,           # go solo after this long with no pair-only job running or waiting
-        "max_window_s": 7200,        # never stay paired longer than this
         "lease_ttl_s": 600,          # guard: heartbeat older than this + dead daemon = hand back
         "cooldown_s": 900,           # after going solo, wait this long before pairing again
     },

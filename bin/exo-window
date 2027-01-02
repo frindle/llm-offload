@@ -17,7 +17,7 @@ turned off by the window (recorded as ours first) and turned back on at the clos
 that was off stays off. Ingen's changes go into the queue's control ledger (bloom_window), and the queue's control
 step there stands still while the window's state files say it is open.
 """
-import argparse, importlib.machinery, importlib.util, json, os, subprocess, sys, time, urllib.error, urllib.request
+import argparse, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 HOME = Path.home()
@@ -206,7 +206,7 @@ def cmd_up(a):
         log("drained in %.0fs: Sandbox and Darkbloom are off on all three" % (time.time() - t0))
         t0 = time.time()
         deadline = ing["deadline"] = t0 + a.max_min * 60
-        md.ST.update(t0=t0, deadline=deadline)
+        md.ST.update(t0=t0, deadline=deadline, drained=True)
         md.save(md.ST)
         INGEN.write_text(json.dumps(ing))
         watch(deadline)   # the first watcher ends by itself: its deadline is gone
@@ -315,7 +315,61 @@ def mine(deadline):
     return any(st and st.get("deadline") == float(deadline) for st in (md.load(), ing))
 
 
+def extend(old, new):
+    """Move the window's deadline in both state files and hand over to a watcher for the new one."""
+    st = md.load()
+    if st and st.get("deadline") == old:
+        md.save(dict(st, deadline=new))
+    try:
+        ing = json.loads(INGEN.read_text())
+        if ing.get("deadline") == old:
+            INGEN.write_text(json.dumps(dict(ing, deadline=new)))
+    except (OSError, ValueError):
+        pass
+    log("watch: the queue still has work for the cluster, open until %s at least" % time.strftime("%H:%M", time.localtime(new)))
+    watch(new)
+    return 0
+
+
+HEALTH = ("sysctl -n kern.memorystatus_vm_pressure_level; memory_pressure -Q | tail -1 | grep -oE '[0-9]+'; "
+          "sysctl -n kern.boottime | grep -oE 'sec = [0-9]+' | head -1 | grep -oE '[0-9]+'; "
+          "grep -c kIOGPUCommandBufferCallbackErrorOutOfMemory ~/exo/run.log 2>/dev/null || true; "
+          "[ $(id -u) = 0 ] || top -l 1 -pid 1 -stats pid,ports | awk '$1==1{print $2+0}'")
+
+
+def health():
+    """{mac: [pressure level, free %, boot time, GPU out-of-memory lines, launchd ports]}, None for a Mac that did not answer."""
+    out = {}
+    for n in md.STUDIOS + [None]:
+        v = re.findall(r"^\d+$", md.run(n, HEALTH, t=20)[1] or "", re.M)
+        out[n or "ingen"] = [int(x) for x in v] if len(v) == 5 else None
+    return out
+
+
+def trouble(now, base, bad):
+    """Why the cluster must close, or None. `base` is the first reading, `bad` counts bad readings in a row per Mac."""
+    for n, v in now.items():
+        bad[n, "gone"] = bad.get((n, "gone"), 0) + 1 if v is None else 0
+        if v is None:
+            if bad[n, "gone"] >= 3:
+                return "%s did not answer 3 times in a row" % n
+            continue
+        b = base.setdefault(n, v[:])
+        if v[2] != b[2]:
+            return "%s restarted" % n
+        if v[3] > b[3]:
+            return "%s: GPU out of memory" % n
+        b[3] = v[3]   # exo starts a new log on each start
+        bad[n, "mem"] = bad.get((n, "mem"), 0) + 1 if v[0] >= 2 else 0
+        if v[0] >= 4 or bad[n, "mem"] >= 3:
+            return "%s: memory pressure level %d, %d%% free" % (n, v[0], v[1])
+        if v[4] > 15000:   # healthy is about 5,100; a full port table took Ingen down on 12-23
+            return "%s: launchd holds %d ports" % (n, v[4])
+    return None
+
+
 def cmd_watch(a):
+    base, bad, low, beat_at = {}, {}, {}, 0
     while time.time() < float(a.deadline):
         if not mine(a.deadline):
             return 0   # window already closed, or a newer one is open
@@ -323,9 +377,28 @@ def cmd_watch(a):
         if st.get("stage") == "handoff" and not md.alive(st.get("up_pid")):
             log("watch: the start died, closing the window")
             return cmd_down(None)
-        time.sleep(30)
+        if st.get("drained") or st.get("stage") == "serving":   # not while draining: that memory is still Darkbloom's
+            now = health()
+            why = trouble(now, base, bad)
+            if why and mine(a.deadline):
+                log("watch: STOP, %s; the queue opens no cluster until cluster-control.mode is set back to on" % why)
+                (md.D / "cluster-control.mode").write_text("shadow")
+                return cmd_down(None)
+            low = {n: min(low.get(n, 100), v[1]) for n, v in now.items() if v} | {n: x for n, x in low.items() if not now.get(n)}
+            if time.time() - beat_at > 600:
+                beat_at = time.time()
+                log("watch: ok, lowest free memory %s" % low)
+        time.sleep(15)
     if not mine(a.deadline):
         return 0
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import bloom_pair as bp
+        beat = time.time() - float((bp.lease_load() or {}).get("heartbeat") or 0)
+    except (ImportError, TypeError, ValueError):
+        beat = float("inf")
+    if beat < 300:   # the queue is alive and would have closed the window itself: it still has work for the cluster
+        return extend(float(a.deadline), time.time() + 1800)
     log("watch: deadline reached, closing the window")
     return cmd_down(None)
 
@@ -342,7 +415,7 @@ def cmd_status(a):
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    # --max-min: the watcher's backstop past the lease's own 2 h window + 5 min grace (bloom_pair DEFAULTS lease)
+    # --max-min: when the watcher first checks that the queue is still alive; it closes the window only if it is not
     u = sub.add_parser("up"); u.add_argument("--max-min", type=int, default=130); u.add_argument("--meta", default="MlxRing", choices=["MlxRing", "MlxJaccl"])
     u.add_argument("--model"); u.add_argument("--json", action="store_true")
     b = sub.add_parser("bench"); b.add_argument("--prompt", default="Write a Python function that merges two sorted lists, with a short docstring.")

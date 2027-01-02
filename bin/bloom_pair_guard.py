@@ -5,7 +5,6 @@ If the queue took the pair (lease file ~/.ollama-dispatch/cluster-lease.json) an
 Studios would stay paired with BloomGauge's Manager off. This runs every few minutes (LaunchAgent
 com.example.bloom-pair-guard, NOT loaded by default) and takes the pair down the same way `bloom-mode solo` does when:
   * the lease heartbeat is older than lease_ttl_s AND its daemon_pid is not alive, or
-  * the pair has been up longer than max_window_s (the lease's own, else the config's), or
   * bloom-mode left the Macs 'broken' (a failed hand-back): the hand-back is retried.
 A pair started by hand (`bloom-mode big --apply`, no lease) is left alone unless "manual_max_window_s" is set in
 cluster.json. Mode file cluster-control.mode: off = does nothing; shadow = logs what it would do; on = acts.
@@ -33,9 +32,6 @@ def decide(cfg, s, lease, now, alive=pid_alive):
     since = float(s.get("since") or now)
     if lease:
         hb = float(lease.get("heartbeat") or lease.get("since") or 0)
-        win = float(lease.get("max_window_s") or L["max_window_s"])
-        if now - since > win:
-            return "solo", "deadman: paired %.0f s, over the %.0f s window" % (now - since, win)
         if now - hb > float(L["lease_ttl_s"]) and not alive(lease.get("daemon_pid")):
             return "solo", "deadman: heartbeat %.0f s old and the queue daemon is gone" % (now - hb)
         return None, "lease healthy"

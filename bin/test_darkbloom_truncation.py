@@ -30,6 +30,7 @@ def ok(content, finish="stop"):
 
 @pytest.fixture
 def fake(monkeypatch):
+    monkeypatch.setitem(dbk.STATS, "truncated", 0)   # one run per test
     state = {"script": [], "seen": []}
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -219,6 +220,18 @@ def test_cluster_answer_is_streamed_and_read_like_a_plain_one(fake):
 def test_cluster_cut_off_asks_again_at_low_effort_with_the_same_room(fake):
     assert run(fake, [sse("", "length"), sse(GOOD)], model=CLUSTER, reasoning_effort="high") == (GOOD, "stop")
     assert [(s["effort"], s["max_tokens"]) for s in fake["seen"]] == [("high", 16384), ("low", 16384)]
+
+
+def test_a_run_that_keeps_overrunning_is_stopped(fake):
+    dbk.STATS["truncated"] = dbk.MAX_OVERRUNS - 1
+    with pytest.raises(RuntimeError, match="stopped: looping, 3 answers"):
+        run(fake, [sse("", "length")], model=CLUSTER, reasoning_effort="high")
+
+
+def test_keep_alives_without_words_end_the_answer_as_stuck():
+    now = iter([0, 1, 2, 700, 701])
+    with pytest.raises(ConnectionError, match="stuck"):
+        dbk._read_stream([b'data: {"choices":[{"delta":{"reasoning_content":"x"}}]}', b": keep-alive", b": keep-alive"], clock=lambda: next(now))
 
 
 def test_the_models_own_words_reach_the_log_behind_a_bar(capsys):

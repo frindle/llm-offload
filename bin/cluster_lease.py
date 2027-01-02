@@ -8,8 +8,8 @@ Thresholds live in ~/.config/model-pool/cluster.json under "lease" (bloom_pair.D
 
   pair  when >= min_jobs pair-only jobs wait, or the oldest has waited >= oldest_wait_s (and cooldown_s passed
         since the last solo)  -> `bloom-mode big --apply --model M` in the background
-  solo  when no pair-only job runs or waits for idle_gap_s, or max_window_s is over (with 300 s for a running
-        job to finish)  -> `bloom-mode solo --apply`
+  solo  when no pair-only job runs or waits for idle_gap_s  -> `bloom-mode solo --apply`. No time limit while there
+        is work (operator 2027-01-01); a stuck or looping run ends itself (darkbloom_chat STREAM_QUIET_S, MAX_OVERRUNS)
   hold  a pair-only job has no lane while the pair is not big; normal jobs are never touched
   route a pair-only job goes to the leader's cluster API (saved by bloom-mode in cluster-api.json)
 A queue away from the Mac (container) cannot ssh to the Studios: queue-agent.py runs hook() on the Mac from the queue's
@@ -181,8 +181,6 @@ def decide(L, phase, since, waiting, oldest_wait, running, idle_since, last_solo
         return "solo", why_hours, idle_since
     if inside and secs < TAIL_S and not running:
         return "solo", "pair window tail: no pair-only job running", idle_since
-    if now - float(since or now) >= float(L["max_window_s"]) + (0 if not running else GRACE_S):
-        return "solo", "max window %.0f s over" % float(L["max_window_s"]), idle_since
     if running or waiting:
         return None, "pair in use", None
     idle_since = idle_since or now

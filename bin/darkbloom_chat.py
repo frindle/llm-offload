@@ -319,6 +319,8 @@ def _first_violation(v, sch, path):
 # back off (doubling from SLOT_BUSY_STEP_S, <=60s) for up to SLOT_BUSY_WAIT_S
 # cumulative per request without spending the 3 transient-retry attempts.
 # Mirrors ollama-worker.py is_darkbloom_slot_busy / _slot_busy_retry (2026-10-03).
+STREAM_QUIET_S = 600     # a cluster answer that sends nothing for this long is stuck: the run ends and frees the cluster
+MAX_OVERRUNS = 3         # answers one run may have cut off at the token limit before it is stopped as looping
 SLOT_BUSY_WAIT_S = float(os.environ.get("SLOT_BUSY_WAIT_S", "1800"))
 SLOT_BUSY_STEP_S = float(os.environ.get("SLOT_BUSY_STEP_S", "5"))
 _SLOT_BUSY_RE = re.compile(
@@ -341,7 +343,7 @@ def _read_stream(resp, every=60.0, clock=time.time):
     dead job (2027-01-01, GLM: 18 silent minutes). The model's own words go to the log too, each line behind "  | " so
     nothing that reads the log takes them for the run's own lines."""
     text, usage, finish, n, t0 = "", {}, None, 0, clock()
-    last, said, part = t0, "", ""
+    last, said, part, heard = t0, "", "", t0
 
     def say(new, kind):
         nonlocal said, part
@@ -361,7 +363,10 @@ def _read_stream(resp, every=60.0, clock=time.time):
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:") or line == "data: [DONE]":
+            if clock() - heard > STREAM_QUIET_S:   # exo's keep-alive comments go on while nothing is being written
+                raise ConnectionError(f"stuck: nothing written for {STREAM_QUIET_S} s")
             continue
+        heard = clock()
         d = json.loads(line[5:])
         if d.get("error"):
             raise ConnectionError(f"stream ended with an error: {str(d['error'])[:200]}")
@@ -398,7 +403,7 @@ def _post(base, wire, timeout, sleep=None, urlopen=None):
             headers={"Content-Type": "application/json",
                      "Authorization": "Bearer " + str(_record().get("api_key") or "")})
         try:
-            with urlopen(req, timeout=timeout) as resp:
+            with urlopen(req, timeout=min(timeout, STREAM_QUIET_S) if wire.get("stream") else timeout) as resp:
                 return _read_stream(resp) if wire.get("stream") else json.loads(resp.read())
         except urllib.error.HTTPError as e:
             try:
@@ -561,6 +566,8 @@ def chat(host, model, system, user, schema=None, temperature=None, max_tokens=No
                 # The cluster answers 200 where Darkbloom sends a 422. Same cure: ask again at the lower effort.
                 STATS["truncated"] = STATS.get("truncated", 0) + 1
                 STATS["completion_tokens"] += int((data.get("usage") or {}).get("completion_tokens") or 0)
+                if STATS["truncated"] >= MAX_OVERRUNS:
+                    raise RuntimeError(f"stopped: looping, {STATS['truncated']} answers in this run hit the token limit")
                 body["reasoning_effort"] = fb
                 trunc_seen, trunc_budget = True, int(body.get("max_tokens") or 0)
                 rungs.insert(i + 1, rung)
